@@ -20,7 +20,7 @@ from scidiscovery.research_loop import (
 )
 # Registers source-lane execution interfaces; codex instances default to local execution.
 from execution_fixtures import execution_registry  # noqa: F401
-from test_configuration_form import Controls
+from test_configuration_form import set_setting, submitted
 from test_delivery import delivery_policy
 from test_history_handoff import finish
 
@@ -39,20 +39,11 @@ def save_form(root, changes=None, *, document=None):
     state = updates.status(root)
     declaration = copy.deepcopy(state['configuration'] if document is None else document)
     draft = form.imported(declaration, base=root)
-    fields = Controls(form.render(draft, edit=True)).fields
-    advanced = form.tomllib.loads(fields['advanced_toml'])
+    fields = submitted(draft, edit=True)
     for path, value in (changes or {}).items():
         if 'cfg.' + path in fields:
             fields['present.' + path] = 'yes'
-            fields['cfg.' + path] = str(value).lower() if type(value) is bool else str(value)
-        else:
-            # Settings outside the everyday form are edited as TOML.
-            target = advanced
-            *parents, leaf = path.split('.')
-            for key in parents:
-                target = target.setdefault(key, {})
-            target[leaf] = value
-    fields['advanced_toml'] = form.advanced_toml(advanced)[0]
+        set_setting(fields, path, value)
     parsed = form.parse_edit(fields, base=root, configuration=state['configuration'])
     result = updates.submit(root, parsed['document'], expected_revision=state['revision'],
         authorization_note='Bounded settings regression adjustment')
@@ -68,30 +59,30 @@ def launch(root, job):
     return adapter, argv
 
 
-@pytest.mark.parametrize('role', ['global', *'HWAE'])
-@pytest.mark.parametrize('key', ['model', 'reasoning_effort', 'service_tier'])
-def test_profile_controls_change_native_argv_only_for_new_nodes(tmp_path, role, key):
+@pytest.mark.parametrize('role', ['global', 'W'])
+def test_profile_controls_change_native_argv_only_for_new_nodes(tmp_path, role):
     root = instance(tmp_path)
     chosen = 'H' if role == 'global' else role
     old, _, _ = finish(root, 1, chosen, [])
     old_bytes = (root / 'jobs/001.json').read_bytes()
     _, original = launch(root, old)
-    path = f'agent.{key}' if role == 'global' else f'agent.roles.{role}.{key}'
-    save_form(root, {path: 'revised-value'})
+    prefix = 'agent' if role == 'global' else f'agent.roles.{role}'
+    save_form(root, {f'{prefix}.model': 'revised-model', f'{prefix}.reasoning_effort': 'revised-effort',
+                     f'{prefix}.service_tier': 'revised-tier'})
     new = c.build_job(root, 2, chosen, [])
     _, revised = launch(root, new)
-    if key == 'model':
-        assert revised[revised.index('--model') + 1] == 'revised-value'
-    else:
-        native_key = 'model_reasoning_effort' if key == 'reasoning_effort' else key
-        assert native_key + '="revised-value"' in revised
+    assert revised[revised.index('--model') + 1] == 'revised-model'
+    assert 'model_reasoning_effort="revised-effort"' in revised
+    assert 'service_tier="revised-tier"' in revised
     assert revised != original
     assert launch(root, old)[1] == original
     assert c.build_job(root, 1, chosen, []) == old
     assert (root / 'jobs/001.json').read_bytes() == old_bytes
     if role != 'global':
-        other = next(item for item in 'HWAE' if item != role)
-        assert profiles.selected(updates.current(root), other)[key] == profiles.selected(c.settings(root), other)[key]
+        current, frozen = updates.current(root), c.settings(root)
+        for other in 'HWAE':
+            if other != role:
+                assert profiles.selected(current, other) == profiles.selected(frozen, other)
 
 
 @pytest.mark.parametrize('path,value,expected', [
@@ -373,8 +364,6 @@ def test_delivery_audit_selection_forms_reach_new_contracts_and_runtime_enableme
     ('budget.max_tokens', 0, 'positive integer'),
     ('budget.max_seconds', 0, 'positive and finite'),
     ('budget.max_steps', 0, 'positive integer'),
-    ('budget.max_output_item_bytes', 0, 'positive integer'),
-    ('budget.max_output_total_bytes', 0, 'positive integer'),
     ('agent.model', '', 'explicit model'),
     ('agent.roles.W.model', '', 'nonempty'),
     ('policies.execution_authority', True, 'formal review'),

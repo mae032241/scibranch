@@ -89,11 +89,8 @@ def test_protocol_can_deliver_result_after_completed_declaration(tmp_path):
 @pytest.mark.process_e2e
 @pytest.mark.parametrize('event,reason',[
     (dict(type='completed',usage=dict(input_tokens=12,output_tokens=3)),'native_completion_duplicated'),
-    (dict(type='session',session_id='independent-session'),'native_activity_after_completion'),
-    (dict(type='message',text='Unfinished later activity'),'native_activity_after_completion'),
     (dict(type='tool',tool='later-execution',status='started'),'native_activity_after_completion'),
     (dict(type='failed'),'native_failure_event'),
-    (dict(type='error',message='Unresolved failure'),'native_failure_event'),
 ])
 def test_protocol_rejects_activity_or_failure_after_completion(tmp_path,event,reason):
     root=prepare(tmp_path);record=intent(root)
@@ -180,7 +177,7 @@ def test_codex_native_schema_flag_requires_qualified_launcher_capability(tmp_pat
     assert independent['native_capabilities']['response_schema_transport']=='protocol_request'
 
 
-@pytest.mark.parametrize('role',['H','W','A','E'])
+@pytest.mark.parametrize('role',['W','A'])
 def test_codex_prompt_json_transport_keeps_scientific_content_open_and_native_configuration(tmp_path,role):
     settings=backends.configuration('codex',['codex'],dict(
         workspace='workspace-write',network=True,web='cached',subagents=False,

@@ -119,35 +119,39 @@ def test_local_preflight_failure_preserves_accepted_original(local,monkeypatch,c
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('command',['query','collect'])
 @pytest.mark.parametrize('terminal',['known_success','known_failed'])
 @pytest.mark.parametrize('error_type',[RuntimeError,OSError,ValueError,TimeoutError])
-def test_provider_operation_failure_retains_existing_terminal_state(local,monkeypatch,capsys,command,terminal,error_type):
+def test_provider_operation_failure_retains_existing_terminal_state(local,monkeypatch,capsys,terminal,error_type):
     root,script,config,path=local
     if terminal=='known_failed':
         with script.open('a') as stream:stream.write('sys.exit(7)\n')
     assert e.main(['--config',str(path),'run','--script',str(script),'--experiment-dir',str(root)])==(0 if terminal=='known_success' else 1)
     completed=json.loads(capsys.readouterr().out)
-    call=completed['call_id'];directory=e.Records(config).directory(call)
+    assert completed['status']==terminal
+    call=completed['call_id'];records=e.Records(config);directory=records.directory(call)
     originals={name:(directory/name).read_bytes() for name in (
         'accepted.json','submission.json','process.json','terminal.json','completed.json',
         'execution-observation.json','stdout.raw','stderr.raw','outputs/value.txt','outputs/result.json')}
-    called=[]
-    def failed(*args,**kwargs):
-        called.append(command)
-        raise error_type('synthetic private SSH destination hidden-node.internal')
     def forbidden(*args,**kwargs):pytest.fail('Failure feedback cannot query, collect, rebuild or submit')
-    for name in ('prepare','submit','lookup_submission','status_details','result','collect_original','cancel_original'):
-        monkeypatch.setattr(LocalExecution,name,forbidden)
-    monkeypatch.setattr(LocalExecution,'status_details' if command=='query' else 'collect_original',failed)
-    assert e.main(['--config',str(path),command,'--call-id',call])==(2 if error_type is ValueError else 3)
-    result=json.loads(capsys.readouterr().out)
-    assert result['status']=='unknown' and result['accepted'] is True
-    assert result['call_id']==call and result['state']==terminal
-    assert result['handoff']['action']=='consume_terminal' and result['handoff']['call_id']==call
-    assert 'hidden-node.internal' not in json.dumps(result)
-    assert called==[command] and len(e.Records(config).calls())==1
-    assert all((directory/name).read_bytes()==data for name,data in originals.items())
+    for command in ('query','collect'):
+        # Each operation must enter its own failing seam against the same unchanged
+        # originals; neither a previous patch nor a cached response may satisfy it.
+        called=[]
+        def failed(*args,**kwargs):
+            called.append(command)
+            raise error_type('synthetic private SSH destination hidden-node.internal')
+        with monkeypatch.context() as operation:
+            for name in ('prepare','submit','lookup_submission','status_details','result','collect_original','cancel_original'):
+                operation.setattr(LocalExecution,name,forbidden)
+            operation.setattr(LocalExecution,'status_details' if command=='query' else 'collect_original',failed)
+            assert e.main(['--config',str(path),command,'--call-id',call])==(2 if error_type is ValueError else 3)
+        result=json.loads(capsys.readouterr().out)
+        assert result['status']=='unknown' and result['accepted'] is True
+        assert result['call_id']==call and result['state']==terminal
+        assert result['handoff']['action']=='consume_terminal' and result['handoff']['call_id']==call
+        assert 'hidden-node.internal' not in json.dumps(result)
+        assert called==[command] and records.calls()==[directory]
+        assert all((directory/name).read_bytes()==data for name,data in originals.items())
 
 
 def test_accepted_input_integrity_error_never_becomes_caller_repair(local,monkeypatch,capsys):
@@ -204,9 +208,14 @@ def test_review_feedback_withholds_cutoff_without_original_binding(research_revi
     assert result['reason']=='current_review_observation_unavailable' and result['enforced'] is False
 
 
-@pytest.mark.parametrize('reason,enforced',[('target_tokens_reached',False),('reserve_reached',True)])
-@pytest.mark.parametrize('damage',['cutoff_boot','cutoff_extra','cutoff_missing','cutoff_zero',
-    'cutoff_bool','cutoff_infinite','cutoff_nan'])
+@pytest.mark.parametrize('damage,reason,enforced',[
+    (damage,'target_tokens_reached',False) for damage in (
+        'cutoff_boot','cutoff_extra','cutoff_missing','cutoff_zero',
+        'cutoff_bool','cutoff_infinite','cutoff_nan')
+] + [
+    # Optional cutoff validation is independent of the retained stop reason.
+    ('cutoff_extra','reserve_reached',True),
+])
 def test_invalid_optional_cutoff_preserves_validated_review_status(research_review,damage,reason,enforced):
     value,feedback=research_review
     value.update(pending=True,reason=reason)

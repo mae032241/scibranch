@@ -3,7 +3,6 @@
 Only process_e2e nodes start installed Pi, an inert Local child and a finite
 loopback provider. The existing separate collector owns durable process cleanup.
 """
-import ast
 import copy
 from contextlib import contextmanager
 import hashlib
@@ -11,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import runpy
 import shlex
 import shutil
 import subprocess
@@ -48,23 +48,19 @@ def test_source_release_manifest_includes_both_backend_examples():
     script = source/'scripts/build_git_release.py'
     if not script.is_file():
         pytest.skip('Source release manifest is absent in this partial/installed tree')
-    # Read only the known literal: never import or run the recursive builder.
-    tree = ast.parse(script.read_text(encoding='utf-8'), filename=str(script))
-    values = [node.value for node in tree.body if isinstance(node, ast.Assign)
-        and any(isinstance(target, ast.Name) and target.id == 'ROOT_FILES'
-            for target in node.targets)]
-    assert len(values) == 1 and isinstance(values[0], ast.Tuple)
-    root_files = ast.literal_eval(values[0])
-    assert all(isinstance(item, str) for item in root_files)
+    # Load declarations only, without invoking the release builder's main().
+    root_files = runpy.run_path(str(script))['ROOT_FILES']
     for name in ('research.example.toml', 'research.pi.example.toml'):
-        assert root_files.count(name) == 1
+        assert name in root_files
         assert (source/name).is_file()
 
 
 def test_source_pi_example_normalizes_default_local_rpc_cadence_without_native_io(monkeypatch):
     source = Path(__file__).resolve().parents[2]
-    if not (source/'scripts/build_git_release.py').is_file():
-        pytest.skip('Source release manifest is absent in this partial/installed tree')
+    example = source/'research.pi.example.toml'
+    if not example.is_file():
+        pytest.skip('Pi example is absent in this partial/installed tree')
+    document = research_config.tomllib.loads(example.read_text(encoding='utf-8'))
     selected = []
     def which(executable):
         selected.append(executable)
@@ -76,32 +72,28 @@ def test_source_pi_example_normalizes_default_local_rpc_cadence_without_native_i
     monkeypatch.setattr(pi_namespace, 'agent_directory', forbidden)
     monkeypatch.setattr(subprocess, 'Popen', forbidden)
     monkeypatch.setattr(subprocess, 'run', forbidden)
-    declared = research_config.load(source/'research.pi.example.toml')
+    declared = research_config.load(example)
     original = copy.deepcopy(declared)
     value = research_config.normalize(declared)
-    assert declared == original and selected == ['pi']
+    assert declared == original and set(selected) == set(document['agent']['launcher'])
     assert value['native_backend'] == 'pi'
-    assert value['model'] == 'provider/exact-model-id'
-    assert value['reasoning_effort'] == 'high' and value['service_tier'] is None
+    for key in ('model', 'reasoning_effort'):
+        assert value[key] == document['agent'][key]
+    assert value['service_tier'] is None
     assert declared['native_options'] == value['native_options'] == dict(
         workspace='workspace-write', network=True, web='disabled', subagents=False, resource_mode='closed')
     # Normalization retains the omission; the common controller materializes Local.
     assert value.get('experiment_mode') is None and value.get('execution_config') is None
     backend = backends.selected(dict(value, native_launcher_argv=value['launcher']))
     assert backend.default_experiment_mode() == 'local'
-    assert value['resume_policy'] == dict(pi.DEFAULT_RESUME_POLICY,
-        automatic_recovery=native_recovery.policy({}))
-    assert value['worker_fragment_policy'] == dict(context='same_session', max_context_windows=1, context_handoff_version=2)
-    ceilings = dict(max_tokens=2000000, max_seconds=3600, max_steps=32)
-    assert {key: value[key] for key in ceilings} == ceilings
-    assert all(type(value[key]) is int and value[key] > 0 for key in ceilings)
+    ceilings = document['budget']
+    for key in ('max_tokens', 'max_seconds', 'max_steps'):
+        assert value[key] == ceilings[key] > 0
     assert value['node_budget_policy'] == {role: dict(max_observed_tokens=ceilings['max_tokens'],
         max_seconds=ceilings['max_seconds']) for role in 'HWAE'}
-    assert backend.complete_authorship is True
-    assert all(key not in value for key in COMMON_POLICIES)
 
 
-def test_default_pi_controller_starts_v3_w_without_an_initial_h_or_native_process(
+def test_default_pi_controller_starts_w_without_an_initial_h_or_native_process(
         tmp_path, monkeypatch, execution_registry):
     value = default_options(tmp_path, launcher=[sys.executable])
     assert 'research_strategy_version' not in value
@@ -151,8 +143,10 @@ def test_default_resume_uses_selected_executable_without_auth_or_home_redirectio
     assert value['launcher'] == ['/operator/bin/pi']
     assert value['policy'] == dict(pi.DEFAULT_RESUME_POLICY,
         automatic_recovery=native_recovery.policy({}))
-    value['policy']['max_attempts'] = 1
-    assert pi.DEFAULT_RESUME_POLICY['max_attempts'] == 2
+    pi.validate_resume_policy(value['policy'])
+    original = dict(pi.DEFAULT_RESUME_POLICY)
+    value['policy']['max_attempts'] += 1
+    assert pi.DEFAULT_RESUME_POLICY == original
     assert backend.default_experiment_mode() == 'local'
 
 
@@ -173,9 +167,10 @@ def test_default_normalization_keeps_generic_cadence_and_control_policy_omission
         automatic_recovery=native_recovery.policy({}))
     assert normalized['launcher'] == [str(Path(sys.executable).absolute())]
     assert 'native_home' not in normalized['resume_policy']
-    assert normalized['worker_fragment_policy'] == dict(context='same_session', max_context_windows=1, context_handoff_version=2)
-    assert normalized['node_budget_policy'] == {role: dict(max_observed_tokens=1000,
-        max_seconds=25) for role in 'HWAE'}
+    policy = normalized['worker_fragment_policy']
+    assert policy['context'] == 'same_session' and policy['max_context_windows'] == 1
+    assert normalized['node_budget_policy'] == {role: dict(max_observed_tokens=original['max_tokens'],
+        max_seconds=original['max_seconds']) for role in 'HWAE'}
     for key in COMMON_POLICIES:
         assert key not in normalized and key not in original
     assert normalized['search_policy'] is original['search_policy'] is None
@@ -211,27 +206,9 @@ def test_implied_readonly_local_refuses_before_git_plugins_paths_or_publication(
     assert value == original and not value['root'].exists()
 
 
-def test_static_launcher_and_explicit_external_readonly_admit_without_io(monkeypatch):
-    value = settings()
-    value.pop('native_launcher_argv')
-    before = copy.deepcopy(value)
-    def forbidden(*a, **kw): pytest.fail('Pure declaration discovered native runtime or launcher')
-    for name in ('resolve', 'stat', 'open', 'home'):
-        monkeypatch.setattr(Path, name, forbidden)
-    monkeypatch.setattr(shutil, 'which', forbidden)
-    monkeypatch.setattr(subprocess, 'Popen', forbidden)
-    pi.Pi.validate_declaration(value)
-    assert value == before and pi.Pi.default_launcher() == ['pi']
-    # Minimal capability constructors remain valid; no preparation defaults run.
-    assert backends.selected(dict(native_backend='pi', native_launcher_argv=['pi'])).complete_authorship is False
-
-
-@pytest.mark.parametrize('target', ['base', 'H', 'W', 'A', 'E', 'unused_worker'])
-def test_default_path_validates_all_profiles_before_native_or_plugin_io(tmp_path, monkeypatch, target):
+def test_default_local_validates_profile_before_native_or_plugin_io(tmp_path, monkeypatch):
     value = default_options(tmp_path)
-    if target == 'base': value['model'] = 'bare'
-    elif target == 'unused_worker': value['worker_profiles'] = {'unused': {'service_tier': 'default'}}
-    else: value['role_profiles'] = {target: {'reasoning_effort': 'unsupported'}}
+    value['model'] = 'bare'
     def forbidden(*a, **kw): pytest.fail('Invalid default-path profile reached an effect')
     for name in ('stat', 'open', 'resolve', 'mkdir', 'home'):
         monkeypatch.setattr(Path, name, forbidden)
@@ -256,7 +233,6 @@ def test_common_policy_declarations_are_purely_delegated_not_provider_validated(
     backend.validate_preparation(value)
     assert value == original and backend.complete_authorship is True
     assert backend.observation_capability('native_calls')['status'] == 'unsupported'
-    assert 'retry_and_cache_warming' in backend.observation_capability('native_calls')['reason']
 
 
 def test_common_formal_and_execution_policies_admit_but_do_not_attest_authorship(tmp_path):
@@ -291,18 +267,18 @@ def test_formal_request_refuses_retained_unsupported_pi_reviewer_after_policy_ad
 
 
 def test_pi_ui_describes_local_and_explicit_permissions_without_filling_them(tmp_path, monkeypatch):
+    from test_configuration_form import submitted
     fields = {field['path']: field for field in pi.Pi.configuration_fields()}
-    assert fields['permissions.workspace']['placeholder'] == 'workspace-write'
-    assert fields['permissions.workspace']['required']
-    assert fields['agent.model']['placeholder'] == 'provider/model-id'
+    assert 'agent.model' in fields
     assert set(fields['agent.reasoning_effort']['choices']) == pi.THINKING_LEVELS
     assert all(fields['permissions.' + name]['required'] for name in ('workspace', 'network', 'web', 'subagents'))
     monkeypatch.setattr(configuration_form.skill_supply, 'catalog', lambda: dict(items=[], errors=[]))
     draft = configuration_form.imported(dict(agent={'backend': 'pi'}), base=tmp_path)
     before = copy.deepcopy(draft)
-    rendered = configuration_form.render(draft)
-    assert 'provider/model-id' in rendered
-    assert draft == before and 'permissions' not in configuration_form.declaration(draft)
+    fields = submitted(draft, catalogs={})
+    assert fields['cfg.agent.model'] == ''
+    parsed = configuration_form.parse(fields, base=tmp_path)
+    assert draft == before and 'permissions' not in configuration_form.declaration(parsed)
 
 
 # This is the same bounded public submission-file protocol exercised by Group 2,

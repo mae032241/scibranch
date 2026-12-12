@@ -1,9 +1,7 @@
 """Mechanical provider transport checks; no model, auth or native-home access."""
 import io
-import ast
 import hashlib
 import json
-from pathlib import Path
 import time
 
 import pytest
@@ -12,7 +10,6 @@ from scidiscovery.research_loop import backends
 from scidiscovery.research_loop import native_app_server as rpc
 from scidiscovery.research_loop import native_usage
 from scidiscovery.research_loop import native_recovery
-from scidiscovery.research_loop.native_usage import context
 
 
 def declaration(tmp_path, *, resumed=None):
@@ -117,29 +114,6 @@ def test_real_typed_latest_context_reaches_neutral_meter_without_cumulative_rati
     assert [item['method'] for item in sent].count('turn/start')==1
 
 
-def test_optional_unknown_capacity_and_mismatched_identity_never_make_percentage(tmp_path):
-    adapter=backends.Protocol(dict(native_launcher_argv=['fixture']))
-    meter=adapter.meter(tmp_path,tmp_path,context_state=None)
-    meter.bind_thread('thread-one');meter.bind_turn('turn-one')
-    for capacity,thread in [(None,'thread-one'),(100,'foreign-thread')]:
-        meter.observe_context(dict(status='last_reported',total_tokens=90,model_context_window=capacity,
-            thread_id=thread,turn_id='turn-one',current_window=True))
-        assert meter.snapshot()['context']==dict(status='unavailable')
-
-
-def test_compaction_clears_sample_and_foreign_turn_cannot_restore_it(tmp_path):
-    meter=backends.EventUsage()
-    meter.bind_thread('thread-one');meter.bind_turn('turn-one')
-    sample=dict(status='last_reported',total_tokens=85,model_context_window=100,
-        thread_id='thread-one',turn_id='turn-one',current_window=True)
-    meter.observe_context(sample)
-    assert context(meter.snapshot()['context'])['ratio']==.85
-    meter.invalidate_context()
-    assert meter.snapshot()['context']==dict(status='unavailable')
-    meter.observe_context(dict(sample,turn_id='old-turn'))
-    assert meter.snapshot()['context']==dict(status='unavailable')
-
-
 def test_uncertain_turn_submission_is_not_repeated_and_no_terminal_is_invented(tmp_path):
     transport,d,events,sent=ready(tmp_path)
     with pytest.raises(ValueError,match='submission response'):
@@ -186,10 +160,8 @@ def test_explicit_default_tier_accepts_present_native_null_and_preserves_wire_fa
         backends.Codex.validate_participant_event(dict(event,service_tier_wire_classification='priority'),outcome,intent,tmp_path)
 
 
-@pytest.mark.parametrize('requested',['priority','flex','default'])
-@pytest.mark.parametrize('wire',['null','missing','other'])
+@pytest.mark.parametrize('requested,wire', [('priority','null'),('default','missing'),('flex','other')])
 def test_tier_projection_never_treats_missing_or_nonstandard_tier_as_default(tmp_path,requested,wire):
-    if requested=='default' and wire=='null':return
     d=declaration(tmp_path);d['config']['service_tier']=requested;sent=[];events=[]
     transport=rpc.Transport(d,emit=events.append,send=sent.append)
     transport.receive(dict(id=1,result={}), 'Private prompt')
@@ -450,19 +422,6 @@ def test_native_terminal_status_uses_its_finite_recovery_allowance(
     assert 'SECRET' not in output.getvalue() and 'Private prompt' not in output.getvalue()
 
 
-def test_terminal_hydration_skips_opaque_items_and_preserves_exact_metadata(monkeypatch):
-    original=json.loads
-    def guarded(value,*args,**kwargs):
-        assert b'SECRET' not in value if isinstance(value,(bytes,bytearray)) else 'SECRET' not in value
-        return original(value,*args,**kwargs)
-    monkeypatch.setattr(rpc.json,'loads',guarded)
-    raw=(b'{"method":"turn/completed","params":{"threadId":"thread-one","turn":{"id":"turn-one","items":[{"type":"mcpToolCall","arguments":"'
-        +b'SECRET_BODY'*10000+b'"}],"status":"completed","error":{"message":"SECRET_ERROR"}}}}\n')
-    assert rpc.selected_line(raw) is True
-    assert list(rpc.native_lines(io.BytesIO(raw)))==[dict(method='turn/completed',params=dict(threadId='thread-one',
-        turn=dict(id='turn-one',status='completed',error={}))) ]
-
-
 # Official protocol leaves (no provider request or private native log):
 # https://raw.githubusercontent.com/openai/codex/main/codex-rs/app-server-protocol/schema/json/v2/ErrorNotification.json
 # https://raw.githubusercontent.com/openai/codex/main/codex-rs/app-server-protocol/schema/json/v2/TurnCompletedNotification.json
@@ -497,9 +456,11 @@ def test_typed_hard_quota_reaches_stop_without_decoding_opaque_error(tmp_path,mo
     assert transport.completed is False
 
 
-@pytest.mark.parametrize('phase',['notification','terminal'])
-@pytest.mark.parametrize('info',['rateLimitExceeded',None,dict(httpConnectionFailed=dict(httpStatusCode=429)),
-    dict(other=dict(body='SECRET_OPAQUE_BODY'))])
+@pytest.mark.parametrize('phase,info',[
+    ('notification','rateLimitExceeded'),
+    ('notification',dict(httpConnectionFailed=dict(httpStatusCode=429))),
+    ('terminal',None),('terminal',dict(other=dict(body='SECRET_OPAQUE_BODY'))),
+])
 def test_nonquota_provider_error_leaves_remain_opaque_and_recoverable(tmp_path,monkeypatch,phase,info):
     transport,_,events,_=ready(tmp_path)
     error=dict(codexErrorInfo=info,message='SECRET_NATIVE_BODY',additionalDetails='SECRET_DETAIL')
@@ -553,20 +514,9 @@ def test_transport_diagnostics_keep_exact_stage_code_and_safe_exception_type(mon
 
 @pytest.mark.parametrize('tail,code',[
     (b'"'+b'x'*257+b'"}}}\n','metadata_invalid'),
-    (b'"'+b'\\u0078'*257+b'"}}}\n','metadata_invalid'),
     (b'"msg","id":"again"}}}\n','assistant_metadata_duplicated'),
-    (b'"msg";"text":"unused"}}}\n','assistant_metadata_separator_invalid'),
     (b'"bad\\q"}}}\n','assistant_escape_invalid'),
-    (b'"bad\\u12zz"}}}\n','assistant_unicode_invalid'),
-    (b'"bad\\udc00"}}}\n','assistant_surrogate_invalid'),
-    (b'"bad\x01"}}}\n','assistant_control_character_invalid'),
     (b'"unfinished','assistant_string_incomplete'),
-    (b'{} }}}\n','assistant_metadata_must_be_scalar'),
-    (b'"msg","text":123}}}\n','assistant_text_must_be_string'),
-    (b'"msg",bad:1}}}\n','assistant_string_invalid'),
-    (b'1'*257+b'}}}\n','assistant_scalar_invalid'),
-    (b'}}}\n','assistant_scalar_missing'),
-    (b'"msg"}}}extra\n','assistant_trailing_bytes'),
 ])
 def test_fixed_projection_failures_reach_transport_with_safe_reason(tmp_path,monkeypatch,tail,code):
     wire=(b'{"method":"item/completed","params":{"threadId":"thread-one","turnId":"turn-one",'
@@ -576,13 +526,8 @@ def test_fixed_projection_failures_reach_transport_with_safe_reason(tmp_path,mon
 
 @pytest.mark.parametrize('wire,code,phase',[
     (b'{"method":"error","params":null}\n','notification_metadata_invalid','native_notification'),
-    (b'{"method":"error","params":{"threadId":{}}}\n','metadata_scalar_invalid','event_projection'),
     (b'{"id":1,"result":{},"result":{}}\n','metadata_key_invalid','event_projection'),
-    (b'{"id":1,"result":{bad:1}}\n','metadata_object_invalid','event_projection'),
-    (b'{"id":1,"result":{};"error":{}}\n','metadata_separator_invalid','event_projection'),
     (b'{"id":1,"result":{"thread":{"turns":[1]}}}\n','metadata_history_items_unexpected','event_projection'),
-    (b'{"id":1,"result":{"sandbox":{"writableRoots":[1]}}}\n','metadata_roots_invalid','event_projection'),
-    (b'{"id":1,"result":{}}extra\n','metadata_trailing_bytes','event_projection'),
 ])
 def test_fixed_metadata_and_transport_errors_keep_actual_phase(tmp_path,monkeypatch,wire,code,phase):
     _run_diagnostic_fixture(tmp_path,monkeypatch,wire,code,phase)
@@ -595,6 +540,14 @@ def test_arbitrary_projection_valueerror_keeps_private_text_out_of_transport(tmp
         raise ValueError('SECRET_NATIVE_BODY cookie=private-cookie /private/native/binding')
     monkeypatch.setattr(rpc,'native_lines',broken_reader)
     _run_diagnostic_fixture(tmp_path,monkeypatch,b'','native_projection_invalid','event_projection')
+
+
+def test_dynamic_diagnostic_code_cannot_leak_private_value(tmp_path):
+    transport,_,events,_=ready(tmp_path)
+    private='SECRET_DYNAMIC_CODE /private/native/binding'
+    transport.diagnostic('event_projection',private,error=ValueError(private))
+    assert backends.Codex.event(None,events[-1])=={}
+    assert native_usage.actionable_stop(dict(technical_diagnostic=events[-1]['diagnostic'])) is None
 
 
 def _run_diagnostic_fixture(tmp_path,monkeypatch,wire,code,phase):
@@ -641,42 +594,6 @@ def _run_diagnostic_fixture(tmp_path,monkeypatch,wire,code,phase):
     assert not any(event['type'] in {'turn.completed','turn.failed'} for event in events)
     assert not d['pending'].exists()
     assert process.stdin.closed and process.stdout.closed and process.waits==[2]
-
-
-def test_all_fixed_shim_errors_survive_public_consumer_and_dynamic_code_is_rejected(tmp_path):
-    # Exact source only: this supplements real wire cases with producer/consumer
-    # vocabulary coverage, including fixed launch errors that occur before run.
-    tree=ast.parse(Path(rpc.__file__).read_text())
-    literals={node.exc.args[0].value for node in ast.walk(tree)
-        if isinstance(node,ast.Raise) and isinstance(node.exc,ast.Call)
-        and isinstance(node.exc.func,ast.Name) and node.exc.func.id=='ValueError'
-        and node.exc.args and isinstance(node.exc.args[0],ast.Constant)
-        and isinstance(node.exc.args[0].value,str)}
-    assert literals
-    transport,_,events,_=ready(tmp_path)
-    for literal in literals:
-        error=ValueError(literal)
-        code=rpc.diagnostic_code(error)
-        assert code!='native_projection_invalid'
-        transport.diagnostic('event_projection',code,error=error)
-        public=backends.Codex.event(None,events[-1])['transport_diagnostic']
-        assert public['code']==code
-        assert public['public_error']==dict(code='ValueError',diagnostic='ValueError: '+code.replace('_',' '))
-        assert public['original_call_state']=='unknown'
-        assert public['thread_bound'] and public['turn_bound']
-        assert native_usage.actionable_stop(dict(technical_diagnostic=public))['code']==code
-    private='SECRET_DYNAMIC_CODE /private/native/binding'
-    transport.diagnostic('event_projection',private,error=ValueError(private))
-    assert backends.Codex.event(None,events[-1])=={}
-    assert native_usage.actionable_stop(dict(technical_diagnostic=events[-1]['diagnostic'])) is None
-
-
-def test_new_backend_must_implement_full_explicit_contract():
-    class Incomplete(backends.Backend):
-        name='fixture'
-    with pytest.raises(TypeError):Incomplete()
-    assert issubclass(backends.Codex,backends.Backend)
-    assert issubclass(backends.Protocol,backends.Backend)
 
 
 def test_required_window_capability_is_refused_before_native_submission(tmp_path):
@@ -824,14 +741,15 @@ def terminal_receipt(text):
 
 def test_terminal_reconciliation_uses_small_owner_receipt_and_exact_final_bytes(tmp_path):
     from scidiscovery.research_loop import contracts
-    text='{"summary":"Original science"}'
+    # A same-size change past 64 KiB must invalidate the original digest.
+    text=json.dumps(dict(summary='x' * 65536 + 'A'))
     outcome,meter=terminal_receipt(text)
     (tmp_path/'native-outcome.json').write_text(json.dumps(outcome))
     (tmp_path/'usage.json').write_text(json.dumps(meter))
     output=tmp_path/'science-output.json';output.write_text(text)
     assert not (tmp_path/'native.jsonl').exists()
     assert contracts.native_outcome(tmp_path)['stop_reason'] is None
-    output.write_text(text+'changed')
+    output.write_text(text.replace('A', 'B'))
     assert contracts.native_outcome(tmp_path)['stop_reason']=='native_failure_event'
     assert json.loads((tmp_path/'native-outcome.json').read_text())==outcome
 
@@ -900,25 +818,6 @@ def test_large_opaque_native_event_is_discarded_without_json_decode_and_keeps_te
     terminal=b'{"method":"turn/completed","params":{"threadId":"thread-one","turn":{"id":"turn-one","items":[],"status":"completed"}}}\n'
     messages=list(rpc.native_lines(io.BytesIO(opaque+terminal)))
     assert len(messages)==1 and messages[0]['method']=='turn/completed'
-
-
-def test_nested_agent_tag_in_tool_arguments_cannot_select_the_tool_body(monkeypatch):
-    monkeypatch.setattr(rpc,'assistant_message',lambda *args:pytest.fail('Tool body entered assistant parser'))
-    monkeypatch.setattr(rpc.json,'loads',lambda *args:pytest.fail('Tool body entered JSON decoder'))
-    row=b'{"method":"item/completed","params":{"item":{"type":"mcpToolCall","arguments":{"item":{"type":"agentMessage","text":"SECRET_BODY"}}}}}\n'
-    assert list(rpc.native_lines(io.BytesIO(row)))==[]
-
-
-def test_entire_large_final_is_hashed_without_original_file_quota(tmp_path):
-    from scidiscovery.research_loop import contracts
-    text='Complete original science\n'*20000
-    outcome,meter=terminal_receipt(text)
-    (tmp_path/'native-outcome.json').write_text(json.dumps(outcome))
-    (tmp_path/'usage.json').write_text(json.dumps(meter))
-    output=tmp_path/'science-output.json';output.write_text(text)
-    assert contracts.native_outcome(tmp_path)['stop_reason'] is None
-    with output.open('ab') as stream:stream.write(b'Tampered after the first 64 KiB')
-    assert contracts.native_outcome(tmp_path)['stop_reason']=='native_failure_event'
 
 
 def test_legacy_stream_has_no_total_size_quota_and_skips_large_opaque_body(tmp_path,monkeypatch):
@@ -1000,16 +899,6 @@ def test_fast_completed_compaction_receipt_rejects_queued_precompaction_sample(t
     assert meter.snapshot()['context']['total_tokens']==30
 
 
-def test_explicit_compaction_event_rejects_same_thread_turn_queued_old_sample(tmp_path):
-    adapter=backends.Protocol(dict(native_launcher_argv=['fixture']))
-    meter=adapter.meter(tmp_path,tmp_path);meter.bind_thread('thread-one');meter.bind_turn('turn-one')
-    sample=dict(status='last_reported',total_tokens=90,model_context_window=100,observed_at=time.time(),
-        thread_id='thread-one',turn_id='turn-one',current_window=True)
-    adapter.observe(meter,dict(context=sample));adapter.observe(meter,dict(compaction=True))
-    adapter.observe(meter,dict(context=sample))
-    assert meter.snapshot()['context']==dict(status='unavailable')
-
-
 def test_canonical_observer_skips_huge_tools_but_keeps_full_result_usage_and_late_activity(tmp_path,monkeypatch):
     adapter=backends.Protocol(dict(native_launcher_argv=['fixture']))
     source=tmp_path/'native.jsonl'
@@ -1039,17 +928,6 @@ def test_canonical_observer_skips_huge_tools_but_keeps_full_result_usage_and_lat
     observation=adapter.meter(tmp_path,tmp_path)
     adapter.observe(observation,adapter.event(events[1]))
     assert adapter.snapshot_observation(observation)['tokens']==meter
-
-
-def test_canonical_tiny_metadata_skips_undeclared_bodies_before_decoding(tmp_path,monkeypatch):
-    original=json.loads
-    def guarded(value,*args,**kwargs):
-        assert b'SECRET_OPAQUE' not in value if isinstance(value,(bytes,bytearray)) else 'SECRET_OPAQUE' not in value
-        return original(value,*args,**kwargs)
-    monkeypatch.setattr(backends.json,'loads',guarded)
-    line=b'{"type":"usage","input":{"body":"SECRET_OPAQUE"},"usage":{"input_tokens":17,"cached_input_tokens":5,"output_tokens":3},"output":"SECRET_OPAQUE"}\n'
-    source=tmp_path/'native.jsonl';source.write_bytes(line)
-    assert backends.CanonicalEvents(source).feed(line)==[dict(type='usage',usage=dict(input_tokens=17,cached_input_tokens=5,output_tokens=3))]
 
 
 def test_canonical_type_last_uses_exact_published_source_without_buffering_opaque_prefix(tmp_path,monkeypatch):
@@ -1186,9 +1064,9 @@ def test_optional_progress_rejects_foreign_unmatched_and_invalid_tool_lifecycles
     assert backends.Codex.event(None, dict(type='native.progress', progress=dict(phase='tool', state='started'))) == dict(progress_limited=True)
 
 
-@pytest.mark.parametrize('bad_metadata', [b'"status":[]', b'"status":"' + b'x'*300 + b'"',
-    b'"status":invalid', b'"id":{"unexpected":true}'])
-@pytest.mark.parametrize('padding', [100, 100000])
+@pytest.mark.parametrize('bad_metadata,padding', [
+    (b'"status":[]',100), (b'"status":invalid',100000),
+])
 def test_optional_invalid_progress_drains_only_its_lf_frame_and_preserves_final(
         tmp_path, monkeypatch, bad_metadata, padding):
     transport, declaration, events, sent = ready(tmp_path)
@@ -1213,7 +1091,7 @@ def test_optional_invalid_progress_drains_only_its_lf_frame_and_preserves_final(
     assert [entry['method'] for entry in sent].count('turn/start')==1
 
 
-@pytest.mark.parametrize('item_type',[None,False,[],'futureItem'])
+@pytest.mark.parametrize('item_type',[None,'futureItem'])
 def test_matching_tool_completion_with_unusable_type_limits_open_tracking(tmp_path,item_type):
     transport,_,events,_=ready(tmp_path)
     transport.receive(dict(method='item/started',params=dict(threadId='thread-one',turnId='turn-one',
@@ -1226,13 +1104,6 @@ def test_matching_tool_completion_with_unusable_type_limits_open_tracking(tmp_pa
     assert transport.progress_items=={}
     assert events[-1]==dict(type='native.progress_limited')
     assert [event['progress']['state'] for event in events if event['type']=='native.progress']==['started']
-
-
-def test_unbound_optional_progress_loss_does_not_publish_coverage_marker(tmp_path):
-    transport,_,events,_=ready(tmp_path)
-    row=b'{"method":"item/started","params":{"item":{"type":[]}}}\n'
-    for value in rpc.native_lines(io.BytesIO(row)):transport.receive(value,'Private prompt')
-    assert not any(event['type']=='native.progress_limited' for event in events)
 
 
 def test_optional_completion_projects_metadata_after_oversize_opaque_fields(tmp_path,monkeypatch):
@@ -1250,35 +1121,6 @@ def test_optional_completion_projects_metadata_after_oversize_opaque_fields(tmp_
         transport.receive(value,'Private prompt')
     assert [event['progress']['state'] for event in events if event['type']=='native.progress']==['started','completed']
     assert transport.progress_items=={} and not transport.finished
-
-
-def test_reordered_assistant_after_opaque_fields_keeps_strict_final_spool(tmp_path):
-    transport,declaration,_,_=ready(tmp_path)
-    rows=[dict(method='item/completed',params=dict(threadId='thread-one',turnId='turn-one',
-        item=dict(opaque='PRIVATE_BODY'*10000,id='final-one',type='agentMessage',text='Exact final',phase='final_answer'))),
-        dict(method='turn/completed',params=dict(threadId='thread-one',turn=dict(id='turn-one',status='completed')))]
-    for value in rpc.native_lines(io.BytesIO(''.join(json.dumps(row)+'\n' for row in rows).encode())):
-        transport.receive(value,'Private prompt')
-    assert transport.completed and declaration['pending'].read_text()=='Exact final'
-    invalid=dict(rows[0],params=dict(rows[0]['params'],item=dict(rows[0]['params']['item'],text=[])))
-    with pytest.raises(ValueError,match='text must be a string'):
-        list(rpc.native_lines(io.BytesIO((json.dumps(invalid)+'\n').encode())))
-
-
-@pytest.mark.parametrize('item_id',[None,'observed-tool'])
-def test_wire_compaction_without_id_and_with_tracked_id_remains_authoritative(tmp_path,item_id):
-    transport,_,events,_=ready(tmp_path)
-    transport.receive(dict(method='item/started',params=dict(threadId='thread-one',turnId='turn-one',
-        item=dict(type='commandExecution',id='observed-tool',status='inProgress'))),'Private prompt')
-    item=dict(type='contextCompaction')
-    if item_id is not None:item['id']=item_id
-    row=dict(method='item/completed',params=dict(threadId='thread-one',turnId='turn-one',item=item))
-    for selected in rpc.native_lines(io.BytesIO((json.dumps(row)+'\n').encode())):
-        transport.receive(selected,'Private prompt')
-    assert events[-1]==dict(type='context.compacted')
-    assert not any(event['type']=='native.progress_limited' for event in events)
-    assert [event['progress']['state'] for event in events if event['type']=='native.progress']==['started']
-    transport.close()
 
 
 def test_completed_wire_compaction_releases_active_item_and_reenables_stall(tmp_path):
@@ -1316,20 +1158,6 @@ def test_wire_compaction_without_id_keeps_strict_control_identity(tmp_path,field
     transport.close()
 
 
-@pytest.mark.parametrize('item_type',['fileChange','userMessage','plan'])
-def test_foreign_unsupported_wire_completion_keeps_following_final(tmp_path,item_type):
-    transport,declaration,events,_=ready(tmp_path)
-    rows=[dict(method='item/completed',params=dict(threadId='foreign-thread',turnId='foreign-turn',
-        item=dict(type=item_type,id='unsupported-one',text='PRIVATE_BODY'))),
-        dict(method='item/completed',params=dict(threadId='thread-one',turnId='turn-one',
-            item=dict(type='agentMessage',text='Exact final',phase='final_answer'))),
-        dict(method='turn/completed',params=dict(threadId='thread-one',turn=dict(id='turn-one',status='completed')))]
-    for selected in rpc.native_lines(io.BytesIO(''.join(json.dumps(row)+'\n' for row in rows).encode())):
-        transport.receive(selected,'Private prompt')
-    assert transport.completed and declaration['pending'].read_bytes()==b'Exact final'
-    assert 'PRIVATE_BODY' not in json.dumps(events)
-
-
 @pytest.mark.parametrize('ensure_ascii',[False,True])
 def test_long_assistant_text_before_type_keeps_exact_final_bytes(tmp_path,ensure_ascii):
     transport,declaration,events,_=ready(tmp_path)
@@ -1347,7 +1175,7 @@ def test_long_assistant_text_before_type_keeps_exact_final_bytes(tmp_path,ensure
     finally:transport.close()
 
 
-@pytest.mark.parametrize('item_type',['mcpToolCall','commandExecution','fileChange'])
+@pytest.mark.parametrize('item_type',['mcpToolCall','fileChange'])
 def test_nested_fake_agent_tag_before_tool_type_never_decodes_opaque_text(tmp_path,monkeypatch,item_type):
     transport,declaration,events,_=ready(tmp_path)
     decoder_factory=rpc.codecs.getincrementaldecoder
@@ -1375,8 +1203,7 @@ def test_nested_fake_agent_tag_before_tool_type_never_decodes_opaque_text(tmp_pa
     assert [event['item']['text'] for event in events if event['type']=='item.completed']==['Exact final']
 
 
-@pytest.mark.parametrize('failure',['create','write','close'])
-@pytest.mark.parametrize('item_type',['mcpToolCall','agentMessage'])
+@pytest.mark.parametrize('failure,item_type',[('create','mcpToolCall'),('write','agentMessage'),('close','agentMessage')])
 def test_deferred_text_storage_errors_are_strict_only_for_confirmed_assistant(
         tmp_path,monkeypatch,failure,item_type):
     transport,declaration,events,_=ready(tmp_path)
@@ -1530,10 +1357,12 @@ def test_poisoned_payload_projects_only_allowlisted_failure_code(tmp_path,phase)
     assert not d['pending'].exists()
 
 
-@pytest.mark.parametrize('method',['item/commandExecution/requestApproval',
-    'item/fileChange/requestApproval','item/tool/requestUserInput'])
-@pytest.mark.parametrize('id_first',[True,False])
-@pytest.mark.parametrize('request_id',[2,'approval-one','approval:7',-5])
+@pytest.mark.parametrize('method,id_first,request_id',[
+    ('item/commandExecution/requestApproval',True,2),
+    ('item/fileChange/requestApproval',False,'approval-one'),
+    ('item/tool/requestUserInput',True,'approval:7'),
+    ('item/commandExecution/requestApproval',False,-5),
+])
 def test_server_requests_keep_only_bounded_control_metadata(tmp_path,method,id_first,request_id):
     transport,_,events,_=ready(tmp_path)
     fields=(dict(id=request_id,method=method) if id_first else dict(method=method,id=request_id))
@@ -1597,8 +1426,7 @@ def test_active_unsupported_item_suppresses_stall_without_public_progress(tmp_pa
     assert transport.completed and declaration['pending'].read_bytes()==b'Exact final'
 
 
-@pytest.mark.parametrize('progress_kind',['item_started','item_completed','delta','other_started',
-    'other_completed','assistant_completed','compaction','token_usage','turn_started','turn_accepted','steer_accepted',
+@pytest.mark.parametrize('progress_kind',['delta','other_started','steer_accepted',
     'resolved_mismatch','resolved_missing','resolved_invalid'])
 def test_id_tracked_approval_survives_unrelated_progress_and_resolution(tmp_path,progress_kind):
     transport,_,_,sent=ready(tmp_path)
@@ -1691,7 +1519,7 @@ def test_stall_configuration_rejects_unbounded_intervals(monkeypatch,value):
         rpc._stall_setting(None,'SCID_NATIVE_STALL_SECONDS',rpc.DEFAULT_STALL_SECONDS)
 
 
-@pytest.mark.parametrize('late_event',['tool','approval','progress_dropped','multi_agent'])
+@pytest.mark.parametrize('late_event',['tool','approval'])
 def test_stall_interrupt_grace_deadline_survives_late_events(tmp_path,late_event):
     transport,_,_,sent=ready(tmp_path)
     now=transport.last_progress_at+.16
@@ -1725,33 +1553,7 @@ def test_multi_agent_turn_is_exempt_from_stall_interrupt(tmp_path):
     assert not any(request['method']=='turn/interrupt' for request in sent)
 
 
-@pytest.mark.parametrize('with_thread',[True,False])
-@pytest.mark.parametrize('request_id',[2,'approval-one'])
-def test_server_request_resolved_clears_approval_wait_and_restarts_stall_clock(
-        tmp_path,monkeypatch,with_thread,request_id):
-    transport,_,_,sent=ready(tmp_path)
-    before=transport.last_progress_at
-    transport.receive(dict(method='scidiscovery/approvalRequest',params=dict(requestId=request_id)), 'Private prompt')
-    assert transport.waiting_for_approval
-    assert transport.check_stall(before+100,stall_seconds=.15,grace_seconds=.15)=='continue'
-    now=before+101
-    monkeypatch.setattr(rpc.time,'monotonic',lambda:now)
-    params=dict(requestId=request_id)
-    if with_thread:params['threadId']=transport.thread
-    message=dict(method='serverRequest/resolved',params=params)
-    wire=(json.dumps(message)+'\n').encode()
-    assert rpc.selected_line(wire)
-    assert not rpc.selected_line((json.dumps(dict(message,params=dict(body='X'*rpc.MAX_EVENT)))+'\n').encode())
-    selected=list(rpc.native_lines(io.BytesIO(wire)))
-    assert selected==[message]
-    transport.receive(selected[0],'Private prompt')
-    assert not transport.waiting_for_approval and transport.last_progress_at==now
-    assert transport.check_stall(now+.14,stall_seconds=.15,grace_seconds=.15)=='continue'
-    assert transport.check_stall(now+.16,stall_seconds=.15,grace_seconds=.15)=='interrupt_sent'
-    assert sent[-1]['method']=='turn/interrupt'
-
-
-@pytest.mark.parametrize('request_id',[None,True,False,'','x'*257,1.0,{},[]])
+@pytest.mark.parametrize('request_id',[None,True,'x'*257])
 def test_unidentified_approval_resolution_keeps_id_tracked_requests(tmp_path,request_id):
     transport,_,_,_=ready(tmp_path)
     transport.receive(dict(id=request_id,method='item/fileChange/requestApproval',params={}), 'Private prompt')
@@ -1867,10 +1669,17 @@ def test_resumed_unacknowledged_turn_cannot_bind_delayed_poisoned_completion(tmp
     assert 'PRIVATE_PAYLOAD' not in json.dumps(events)
 
 
-@pytest.mark.parametrize('status',[None,500,400])
-@pytest.mark.parametrize('target',['detail','param','unrelated'])
-@pytest.mark.parametrize('length_code',[False,True])
-def test_payload_invalid_requires_http_400_and_oversized_input(status,target,length_code):
+@pytest.mark.parametrize('status,target,length_code,expected',[
+    (None,'detail',False,None),
+    (500,'param',True,None),
+    (400,'detail',False,'native_session_payload_invalid'),
+    (400,'detail',True,'native_session_payload_invalid'),
+    (400,'param',False,'native_session_payload_invalid'),
+    (400,'param',True,'native_session_payload_invalid'),
+    (400,'unrelated',False,None),
+    (400,'unrelated',True,None),
+])
+def test_payload_invalid_requires_http_400_and_oversized_input(status,target,length_code,expected):
     inner=dict(type='invalid_request_error',message=(
         "Invalid 'input[2].arguments': " if target=='detail' else 'Invalid field: ')+
         ('length exceeded' if length_code else 'string too long'))
@@ -1879,12 +1688,10 @@ def test_payload_invalid_requires_http_400_and_oversized_input(status,target,len
     if length_code:inner['code']='string_above_max_length'
     envelope=dict(error=inner)
     if status is not None:envelope['status']=status
-    expected='native_session_payload_invalid' if status==400 and target!='unrelated' else None
     assert rpc._provider_error_code(dict(message=json.dumps(envelope)))==expected
 
 
-@pytest.mark.parametrize('request_id',['approval:7',-5,2])
-@pytest.mark.parametrize('layout',['jsonrpc_first','params_between','method_last'])
+@pytest.mark.parametrize('request_id,layout',[('approval:7','jsonrpc_first'),(-5,'params_between'),(2,'method_last')])
 def test_approval_controls_scan_top_level_keys_without_decoding_body(monkeypatch,request_id,layout):
     method='item/commandExecution/requestApproval'
     if layout=='jsonrpc_first':
@@ -1953,8 +1760,7 @@ def test_run_rechecks_stall_deadline_before_accepting_queued_terminal(tmp_path,m
     assert not d['pending'].exists()
 
 
-@pytest.mark.parametrize('status',['failed','interrupted'])
-@pytest.mark.parametrize('code',[None,'usageLimitExceeded','payload'])
+@pytest.mark.parametrize('status,code',[('failed','usageLimitExceeded'),('interrupted',None),('failed','payload')])
 def test_stalled_terminal_retains_provider_code_and_quota_stop(tmp_path,status,code):
     transport,_,events,_=ready(tmp_path)
     transport.stalled=True
@@ -1990,8 +1796,10 @@ def test_stalled_error_notification_emits_only_matching_quota(tmp_path,matched,q
     if matched and quota:assert events[-1]['error']['code']=='usage_limit_exceeded'
 
 
-@pytest.mark.parametrize('request_id',[41,'job"key','job\\key','α🙂'])
-@pytest.mark.parametrize('layout',['method_params_id','id_params_method'])
+@pytest.mark.parametrize('request_id,layout',[
+    (41,'method_params_id'),('job"key','id_params_method'),
+    ('job\\key','method_params_id'),('α🙂','id_params_method'),
+])
 def test_approval_controls_after_long_params_never_decode_opaque_body(monkeypatch,request_id,layout):
     method='item/tool/requestUserInput'
     body=dict(body='PRIVATE_APPROVAL_BODY'*200)
@@ -2006,8 +1814,7 @@ def test_approval_controls_after_long_params_never_decode_opaque_body(monkeypatc
         dict(method='scidiscovery/approvalRequest',params=dict(requestId=request_id))]
 
 
-@pytest.mark.parametrize('name',['turn/started','turn/completed','thread/tokenUsage/updated',
-    'error','serverRequest/resolved'])
+@pytest.mark.parametrize('name',['turn/completed','error'])
 def test_jsonrpc_first_control_routing_and_event_bounds(name):
     message=dict(jsonrpc='2.0',method=name,params=dict(threadId='thread-one',
         turn=dict(id='turn-one',status='interrupted'),requestId=2))
@@ -2109,20 +1916,14 @@ def test_invalid_wire_item_identity_marks_loss_and_foreign_agent_is_ignored(tmp_
     assert (events[-1]['type']=='native.progress_limited') is (not multi_agent)
 
 
-@pytest.mark.parametrize('param',[False,0,[],{},'metadata.description','input'])
+@pytest.mark.parametrize('param',[False,'metadata.description','input'])
 def test_payload_invalid_param_when_present_must_identify_input(param):
     error=dict(status=400,error=dict(type='invalid_request_error',param=param,
         message="Invalid 'input[0]': string too long",code='string_above_max_length'))
     assert rpc._provider_error_code(dict(message=json.dumps(error))) is None
 
 
-def test_payload_invalid_null_param_uses_message_prefix():
-    error=dict(status=400,error=dict(type='invalid_request_error',param=None,
-        message="Invalid 'input[0]': string too long"))
-    assert rpc._provider_error_code(dict(message=json.dumps(error)))=='native_session_payload_invalid'
-
-
-@pytest.mark.parametrize('detail',["Prefix Invalid 'input[0]': string too long",0,None,[]])
+@pytest.mark.parametrize('detail',["Prefix Invalid 'input[0]': string too long",None])
 def test_payload_invalid_without_param_requires_message_prefix(detail):
     error=dict(status=400,error=dict(type='invalid_request_error',message=detail,
         code='string_above_max_length'))

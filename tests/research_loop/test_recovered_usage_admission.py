@@ -1,13 +1,9 @@
 """A retained failed-turn meter does not close later authorized exploration."""
-import sys
-
 import pytest
 
 from scidiscovery.research_loop import accepted_budget as accepted, budget
 from scidiscovery.research_loop import contracts as c, controller, execution, native
 from test_accepted_budget_head import prepare
-from test_automatic_recovery import AUTOMATIC_NATIVE
-import test_default_cli_output_repair as default_cli
 
 
 def test_current_unknown_original_blocks_execution_without_a_metering_block(tmp_path, monkeypatch):

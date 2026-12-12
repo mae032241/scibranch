@@ -138,8 +138,9 @@ def test_output_repair_lists_identical_tool_and_refuses_calls_without_client(mon
     assert replies[0]['result']['tools']==[experiment_tool.TOOL]
     bodies=[json.loads(row['result']['content'][0]['text']) for row in replies[1:]]
     assert all(row['result']['isError'] for row in replies[1:])
-    assert bodies==[dict(status='known_not_started',reason='output_repair_only',
-        note='Output repair permits original results only; no experiment client was started.')]*4
+    assert [row['id'] for row in replies]==[message['id'] for message in messages]
+    for body in bodies:
+        assert body['status']=='known_not_started' and body['reason']=='output_repair_only'
 
 
 @pytest.mark.parametrize('mode,definition', [

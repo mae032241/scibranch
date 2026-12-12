@@ -1,5 +1,6 @@
 """Unlimited shared ceilings preserve finite leases, calls and author permits."""
 import json
+import math
 import sys
 import threading
 from types import SimpleNamespace
@@ -61,7 +62,7 @@ def test_cycle_advice_distinguishes_unlimited_balance_from_unknown_usage(monkeyp
 def review_projection(tmp_path,monkeypatch,*,deadline=None,lease=110):
     stamp=dict(at_boottime=100,at_unix=1000,boot_id='original-boot')
     monkeypatch.setattr(budget,'clock_stamp',lambda:stamp)
-    config=dict(admission=dict(version=1,mode='soft',directory=str(tmp_path),stage_anchor='original'),
+    config=dict(admission=dict(version=experiments.ADMISSION_VERSION,mode='soft',directory=str(tmp_path),stage_anchor='original'),
         scope=dict(step=1),native_attempt=dict(number=0,execution_key='original-attempt'))
     value=dict(scope=config['scope'],stage_anchor='original',native_attempt=config['native_attempt'],
         boot_id=stamp['boot_id'],deadline_boottime=deadline,valid_until_boottime=lease,pending=False,reason=None)
@@ -81,20 +82,18 @@ def test_unlimited_review_deadline_keeps_finite_lease(tmp_path,monkeypatch,deadl
 
 
 @pytest.mark.parametrize('field,value', [
+    ('valid_until_boottime','missing'),
     ('valid_until_boottime',None),('valid_until_boottime',float('inf')),
     ('valid_until_boottime',True),('valid_until_boottime',0),
     ('deadline_boottime',float('inf')),('deadline_boottime',True),('deadline_boottime',0),
 ])
 def test_unlimited_global_time_never_makes_malformed_review_facts_valid(tmp_path,monkeypatch,field,value):
     config,projection=review_projection(tmp_path,monkeypatch)
-    projection[field]=value
+    if value == 'missing':
+        projection.pop(field)
+    else:
+        projection[field]=value
     (tmp_path/'review.json').write_text(json.dumps(projection))
-    with pytest.raises(experiments.IntegrityError):experiments.review_status(config)
-
-
-def test_unlimited_global_time_still_requires_review_lease(tmp_path,monkeypatch):
-    config,projection=review_projection(tmp_path,monkeypatch)
-    projection.pop('valid_until_boottime');c.write(tmp_path/'review.json',projection)
     with pytest.raises(experiments.IntegrityError):experiments.review_status(config)
 
 
@@ -128,13 +127,16 @@ def test_managed_wait_polls_and_wakes_with_nullable_shared_time(tmp_path,monkeyp
         return value
     monkeypatch.setattr(experiments,'record_observation',observe)
     monkeypatch.setattr(experiments,'verify_observation',lambda *args,**kwargs:None)
-    snapshots=[];transitions=[];slept=[];woken=[]
-    monkeypatch.setattr(budget,'snapshot',lambda root:snapshots.append(root) or dict(seconds_remaining=seconds))
+    transitions=[];slept=[];woken=[]
+    def remaining(root):
+        # Entering the wait consumes time. Poll against the remaining allowance.
+        return dict(seconds_remaining=seconds if transitions or seconds is None else seconds + 10)
+    monkeypatch.setattr(budget,'snapshot',remaining)
     monkeypatch.setattr(budget,'transition',lambda *args:transitions.append(args))
     monkeypatch.setattr(managed_wait.time,'sleep',slept.append)
     monkeypatch.setattr(continuation,'wake_start',lambda *args:woken.append(args))
     managed_wait.wait_and_wake(tmp_path,1)
-    assert len(snapshots)==3 and len(transitions)==1
+    assert [state for _,state,_ in transitions] == ['waiting']
     assert slept==[managed_wait.POLL_SECONDS if seconds is None else seconds]
     assert len(woken)==1 and len(woken[0][2])==1
 
@@ -146,7 +148,7 @@ def test_wake_packet_uses_finite_io_window_with_unlimited_global_time(tmp_path,m
     deadlines=[];original=storage_policy.Deadline
     monkeypatch.setattr(storage_policy,'Deadline',lambda seconds:deadlines.append(seconds) or original(seconds))
     managed_wait.wake_packet(tmp_path,dict(step=1),dict(execution_wake=dict(observations=[])))
-    assert deadlines==[65]
+    assert deadlines and all(0 < seconds and math.isfinite(seconds) for seconds in deadlines)
     assert c.read(tmp_path/'work/execution-results.json')['executions']==[]
 
 

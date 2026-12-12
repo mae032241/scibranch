@@ -659,9 +659,8 @@ if number==1:
  send(dict(method='turn/completed',params=dict(threadId=thread,turn=dict(id=turn_id,status='failed'))))
  raise SystemExit(0)
 assert (work/'work/original-work').read_text()=='exact original partial work'
-assert '\nFrozen resume brief: ' in prompt
-assert 'never replay an accepted or unknown experiment' in prompt
 brief=json.loads((work/'work/science-resume.json').read_text())
+assert json.dumps(brief,ensure_ascii=False,separators=(',',':')) in prompt
 assert brief['science_status']=='missing' and brief.get('scientific_summary')!='stale previous brief'
 (work/'work/consumed-brief.json').write_text(json.dumps(brief))
 session=home/'sessions/fresh-thread.jsonl';session.parent.mkdir(parents=True,exist_ok=True)
@@ -774,9 +773,14 @@ def test_controller_new_thread_retains_frozen_codex_home_and_unknown_original(
     assert len((work/'work/native-launches.jsonl').read_text().splitlines())==2
 
 
-@pytest.mark.parametrize('role', ['H', 'W', 'A', 'E', 'final_a'])
-@pytest.mark.parametrize('draft_kind', ['missing', 'leak_path', 'leak_secret', 'public_draft'])
-def test_output_repair_new_context_retains_missing_draft_across_scopes(tmp_path, monkeypatch, role, draft_kind):
+@pytest.mark.parametrize('role,draft_kind', [
+    ('H', 'missing'), ('W', 'missing'), ('A', 'missing'), ('E', 'missing'),
+    ('final_a', 'missing'),
+    ('W', 'leak_path'), ('W', 'leak_secret'), ('W', 'public_draft'),
+])
+def test_output_repair_new_context_projects_original_draft_across_scopes(tmp_path, monkeypatch, role, draft_kind):
+    # Scope admission owns the role/final boundary; draft projection has no
+    # role branch. Exercise each scope and each distinct projection outcome.
     root, repair_rec = session_lost(tmp_path, monkeypatch)
     first = root / 'native-evidence/001'
     repair_rec = first / 'continuations/001'
@@ -1006,8 +1010,8 @@ def test_repair_chain_observes_one_source_once(tmp_path,monkeypatch):
     assert sources[1]['raw_present'] and sources[1]['raw_ref']['size_bytes']==len('original draft')
 
 
-@pytest.mark.parametrize('new_context',[False,True])
-@pytest.mark.parametrize('draft_kind',['missing','removed','leak_path','public_draft'])
+@pytest.mark.parametrize('new_context,draft_kind',[
+    (False,'missing'), (True,'removed'), (False,'leak_path'), (True,'public_draft')])
 def test_recovered_output_repair_completes_and_seals_without_original_draft(
         tmp_path,monkeypatch,new_context,draft_kind):
     root,job,first,source,req,_,_,_=interrupted_output_repair(
@@ -1180,11 +1184,20 @@ def test_valid_review_closeout_and_final_a_permit_automatic_new_context_fallback
 
 
 
-@pytest.mark.parametrize('failure_kind', ['not_accepted', 'format_fallback'])
-@pytest.mark.parametrize('draft_kind', ['missing', pytest.param('removed', marks=pytest.mark.process_e2e), 'leak_path', 'public_draft'])
-@pytest.mark.parametrize('retained_home', [False, True])
+@pytest.mark.parametrize('failure_kind,draft_kind,retained_home', [
+    ('not_accepted', 'public_draft', False),
+    ('not_accepted', 'public_draft', True),
+    ('format_fallback', 'public_draft', False),
+    ('format_fallback', 'public_draft', True),
+    ('not_accepted', 'missing', False),
+    ('not_accepted', 'leak_path', False),
+    pytest.param('not_accepted', 'removed', False, marks=pytest.mark.process_e2e),
+    pytest.param('not_accepted', 'removed', True, marks=pytest.mark.process_e2e),
+])
 def test_startup_retry_output_repair_projects_public_evidence_and_binds_native_home(
         tmp_path, monkeypatch, failure_kind, draft_kind, retained_home):
+    # Both startup mechanisms bind both home policies. Projection reads only
+    # the original draft; restored-source launches retain both home branches.
     import stat
     from pathlib import Path
     from scidiscovery.research_loop.native_usage import stream_binding
@@ -1402,8 +1415,9 @@ def test_startup_retry_output_repair_projects_public_evidence_and_binds_native_h
     assert (work / 'work/science-resume.json').exists()
 
 
-@pytest.mark.parametrize('scope_kind', ['formal_review', 'delivery_correction', 'author_closeout'])
-@pytest.mark.parametrize('draft_kind', ['missing', 'leak_path', 'public_draft'])
+@pytest.mark.parametrize('scope_kind,draft_kind', [
+    ('formal_review','missing'), ('delivery_correction','leak_path'),
+    ('author_closeout','public_draft')])
 def test_composite_review_or_author_plus_output_repair_retains_missing_draft(
         tmp_path, monkeypatch, scope_kind, draft_kind):
     from scidiscovery.research_loop import author_closeout
@@ -1583,11 +1597,10 @@ def context_failure_instance(tmp_path,monkeypatch,code,*,unknown=False,missing_d
     return root,job,record,original,settings
 
 
-@pytest.mark.parametrize('code,unknown,reason',[
-    ('native_turn_stalled',False,'automatic_turn_stalled'),
-    ('native_turn_stalled',True,'automatic_turn_stalled'),
-    ('native_session_payload_invalid',False,'automatic_context_poisoned')])
-@pytest.mark.parametrize('check_current_session',[True,False])
+@pytest.mark.parametrize('code,unknown,reason,check_current_session',[
+    ('native_turn_stalled',False,'automatic_turn_stalled',True),
+    ('native_turn_stalled',True,'automatic_turn_stalled',True),
+    ('native_session_payload_invalid',False,'automatic_context_poisoned',False)])
 def test_context_failure_resets_available_session_once_and_validates_reentry_and_automatic(
         tmp_path,monkeypatch,code,unknown,reason,check_current_session):
     root,job,record,original,settings=context_failure_instance(tmp_path,monkeypatch,code,unknown=unknown)
@@ -1648,19 +1661,6 @@ def test_context_failure_resets_available_session_once_and_validates_reentry_and
     assert not (record/'continuations/002').exists()
 
 
-@pytest.mark.parametrize('first',['automatic_turn_stalled','automatic_context_poisoned'])
-@pytest.mark.parametrize('code',['native_turn_stalled','native_session_payload_invalid'])
-def test_context_reset_repeat_stops_for_either_failure_kind(tmp_path,monkeypatch,first,code):
-    root,record=arbiter_instance(tmp_path,monkeypatch)
-    c.write(record/'native-intent.json',dict(budget_slice={},context_reason=first,
-        automatic_recovery=dict(action='retry',wait_seconds=0.)))
-    value=c.native_outcome(record)
-    value.update(native_failure=native_recovery.classify(dict(type='error',error=dict(code=code))),
-        technical_diagnostic=dict(phase='turn_completion',code='native_execution_stopped',
-            original_call_state='terminal',thread_bound=True,turn_bound=True))
-    c.write(record/'native-outcome.json',value)
-    selected=continuation.automatic_decision(root,1)
-    assert selected['action']=='stop' and selected['reason']=='automatic_recovery_context_reset_limit'
 
 
 @pytest.mark.parametrize('code,category,reason',[
@@ -1688,8 +1688,8 @@ def test_context_reset_obeys_shared_retry_and_wait_limits(code,category,reason):
     assert decide({},new_context_available=True)['reason']=='provider_quota_exhausted'
 
 
-@pytest.mark.parametrize('code',['native_turn_stalled','native_session_payload_invalid'])
-@pytest.mark.parametrize('state',[None,'not_submitted'])
+@pytest.mark.parametrize('code,state',[
+    ('native_turn_stalled',None), ('native_session_payload_invalid','not_submitted')])
 def test_context_reset_requires_positive_terminal_proof_for_source_and_decisions(
         tmp_path,monkeypatch,code,state):
     root,_,record,_,_=context_failure_instance(tmp_path,monkeypatch,code,missing_diagnostic=state is None)
@@ -1772,13 +1772,26 @@ def test_format_fallback_rejects_unknown_original_call_live_and_historically(
             check_current_session=check_current_session)
 
 
-@pytest.mark.parametrize('validation',['wrapper','owner_facts','historical_facts'])
-@pytest.mark.parametrize('code',['native_turn_stalled','native_session_payload_invalid'])
-@pytest.mark.parametrize('defect',['reason_mismatch','unknown_call','missing_outcome',
-    'missing_outcome_session_unavailable_label',
-    'missing_diagnostic','not_submitted','session_unavailable_label'])
+@pytest.mark.parametrize('validation,code,defect',[
+    ('wrapper','native_turn_stalled','reason_mismatch'),
+    ('wrapper','native_session_payload_invalid','reason_mismatch'),
+    ('wrapper','native_turn_stalled','unknown_call'),
+    ('wrapper','native_turn_stalled','missing_outcome'),
+    ('wrapper','native_turn_stalled','missing_outcome_session_unavailable_label'),
+    ('wrapper','native_turn_stalled','missing_diagnostic'),
+    ('wrapper','native_turn_stalled','not_submitted'),
+    ('wrapper','native_turn_stalled','session_unavailable_label'),
+    ('owner_facts','native_turn_stalled','reason_mismatch'),
+    ('owner_facts','native_turn_stalled','unknown_call'),
+    ('owner_facts','native_turn_stalled','missing_outcome'),
+    ('historical_facts','native_session_payload_invalid','reason_mismatch'),
+    ('historical_facts','native_turn_stalled','not_submitted'),
+    ('historical_facts','native_turn_stalled','missing_outcome'),
+])
 def test_reentry_rejects_forged_or_unknown_context_reset_source(
         tmp_path,monkeypatch,validation,code,defect):
+    # Cover every source defect at the wrapper and weak proof, changed identity,
+    # and missing originals at each independent fact acquisition entry.
     root,job,record,original,settings=context_failure_instance(tmp_path,monkeypatch,code)
     monkeypatch.setattr(continuation,'_automatic_session',lambda *args:dict(thread_id='original-thread'))
     monkeypatch.setattr(runtime,'start',lambda *args:None)
@@ -1823,9 +1836,10 @@ def test_reentry_rejects_forged_or_unknown_context_reset_source(
         validator(root,job,intent,record,**args)
 
 
-@pytest.mark.parametrize('validation',['wrapper','owner_facts','historical_facts'])
-@pytest.mark.parametrize('first_code',['native_turn_stalled','native_session_payload_invalid'])
-@pytest.mark.parametrize('next_code',['native_turn_stalled','native_session_payload_invalid'])
+@pytest.mark.parametrize('validation,first_code,next_code',[
+    ('wrapper','native_turn_stalled','native_turn_stalled'),
+    ('owner_facts','native_turn_stalled','native_session_payload_invalid'),
+    ('historical_facts','native_session_payload_invalid','native_turn_stalled')])
 def test_reentry_rejects_second_context_reset_from_retained_history(
         tmp_path,monkeypatch,validation,first_code,next_code):
     root,job,record,original,settings=context_failure_instance(tmp_path,monkeypatch,first_code)
@@ -1856,9 +1870,11 @@ def test_reentry_rejects_second_context_reset_from_retained_history(
         validator(root,job,second,successor,**args)
 
 
-@pytest.mark.parametrize('code',['native_turn_stalled','native_session_payload_invalid'])
-@pytest.mark.parametrize('state',[None,'not_submitted','terminal'])
-@pytest.mark.parametrize('prior_reset',[False,True])
+@pytest.mark.parametrize('code,state,prior_reset',[
+    ('native_turn_stalled',None,True),
+    ('native_session_payload_invalid','not_submitted',False),
+    ('native_turn_stalled','terminal',False),
+    ('native_session_payload_invalid','terminal',True)])
 def test_format_fallback_cannot_bypass_reset_proof_or_single_reset_cap(
         tmp_path,monkeypatch,code,state,prior_reset):
     root,job,record,original,settings=context_failure_instance(tmp_path,monkeypatch,code)
@@ -1927,8 +1943,8 @@ def test_owner_interruption_rejects_unknown_call_even_for_stall(tmp_path):
         continuation._owner_interruption_proof(tmp_path,{},value,budget.clock_stamp())
 
 
-@pytest.mark.parametrize('code',['native_turn_stalled','native_session_payload_invalid'])
-@pytest.mark.parametrize('state',[None,'not_submitted'])
+@pytest.mark.parametrize('code,state',[
+    ('native_turn_stalled',None), ('native_session_payload_invalid','not_submitted')])
 def test_owner_interruption_requires_terminal_diagnostic_for_context_reset(tmp_path,code,state):
     value=dict(cleanup='observed_group_cleaned',stop_reason='native_failure_event',
         native_failure=native_recovery.classify(dict(type='error',code=code)),

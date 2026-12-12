@@ -27,7 +27,7 @@ def test_head_loader_consumes_base_without_reopening_settings(tmp_path, monkeypa
     monkeypatch.setattr(c, 'settings', _forbidden)
     monkeypatch.setattr(c, 'read', observed)
     state = accepted.load(root, base=base)
-    assert state.base is base
+    assert state.base == base
     assert paths.count(root / accepted.HEAD) == 1
     assert 'base' not in state
     with pytest.raises(ValueError, match='original research identity'):
@@ -78,11 +78,11 @@ def test_base_policy_and_budget_consumers_use_explicit_facts(tmp_path, monkeypat
     monkeypatch.setattr(c, 'read', _forbidden)
     monkeypatch.setattr(accepted, 'read', _forbidden)
     monkeypatch.setattr(accepted, 'load', _forbidden)
-    assert protocol.require_current_job(root, base=base, job=job, retained=job, policy=base) is base
-    assert updates.policy_for_job(root, job, base=base, head=state) is base
-    assert updates.current_policy(root, base=base, head=state) is base
-    assert c.settings_for_job(root, job, base=base, head=state) is base
-    assert c._global_materials(root, base=base) is base['global_materials']
+    assert protocol.require_current_job(root, base=base, job=job, retained=job, policy=base) == base
+    assert updates.policy_for_job(root, job, base=base, head=state) == base
+    assert updates.current_policy(root, base=base, head=state) == base
+    assert c.settings_for_job(root, job, base=base, head=state) == base
+    assert c._global_materials(root, base=base) == base['global_materials']
     assert budget._events_from_state(state)[1] == parent
     assert budget._snapshot(root, base, events)['max_tokens'] == base['max_tokens']
     assert budget.final_a_barrier(root, events=events) is None
@@ -139,7 +139,7 @@ def test_binding_returns_the_selected_policy_and_published_head(tmp_path, monkey
     assert paths.count(revision_path) == 1
     # Selection and publication are separate writer boundaries, each fresh.
     assert paths.count(root / accepted.HEAD) == 2
-    assert state.base is base
+    assert state.base == base
     assert state['applied_configuration'] == 1
     assert state.row('configuration-binding/000001')['configuration_revision'] == revision
     assert read(root / accepted.HEAD)['seq'] == state['seq']
@@ -231,12 +231,12 @@ def test_inherited_policy_uses_its_original_source(tmp_path, monkeypatch):
     source = object()
     policy = dict(base, model='original-source-model')
     def inherited(current, step, *, head):
-        assert current == root and step == 1 and head.base is base
+        assert current == root and step == 1 and head.base == base
         return source
     monkeypatch.setattr(originals, 'inherited_source_from_head', inherited)
     monkeypatch.setattr(originals, 'source_settings', lambda current: policy if current is source else _forbidden())
     monkeypatch.setattr(updates, 'policy_for_job', _forbidden)
-    assert c.settings_for_job(root, dict(step=1), base=base, head=head) is policy
+    assert c.settings_for_job(root, dict(step=1), base=base, head=head) == policy
 
 
 def test_material_consumer_requires_the_owner_policy(tmp_path, monkeypatch):

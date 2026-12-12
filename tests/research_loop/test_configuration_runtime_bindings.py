@@ -11,7 +11,7 @@ from scidiscovery.research_loop import (
 )
 from execution_fixtures import execution_registry
 from test_delivery import delivery_policy
-from test_direct_delivery_final import publish
+from delivery_fixtures import publish
 
 
 def prepare(tmp_path, **options):

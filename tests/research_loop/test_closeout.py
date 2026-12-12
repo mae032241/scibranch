@@ -59,21 +59,6 @@ def real_chain(tmp_path, *, max_steps=5, launcher_text=FAKE_NATIVE, pause_after_
     return root
 
 
-def native_diagnostics(root):
-    names={'native.stderr','runner.stderr','native-outcome.json'}
-    paths=sorted(path for path in (root/'native-evidence').rglob('*') if path.is_file() and path.name in names)
-    details={}
-    for path in paths[:12]:
-        if path.name=='native-outcome.json':
-            outcome=c.read(path)
-            value={key:outcome[key] for key in ('returncode','stop_reason','native_started','cleanup_confirmed','error','note') if key in outcome}
-        else:
-            value=path.read_bytes()[-4096:].decode(errors='replace')
-        if value:details[path.relative_to(root).as_posix()]=value
-    print(json.dumps(details,ensure_ascii=False,indent=2))
-    return 'Bounded native diagnostics are in captured stdout'
-
-
 @pytest.mark.process_e2e
 def test_audit_only_launch_window_and_malformed_phase_are_unknown(tmp_path):
     root, _, nodes = prepare_fixture(tmp_path)
@@ -296,7 +281,7 @@ def test_cli_export_keeps_science_after_unavailable_advice(tmp_path, capsys):
 def test_direct_delivery_catalogue_keeps_members_after_unavailable_advice(tmp_path, monkeypatch):
     from scidiscovery.research_loop import configuration_updates as updates
     from test_configuration_updates import candidate_original, delivery_declaration, delivery_observer
-    from test_direct_delivery_final import publish
+    from delivery_fixtures import publish
     declaration = delivery_declaration(tmp_path)
     def configure(root):
         document = updates.status(root)['configuration']
@@ -319,7 +304,7 @@ def test_direct_delivery_catalogue_keeps_members_after_unavailable_advice(tmp_pa
 
 def test_manual_export_crosses_only_final_gap_bound_to_accepted_resume(tmp_path):
     from scidiscovery.research_loop import history
-    from test_direct_delivery_final import publish
+    from delivery_fixtures import publish
     root = closed_advice_chain(tmp_path)
     sources = history.source_sequence(root, 4)
     route = controller._route(root, 3, 'W', c.read(root/'native-evidence/003/result.json'),

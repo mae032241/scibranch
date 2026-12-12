@@ -62,8 +62,8 @@ def test_original_and_control_source_share_one_physical_parse(scene, monkeypatch
             two = handoff_state.source(scene, 1, resolve_choices=not first)
             facts = handoff_state.source_facts(scene, 1, head=accepted_budget.read(scene))
             assert len(one) == len(two) == 4
-            assert handoff_state.source_from_facts(facts, resolve_choices=False)[1] is facts['payload']
-            assert handoff_state.source_from_facts(facts)[2] is facts['seal']
+            assert handoff_state.source_from_facts(facts, resolve_choices=False)[1] == facts['payload']
+            assert handoff_state.source_from_facts(facts)[2] == facts['seal']
 
     Context().run(consume)
     assert observed == Counter({path: 1 for path in paths})
@@ -307,7 +307,7 @@ def test_new_job_binds_new_configuration_after_parent_facts_were_loaded(scene):
 
 
 def test_nomination_dict_consumes_supplied_sealed_source_without_loading(monkeypatch):
-    job = dict(step=1, role='W', worker_view_version=1, history={})
+    job = dict(step=1, role='W', history={})
     declaration = dict(representatives=[dict(mechanism_ref='h001.m1',reason='',
         candidate=dict(call_id='missing-call', artifact='result'))], extras=[],gaps=[])
     facts = dict(job=job, owner=None, observation=None)
@@ -374,9 +374,8 @@ def test_inherited_projection_reuses_owner_mapping_without_renaming_science(monk
     monkeypatch.setattr(accepted_budget,'read',forbidden)
     with handoff_state.scope(Path('/consumer')):
         handoff_state.observation_from_facts(Path('/consumer'),facts,head=head)
-        produced=facts['input_mapping']
-        assert handoff_state.source_facts_from_sealed(Path('/consumer'),facts,head=head) is facts
+        produced=handoff_state.source_facts_from_sealed(Path('/consumer'),facts,head=head)
     assert calls==[accepted_search.key('candidate',mapping['raw'])]
-    assert facts['input_mapping'] is produced and produced==mapping
-    assert facts['control'][1]['candidate_recommendation']=='source:origin:raw'
+    assert produced['input_mapping']==mapping
+    assert produced['control'][1]['candidate_recommendation']=='source:origin:raw'
     assert facts['payload']['candidate_recommendation']=='raw'

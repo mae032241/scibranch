@@ -352,8 +352,13 @@ def test_sealed_ordinary_task_reads_its_frozen_shape_without_rewriting_originals
         c.validate(work)
 
 
-@pytest.mark.parametrize('version', [None, 2])
-@pytest.mark.parametrize('entry', ['execute_native','run_native','runtime_start','runtime_run','continuation'])
+@pytest.mark.parametrize('version,entry', [
+    (None, 'execute_native'),
+    (2, 'run_native'),
+    (None, 'runtime_start'),
+    (2, 'runtime_run'),
+    (None, 'continuation'),
+])
 def test_old_task_launch_gates_leave_configuration_ledger_and_intent_unchanged(tmp_path, monkeypatch, version, entry):
     from test_fork_runtime import high_source
     from scidiscovery.research_loop import continuation,native,runtime

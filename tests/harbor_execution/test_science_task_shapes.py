@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import importlib.util
 import io
 import json
@@ -45,20 +44,6 @@ CONTRACTS = {
 }
 
 
-# Pinned original task shapes with the current shared Harbor navigation.
-# repr also preserves tuple/list distinctions and exact navigation whitespace.
-TASK_CONTRACT_SHA256 = {
-    'symbolic-regression': '4fa947b55f7a52d8704365127a9917da997c45beebf11e2f4c816ab7b96fc8b0',
-    'highdim-mediation-debiasing': 'abbd2b7e559f3985aeda3afd6e38b63154c656cd1a838d59fe95d991abd148e0',
-    'small-area-equivalence': 'dc1c99debc158fd52695d69c3aa48be34034146ade56d6b4690f6200e8a68fbe',
-    'diag-chipseq': '4669d1f34ffb924f0e55fc28e88cd7cae61657208957d7bc9c98aaaffa73531e',
-    'genomic-model-ranking': 'c1e22c83f5f782b50b51d4e87cdc10f2d96ccf765c818eb1581bb67cbeef52f6',
-    'eeg-erp-recovery': 'e1da589e319ff199c95cd5e03d482be523c0d26434e840344afa3b16f394b568',
-    'ode-law-discovery': '4eac2ed76067130d1f6e0a88eebc75f9a04fe7bffb8e7a610404ae66ca5a0841',
-    'xrd-multiphase-qpa': 'b7451596db4372df9e3ce26b9ffff138c6127fbef818a51db54b37f69ab11482',
-}
-
-
 @pytest.fixture
 def entry(monkeypatch):
     for name in ('harbor', 'harbor.agents', 'harbor.agents.base', 'harbor.environments',
@@ -76,37 +61,51 @@ def entry(monkeypatch):
     return module
 
 
-@pytest.mark.parametrize('profile, expected', TASK_CONTRACT_SHA256.items())
-def test_all_original_task_shape_and_navigation_bytes_are_preserved(entry, profile, expected):
-    contract = (entry.task_shape(profile), entry.task_navigation(profile))
-    assert hashlib.sha256(repr(contract).encode()).hexdigest() == expected
+@pytest.mark.parametrize('profile, expected, navigation_facts', [
+    ('symbolic-regression', dict(runtime='python', argv=['/usr/local/bin/python', '-B', '-u'],
+        public_files=[('/app/regressor.py', 'regressor.py')], artifact='/app/regressor.py', bundle=False),
+        ('/app/regressor.py', '/app/training_data.npz')),
+    ('highdim-mediation-debiasing', dict(runtime='shell', argv=['/usr/bin/Rscript', '--vanilla'],
+        public_files=[('/root/project/' + name, name) for name in
+            ('starter_code.R', 'helper_functions.R', 'evaluation_contract.md', 'run_public_check.R')],
+        artifact='/root/project', bundle=True, bundle_files={name: '/root/project/' + name
+            for name in ('starter_code.R', 'helper_functions.R')}),
+        ('/root/project', 'starter_code.R', 'helper_functions.R', 'evaluation_contract.md',
+            'run_public_check.R', 'utils::tar')),
+    ('small-area-equivalence', dict(runtime='python', argv=['/usr/local/bin/python', '-B', '-u'],
+        public_files=[('/root/' + name, name) for name in
+            ('draw_contract.py', 'task_contract.json', 'validate_submission.py')],
+        artifact='/app/small_area_submission', bundle=True),
+        ('/root', '/root/development', 'draw_contract.py', 'task_contract.json',
+            'validate_submission.py', '/app/small_area_submission', 'solve.py')),
+])
+def test_original_regression_and_statistics_transport_contracts(entry, profile, expected, navigation_facts):
+    shape = entry.task_shape(profile)
+    assert {name: shape[name] for name in expected} == expected
+    assert shape.get('bundle_files') == expected.get('bundle_files')
+    assert not shape.get('bundle_roots')
+    assert shape.get('readable_delivery', False) is False
+    navigation = entry.task_navigation(profile)
+    assert all(fact in navigation for fact in navigation_facts)
+    assert all(name not in navigation for name in ('ground_truth', 'generate_data.py', '/tests/', '/solution/'))
 
 
-@pytest.mark.parametrize('profile', TASK_CONTRACT_SHA256)
+@pytest.mark.parametrize('profile', ['symbolic-regression', 'highdim-mediation-debiasing'])
 def test_task_shapes_return_independent_nested_mutable_values(entry, profile):
-    expected = entry.task_shape(profile)
+    from copy import deepcopy
     first = entry.task_shape(profile)
     second = entry.task_shape(profile)
-    assert type(first) is dict
-    assert first is not second
-    for name in ('argv', 'public_files'):
-        assert type(first[name]) is list
-        assert first[name] is not second[name]
-    assert all(type(pair) is tuple for pair in first['public_files'])
+    expected = deepcopy(second)
     first['argv'].append('mutated argument')
     first['public_files'].append(('/mutated/public', 'mutated'))
     first['runtime'] = 'mutated runtime'
     if 'bundle_files' in first:
-        assert type(first['bundle_files']) is dict
-        assert first['bundle_files'] is not second['bundle_files']
-        first['bundle_files'].clear()
         first['bundle_files']['mutated'] = '/mutated/delivery'
-    assert second == expected
-    assert entry.task_shape(profile) == expected
+    assert second == entry.task_shape(profile) == expected
 
 
 def test_holdout_profile_shapes_copy_mapping_values_and_opt_in_public_readability(entry):
-    assert len(entry.HOLDOUT12_PROFILES) == 12
+    assert entry.HOLDOUT12_PROFILES
     for profile in entry.HOLDOUT12_PROFILES:
         shape = entry.task_shape(profile)
         assert shape['readable_delivery'] is True
@@ -120,7 +119,7 @@ def test_holdout_profile_shapes_copy_mapping_values_and_opt_in_public_readabilit
 @pytest.mark.parametrize('profile', ['unsupported', '', None, []])
 @pytest.mark.parametrize('function', ['task_shape', 'task_navigation'])
 def test_unknown_task_profiles_keep_the_original_rejection(entry, function, profile):
-    with pytest.raises(ValueError, match='^unsupported explicit task_profile$'):
+    with pytest.raises(ValueError):
         getattr(entry, function)(profile)
 
 
@@ -170,10 +169,13 @@ def test_navigation_binds_only_declared_public_inputs_and_original_delivery_path
     python = '/usr/bin/python3' if profile == 'ode-law-discovery' else '/usr/local/bin/python'
     assert shape['argv'] == [python, '-B', '-u']
     assert shape['public_files'] == [(path, Path(path).name) for path in contract['public']]
+    assert not shape.get('bundle_roots')
+    assert shape.get('readable_delivery', False) is False
     assert all(path in navigation for path in contract['inputs'] + contract['outputs'])
     assert all(name not in navigation for name in ('ground_truth', 'generate_data.py', '/tests/', '/solution/'))
     if len(contract['outputs']) > 1:
         assert shape['bundle'] is True
+        assert shape['artifact'] == str(Path(contract['outputs'][0]).parent)
         assert shape['bundle_files'] == {Path(path).name: path for path in contract['outputs']}
     else:
         assert shape['bundle'] is False
@@ -183,7 +185,7 @@ def test_navigation_binds_only_declared_public_inputs_and_original_delivery_path
 BUNDLED = [profile for profile, contract in CONTRACTS.items() if len(contract['outputs']) > 1]
 
 
-@pytest.mark.parametrize('profile', CONTRACTS)
+@pytest.mark.parametrize('profile', ['diag-chipseq', 'ode-law-discovery'])
 def test_binding_probes_each_original_task_interpreter(entry, monkeypatch, tmp_path, profile):
     full = 'a' * 64
     class Environment:

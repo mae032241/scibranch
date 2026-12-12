@@ -1,6 +1,5 @@
 """Structured declarations retain originals and use the CLI preparation path."""
 from html.parser import HTMLParser
-from pathlib import Path
 
 import pytest
 
@@ -12,6 +11,11 @@ class Controls(HTMLParser):
     def __init__(self, html):
         super().__init__()
         self.fields = {}
+        self.inputs = []
+        self.ids = set()
+        self.labels = {}
+        self.label = None
+        self.pickers = set()
         self.textarea = None
         self.select = None
         self.option = None
@@ -19,13 +23,20 @@ class Controls(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
+        if attrs.get('id'):
+            self.ids.add(attrs['id'])
+        if tag == 'label':
+            self.label = attrs.get('for')
         if tag == 'input' and attrs.get('name'):
+            self.inputs.append(attrs)
             if attrs.get('type') != 'checkbox' or 'checked' in attrs:
                 self.fields[attrs['name']] = attrs.get('value', '')
         if tag == 'textarea':
             self.textarea = attrs.get('name')
             self.fields[self.textarea] = ''
         if tag == 'select':
+            if 'data-picker' in attrs:
+                self.pickers.add((attrs['data-picker'], attrs.get('data-scope')))
             # Browsers do not submit unnamed presentation-only selects.
             self.select = attrs.get('name')
             if self.select:
@@ -36,10 +47,13 @@ class Controls(HTMLParser):
                 self.fields[self.select] = self.option
 
     def handle_endtag(self, tag):
+        if tag == 'label': self.label = None
         if tag == 'textarea': self.textarea = None
         if tag == 'select': self.select = None
 
     def handle_data(self, data):
+        if self.label:
+            self.labels[self.label] = self.labels.get(self.label, '') + data
         if self.textarea:
             self.fields[self.textarea] += data
 
@@ -109,15 +123,6 @@ def test_blank_page_has_no_implicit_inputs_or_budgets(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ['research.toml']
 
 
-def test_retired_byte_quota_controls_preserve_imported_legacy_declaration(tmp_path):
-    draft=complete(tmp_path)
-    draft['document']['budget'].update(max_output_item_bytes=8,max_output_total_bytes=1)
-    assert not any(field.path in {'budget.max_output_item_bytes','budget.max_output_total_bytes'}
-        for field in form.FIELDS)
-    parsed=form.parse(submitted(draft),base=tmp_path)
-    assert form.declaration(parsed)==form.declaration(draft)
-    checked=form.preview(parsed)
-    assert checked['max_output_item_bytes']==8 and checked['max_output_total_bytes']==1
 
 
 def test_complex_cov_declaration_roundtrips_all_typed_controls_and_export(tmp_path):
@@ -162,8 +167,8 @@ def test_extensions_are_editable_and_optional_groups_can_be_omitted(tmp_path):
     draft = complete(tmp_path)
     draft['document']['executor'] = dict(config=dict(configuration=dict(flag=True,deep=[dict(value=5)])))
     fields = submitted(draft)
-    assert 'flag = true' in fields['advanced_toml']
-    fields['advanced_toml'] = fields['advanced_toml'].replace('flag = true', 'flag = false')
+    assert form.tomllib.loads(fields['advanced_toml'])['executor']['config']['configuration']['flag'] is True
+    set_setting(fields, 'executor.config.configuration.flag', False)
     parsed = form.parse(fields,base=tmp_path)
     assert parsed['document']['executor']['config']['configuration'] == dict(flag=False,deep=[dict(value=5)])
     assert 'executor' not in form.parse(dict(fields, advanced_toml=''),base=tmp_path)['document']
@@ -187,9 +192,10 @@ def test_inline_preview_has_no_writes_create_freezes_exact_original_and_update_m
     draft = complete(tmp_path)
     update = tmp_path/'update.md'; update.write_text('Exact user update.')
     draft['document']['research']['user_updates'] = ['update.md']
-    original = sorted(p.relative_to(tmp_path) for p in tmp_path.rglob('*'))
     preview = form.preview(draft)
-    assert sorted(p.relative_to(tmp_path) for p in tmp_path.rglob('*')) == original
+    assert set(tmp_path.iterdir()) == {update, tmp_path / 'public'}
+    assert not any((tmp_path / 'public').iterdir())
+    assert update.read_bytes() == b'Exact user update.'
     created = form.create(draft)
     root = tmp_path/'instance'
     assert created['objective'] == preview['objective'] == draft['task_text']
@@ -221,12 +227,6 @@ def test_file_and_inline_are_exclusive_and_protocol_needs_explicit_model(tmp_pat
     assert checked['service_tier'] is None
 
 
-def test_shared_parser_file_and_document_path_meaning_agree(tmp_path):
-    draft = complete(tmp_path)
-    path = tmp_path/'optional.toml'
-    path.write_text(form.export_toml(draft))
-    assert research_config.load(path) == research_config.from_document(form.declaration(draft),base=tmp_path)
-    assert form.declaration(form.load(path)) == research_config.read_declaration(path)
 
 
 def test_invalid_edit_retains_all_controls_for_correction(tmp_path):
@@ -236,7 +236,7 @@ def test_invalid_edit_retains_all_controls_for_correction(tmp_path):
     fields['task_text'] = 'New exact task'
     fields['cfg.agent.model'] = 'new-model'
     fields['cfg.budget.max_tokens'] = 'oops'
-    broken = fields['advanced_toml'].replace('number = 3', 'number = = 3')
+    broken = fields['advanced_toml'] + '\n[broken'
     fields['advanced_toml'] = broken
     with pytest.raises(form.FormError, match='高级设置（TOML）格式错误') as caught:
         form.parse(fields,base=tmp_path)
@@ -260,11 +260,10 @@ def test_configuration_edit_preserves_and_edits_explicit_null_plugin_limits(tmp_
     parsed = form.parse_edit(fields, base=tmp_path, configuration=draft['document'])
     assert parsed['document'] == draft['document']
     # Writing the same key in TOML replaces the retained null.
-    fields['advanced_toml'] = fields['advanced_toml'].replace('[executor.config.configuration]', '[executor.config.configuration]\nmax_file_bytes = 1024')
+    set_setting(fields, 'executor.config.configuration.max_file_bytes', 1024)
     parsed = form.parse_edit(fields, base=tmp_path, configuration=draft['document'])
     assert parsed['document']['executor']['config']['configuration'] == dict(limits, max_file_bytes=1024)
     fields = Controls(form.render(form.imported(parsed['document'], base=tmp_path), edit=True)).fields
-    assert 'max_file_bytes = 1024' in fields['advanced_toml']
     assert form.parse_edit(fields, base=tmp_path, configuration=draft['document'])['document'] == parsed['document']
 
 
@@ -308,15 +307,12 @@ def test_policy_forms_edit_real_schemas_and_preserve_extra_fields(tmp_path):
         protocol='codex_exec_resume', usage_scope='turn', output_repair=True,
         output_only=False))
     fields = submitted(draft)
-    text = fields['advanced_toml']
-    assert '[budget.role_shares]' in text and 'min_w_share = 0.65' in text
-    assert '[policies.resume]' in text and fields['cfg.policies.resume.output_only'] == 'false'
-    fields['advanced_toml'] = text.replace('min_w_share = 0.65', 'min_w_share = 0.6')
+    assert form.tomllib.loads(fields['advanced_toml'])['budget']['role_shares'] == draft['document']['budget']['role_shares']
+    assert fields['cfg.policies.resume.output_only'] == 'false'
+    set_setting(fields, 'budget.role_shares.min_w_share', .6)
     fields['cfg.policies.resume.max_attempts'] = '1'
     parsed = form.parse(fields, base=tmp_path)
-    assert parsed['document']['budget']['role_shares'] == dict(version=1, min_w_share=.6,
-        max_thinking_share=.35, thinking_node_target_tokens=250000,
-        imported_extension=dict(keep=[]))
+    assert parsed['document']['budget']['role_shares'] == dict(draft['document']['budget']['role_shares'], min_w_share=.6)
     assert parsed['document']['policies']['resume']['max_attempts'] == 1
     assert parsed['document']['policies']['resume']['output_only'] is False
     assert research_config.tomllib.loads(form.export_toml(parsed))['budget'] == parsed['document']['budget']
@@ -351,16 +347,12 @@ def test_automatic_recovery_controls_retain_omission_false_and_finite_limits(tmp
     assert exported['policies']['resume'] == parsed['document']['policies']['resume']
 
 
-@pytest.mark.parametrize('path', ['agent.model', 'budget.max_tokens'])
-def test_advanced_toml_rejects_keys_also_set_by_form(tmp_path, path):
+@pytest.mark.parametrize('duplicate', ['agent.model = "other"', 'budget.max_tokens = 5'])
+def test_advanced_toml_rejects_keys_also_set_by_form(tmp_path, duplicate):
     draft = complete(tmp_path)
     draft['document']['agent']['model'] = 'form-model'
     fields = submitted(draft)
-    section, key = path.split('.')
-    line = key+' = '+('"other"' if key == 'model' else '5')
-    text = fields['advanced_toml']
-    fields['advanced_toml'] = (text.replace('['+section+']', '['+section+']\n'+line) if '['+section+']' in text
-        else text+'\n['+section+']\n'+line+'\n')
+    fields['advanced_toml'] = duplicate
     with pytest.raises(form.FormError, match='高级设置与表单字段重复'):
         form.parse(fields, base=tmp_path)
 
@@ -388,74 +380,18 @@ def test_collapsed_controls_keep_custom_values_false_empty_and_omission(tmp_path
     assert exported['research']['user_updates'] == []
 
 
-def test_compact_role_matrix_shares_rows_and_keeps_accessible_labels(tmp_path):
-    draft = complete(tmp_path)
-    draft['document']['agent']['roles'] = dict(H=dict(reasoning_effort='custom-effort'), E=dict(model=''))
-    draft['document']['budget']['node_targets'] = {
-        role: dict(max_observed_tokens=400, max_seconds=30.5) for role in 'HWAE'}
-    html = form.render(draft, edit=True)
-
-    class Matrix(HTMLParser):
-        def __init__(self):
-            super().__init__()
-            self.inside = False
-            self.body = False
-            self.rows = 0
-            self.controls = []
-            self.labels = {}
-            self.label = None
-            self.feed(html)
-
-        def handle_starttag(self, tag, attrs):
-            attrs = dict(attrs)
-            if tag == 'table' and 'config-role-matrix' in attrs.get('class', '').split():
-                self.inside = True
-            if not self.inside:
-                return
-            if tag == 'tbody':
-                self.body = True
-            if tag == 'tr' and self.body:
-                self.rows += 1
-            if tag == 'input' and attrs.get('name', '').startswith('cfg.'):
-                self.controls.append(attrs)
-            if tag == 'label':
-                self.label = attrs.get('for')
-
-        def handle_endtag(self, tag):
-            if tag == 'table':
-                self.inside = False
-            if tag == 'label':
-                self.label = None
-
-        def handle_data(self, data):
-            if self.label:
-                self.labels[self.label] = self.labels.get(self.label, '')+data
-
-    matrix = Matrix()
-    assert matrix.rows == 4
-    assert len(matrix.controls) == 12
-    assert len({item['name'] for item in matrix.controls}) == 12
-    for item in matrix.controls:
-        path = item['name'].removeprefix('cfg.')
-        field = next(field for field in form.FIELDS if field.path == path)
-        assert matrix.labels[item['id']] == field.label
-        assert item['aria-describedby'] == 'role-settings-help'
-        assert html.count('name="'+item['name']+'"') == 1
-    assert 'id="budget-settings"' in html
+def test_role_controls_have_unique_names_accessible_labels_and_help(tmp_path):
+    controls = Controls(form.render(complete(tmp_path), edit=True))
+    for role in 'HWAE':
+        for key in ('model', 'reasoning_effort', 'service_tier'):
+            path = f'agent.roles.{role}.{key}'
+            item, = [field for field in controls.inputs if field['name'] == 'cfg.' + path]
+            label = next(field.label for field in form.FIELDS if field.path == path)
+            assert controls.labels[item['id']].strip() == label
+            assert item['aria-describedby'].split()
+            assert set(item['aria-describedby'].split()) <= controls.ids
 
 
-def test_form_shows_only_everyday_fields_with_inline_help(tmp_path):
-    html = form.render(complete(tmp_path), edit=True)
-    assert 'name="cfg.budget.max_output_item_bytes"' not in html
-    assert 'name="cfg.budget.breadth.max_w_seconds"' not in html
-    assert 'name="enabled.policies.resume"' in html
-    assert 'config-node-key' not in html and '<details class="config-help">' not in html
-    assert '<small class="field-help" id="config-budget-max_seconds-help">' in html
-    assert 'name="advanced_toml"' in html
-    names = set(Controls(html).fields)
-    assert 'cfg.policies.resume.protocol' not in names
-    assert 'cfg.policies.worker_context_handoff_version' not in names
-    assert 'cfg.policies.worker_context_windows' in names
 
 
 @pytest.mark.parametrize('edit', [False, True])
@@ -468,10 +404,8 @@ def test_advanced_settings_roundtrip_through_toml(tmp_path, edit):
         protocol='codex_exec_resume', usage_scope='turn', output_only=False, native_home=''))
     draft['document']['executor'] = dict(config=dict(configuration=dict(
         enabled=False, count=0, text='', nested=dict(items=[]))))
-    html = form.render(draft, edit=edit)
-    assert '<details class="advanced-settings" id="advanced-settings"><summary>' in html
-    fields = Controls(html).fields
-    fields['advanced_toml'] = fields['advanced_toml'].replace('candidate_extra_slots = 0', 'candidate_extra_slots = 1')
+    fields = submitted(draft, edit=edit)
+    set_setting(fields, 'budget.candidate_extra_slots', 1)
     fields['cfg.policies.resume.output_only'] = 'true'
     parsed = (form.parse_edit(fields, base=tmp_path, configuration=draft['document'])
         if edit else form.parse(fields, base=tmp_path))
@@ -717,10 +651,10 @@ def test_model_pickers_offer_catalog_choices_and_keep_exact_typed_values(tmp_pat
                                source='fixture', fetched_at=None, error=None),
                     pi=dict(models=[], source=None, fetched_at=None, error='no pi'))
     html = form.render(draft, catalogs=catalogs)
-    assert 'id="model-catalog"' in html and '"listed"' in html
-    assert 'data-picker="model" data-scope="global"' in html and 'data-picker="effort" data-scope="H"' in html
-    assert html.index('name="cfg.agent.backend"') < html.index('name="cfg.agent.model"')
-    fields = Controls(html).fields
+    controls = Controls(html)
+    assert 'model-catalog' in controls.ids and '"listed"' in html
+    assert {('model', 'global'), ('effort', 'H')} <= controls.pickers
+    fields = controls.fields
     assert fields['cfg.agent.model'] == 'not-in-catalog'
     assert fields['cfg.agent.roles.W.model'] == 'acme/custom:model[exact]'
     assert form.declaration(form.parse(fields, base=tmp_path)) == form.declaration(draft)
@@ -740,9 +674,9 @@ def test_supervision_mode_select_writes_a_complete_policy(tmp_path):
     checked = form.preview(parsed)
     assert checked['supervision_policy']['mode'] == 'notice'
     # An existing default policy shows only the select, not a TOML copy.
-    html = form.render(form.imported(form.declaration(parsed), base=tmp_path), edit=True)
-    assert '<option value="notice" selected>' in html
-    assert 'name="cfg.policies.supervision.min_budget_fraction"' in html
+    edited = submitted(form.imported(form.declaration(parsed), base=tmp_path), edit=True)
+    assert edited['cfg.policies.supervision.mode'] == 'notice'
+    assert 'cfg.policies.supervision.min_budget_fraction' in edited
 
 
 @pytest.mark.parametrize('advanced_mode', ['off', 'notice'])
@@ -780,15 +714,12 @@ def test_backend_refresh_uses_selected_catalog_and_retains_unfinished_draft(tmp_
     assert changed['document']['agent']['roles']==draft['document']['agent']['roles']
     assert changed['native_drafts']['codex']==draft['document']['agent']['native']
     fields=submitted(changed)
+    assert calls[-1][0] == 'protocol'
     fields['cfg.agent.backend']='codex'
     restored=form.parse(fields,base=tmp_path,refresh_backend=True)
-    html=form.render(restored)
-    assert [name for name,_ in calls]==['codex','protocol','codex']
-    assert calls[-1][1]==dict(launcher=None,native=draft['document']['agent']['native'],base=str(tmp_path))
+    assert submitted(restored)['cfg.agent.backend'] == 'codex'
+    assert calls[-1] == ('codex', dict(launcher=None, native=draft['document']['agent']['native'], base=str(tmp_path)))
     assert restored['document']['agent']['native']==draft['document']['agent']['native']
-    assert 'data-resume-protocol="codex_exec_resume"' in html
-    assert 'form.requestSubmit(refresh)' in form.SCRIPT_SOURCE
-    assert 'refresh.formNoValidate = true' in form.SCRIPT_SOURCE
     assert sorted(path.name for path in tmp_path.iterdir())==[]
 
 

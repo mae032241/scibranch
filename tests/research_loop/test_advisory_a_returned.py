@@ -46,7 +46,7 @@ def test_effective_advice_without_redundant_marker_seals_and_covers_exact_cut(tm
     dict(decision_request={}),dict(scientific_result=' '),
 ])
 def test_conflicting_or_missing_scientific_advice_still_requires_author_correction(change):
-    job=dict(role='A',research_strategy_version=3,advisory_scope_version=1,supervision_request={})
+    job=dict(role='A',handoff_protocol=protocol.CURRENT,supervision_request={})
     payload=dict(scientific_result='A scoped evidence-backed concern.',next_action='continue_w',decision_request=None)
     payload.update(change);before=copy.deepcopy(payload)
     assert not decision.advice_returned(job,payload)

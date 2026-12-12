@@ -1,12 +1,11 @@
 """Incremental scientific choices and bounded author correction; no models."""
 from test_history_handoff import DEFAULT_ACTION, selection_explanation, fixture_portfolio_review, fixture_final_coverage
-import json
 
 import pytest
 
 from scidiscovery.research_loop import backends, budget, contracts as c, controller, correction, execution, experiments, native, originals, search, semantic
 from execution_fixtures import execution_registry
-from scidiscovery.research_loop.protocol import CURRENT, UnsupportedProtocol
+from scidiscovery.research_loop.protocol import UnsupportedProtocol
 from test_breadth_science import run as run_command, findings
 
 pytestmark = pytest.mark.process_e2e
@@ -114,55 +113,6 @@ def scene(tmp_path, execution_registry):
     return prepare_scene(tmp_path)
 
 
-def commitment(label, existing_ref=None):
-    return dict(label=label, minimal_test='Discriminating scientific comparison', existing_ref=existing_ref)
-
-
-def plan(rows, label, action='screen'):
-    return dict(scope='Global scientific comparison', commitments=rows,
-                focus=dict(label=label, action=action) if label is not None else None)
-
-
-def focus(ref='h001.m1', action='screen'):
-    return dict(mechanism_ref=ref, action=action)
-
-
-def review(items=(), next_focus=None):
-    return dict(dispositions=list(items), next_focus=next_focus)
-
-
-def outcome(record):
-    value = c.read(record / 'result-identity.json')['control_outcome']
-    assert value['binding_protocol'] == CURRENT
-    assert len(value['diagnostics']) <= 8
-    assert all(set(row) == {'code', 'subject'} for row in value['diagnostics'])
-    return value
-
-
-def finish_bound(root, step, **choices):
-    """Stand-in native transport; production owns the actual job and sealing."""
-    job = c.read(root / 'jobs' / f'{step:03d}.json')
-    parents = [int(row['path'].split('/')[2]) for row in job['direct_refs']]
-    return finish(root, step, job['role'], parents, **choices)
-
-
-def assert_public_author_request(root, job, remaining):
-    request = job['author_correction']
-    view = c.science_view(job, root)
-    public = view['control_request']
-    assert set(public) == {'reason', 'source_step', 'original_science', 'initial_attempt_step',
-                           'unresolved', 'remaining_author_corrections'}
-    assert public['reason'] == request['reason']
-    assert public['source_step'] == request['source']['step']
-    assert public['initial_attempt_step'] == request['root']['step']
-    assert public['original_science'] == f'inputs/parents/{request["source"]["step"]:03d}/conclusion.json'
-    assert public['remaining_author_corrections'] == remaining
-    text = json.dumps(view, ensure_ascii=False)
-    for key in ('job_ref', 'raw_ref', 'seal_ref'):
-        assert key not in text
-        assert all(identity[key]['path'] not in text for identity in (request['root'], request['source']))
-
-
 def original_bytes(root, steps):
     paths = []
     for step in steps:
@@ -186,12 +136,6 @@ def terminal_payload(root, step, payload):
     c.write(record / 'usage.json', dict(input_tokens=7, cached_input_tokens=2, output_tokens=3))
     c.write(record / 'native-outcome.json', dict(returncode=0, stop_reason=None,native_started=False,
         usage=native.usage(root), raw_ref=c.file_ref(record / 'science-output.json')))
-
-
-def h_payload(choice):
-    return dict(summary='Scientific author finding', scientific_result='Retain the original scientific reasoning.',
-                limitations=['Bounded control interpretation'], implementation_selection=None,
-                next_action='experiment', route_reason='Exact scientific question', search_plan=choice)
 
 
 def test_unknown_submission_is_never_rerouted_or_replayed(scene, monkeypatch):

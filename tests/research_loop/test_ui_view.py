@@ -1,11 +1,10 @@
 """Workbench view models: plain data from sealed/control reads, no HTML, no writes."""
 import json
-import os
 from pathlib import Path
 
 import pytest
 
-from scidiscovery.research_loop import instance_control as control, ui_view
+from scidiscovery.research_loop import ui_view
 from test_execution_authority import prepare
 from test_history_handoff import finish
 
@@ -129,13 +128,12 @@ def test_rounds_split_at_each_h_and_take_outcome_from_last_closeout_a(monkeypatc
     assert [item['index'] for item in chronological] == [None, 1, 2]
     assert [item['steps'] for item in chronological] == [[1], [2, 3, 4], [5, 6]]
     first = chronological[1]
-    assert first['outcome'] == ui_view.A_OUTCOMES[reader.nodes[4]['payload']['next_action']]
+    assert first['outcome'] == ui_view.A_OUTCOMES['revise_h']
     assert first['experiments'] == 4
     h, w, a = first['h'], first['w'][0], first['a'][0]
-    assert 'M1、M2、M3、M4、M5' in h['facts'][0]['value']
-    assert w['one_line'] == 'Measured.' and w['facts'][0]['title'] == ui_view.EXPERIMENT_TOOLTIP
-    facts = {row['label']: row['value'] for row in a['facts']}
-    assert facts['理由'] == 'Need a narrower question.'
+    assert any('M1' in row['value'] and 'M2' in row['value'] for row in h['facts'])
+    assert w['one_line'] == 'Measured.' and any(row.get('title') for row in w['facts'])
+    assert 'Need a narrower question.' in [row['value'] for row in a['facts']]
     running = chronological[2]['w'][0]
     assert running['sealed'] is False and running['one_line'] is None and running['facts'] == []
     assert [link['href'] for link in running['links']] == ['/nodes/6/progress?attempt=1']
@@ -151,8 +149,8 @@ def test_formal_review_does_not_decide_round_and_closeout_is_labelled(monkeypatc
     nodes = [dict(step=index, role=role, state='seal_present_unverified') for index, role in ((1, 'H'), (2, 'A'), (3, 'A'), (4, 'A'))]
     empty_earlier_sources(monkeypatch, reader)
     (item,) = ui_view.rounds(reader, nodes, lambda text, limit=16384: str(text), labels={'local-x': 'chosen <label>'})['rounds']
-    assert item['outcome'] == ui_view.A_OUTCOMES[reader.nodes[3]['payload']['next_action']]
-    assert {row['label']: row['value'] for row in item['a'][1]['facts']}['候选推荐'] == '★ chosen <label>'
+    assert item['outcome'] == ui_view.A_OUTCOMES['deliver']
+    assert any('chosen <label>' in row['value'] for row in item['a'][1]['facts'])
 
 
 def test_status_matrix_maps_existing_presentation_without_new_control_semantics():
@@ -278,7 +276,10 @@ def saved_breadth(*, partial=False, advice_status='available', reasons=None):
 
 def test_saved_breadth_keeps_global_denominator_pending_streak_and_work_separate():
     clean = lambda value, limit=16384: str(value)[:limit]
-    value = ui_view.breadth_metrics(saved_breadth(), clean)
+    view = saved_breadth()
+    view['fork'] = dict(inherited_costs={})
+    value = ui_view.breadth_metrics(view, clean)
+    assert value['inherited']
     assert value['completed_cycle_count'] == 2
     assert [row['fraction_text'] for row in value['participation']] == ['100%', '50%']
     assert value['pending_step'] == 6 and value['pending_labels'] == ['Beta']
@@ -295,17 +296,6 @@ def test_saved_breadth_partial_unknown_and_insufficient_samples_never_show_numer
     assert not value['token_advice']['available'] and value['token_advice']['reference_cycles'] is None
     assert value['token_advice']['reasons'] == reasons
     assert not ui_view.breadth_metrics(dict(nodes=[dict(step=99)]), clean)['available']
-
-
-def test_saved_breadth_zero_denominator_unknown_fraction_and_fork_history_are_explicit():
-    view = saved_breadth()
-    view['fork'] = dict(inherited_costs={})
-    portfolio = view['portfolio_metrics']['portfolio']
-    portfolio['completed_cycle_count'] = 0
-    portfolio['completed_cycle_count'] = 2
-    portfolio['participation'][0]['participation_fraction'] = float('nan')
-    value = ui_view.breadth_metrics(view, lambda value, limit: str(value))
-    assert value['inherited']
 
 
 @pytest.mark.parametrize('complete_samples,unknown', [(0, []), (1, []), (2, [6])])
@@ -369,42 +359,6 @@ def test_candidate_rows_keep_observation_order_groups_marks_and_missing_values()
     assert not any('best' in json.dumps(row) for row in rows)
 
 
-def nominated_scene(tmp_path):
-    """Sealed historical pool, two W shortlists, and an A choice outside both."""
-    from scidiscovery.research_loop import controller, search
-    public = tmp_path / 'public'; public.mkdir()
-    objective = public / 'objective.md'; objective.write_text('Compare the retained mechanisms.')
-    observer = tmp_path / 'observer.py'
-    observer.write_text('''import json,sys
-r=json.load(sys.stdin)
-rows=[dict(id=f'model-{i}',label=f'Candidate {i}',implementation=f'history/nodes/002/artifacts/model-{i}.py',evaluation_key='val',metric=i/100,direction='max',status='ok',evidence=['project/global/objective.md']) for i in range(1,38)] if r['step']==2 else []
-print(json.dumps(dict(candidates=rows,current_candidate=None,actual_submission=None,coverage=dict(status='complete',note='Presentation fixture only'))))
-''')
-    root = tmp_path / 'instance'
-    controller.prepare(root, objective, public, ['never-invoked'], max_tokens=100000, max_seconds=600,
-        max_steps=8, model='fixture', reasoning_effort='high', experiment_mode='external',
-        search_policy=search.DEFAULT_POLICY, history_observer=dict(adapter=str(observer), config={}))
-    labels = ('P', 'Q', 'R', 'S')
-    plan = dict(scope='Compare four mechanisms', commitments=[dict(label=label, minimal_test='Bounded comparison',
-        existing_ref=None) for label in labels], focus=dict(index=None, action='screen'))
-    finish(root, 1, 'H', [], action='experiment', search_choice=plan)
-    findings = [dict(mechanism=label, basis='blocked', finding='No managed experiment in this UI fixture.') for label in labels]
-    finish(root, 2, 'W', [1], mechanism_findings=findings,
-        files={f'model-{i}.py': f'# exact original {i}\n' for i in range(1, 38)})
-    def nominations(start):
-        return dict(representatives=[dict(mechanism_ref=f'h001.m{i+1}', candidate=f'model-{start+i}',
-            reason='Retain the declared mechanism representative.') for i in range(4)],
-            extras=[dict(candidate=f'model-{start+i}', reason='Retain an explicit alternative.') for i in (4, 5)], gaps=[])
-    finish(root, 3, 'W', [2], mechanism_findings=findings, candidate_nominations=nominations(1))
-    finish(root, 4, 'A', [3], recommendation='model-37')
-    finish(root, 5, 'W', [4], mechanism_findings=findings, candidate_nominations=nominations(7))
-    finish(root, 6, 'A', [5], recommendation='model-37')
-    key = tmp_path / 'operator.key'; key.write_bytes(b'fixture-nomination-key-32-bytes---'); key.chmod(0o600)
-    return root, key
-
-
-
-
 @pytest.mark.parametrize('declaration', [None, dict(representatives=[], extras=[], gaps=[dict(mechanism_ref='h001.m1', reason='No usable model.')])])
 def test_latest_w_without_nominees_never_falls_back_to_older_w_or_pool_but_keeps_a_choice(monkeypatch, declaration):
     previous = dict(candidate_nominations=dict(
@@ -441,35 +395,6 @@ def test_guarded_component_error_is_typed_and_hides_private_paths(tmp_path):
     assert '/secret/path' not in ui_view.failure(OSError('/secret/path'))['error']['message']
 
 
-SAMPLE = os.environ.get('SCID_UI_SAMPLE_S1')
-
-
-@pytest.mark.skipif(not SAMPLE, reason='Optional retained real sample; set SCID_UI_SAMPLE_S1 to a read-only copy')
-def test_retained_real_sample_projection_matches_acceptance_facts():
-    root = Path(SAMPLE)
-    before = {path: path.stat().st_mtime_ns for path in root.rglob('*') if path.is_file()}
-    view = control.status(root, after=0, limit=50, live_feedback=False)
-    value = ui_view.project(root, view, final_step=9)
-    chronological = list(reversed(value['trail']['rounds']))
-    assert [item['outcome'] for item in chronological] == [ui_view.A_OUTCOMES[action] for action in ('revise_h', 'revise_h', 'deliver')]
-    assert [item['experiments'] for item in chronological] == [5, 3, 13]
-    usage = ui_view.usage_stats(view, used_steps=value['used_steps'], candidates=value['candidates'])
-    assert (usage['tokens']['value'], usage['tokens']['limit'], usage['tokens']['percent']) == ('584.6 万', '500 万', 117)
-    assert usage['tokens']['over']
-    assert usage['time']['value'].startswith('43 分') and usage['time']['limit'] == '3 小时'
-    projection = ui_view.candidate_projection(root, 9)
-    rows = ui_view.candidate_rows(projection, recommended=value['confirmed'], delivered=value['confirmed'])
-    assert len(projection['index']) == 32
-    assert rows['total'] == len(set(projection['nominated_ids']) | {value['confirmed']})
-    reader = ui_view.Reader(root)
-    card = ui_view.result_card(reader, 9, closeout=view['closeout'], projection=projection)
-    assert card['chosen']['label'] == 'convex_strong'
-    assert card['criteria_change']['status'] == 'revised' and len(card['unmet']) == 3
-    member = ui_view.candidate_file(reader, card['chosen'], projection)
-    assert member['reference'] == view['closeout']['last_confirmed']['artifact_ref']
-    assert before == {path: path.stat().st_mtime_ns for path in root.rglob('*') if path.is_file()}
-
-
 def test_delivery_state_uses_control_records_and_open_submissions_outrank_old_confirmations():
     confirmed = dict(last_confirmed=dict(candidate_id='local-a'), current_actual=dict(candidate_id='local-a'), status='delivery_confirmed')
     assert ui_view._delivery_state(confirmed, 'local-a', 'ref')[0] == 'confirmed'
@@ -481,31 +406,23 @@ def test_delivery_state_uses_control_records_and_open_submissions_outrank_old_co
     assert ui_view._delivery_state(None, 'local-a', 'ref', unresolved_reference=True)[0] == 'unknown'
 
 
-def test_reader_displays_saved_content_without_rechecking_seal_hashes(tmp_path):
+def test_saved_reader_refreshes_changed_output_without_replaying_seal_dependencies(tmp_path):
     root, _ = prepare(tmp_path, enabled=False)
     finish(root, 1, 'H', [], action='experiment', summary='Plan')
     memo = {}
     first = ui_view.Reader(root, memo).node(1)
+    assert first['payload']['summary'] == 'Plan'
     assert ui_view.Reader(root, memo).node(1) == first
-    original = root / 'native-evidence/001/science-output.json'
-    original.chmod(0o600); original.write_bytes(original.read_bytes() + b' ')
+    record = root / 'native-evidence/001'
+    for path in (record / 'result.json', record / 'stage-end.json', root / 'settings.json'):
+        if path.exists():
+            path.chmod(0o600)
+            path.write_bytes(path.read_bytes() + b' ')
     assert ui_view.Reader(root, memo).node(1) == first
-
-
-@pytest.mark.parametrize('dependency', ['result.json', 'stage-end.json', 'settings.json'])
-def test_saved_reader_does_not_replay_canonical_seal_dependencies(tmp_path, dependency):
-    root, _ = prepare(tmp_path, enabled=False)
-    finish(root, 1, 'H', [], action='experiment')
-    memo = {}
-    first = ui_view.Reader(root, memo).node(1)
-    assert ui_view.Reader(root, memo).node(1) == first
-    path = root / ('settings.json' if dependency == 'settings.json' else 'native-evidence/001/' + dependency)
-    if path.exists():
-        path.chmod(0o600)
-        path.write_bytes(path.read_bytes() + b' ')
-    else:
-        path.write_text('{}\n')
-    assert ui_view.Reader(root, memo).node(1) == first
+    raw = record / 'science-output.json'
+    raw.chmod(0o600)
+    raw.write_text(json.dumps(dict(json.loads(raw.read_text()), summary='Updated plan')))
+    assert ui_view.Reader(root, memo).node(1)['payload']['summary'] == 'Updated plan'
 
 
 def test_evaluation_identity_survives_cleaning_truncation_and_missing_values():

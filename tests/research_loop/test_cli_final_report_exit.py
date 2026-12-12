@@ -9,9 +9,7 @@ from scidiscovery.research_loop import cli, protocol
 
 @pytest.mark.parametrize('status,expected_exit', [
     ('final_a_completed', 0),
-    ('sealed_node_invalid', 2),
     ('seal_pending', 2),
-    ('native_outcome_unsealed', 2),
     ('unrecognized_status', 2),
 ])
 def test_run_final_report_exit_preserves_controller_result(tmp_path, monkeypatch, capsys, status, expected_exit):

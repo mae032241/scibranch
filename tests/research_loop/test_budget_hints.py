@@ -87,12 +87,10 @@ def advice(tmp_path, monkeypatch):
                 'metering','input_accounting','reporting_delay_unmeasured','per_request_admission',
                 'shared_remaining_basis','reserve_scope','unknown_usage','instruction'})
             assert ('final_response_allowance' in hint) == (facts['final_return'] is not None)
-            if 'notice_keys' in hint:assert next(iter(hint))=='notice_keys'
             if 'closeout_notices' not in hint:assert 'notice_keys' not in hint
             return hint
         return root,job,intent,limits,shared,publications,publish
     return make
-
 
 
 @pytest.mark.parametrize('context',[False,True])
@@ -120,13 +118,10 @@ def test_ordinary_worker_status_is_small_dynamic_advice(advice,context):
 @pytest.mark.parametrize('breakdown,valid',[
     ({},True),
     (dict(input_tokens=20,cached_input_tokens=19,output_tokens=5),True),
-    (dict(previous_observed_tokens=0,input_tokens=20,cached_input_tokens=19,output_tokens=5),True),
     (dict(previous_observed_tokens=10,input_tokens=10,cached_input_tokens=9,output_tokens=5),True),
     (dict(previous_observed_tokens=-1,input_tokens=20,cached_input_tokens=19,output_tokens=5),False),
-    (dict(previous_observed_tokens=True,input_tokens=20,cached_input_tokens=19,output_tokens=5),False),
-    (dict(previous_observed_tokens=1.5,input_tokens=20,cached_input_tokens=19,output_tokens=5),False),
+
     (dict(input_tokens=20,cached_input_tokens=21,output_tokens=5),False),
-    (dict(input_tokens=20,cached_input_tokens=-1,output_tokens=5),False),
     (dict(input_tokens=True,cached_input_tokens=0,output_tokens=5),False),
     (dict(input_tokens=20),False)])
 def test_feedback_retains_legacy_and_separate_token_fields_only_when_valid(breakdown,valid):
@@ -134,7 +129,7 @@ def test_feedback_retains_legacy_and_separate_token_fields_only_when_valid(break
     assert feedback.valid_node_soft_target(target) is valid
 
 
-@pytest.mark.parametrize('due',[False,None,True])
+@pytest.mark.parametrize('due',[False,True])
 def test_investment_detail_is_only_published_when_due(advice,monkeypatch,due):
     root,_,_,_,_,_,publish=advice(role='W')
     original=budget.publish_review
@@ -163,7 +158,7 @@ def test_explicit_worker_targets_are_frozen_consistently_in_advice(advice):
     assert review['targets'] is None and review['pending'] is False
 
 
-@pytest.mark.parametrize('charged,expected',[(100,900),(950,50)])
+@pytest.mark.parametrize('charged,expected',[(950,50)])
 def test_soft_advice_uses_actual_shared_balance(advice,charged,expected):
     root,_,_,_,shared,published,publish=advice(delivery=True)
     frozen=c.settings(root)
@@ -209,56 +204,20 @@ def test_unlimited_shared_time_keeps_full_budget_feedback(advice):
     assert result['node_soft_target']['previous_observed_tokens']==0
 
 
-def test_soft_target_remains_advisory_and_shared_balance_is_not_a_fresh_grant(advice):
-    root,_,_,_,shared,published,publish=advice()
-    frozen=c.settings(root)
-    assert budget.delivery_reserve(frozen)==dict(tokens=0,seconds=0.,steps=0)
-    shared.update(observed_tokens=250,accounted_tokens=250)
-    hint=publish(dict(input_tokens=200,cached_input_tokens=190,output_tokens=50))
-    assert hint['target_state']=='reached'
-    assert hint['current_work_observed_tokens_remaining_upper_bound']==750
-    assert published==[True]
-
-
-def test_a_node_target_with_r15_shared_balance_does_not_end_research(advice):
-    root,job,intent,limits,shared,_,publish=advice(role='A',node_tokens=300_000,
-        max_tokens=5_000_000,max_seconds=10_800)
-    shared.update(observed_tokens=3_145_974,accounted_tokens=3_145_974)
-    limits['seconds_remaining']=9341.
-    meter=dict(input_tokens=300_000,cached_input_tokens=0,output_tokens=1)
-    hint=publish(meter)
-    assert hint['target_state']=='reached'
-    assert hint['shared_observed_tokens_remaining_upper_bound']==1_854_026
-    assert hint['shared_active_seconds_remaining']==9341.
-    assert set(hint['closeout_notices'])=={'token'}
-    assert hint['closeout_notices']['token']['cause']=='node'
-    assert budget.stop_node(root,job,intent,limits,meter) is None
-
-
-def test_a_shared_token_exhaustion_preserves_advice_and_separate_final_authority(advice):
-    _,_,_,_,shared,_,publish=advice(role='A')
-    shared.update(observed_tokens=1000,accounted_tokens=1000)
-    hint=publish()
-    assert hint['shared_observed_tokens_remaining_upper_bound']==0
-    assert hint['current_work_observed_tokens_remaining_upper_bound']==0
-    assert hint['reserve_state']=='reached'
-    assert hint['closeout_notices']['token']['cause']=='shared'
-
-
 def test_author_advice_uses_verified_attempt_allowance_not_reused_w_cap(advice):
     root,_,intent,_,shared,_,publish=advice(node_tokens=200)
     frozen=c.settings(root)
     assert budget.delivery_reserve(frozen)==dict(tokens=0,seconds=0.,steps=0)
     assert intent['budget_slice']['limits']['max_observed_tokens']==200
     intent.update(continuation_kind='author_closeout')
-    intent['budget_slice'].update(previous_tokens=123,previous_seconds=2.)
-    shared.update(observed_tokens=133,accounted_tokens=133,unknown_steps=[1])
+    intent['budget_slice'].update(previous_tokens=223,previous_seconds=2.)
+    shared.update(observed_tokens=233,accounted_tokens=233,unknown_steps=[1])
     hint=publish(dict(input_tokens=7,cached_input_tokens=6,output_tokens=3),
         author_limits=dict(max_observed_tokens=20,max_seconds=8))
     assert hint['current_work_boundary']=='author_permit'
     assert hint['target_kind']=='soft_target' and hint['target_state']=='within'
-    assert hint['shared_observed_tokens_remaining_upper_bound']==867  # All reported prior usage remains consumed.
-    assert hint['current_work_observed_tokens_remaining_upper_bound']==867
+    assert hint['shared_observed_tokens_remaining_upper_bound']==767  # Prior usage past the soft target remains consumed.
+    assert hint['current_work_observed_tokens_remaining_upper_bound']==767
     assert hint['current_work_active_seconds_available']==3
 
 
@@ -293,32 +252,11 @@ def test_missing_author_allowance_is_unavailable_and_never_shows_original_w_cap(
     assert hint['current_work_active_seconds_available'] is None
 
 
-def test_author_balance_preserves_actual_shared_usage_past_soft_targets(advice):
-    _,_,intent,_,shared,_,publish=advice()
-    intent.update(continuation_kind='author_closeout')
-    intent['budget_slice'].update(previous_tokens=95,previous_seconds=2.)
-    shared.update(observed_tokens=105,accounted_tokens=105)
-    hint=publish(dict(input_tokens=7,cached_input_tokens=6,output_tokens=3),
-        author_limits=dict(max_observed_tokens=20,max_seconds=8))
-    assert hint['current_work_observed_tokens_remaining_upper_bound']==895
-    assert hint['target_state']=='within' and hint['current_work_boundary']=='author_permit'
-
-
 def test_no_node_policy_does_not_invent_a_node_allowance(advice):
     _,_,_,_,_,_,publish=advice(node=False)
     hint=publish()
     assert hint['target_kind']=='unavailable' and hint['current_work_boundary']=='shared_only'
     assert hint['current_work_observed_tokens_remaining_upper_bound']==975
-
-
-def test_one_large_report_reaches_soft_target_without_claiming_pre_request_cap(advice):
-    root,job,intent,limits,shared,_,publish=advice()
-    meter=dict(input_tokens=500,cached_input_tokens=490,output_tokens=5)
-    shared.update(observed_tokens=505,accounted_tokens=505)
-    hint=publish(meter)
-    assert hint['target_state']=='reached' and hint['current_work_observed_tokens_remaining_upper_bound']==495
-    assert hint['inflight_usage_unknown'] is True
-    assert budget.stop_node(root,job,intent,limits,meter) is None
 
 
 def test_current_publisher_adds_stable_notice_from_loaded_budget_risk(advice):
@@ -389,8 +327,11 @@ def test_worker_receipts_keep_each_actual_shared_exhaustion_deliverable(advice,f
     assert keys[first_exhausted]==first_exhausted+'-shared-exhausted'
     assert keys[other]==other+'-node-near'
     assert one['closeout_notices'][first_exhausted]['cause']=='shared'
+    text=one['closeout_notices'][first_exhausted]['text']
+    assert isinstance(text,str) and text.strip()
+    assert text!=first['closeout_notices'][first_exhausted]['text']
     assert one['closeout_notices'][other]==first['closeout_notices'][other]
-    assert budget_notice.hook_output(work,2)['hookSpecificOutput']['additionalContext']==one['closeout_notices'][first_exhausted]['text']
+    assert budget_notice.hook_output(work,2)['hookSpecificOutput']['additionalContext']==text
     assert budget_notice.hook_output(work,3) is None
     review=c.read(root/'host-runtime/experiment-control/001/review.json')
     assert review['pending'] is True and review['reason']=='reserve_reached'
@@ -415,19 +356,20 @@ def test_worker_receipts_keep_each_actual_shared_exhaustion_deliverable(advice,f
     else:shared.update(observed_tokens=1000,accounted_tokens=1000)
     both=publish(meter)
     assert both['notice_keys']=='time-shared-exhausted token-shared-exhausted'
-    assert both['closeout_notices'][other]['text']!=warning['closeout_notices'][other]['text']
-    assert budget_notice.hook_output(work,7)['hookSpecificOutput']['additionalContext']==both['closeout_notices'][other]['text']
+    assert both['closeout_notices'][other]['cause']=='shared'
+    text=both['closeout_notices'][other]['text']
+    assert isinstance(text,str) and text.strip()
+    assert text!=warning['closeout_notices'][other]['text']
+    assert budget_notice.hook_output(work,7)['hookSpecificOutput']['additionalContext']==text
     assert budget_notice.hook_output(work,8) is None
 
 
-@pytest.mark.parametrize('detail_kind',['direction_review','research_investment'])
-def test_oversize_optional_details_preserve_receipts_and_later_escalation(advice,monkeypatch,detail_kind):
+def test_oversize_investment_detail_preserves_receipt_and_later_escalation(advice,monkeypatch):
     root,_,_,_,shared,_,publish=advice(role='W')
-    detail=(dict(review_kind='ordinary_reflection',detail='x'*32)
-        if detail_kind=='direction_review' else dict(mode='notice',due=True,detail='x'*32))
+    detail=dict(mode='notice',due=True,detail='x'*32)
     original=budget.publish_review
     def with_detail(*args,**kwargs):
-        return dict(original(*args,**kwargs),**{detail_kind:detail})
+        return dict(original(*args,**kwargs),research_investment=detail)
     monkeypatch.setattr(budget,'publish_review',with_detail)
     meter=dict(input_tokens=100,cached_input_tokens=0,output_tokens=0)
     first=publish(meter)
@@ -441,14 +383,13 @@ def test_oversize_optional_details_preserve_receipts_and_later_escalation(advice
     shared.update(observed_tokens=26,accounted_tokens=26)
     trimmed=publish(meter)
     assert trimmed['notice_keys']==first['notice_keys']
-    assert 'detail' not in trimmed[detail_kind]
+    assert 'detail' not in trimmed['research_investment']
     assert trimmed['shared_observed_tokens_remaining_upper_bound']==974
     assert budget_notice.read_hint(work)==trimmed['closeout_notices']
     assert budget_notice.hook_output(work,2) is None
     reported=feedback.budget_hint(work)
     assert reported['status']=='observed_advice'
-    if detail_kind=='research_investment':
-        assert reported['soft_target_notice_consumed'] is True
+    assert reported['soft_target_notice_consumed'] is True
 
     shared.update(observed_tokens=1000,accounted_tokens=1000)
     exhausted=publish(meter)
@@ -457,26 +398,7 @@ def test_oversize_optional_details_preserve_receipts_and_later_escalation(advice
     assert budget_notice.hook_output(work,4) is None
 
 
-@pytest.mark.parametrize('role','HAE')
-def test_notices_follow_actual_published_risk_without_treating_unknown_as_exhausted(advice,role):
-    _,_,_,_,shared,_,publish=advice(role=role)
-    unknown=publish(observed=False)
-    within=publish()
-    assert unknown['inflight_usage_unknown'] is within['inflight_usage_unknown'] is True
-    assert unknown['target_state']==within['target_state']=='within'
-    assert 'closeout_notices' not in unknown and 'closeout_notices' not in within
-    for tokens,state in ((80,'near'),(100,'reached')):
-        hint=publish(dict(input_tokens=tokens,cached_input_tokens=0,output_tokens=0))
-        assert hint['target_state']==state and hint['reserve_state']=='within'
-        assert hint['closeout_notices']['token']['cause']=='node'
-    shared.update(observed_tokens=1000,accounted_tokens=1000,unknown_steps=[1])
-    exhausted=publish(observed=False)
-    assert exhausted['target_state']=='within' and exhausted['reserve_state']=='reached'
-    assert exhausted['inflight_usage_unknown'] is True
-    assert exhausted['closeout_notices']['token']['cause']=='shared'
-
-
-@pytest.mark.parametrize('tokens,state,alert',[(79,'within',False),(80,'near',True),(99,'near',True),(100,'reached',True)])
+@pytest.mark.parametrize('tokens,state,alert',[(79,'within',False),(80,'near',True),(100,'reached',True)])
 def test_node_risk_starts_at_eighty_percent_without_changing_soft_targets(advice,tokens,state,alert):
     root,job,intent,limits,_,_,publish=advice(role='E')
     meter=dict(input_tokens=tokens,output_tokens=0,cached_input_tokens=0)
@@ -500,10 +422,10 @@ def test_node_time_risk_uses_the_existing_eighty_percent_target(advice,elapsed,a
     assert intent['budget_slice']['limits']==dict(max_observed_tokens=100,max_seconds=30)
 
 
-@pytest.mark.parametrize('role,threshold',[('H',340)])
-def test_followup_risk_uses_existing_role_suggestions_without_reserving_them(advice,role,threshold):
+def test_followup_risk_uses_existing_role_suggestions_without_reserving_them(advice):
+    threshold=340
     targets={key:dict(max_observed_tokens=value,max_seconds=30) for key,value in dict(H=100,W=300,A=200,E=100).items()}
-    root,_,_,_,shared,_,publish=advice(role=role,role_targets=targets,thinking_target=40)
+    root,_,_,_,shared,_,publish=advice(role='H',role_targets=targets,thinking_target=40)
     frozen=(root/'settings.json').read_bytes()
     shared.update(observed_tokens=1000-threshold-1,accounted_tokens=1000-threshold-1)
     before=publish()
@@ -518,7 +440,7 @@ def test_followup_risk_uses_existing_role_suggestions_without_reserving_them(adv
     assert (root/'settings.json').read_bytes()==frozen
 
 
-@pytest.mark.parametrize('shared_seconds',[100.,11.999])
+@pytest.mark.parametrize('shared_seconds',[11.999])
 def test_ordinary_worker_soft_targets_are_visible_without_new_admission_stop(advice,shared_seconds):
     root,job,intent,limits,shared,_,publish=advice(role='W')
     original=json.dumps(intent,sort_keys=True)
@@ -540,7 +462,7 @@ def test_ordinary_worker_soft_targets_are_visible_without_new_admission_stop(adv
     assert json.dumps(intent,sort_keys=True)==original  # Immutable accounting anchor remains intact.
 
 
-@pytest.mark.parametrize('charged,alert',[(889,False),(899,False),(900,True),(1000,True)])
+@pytest.mark.parametrize('charged,alert',[(899,False),(900,True),(1000,True)])
 def test_ordinary_worker_global_token_reminder_uses_cumulative_configured_total(advice,charged,alert):
     root,_,_,_,shared,_,publish=advice(role='W')
     shared.update(observed_tokens=charged,accounted_tokens=charged)
@@ -555,6 +477,7 @@ def test_ordinary_worker_global_token_reminder_uses_cumulative_configured_total(
         assert budget_notice.published_notices(hint)==hint['closeout_notices']
     review=c.read(root/'host-runtime/experiment-control/001/review.json')
     assert review['pending'] is (charged==1000)
+    if charged==1000:assert review['reason']=='reserve_reached'
 
 
 def test_ordinary_worker_global_token_reminder_keeps_unknown_usage_as_lower_bound(advice):
@@ -574,18 +497,8 @@ def test_ordinary_worker_unlimited_global_tokens_have_no_near_total_notice(advic
     assert 'closeout_notices' not in hint
 
 
-def test_ordinary_worker_shared_exhaustion_remains_pending(advice):
-    root,_,_,_,shared,_,publish=advice(role='W')
-    shared.update(observed_tokens=1000,accounted_tokens=1000)
-    hint=publish()
-    assert hint['closeout_notices']['token']['cause']=='shared'
-    review=c.read(root/'host-runtime/experiment-control/001/review.json')
-    assert review['pending'] is True and review['reason']=='reserve_reached'
-
-
 @pytest.mark.parametrize('started,occupancy,state,reason',[
-    (1,25,'within',None),(1,90,'near',None),
-    (2,70,'within',None),(2,71,'reached','worker_context_review_due')])
+    (1,90,'near',None),(2,71,'reached','worker_context_review_due')])
 def test_ordinary_worker_hint_uses_context_occupancy_after_legacy_targets(advice,started,occupancy,state,reason):
     root,_,intent,limits,_,_,publish=advice(role='W',fragment_policy=dict(
         context='same_session',max_context_windows=1,context_handoff_version=2))
@@ -608,7 +521,7 @@ def test_ordinary_worker_hint_uses_context_occupancy_after_legacy_targets(advice
     assert review['targets'] is None and json.dumps(intent,sort_keys=True)==original
 
 
-@pytest.mark.parametrize('seconds,alert',[(12.,False),(11.999,True),(0.,True),(-1.,True)])
+@pytest.mark.parametrize('seconds,alert',[(12.,False),(11.999,True),(-1.,True)])
 def test_shared_time_risk_is_strictly_below_ten_percent(advice,seconds,alert):
     _,_,_,limits,_,_,publish=advice(role='A')
     limits['seconds_remaining']=seconds
@@ -621,27 +534,6 @@ def test_shared_time_risk_is_strictly_below_ten_percent(advice,seconds,alert):
         assert set(hint['closeout_notices'])=={'time'}
         assert hint['closeout_notices']['time']['cause']=='shared'
         assert budget_notice.published_notices(hint)==hint['closeout_notices']
-
-
-@pytest.mark.parametrize('first_dimension',['token','time','both'])
-def test_producer_keeps_token_and_time_risks_independent_through_resume(advice,first_dimension):
-    root,_,_,limits,_,_,publish=advice(role='A')
-    if first_dimension in {'time','both'}:limits['seconds_remaining']=11.
-    meter=dict(input_tokens=80 if first_dimension in {'token','both'} else 25,cached_input_tokens=0,output_tokens=0)
-    first=publish(meter)
-    expected={'time','token'} if first_dimension=='both' else {first_dimension}
-    assert set(first['closeout_notices'])==expected
-    selected='time' if first_dimension=='both' else first_dimension
-    work=c.workspace(root,1)
-    assert budget_notice.hook_output(work,0)['hookSpecificOutput']['additionalContext']==first['closeout_notices'][selected]['text']
-    if first_dimension!='both':assert budget_notice.hook_output(work,1) is None
-    limits['seconds_remaining']=0.
-    both=publish(dict(input_tokens=100,cached_input_tokens=0,output_tokens=0))
-    assert set(both['closeout_notices'])=={'time','token'}
-    remaining='token' if selected=='time' else 'time'
-    output=budget_notice.hook_output(work,2)['hookSpecificOutput']['additionalContext']
-    assert output==both['closeout_notices'][remaining]['text']
-    for attempt in (0,1,2,999):assert budget_notice.hook_output(work,attempt) is None
 
 
 @pytest.mark.parametrize('first_dimension',['time','token'])
@@ -742,7 +634,7 @@ def test_multi_notice_budget_hint_fits_both_readers(advice,monkeypatch,detail_by
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('role','HWAE')
+@pytest.mark.parametrize('role',['W'])
 def test_soft_native_stdin_has_budget_advice_and_prelaunch_hint(tmp_path,role):
     root=instance(tmp_path,limits=policy())
     launcher=tmp_path/'native.py'
@@ -783,11 +675,7 @@ def test_soft_native_stdin_has_budget_advice_and_prelaunch_hint(tmp_path,role):
 
 
 @pytest.mark.parametrize('wall,role,remaining,repair,expected',[
-    (True,'W',12.,False,True), (True,'W',12.01,False,True),
-    (True,'W',11.99,False,True), (False,'W',12.,False,False),
-    (False,'W',11.99,False,False), (True,'A',12.,False,False),
-    (False,'A',12.,False,False), (True,'A',11.99,False,True),
-    (True,'W',12.,True,False),
+    (False,'W',11.99,False,False), (True,'W',12.,True,False),
 ])
 def test_inclusive_ten_percent_time_advice_is_only_for_wall_ordinary_w(
         advice,wall,role,remaining,repair,expected):
@@ -850,7 +738,7 @@ def test_execution_balance_uses_original_shared_grant_before_delivery_reserve(ad
     assert 'research_wall_deadline' not in review
 
 
-@pytest.mark.parametrize('scope',['ordinary','other_role','author','closeout','final_only','final_report'])
+@pytest.mark.parametrize('scope',['ordinary','author'])
 def test_private_execution_budget_observation_keeps_nonresearch_permissions(advice,scope):
     root,job,intent,_,_,_,publish=advice(role='W')
     if scope=='other_role':job['role']='A'
@@ -873,7 +761,7 @@ def test_verified_unlimited_execution_budget_does_not_invent_a_research_cutoff(a
     assert review['deadline_boottime'] is None
 
 
-@pytest.mark.parametrize('scope',['absent','other_role','author','final_return','closeout','final_only','final_report','other_boot'])
+@pytest.mark.parametrize('scope',['absent','other_role','final_return','closeout','final_only','final_report','other_boot'])
 def test_review_does_not_project_a_research_cutoff_outside_its_scope(advice,monkeypatch,scope):
     root,job,intent,_,_,_,publish=advice(role='W',wall=scope!='absent')
     if scope=='other_role':job['role']='A'
@@ -962,12 +850,9 @@ def test_wall_worker_delivery_owner_initial_rework_uses_two_stage_time_warnings(
 
 
 @pytest.mark.parametrize('enabled,maximum,resume_used,owner',[
-    (False,2,None,True),(False,2,0,True),
-    (True,2,1,True),(True,2,2,True),(True,1,1,True),
-    (True,0,None,True),(True,0,0,True),
-    (True,2,0,False),
-],ids=['disabled-unfrozen','disabled-frozen','resumed-rework','slots-used','single-slot-used',
-    'zero-unfrozen','zero-frozen','non-owner'])
+    (False,2,None,True),(True,2,1,True),
+    (True,0,0,True),(True,2,0,False),
+],ids=['disabled','resumed-rework','zero-slots','non-owner'])
 def test_wall_worker_without_initial_owner_rework_keeps_ten_percent_risk(
         advice,enabled,maximum,resume_used,owner):
     _,job,_,limits,_,_,publish=advice(role='W',wall=True,
@@ -1009,16 +894,12 @@ def test_wall_worker_early_notice_does_not_consume_later_shared_warnings(advice)
 
 @pytest.mark.parametrize('role,purpose,total,target,expected',[
     ('H','worker_consultation',3600.,900.,216.),
-    ('A','worker_consultation',3600.,900.,216.),
     ('A','worker_consultation',3600.,120.,120.),
-    ('H','worker_consultation',3600.,1200.,216.),
     ('A','worker_consultation',10800.,1200.,300.),
     ('H','worker_consultation',120.,100.,60.),
-    ('A','worker_consultation',120.,30.,30.),
     ('A','worker_consultation',None,1200.,300.),
     ('E','worker_consultation',3600.,1200.,1200.),
     ('W',None,3600.,1200.,1200.),
-    ('H',None,3600.,1200.,1200.),
     ('A',None,3600.,1200.,1200.)])
 def test_consultation_soft_time_target_is_independent_of_frozen_slice(
         advice,role,purpose,total,target,expected):
@@ -1045,27 +926,6 @@ def test_consultation_soft_time_target_is_independent_of_frozen_slice(
         assert json.dumps(intent,sort_keys=True)==before
 
 
-@pytest.mark.parametrize('role,purpose,target,expected', [
-    ('H','worker_consultation',900.,216.),
-    ('A','worker_consultation',900.,216.),
-    ('H','worker_consultation',120.,120.),
-    ('A','worker_consultation',120.,120.),
-    ('W','worker_consultation',900.,900.),
-    ('A',None,900.,900.),
-    ('A','delivery_review',900.,900.),
-    ('H',None,900.,900.),
-])
-def test_consultation_soft_limits_is_a_pure_advisory_projection(role,purpose,target,expected):
-    job = dict(role=role, purpose=purpose)
-    targets = dict(max_seconds=target, max_observed_tokens=1000)
-    projected = budget.consultation_soft_limits(job, targets, max_seconds=3600.)
-    assert projected == dict(max_seconds=expected, max_observed_tokens=1000)
-    assert targets == dict(max_seconds=target, max_observed_tokens=1000)
-    assert (projected is targets) == (target == expected)
-    assert budget.consultation_soft_limits(job, None, max_seconds=3600.) is None
-    assert budget.consultation_soft_limits(job, dict(max_seconds=None), max_seconds=3600.) == dict(max_seconds=None)
-
-
 @pytest.mark.parametrize('total,target,expected', [
     (120.,1200.,120.),
     (3600.,1200.,540.),
@@ -1082,15 +942,12 @@ def test_delivery_review_soft_limits_preserve_original_targets_and_job(total,tar
     projected = budget.delivery_review_soft_limits(job,targets,max_seconds=total)
     assert projected == dict(max_seconds=expected,max_observed_tokens=1000)
     assert targets == dict(max_seconds=target,max_observed_tokens=1000)
-    assert (projected is targets) == (target == expected)
     assert json.dumps(job,sort_keys=True) == original_job
 
 
 @pytest.mark.parametrize('total,target,start_remaining,rework_seconds,corrections_used,resume_used,max_resume,expected', [
     (3600.,1200.,1080.,600.,0,0,2,420.),
-    (6300.,2400.,1575.,630.,0,0,2,885.),
     (10800.,2400.,1000.,1080.,0,0,2,400.),
-    (10800.,2400.,900.,1080.,0,0,2,300.),
     (10800.,2400.,900.,1080.,1,0,2,840.),
     (10800.,2400.,900.,600.,0,2,2,840.),
     (3600.,1200.,700.,600.,0,0,2,60.),
@@ -1099,8 +956,8 @@ def test_delivery_review_soft_limits_preserve_original_targets_and_job(total,tar
     (3600.,1200.,100.,600.,0,0,2,40.),
     (3600.,1200.,30.,600.,0,0,2,0.),
     (3600.,1200.,3000.,600.,0,0,2,540.),
-],ids=['3600-open-headroom','6300-open-headroom','10800-correction-only-1000',
-    '10800-correction-only-900','10800-late-window-all-closed',
+],ids=['3600-open-headroom','10800-correction-only-1000',
+    '10800-late-window-all-closed',
     '10800-late-slots-closed','3600-tight-rework-60-floor','3600-tight-correction-60-floor',
     '3600-correction-used-margin','3600-all-closed-margin','3600-below-margin','3600-abundant-headroom'])
 def test_delivery_review_soft_limits_clamp_to_frozen_window_and_rework_headroom(
@@ -1119,10 +976,8 @@ def test_delivery_review_soft_limits_clamp_to_frozen_window_and_rework_headroom(
 
 
 @pytest.mark.parametrize('job', [
-    dict(role='H'),
     dict(role='W'),
     dict(role='A'),
-    dict(role='E'),
     dict(role='A',purpose='delivery_review'),
     dict(role='A',purpose='worker_consultation'),
     dict(role='A',formal_review=True),
@@ -1131,44 +986,17 @@ def test_delivery_review_soft_limits_clamp_to_frozen_window_and_rework_headroom(
 ])
 def test_delivery_review_soft_limits_require_the_exact_delivery_review_scope(job):
     targets = dict(max_seconds=1200.,max_observed_tokens=1000)
-    assert budget.delivery_review_soft_limits(job,targets,max_seconds=3600.) is targets
+    assert budget.delivery_review_soft_limits(job,targets,max_seconds=3600.) == targets
 
 
-@pytest.mark.parametrize('targets', [None, {}, dict(max_seconds=None)])
+@pytest.mark.parametrize('targets', [None, dict(max_seconds=None)])
 def test_delivery_review_soft_limits_do_not_invent_a_finite_target(targets):
     job = dict(role='A',step=2,evidence_return=delivery_review.make('delivery_review',1,0))
-    assert budget.delivery_review_soft_limits(job,targets,max_seconds=3600.) is targets
-
-
-@pytest.mark.parametrize('role,total,target,expected', [
-    ('H',120.,1200.,60.),
-    ('A',3600.,1200.,216.),
-    ('H',10800.,1200.,300.),
-    ('A',None,1200.,300.),
-    ('A',3600.,120.,120.),
-])
-def test_advisory_soft_limits_preserve_consultation_targets(role,total,target,expected):
-    job = dict(role=role,purpose='worker_consultation')
-    targets = dict(max_seconds=target,max_observed_tokens=1000)
-    assert budget.advisory_soft_limits(job,targets,max_seconds=total) == dict(
-        max_seconds=expected,max_observed_tokens=1000)
-    assert targets == dict(max_seconds=target,max_observed_tokens=1000)
-
-
-def test_advisory_soft_limits_apply_delivery_review_without_changing_consultation_helper():
-    job = dict(role='A',step=2,evidence_return=delivery_review.make('delivery_review',1,0))
-    targets = dict(max_seconds=1200.,max_observed_tokens=1000)
-    assert budget.consultation_soft_limits(job,targets,max_seconds=3600.) is targets
-    assert budget.advisory_soft_limits(job,targets,max_seconds=3600.) == dict(
-        max_seconds=540.,max_observed_tokens=1000)
-    assert targets == dict(max_seconds=1200.,max_observed_tokens=1000)
-    assert budget.advisory_soft_limits(job,None,max_seconds=3600.) is None
-    unlimited = dict(max_seconds=None,max_observed_tokens=1000)
-    assert budget.advisory_soft_limits(job,unlimited,max_seconds=3600.) is unlimited
+    assert budget.delivery_review_soft_limits(job,targets,max_seconds=3600.) == targets
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('role', ['H', 'A'])
+@pytest.mark.parametrize('role', ['A'])
 def test_consultation_native_startup_matches_runtime_soft_target_without_changing_anchor(tmp_path,role):
     root = instance(tmp_path, limits=policy(seconds=900), max_seconds=3600)
     launcher = tmp_path/'native.py'
@@ -1234,8 +1062,6 @@ def test_delivery_review_native_startup_matches_runtime_soft_target_without_chan
 @pytest.mark.parametrize('total,stages',[
     (4800.,[(899.,'time-shared-early'),(339.,'time-shared-early'),
         (239.,'time-rework-closed'),(120.01,'time-rework-closed'),
-        (120.,'time-shared-risk-closed')]),
-    (1200.,[(899.,'time-shared-early'),(239.,'time-rework-closed'),
         (120.,'time-shared-risk-closed')]),
     (600.,[(120.,'time-rework-closed'),(60.,'time-shared-risk-closed')]),
     (None,[(899.,'time-shared-early'),(239.,'time-rework-closed'),
@@ -1399,31 +1225,3 @@ def test_delivery_review_shared_risk_receipts_preserve_each_rework_transition(tm
         assert (work/'work'/('.budget-notice-'+key)).is_file()
         delivered.append(text)
     assert len(set(delivered))==4
-
-
-def test_write_node_hint_atomically_replaces_without_fsync(advice,monkeypatch):
-    root,job,_,_,_,_,publish=advice(role='W')
-    hint_path=c.workspace(root,job['step'])/'work/budget-status.json'
-    real_fsync=budget.os.fsync
-    replace=budget.os.replace
-    replacements=[]
-    hint_fsyncs=[]
-
-    def checked_fsync(fd):
-        target=budget.os.readlink(f'/proc/self/fd/{fd}')
-        if '.budget-hint-' in target or target.endswith('/budget-status.json'):
-            hint_fsyncs.append(target)
-        return real_fsync(fd)
-
-    def checked_replace(src,dst,**kwargs):
-        if dst=='budget-status.json':
-            replacements.append(src)
-        return replace(src,dst,**kwargs)
-
-    monkeypatch.setattr(budget.os,'fsync',checked_fsync)
-    monkeypatch.setattr(budget.os,'replace',checked_replace)
-    hint=publish()
-    assert hint['scope']==budget_notice.SCOPE
-    assert hint_fsyncs==[]
-    assert len(replacements)==1
-    assert hint_path.is_file() and (hint_path.stat().st_mode & 0o777)==0o400

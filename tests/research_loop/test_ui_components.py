@@ -1,4 +1,6 @@
 """Workbench components escape author text and render empty/error states inline."""
+import re
+
 from scidiscovery.research_loop import ui_components as ui, ui_view
 from ui_html import element_texts
 
@@ -51,20 +53,24 @@ def test_stat_cards_mark_overrun_red_and_percent_bar_is_bounded():
 
 
 def test_candidate_table_is_grouped_neutral_and_keeps_every_row_reachable():
-    index = [dict(id=f'local-{number:02d}', label=f'c{number}', evaluation_key='test' if number in (2, 24) else 'val',
+    index = [dict(id=f'local-{number:02d}', label=f'local-{number:02d}', evaluation_key='test' if number in (2, 24) else 'val',
                   metric=None if number == 3 else number / 10, status='failed' if number == 4 else 'ok', observation_step=2)
              for number in range(1, 26)]
-    rows = ui_view.candidate_rows(dict(index=index, nominated_ids=[row['id'] for row in index], graph={}, references={}), recommended='local-07', delivered='local-07')
+    rows = ui_view.candidate_rows(dict(index=index, nominated_ids=[row['id'] for row in index], graph={}, references={}), recommended='local-07', delivered='local-08')
     html = ui.candidate_table(rows)
-    assert html.count('<tr data-order=') + html.count('<tr class="extra" data-order=') == 25
-    assert html.count('class="extra"') == 3
-    assert html.index('val') < html.index('test')
-    assert html.count('data-sort-note hidden') == 2
-    assert 'mark-recommended' in html and 'mark-delivered' in html and 'mark-failed' in html
+    groups = element_texts(html, 'tbody')
+    assert [re.findall(r'local-\d{2}', text) for text in groups] == [
+        [row['id'] for row in index if row['evaluation_key'] == key] for key in ('val', 'test')]
+    headings = element_texts(html, 'h3')
+    assert len(headings) == 2 and 'val' in headings[0] and 'test' in headings[1]
+    for mark, expected in [('recommended', 'local-07'), ('delivered', 'local-08'), ('failed', 'local-04')]:
+        # Each status appears on exactly its own candidate.
+        label, = element_texts(html, 'span', cls='mark-' + mark)
+        matching = [row for row in element_texts(html, 'tr') if label in row]
+        assert len(matching) == 1 and expected in matching[0]
+    if any(row['extra'] for group in rows['groups'] for row in group['rows']):
+        assert element_texts(html, 'label', cls='toggle-label')
     assert 'best' not in html.lower()
-    order = [int(value) for value in __import__('re').findall(r'data-order="(\d+)"', html)]
-    val, test = order[:23], order[23:]
-    assert val == sorted(val) and test == sorted(test)
 
 
 def test_live_disclosure_and_focus_keys_follow_exact_component_identity():
@@ -124,15 +130,20 @@ def test_breadth_metrics_preserve_overlapping_participation_and_token_only_advic
     assert '/nodes/6/science' in markup
     assert 'The input arrives.' in markup and 'Before closing.' in markup
     assert '/nodes/3/science' in markup
-
-
-def test_breadth_metrics_missing_or_stale_snapshots_do_not_claim_current_global_estimate():
-    from test_ui_view import saved_breadth
-
-    clean = lambda text, limit=16384: str(text)[:limit]
-    value = ui_view.breadth_metrics(dict(saved_breadth(partial=True), fork={"cut": 3}), clean)
-    markup = ui.breadth_metrics(value)
     value['participation'][0]['label'] = XSS
     value['work'][0]['question'] = XSS
     markup = ui.breadth_metrics(value)
     assert '<script>' not in markup and '<img' not in markup and '&lt;script&gt;' in markup
+
+
+def test_breadth_metrics_partial_snapshot_does_not_render_numeric_global_estimate():
+    from test_ui_view import saved_breadth
+
+    estimate = 9999  # Distinct from cycle counts, percentages and source steps.
+    for partial in (False, True):
+        saved = saved_breadth(partial=partial)
+        saved['portfolio_metrics']['token_advice']['reference_cycles'] = estimate
+        value = ui_view.breadth_metrics(saved, lambda text, limit=16384: str(text)[:limit])
+        markup = ui.breadth_metrics(value)
+        text, = element_texts('<body>' + markup + '</body>', 'body')
+        assert (str(estimate) in text.replace(',', '')) == (not partial)

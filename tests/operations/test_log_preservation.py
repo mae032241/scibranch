@@ -1,17 +1,8 @@
 from __future__ import annotations
 
-import hashlib
 import sys
 
 import pytest
-
-from scidiscovery.artifact_agent.schema.execution import LocalFileDescriptor
-
-
-def _descriptor(name, path, media):
-    raw = path.read_bytes()
-    return LocalFileDescriptor(name=name, local_path=str(path), media_type=media,
-                               size_bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
 
 
 @pytest.mark.parametrize("returncode", [0, 1])

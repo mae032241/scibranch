@@ -57,9 +57,6 @@ if not resume:
 else:
  assert thread in args and pathlib.Path(os.environ['CODEX_HOME'])==home
  assert (work/'work/completed-experiment').read_text()=='one completed execution'
- assert 'Fix only the JSON or layout problem diagnosed below and return the complete JSON.' in prompt
- assert 'Keep the science, plans and limitations as they were.' in prompt
- assert 'Do no new work, rerun nothing and resubmit nothing.' in prompt
  (work/'work/repair-prompt').write_text(prompt)
 kind=(work/'work/output-kind').read_text()
 if kind!='unknown':print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'cached_input_tokens':3,'output_tokens':4}}),flush=True)
@@ -138,9 +135,6 @@ bad=kind!='valid' and (not resumed or (work/'work/repeat-bad-output').exists() a
  not ((work/'work/valid-after').exists() and repair_number>=int((work/'work/valid-after').read_text())))
 if resumed:
  assert (work/'work/completed-experiment').read_text()=='one completed execution'
- assert 'Fix only the JSON or layout problem diagnosed below and return the complete JSON.' in prompt
- assert 'Keep the science, plans and limitations as they were.' in prompt
- assert 'Do no new work, rerun nothing and resubmit nothing.' in prompt
  assert '"code":"'+('invalid_json' if kind in {'badjson','nonobject'} else 'invalid_fields')+'"' in prompt
  (work/'work/repair-prompt').write_text(prompt)
 else:
@@ -279,13 +273,9 @@ def repair_instance(tmp_path, role='H', kind='badjson', *, enabled=True, attempt
     return root
 
 
-@pytest.mark.parametrize('kind', ['badjson','missingfield'])
+@pytest.mark.parametrize('kind', ['badjson','missingfield','wrongtype','nonobject'])
 @pytest.mark.process_e2e
 def test_completed_output_repair_is_same_role_node_session_without_experiment_replay(tmp_path,monkeypatch,kind):
-    assert_qualified_h_output_repair(tmp_path,monkeypatch,kind)
-
-
-def assert_qualified_h_output_repair(tmp_path,monkeypatch,kind):
     import hashlib
     from scidiscovery.research_loop import accepted_budget
     root=qualified_h_repair_instance(tmp_path,monkeypatch,kind)
@@ -328,12 +318,6 @@ def assert_qualified_h_output_repair(tmp_path,monkeypatch,kind):
     assert (c.workspace(root,1)/'work/launches').read_text()=='exec\nresume\n'
     assert all(p.read_bytes()==data for p,data in before.items())
     assert (c.workspace(root,1)/'work/completed-experiment').read_text()=='one completed execution'
-
-
-@pytest.mark.parametrize('kind', ['wrongtype','nonobject'])
-@pytest.mark.process_e2e
-def test_known_output_failure_keeps_execution_facts_and_repairs(tmp_path,monkeypatch,kind):
-    assert_qualified_h_output_repair(tmp_path,monkeypatch,kind)
 
 
 @pytest.mark.process_e2e

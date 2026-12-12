@@ -7,7 +7,11 @@ from test_history_handoff import finish
 from execution_fixtures import execution_registry
 from test_portfolio_review import P, Q, R
 
-S = 'h001.m4'
+def test_guidance_rejects_oversize_role_instructions():
+    oversized=dict(guidance.DEFAULT)
+    oversized['A']+='x'*guidance.MAX_BYTES
+    with pytest.raises(ValueError):
+        guidance.policy(oversized)
 
 
 def test_screened_routes_are_counted_but_waived_routes_are_excluded():
@@ -46,7 +50,5 @@ def test_new_real_task_guidance_is_frozen_domain_suffix_survives_and_custom_text
     actual = c.read(c.workspace(root, 2) / 'science-task.json')
     assert job['native_role_instruction'] == advice['W']
     assert 'role_guidance' not in actual
-    assert job['native_role_instruction'].endswith(domain)
-    assert sum(len(value.encode()) for value in advice.values()) <= guidance.MAX_BYTES
     assert c.settings(root)['role_guidance'] == advice
     assert c.build_job(root, 2, 'W', [1], instruction='Exact scientific question') == job

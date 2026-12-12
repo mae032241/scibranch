@@ -130,23 +130,3 @@ def test_initial_call_advice_and_compact_scope_preserve_all_accepted_declaration
     assert [row['label'] for row in combo]==['T','U','P']
     assert [row['source_step'] for row in combo]==[2,2,1]
     assert job['search']['breadth']['initial_calls']==1
-
-
-def originals(root,steps):
-    """Known sealed source controls and the exact calls they explicitly retain."""
-    paths=[root/'settings.json',root/'settings-identity.json',root/'host-history/overview.json']
-    for step in steps:
-        paths.extend([root/f'jobs/{step:03d}.json',root/f'host-history/nodes/{step:03d}.json'])
-        record=execution.origin(root,step)
-        paths.extend(record/name for name in ('science-output.json','native-intent.json','native-outcome.json',
-            'result-identity.json','work-evidence.json'))
-        seal_path=record/'result-identity.json'
-        if seal_path.is_file():
-            observation=c.read(seal_path).get('observations')
-            if observation:
-                path=root/observation['path'];paths.append(path)
-                for call in c.read(path).get('managed_calls',[]):
-                    for key in ('accepted','completed','terminal','observation'):
-                        proof=call.get(key)
-                        if proof is not None:paths.append(root/proof.get('snapshot',proof['path']))
-    return {path:path.read_bytes() for path in paths if path.is_file()}

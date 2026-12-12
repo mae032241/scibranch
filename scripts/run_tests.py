@@ -29,7 +29,7 @@ except ModuleNotFoundError:  # Direct execution puts scripts/ on sys.path.
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = ROOT / "scripts/test_resources.json"
 SERIAL_LOCK = Path('/tmp') / f'scid-tests-{os.getuid()}.lock'
-LANES = ("source", "installed", "process", "stress", "live")
+LANES = ("source", "installed", "process", "stress", "live", "functional")
 
 
 @contextmanager
@@ -319,6 +319,9 @@ def main():
         parser.error("numeric_threads must be 1; concurrent test workers are unsupported")
     if args.per_file and args.lane == "installed":
         parser.error("installation smoke uses one environment once; per-file installation is forbidden")
+    functional = args.lane == "functional"
+    if functional and not args.per_file:
+        parser.error("functional runs source then process with --per-file isolation")
     targets = args.targets or (["tests/installation"] if args.lane == "installed" else ["tests"])
     installation = ROOT / "tests" / "installation"
     for target in targets:
@@ -361,7 +364,11 @@ def main():
             save_resource(output / "result.json", results)
         save()
         try:
-            for index, batch in enumerate(batches, 1):
+            # Source collection already classifies every item. Queue a separate
+            # process batch only for files that contributed process tests.
+            initial_lane = "source" if functional else args.lane
+            pending = [(initial_lane, batch, None) for batch in batches]
+            for index, (lane, batch, inventory) in enumerate(pending, 1):
                 batch_output = output / f"batch-{index:03}"
                 batch_output.mkdir()
                 scratch = batch_output / "scratch"
@@ -369,22 +376,27 @@ def main():
                 environment.update(TMPDIR=str(scratch), SCID_TEST_LOG_DIR=str(batch_output / "fixture-logs"),
                     SCID_TEST_LOG_BYTES=str(limits["log_bytes"]), MPLCONFIGDIR=str(batch_output / "matplotlib"))
                 command = [sys.executable, "-B", "-m", "pytest", "-q", "--tb=short", "--strict-markers", "-o", "addopts=",
-                    "-p", "no:cacheprovider", "--test-lane", args.lane, "--basetemp", str(batch_output / "tmp")]
+                    "-p", "no:cacheprovider", "--test-lane", lane, "--basetemp", str(batch_output / "tmp")]
+                if functional:
+                    inventory = inventory or batch_output / "process-items.json"
+                    command.extend(["--process-inventory", str(inventory)])
                 if args.lane == "installed":
                     command.extend(["--installation-cohort", args.installation_cohort])
                 if args.collect_only:
                     command.append("--collect-only")
                 command.extend(batch)
-                print(f"[{index}/{len(batches)}] {args.lane}: {' '.join(batch)}", flush=True)
+                print(f"[{index}/{len(pending)}] {lane}: {' '.join(batch)}", flush=True)
                 try:
                     result = run_one(command, environment, limits, batch_output, lock.fileno())
                 finally:
                     shutil.rmtree(batch_output / "tmp", ignore_errors=True)
                     shutil.rmtree(scratch, ignore_errors=True)
-                results["batches"].append({"targets": batch, **result})
+                results["batches"].append({"targets": batch, "lane": lane, **result})
                 # Per-file selection can legitimately find only a different lane.
                 passed = result["stop_reason"] == "exited" and (result["returncode"] == 0 or
-                    (args.per_file and result["returncode"] == 5))
+                    (args.per_file and result["returncode"] == 5 and not (functional and lane == "process")))
+                if passed and functional and lane == "source" and json.loads(inventory.read_text()):
+                    pending.append(("process", batch, inventory))
                 results["status"] = "running" if passed else "failed"
                 save()
                 print(json.dumps(result), flush=True)

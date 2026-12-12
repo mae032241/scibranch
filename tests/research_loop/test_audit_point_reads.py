@@ -1,5 +1,8 @@
 """Known audit operations read their exact originals without discovering history."""
+import builtins
 from collections import Counter
+import io
+import os
 from pathlib import Path
 
 import pytest
@@ -48,7 +51,7 @@ def candidate_record(root, monkeypatch):
     step = 3
     record = c.host_record(c.workspace(root, step))
     raw = record / 'science-output.json'
-    c.write(root / 'jobs/003.json', dict(role='A', handoff_protocol=9))
+    c.write(root / 'jobs/003.json', dict(role='A', handoff_protocol=c.HANDOFF_PROTOCOL))
     c.write(raw, dict(next_action='audit', candidate_recommendation='run-1'))
     c.write(record / 'result-identity.json', {})
     monkeypatch.setattr(execution, 'raw', lambda root, step: raw)
@@ -82,37 +85,26 @@ def unrelated_history(root):
 
 
 def observed_query(monkeypatch, unrelated, query):
-    """Count JSON/stat access and forbid discovery while the production query runs."""
+    """Measure physical accesses independent of the JSON reader or path API."""
     counts = Counter()
-    read, stat, lstat = c.read, Path.stat, Path.lstat
 
-    def check(path):
-        assert path not in unrelated and path.parent not in unrelated, path
-
-    def counted_read(path):
-        check(path)
-        counts['json'] += 1
-        return read(path)
-
-    def counted_stat(path, *args, **kwargs):
-        check(path)
-        counts['stat'] += 1
-        return stat(path, *args, **kwargs)
-
-    def counted_lstat(path, *args, **kwargs):
-        check(path)
-        counts['lstat'] += 1
-        return lstat(path, *args, **kwargs)
+    def observe(call):
+        def checked(path, *args, **kwargs):
+            if not isinstance(path, int):
+                target = Path(os.fsdecode(path))
+                assert target not in unrelated and target.parent not in unrelated, target
+                counts[call.__name__] += 1
+            return call(path, *args, **kwargs)
+        return checked
 
     def no_discovery(*args, **kwargs):
         pytest.fail('A known audit operation must not enumerate history')
 
     with monkeypatch.context() as patch:
-        patch.setattr(c, 'read', counted_read)
-        patch.setattr(Path, 'stat', counted_stat)
-        patch.setattr(Path, 'lstat', counted_lstat)
-        patch.setattr(Path, 'glob', no_discovery)
-        patch.setattr(Path, 'iterdir', no_discovery)
+        for module, name in ((builtins, 'open'), (io, 'open'), (os, 'open'), (os, 'stat'), (os, 'lstat')):
+            patch.setattr(module, name, observe(getattr(module, name)))
+        patch.setattr(os, 'scandir', no_discovery)
+        patch.setattr(os, 'listdir', no_discovery)
         value = query()
     return value, counts
 

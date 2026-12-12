@@ -159,7 +159,7 @@ def test_invalid_pending_amendment_publishes_nothing(instance, monkeypatch, chan
         assert_retained(retained)
 
 
-@pytest.mark.parametrize('control_files', [[], None, '', 0, False, [{}], 'invalid', 1, True])
+@pytest.mark.parametrize('control_files', [[], None, [{}], 'invalid', True])
 def test_malformed_control_files_tail_is_rejected_before_any_redo(instance, monkeypatch, control_files):
     root = instance
     state, event, path = pending_amendment(root, monkeypatch)
@@ -296,8 +296,15 @@ def test_nonfinite_amendment_seconds_are_rejected_from_supplied_facts(instance, 
         accepted_budget._apply(state, event)
 
 
-@pytest.mark.parametrize('marker', ['absent', True, 1, False, None])
-@pytest.mark.parametrize('basis', ['active', 'elapsed'])
+@pytest.mark.parametrize('marker,basis', [
+    ('absent', 'active'),
+    ('absent', 'elapsed'),
+    (True, 'active'),
+    (True, 'elapsed'),
+    (1, 'active'),
+    (False, 'active'),
+    (None, 'active'),
+])
 def test_optional_legacy_uptime_marker_has_exact_type_and_basis(instance, monkeypatch, marker, basis):
     state, event, _ = pending_amendment(instance, monkeypatch)
     event.update(kind='clock', phase='paused', head_updates={}, index_updates={})

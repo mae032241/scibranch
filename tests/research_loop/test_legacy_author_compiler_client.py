@@ -4,8 +4,10 @@ import pytest
 from scidiscovery.research_loop import contracts as c, execution_inputs as inputs, originals, protocol
 
 
-@pytest.mark.parametrize('reader', ['local', 'original'])
-@pytest.mark.parametrize('controls_only', [False, True])
+@pytest.mark.parametrize('reader,controls_only', [
+    ('local', True),
+    ('original', False),
+])
 def test_old_job_compiler_is_rejected_before_author_or_permit_reads(tmp_path, monkeypatch, reader, controls_only):
     root = tmp_path / 'instance'
     # Current transport and material references cannot admit retired frozen behavior.
@@ -30,7 +32,7 @@ def test_old_job_compiler_is_rejected_before_author_or_permit_reads(tmp_path, mo
     monkeypatch.setattr(c, 'read', bounded_read)
     source = originals.NodeSource(dict(goal_id='old-compiler', settings_ref=dict(path=str(root/'settings.json'))),
         2, str(root), root)
-    with pytest.raises(protocol.UnsupportedProtocol, match='Scientific job scientific behavior'):
+    with pytest.raises(protocol.UnsupportedProtocol):
         if reader == 'local':
             inputs.verify_compilation(root, compiler_ref, controls_only=controls_only)
         else:

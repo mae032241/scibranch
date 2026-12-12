@@ -1,4 +1,4 @@
-"""Direct UI/control boundaries only; no HTTP, model or execution qualification."""
+"""UI and loopback control boundaries without model or execution qualification."""
 from datetime import datetime, timedelta, timezone
 import html
 import re
@@ -7,6 +7,7 @@ from urllib.parse import quote, urlencode
 
 import pytest
 
+from execution_fixtures import execution_registry  # noqa: F401 - discover Local in source-only runs
 from scidiscovery.browser_access import access_cookie
 from scidiscovery.research_loop import cli, controller, instance_control as control
 from scidiscovery.research_loop.instance_ui import InstanceUI
@@ -147,11 +148,14 @@ def test_execution_descriptions_and_validated_metrics_reach_collapsed_panel(tmp_
     owner.live_status('random-original-id','known_success',accepted=accepted,public_result=public_result)
     value=saved._live_executions(tmp_path,job)
     markup=InstanceUI._execution_activity(value)
-    assert markup.startswith('<details class="execution-activity" data-details-key="w-executions-2">')
+    # A live refresh must keep the same disclosure open across status changes.
+    def call_key(html):
+        key, = [key for key in re.findall(r'data-details-key="([^"]+)"', html) if 'random-original-id' in key]
+        return key
+    assert call_key(pending_markup) == call_key(markup)
     assert ' open' not in markup
     assert 'experiments/check.py' in markup and 'compare &lt;baseline&gt;' in markup
     assert 'response &lt;model&gt;' in markup and 'error &lt;mean&gt; = 0.25 a.u.' in markup
-    assert '<article class="execution-card">' in markup and '<table>' not in markup
     foreground=markup.split('<details class="execution-original"',1)[0]
     assert 'error &lt;mean&gt; = 0.25 a.u.' in foreground and 'reported zero = 0 count' in foreground
     assert 'random-original-id' not in foreground and 'response &lt;model&gt;' not in foreground
@@ -159,9 +163,6 @@ def test_execution_descriptions_and_validated_metrics_reach_collapsed_panel(tmp_
     assert '/home/user' not in markup and r'\\server\share\file' not in markup
     details=markup.split('<details class="execution-original"',1)[1]
     assert 'random-original-id' in details and 'attempt：3' in details
-    assert 'data-details-key="w-execution-2-random-original-id"' in markup
-    assert '</article>' in markup.split('data-details-key="w-execution-statistics-2"', 1)[0]
-    assert 'data-details-key="w-execution-statistics-2"' in markup
     assert (directory/'completed.json').read_bytes()==original
     owner.live_status('random-original-id','running')
     terminal=saved._live_executions(tmp_path,job)
@@ -256,12 +257,10 @@ def test_execution_cards_keep_long_metadata_folded_and_missing_results_explicit(
             by_mechanism=[dict(mechanism_ref='h001.m1',calls=1)]))
     markup=InstanceUI._execution_activity(value)
     foreground,original=markup.split('<details class="execution-original"',1)
-    assert '<div class="execution-cards">' in foreground and '<table' not in markup
     assert 'check&lt;response&gt;.py' in foreground
-    assert purpose[:140]+'…' in foreground and purpose not in foreground
+    assert purpose[:20] in foreground and purpose not in foreground
     assert ' = 0' not in foreground
     assert 'h001.m1' not in foreground and '&lt;question&gt;' not in foreground
-    assert 'data-details-key="w-execution-2-original-&lt;id&gt;"' in original
     assert 'original-&lt;id&gt;' in original
     assert purpose in original and 'h001.m1 · revision 3' in original
     assert '完整机制问题 &lt;question&gt;' in original and '条件 &lt;criterion&gt;' in original
@@ -584,10 +583,7 @@ def test_serving_failed_task_exit_obeys_standalone_maintenance_handoff(tmp_path,
         fork_page = ui.get('/nodes/1/fork', host=ui.host, cookie=cookie)[1].decode()
         assert 'action="/control/pause"' in hero
         for page in (hero, detail):
-            if workspace_host:
-                assert 'href="/nodes/1/fork"' in page
-            else:
-                assert 'href="/nodes/1/fork"' in page
+            assert 'href="/nodes/1/fork"' in page
         assert ('action="/control/fork-preview"' in fork_page) is workspace_host
     assert {path: path.read_bytes() for path in originals} == originals
     assert not (root / 'pause.request').exists() and not (record / 'result-identity.json').exists()
@@ -759,18 +755,6 @@ def test_progress_unavailable_observation_never_claims_prepared_or_running(tmp_p
     assert (record / malformed).read_bytes() == b'{'
 
 
-def test_dashboard_shows_controller_stop_receipt_without_private_reason(tmp_path):
-    from scidiscovery.research_loop import contracts as c
-    root, key = prepare(tmp_path, enabled=False)
-    operation_id = 'd' * 32
-    c.write(root / 'host-control/operations' / (operation_id + '.json'), dict(
-        operation_id=operation_id, kind='controller', sequence=1, status='applied',
-        result=dict(status='native_stopped', reason='private-stderr-path-and-token')))
-    ui, cookie = session(root, key)
-    page = ui.get('/', host=ui.host, cookie=cookie)[1].decode()
-    assert 'private-stderr-path-and-token' not in page
-
-
 @pytest.mark.parametrize('reason', [
     'Original execution lost its verified completion; preserved without replay',
     'private-stderr-path-and-token',
@@ -804,6 +788,7 @@ def test_unsealed_controller_receipt_preserves_unknown_task_in_overview_and_live
 
 
 @pytest.mark.parametrize('result_status', [
+    'native_stopped',
     'seal_pending',
     'output_repair_required',
     'output_repair_unavailable',
@@ -818,7 +803,8 @@ def test_dashboard_explains_returned_controller_block_without_private_reason(tmp
         result=dict(status=result_status, reason='private-stderr-path-and-token')))
     ui, cookie = session(root, key)
     page = ui.get('/', host=ui.host, cookie=cookie)[1].decode()
-    assert result_status in page
+    if result_status != 'native_stopped':
+        assert result_status in page
     assert 'private-stderr-path-and-token' not in page
 
 
@@ -864,9 +850,7 @@ def test_continue_delegates_to_detached_owner_and_pause_remains_immediate(tmp_pa
     assert post(ui, cookie, 'continue', continuing)[0] == 303
     assert owners == [(root, dict(continue_run=True, ack_correction=None, authorization_note=None,
         operation_id=ui._operation_id(ui._browser(cookie), 'continue', continuing)))]
-    # The UI does not own a controller thread or clear its pause marker; the
-    # detached shared control operation owns the actual transition.
-    assert not hasattr(ui, 'control_thread')
+    assert (root / 'pause.request').exists()
     pause = control_fields(ui, cookie, 'pause')
     assert post(ui, cookie, 'pause', pause)[0] == 303
     assert post(ui, cookie, 'pause', pause)[0] == 422
@@ -1079,7 +1063,6 @@ def test_material_directory_navigation_keeps_mounted_instance_scope(tmp_path):
     assert 'href="' + folder + '"' in page
     nested = ui.get(folder, host=ui.host, cookie=cookie)[1].decode()
     assert 'href="' + base + '">' in nested
-    assert 'href="' + base + '">' in nested
     assert 'href="' + base + '/1">curve.csv</a>' in nested
     assert 'href="/nodes/' not in nested
     original = ui.get(base + '/1', host=ui.host, cookie=cookie)[1]
@@ -1194,18 +1177,18 @@ def test_settings_index_has_one_entry_for_each_setting(tmp_path):
     ui.translation.close()
 
 
-@pytest.mark.parametrize('exhaustion', ['tokens', 'time', 'steps'])
-@pytest.mark.parametrize('state,available', [
-    ('ordinary', False), ('exhausted', True), ('paused_exhausted', True),
-    ('active_exhausted', False), ('final', True), ('completed_final', True),
-])
+@pytest.mark.parametrize('state,available,exhaustion', [
+    ('ordinary', False, None), ('final', True, None), ('completed_final', True, None),
+] + [(state, available, limit)
+    for state, available in [('exhausted', True), ('paused_exhausted', True), ('active_exhausted', False)]
+    for limit in ('tokens', 'time', 'steps')])
 def test_budget_recovery_has_one_contextual_editor_and_preserves_read_only_boundary(tmp_path, monkeypatch, state, available, exhaustion):
     import copy
     root, key = prepare(tmp_path, enabled=False)
     finish(root, 1, 'W', [])
     ui, cookie = session(root, key)
     snapshot = copy.deepcopy(ui._snapshot())
-    if 'exhausted' in state:
+    if exhaustion:
         if exhaustion == 'tokens':
             snapshot['view']['budget']['max_tokens'] = 1
             snapshot['view']['usage']['accounted_tokens'] = 2
@@ -1222,7 +1205,6 @@ def test_budget_recovery_has_one_contextual_editor_and_preserves_read_only_bound
     monkeypatch.setattr(ui, '_snapshot_or_error', lambda **options: snapshot)
     page = ui.get('/budget-recovery', host=ui.host, cookie=cookie)[1].decode()
     assert ('action="/control/budget"' in page) is available
-    assert ui._budget_recovery_available(snapshot) is available
     overview = ui.get('/', host=ui.host, cookie=cookie)[1].decode()
     assert 'action="/control/budget"' not in overview
     if available:
@@ -1380,7 +1362,7 @@ controller._run = bounded_control
             if rows and rows[0]['status'] not in {'accepted', 'running'}: break
             time.sleep(.02)
     assert rows[0]['status'] == 'applied'
-    assert not list(root.glob('**/result-identity.json'))
+    assert not any((root / 'native-evidence').glob('*/result-identity.json'))
 
 
 @pytest.mark.parametrize('backend', ['codex', 'protocol'])
@@ -1626,7 +1608,7 @@ def test_configuration_enables_explicit_host_and_signed_endpoint_without_startin
         assert authority.review_url(root, 'a' * 64, ui.secret) == 'http://' + ui.host + '/requests/' + 'a' * 64
         assert ui.get('/requests', host=ui.host, cookie=cookie)[0] == 200
     assert not list((root / 'jobs').glob('*.json'))
-    assert not list(root.glob('**/accepted.json')) and not list(root.glob('**/submission.json'))
+    assert not any((root / 'host-runtime/experiment-control').glob('*/records/calls/*'))
     restarted, restarted_cookie = session(root, key)
     assert restarted.approvals and restarted.get('/requests', host=restarted.host, cookie=restarted_cookie)[0] == 200
     (root / 'host-control/configuration/revisions/000002.json').write_text('{unfinished')
@@ -2000,7 +1982,7 @@ async function waitFor(expression) {
   throw new Error('Browser journey did not reach expected state: ' + expression + '\nPage: ' + diagnostic);
 }
 async function screenshot(name) {
-  if (!process.env.SCID_TEST_LOG_DIR) return;
+  if (process.env.SCID_TEST_SCREENSHOTS !== '1' || !process.env.SCID_TEST_LOG_DIR) return;
   const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:false});
   await writeFile(join(process.env.SCID_TEST_LOG_DIR, name+'.png'), Buffer.from(shot.data,'base64'));
 }

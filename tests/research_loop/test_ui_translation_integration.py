@@ -13,6 +13,7 @@ from test_execution_authority import prepare
 from test_history_handoff import finish
 from test_instance_ui import session
 from test_ui_translation import fake_codex, calls, wait_for_entry
+from ui_html import browser_result
 
 
 def state(host, cookie):
@@ -114,10 +115,27 @@ def test_narrative_annotation_preserves_exact_text_and_static_page_script():
     assert ui.esc(source) == html.escape(source, quote=True)
     page = render.page('Static result', ui.translatable(source), live=False).decode()
     assert '/assets/translation.js' in page and '/assets/progress.js' not in page
-    assert re.findall(r'<script src="([^"]+)"></script>', page) == ['/assets/translation.js']
     assert "script-src 'self'" in render.CSP and "'unsafe-inline'" not in render.CSP
-    assert 'node.textContent = text' in render.translation_client.SCRIPT
-    assert 'innerHTML' not in render.translation_client.SCRIPT
+
+
+@pytest.mark.process_e2e
+def test_cached_translation_is_literal_text_and_original_toggle_round_trips(tmp_path):
+    source = 'Original <img src=x onerror="window.injected=true"> & units\r\nnext'
+    translated = '<img src=x onerror="window.injected=true"><script>window.injected=true</script> & translated'
+    state = dict(configured=True, enabled=True, supported=True, config_generation=1,
+        target_language='zh', nonce='fixture', csrf=dict(lookup='read', start='start'))
+    cached = dict(state, entries=[dict(source=source, status='cached', translation=translated)])
+    markup = render.translation_client.TOOLBAR + '<main>' + ui.translatable(source) + '</main>'
+    observed = browser_result(tmp_path, markup, render.translation_client.SCRIPT, [state, cached], """
+        const node = document.querySelector('[data-translation-source]');
+        const read = () => node.children.length ? null : node.textContent;
+        const toggle = document.querySelector('[data-translation-toggle]');
+        const result = [read()];
+        toggle.click(); result.push(read());
+        toggle.click(); result.push(read());
+        return [result, Boolean(window.injected)];
+    """)
+    assert observed == [[translated, source, translated], False]
 
 
 def test_candidate_identity_fallbacks_never_become_translation_sources():

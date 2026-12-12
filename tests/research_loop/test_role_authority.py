@@ -8,46 +8,13 @@ from scidiscovery.research_loop import accepted_budget, contracts as c, controll
 from test_history_handoff import finish
 
 RECIPE = 'Run algorithm Z on an exact 148-cell perturbation grid and fixed seed matrix; reconsider the global robustness gap.'
-FAKE = r'''#!/usr/bin/env python
-import json,os,pathlib,sys
-args=sys.argv[1:];prompt=sys.stdin.read()
-work=pathlib.Path(os.environ['THIN_HWA_WORKSPACE']);role=os.environ['THIN_HWA_ROLE'];step=int(work.name)
-job=json.loads(pathlib.Path(os.environ['THIN_HWA_JOB_MANIFEST']).read_text())
-task=json.loads((work/'science-task.json').read_text())
-value=next(s.split('=',1)[1] for s in args if s.startswith('developer_instructions='))
-instruction=job['native_role_instruction']
-if role=='A':
- assert not job.get('formal_review')
- instruction+='\n'+task['scientific_judgment']
-assert json.loads(value)==instruction
-assert prompt.startswith(instruction+'\n')
-assert 'Leave further scientific verification requests to A.' not in prompt
-(work/'work/prompt.txt').write_text(prompt)
-(work/'work/developer-instructions.txt').write_text(json.loads(value))
-p=dict(summary='Scientific contribution',scientific_result='Original scientific observation and scope',limitations=['Fake transport only'],implementation_selection=None)
-if role=='H':p.update(search_plan=None,next_action='analyze',route_reason='Compare the original mechanism using comparator C')
-if role=='A':p.update(search_review=None,candidate_recommendation=None,progress_assessment=None,decision_request=None,portfolio_review=None,next_action='continue_w' if step==2 else 'finish',route_reason='Run algorithm Z on an exact 148-cell perturbation grid and fixed seed matrix; reconsider the global robustness gap.' if step==2 else 'Global judgment with limits')
-if role=='W':
- assigned=(job.get('search') or {}).get('coverage_obligation',[])
- labels={row['mechanism_ref']:row['label'] for row in ((job.get('search') or {}).get('breadth') or {}).get('mechanisms',[])}
- p.update(stage_intent='review',mechanism_findings=[dict(mechanism=labels[row['mechanism_ref']],basis='blocked',
-  finding='This transport fixture has no managed scientific experiment or observation.') for row in assigned] if assigned else None)
- task=json.loads((work/'science-task.json').read_text());ctx=task['decision_context']
- assert task['question']!=ctx['original_instruction']
- assert ctx['original_instruction']==json.loads((work/ctx['source_original']).read_text())['route_reason']
- assert 'comparator C' in (work/'inputs/parents/001/conclusion.json').read_text()
- assert 'Keep original data separation' in (work/'inputs/global/objective.md').read_text()
-print(json.dumps(dict(type='turn.completed',usage=dict(input_tokens=7,cached_input_tokens=2,output_tokens=3))),flush=True)
-pathlib.Path(args[args.index('--output-last-message')+1]).write_text(json.dumps(p))
-'''
 
 
-def prepare(tmp_path, *, marker=1, correction_policy=None, search_policy=None, real=False):
+def prepare(tmp_path, *, marker=1, correction_policy=None, search_policy=None):
     public=tmp_path/'public';public.mkdir()
     objective=public/'objective.md';objective.write_text('Keep original data separation and compare the mechanism.')
-    launcher=tmp_path/'codex';launcher.write_text(FAKE);launcher.chmod(0o700)
     root=tmp_path/'instance'
-    controller.prepare(root,objective,public,[str(launcher)] if real else ['fixture-never-launched'],
+    controller.prepare(root,objective,public,['fixture-never-launched'],
         max_tokens=100000,max_seconds=120,max_steps=12,model='fake',reasoning_effort='high',
         search_policy=search_policy,correction_policy=correction_policy,handoff_authority_version=marker)
     return root

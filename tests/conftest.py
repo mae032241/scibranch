@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 from pathlib import Path
 
@@ -25,6 +26,7 @@ _LANES = {"installed": "installed", "process_e2e": "process", "stress": "stress"
 
 
 def pytest_addoption(parser):
+    parser.addoption("--process-inventory", type=Path, help="Pair source and process collection in a functional run")
     parser.addoption("--test-lane", choices=("source", "installed", "process", "stress", "live"),
                      default="source", help="Explicit test layer; installation is isolated from functional collection")
     parser.addoption("--installation-cohort", choices=("core", "tcad", "cov", "docker"), default="core",
@@ -83,6 +85,7 @@ def pytest_ignore_collect(collection_path, config):
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
     selected, deselected = [], []
+    process_items = []
     lane = config.getoption("test_lane")
     for item in items:
         in_installation = Path(item.path).resolve().is_relative_to(Path(__file__).parent.resolve() / "installation")
@@ -96,7 +99,15 @@ def pytest_collection_modifyitems(config, items):
         marked = {marker.name for marker in item.iter_markers()}
         actual = next((_LANES[name] for name in ("live_platform", "stress", "installed", "process_e2e")
                        if name in marked), "source")
+        if actual == "process":
+            process_items.append(item.nodeid)
         (selected if actual == lane else deselected).append(item)
+    inventory = config.getoption("process_inventory")
+    if inventory:
+        if lane == "source":
+            inventory.write_text(json.dumps(sorted(process_items)))
+        elif sorted(process_items) != json.loads(inventory.read_text()):
+            raise pytest.UsageError("process test selection changed since source collection")
     items[:] = selected
     config.hook.pytest_deselected(items=deselected)
 

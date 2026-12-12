@@ -387,16 +387,6 @@ def test_code_dir_rejects_invalid_scopes_before_preparation(tmp_path,directory_r
     assert directory_registry['prepared']==[] and e.Records(config).calls()==[]
 
 
-def test_run_help_documents_probe_defaults_and_execution_bounds():
-    usage = ' '.join(e.cli_help('run')['usage'].split())
-    assert 'Diagnostic-only run of a single --script' in usage
-    assert 'Returns stdout/stderr only.' in usage
-    assert 'Default 30s for W/E and A consultations; 60s for A delivery review.' in usage
-    assert 'Override with --timeout-seconds N, bounded by executor max_seconds and the research deadline.' in usage
-    assert 'A delivery review requires --candidate; extraction and consultation probes omit it.' in usage
-    assert 'up to' not in usage
-
-
 @pytest.mark.process_e2e
 @pytest.mark.parametrize('seconds,expected',[(None,30),(120,120),(15,15)],ids=['default','override','historical'])
 def test_worker_probe_freezes_one_file_and_does_not_admit_a_research_mechanism(

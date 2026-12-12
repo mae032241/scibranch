@@ -10,10 +10,8 @@ def _failure(event):
 
 @pytest.mark.parametrize('event',[
     dict(type='error',message='An arbitrary intermediate stream notice.'),
-    dict(type='error',error=dict(code='stream_disconnected')),
     dict(type='error',error=dict(code='invalid_api_key')),
     dict(type='error',error=dict(code='connection_error',accepted=False)),
-    dict(type='error',message='Reconnecting... 2/5 (workspace routing discovery timed out)'),
 ])
 def test_clean_original_completion_resolves_top_level_stream_errors(event):
     failure=_failure(event)

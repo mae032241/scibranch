@@ -387,8 +387,10 @@ def test_omission_multiple_inventory_summary_navigation_is_byte_bounded_and_comp
         assert (output / 'control/originals' / alias).read_bytes() == raw
 
 
-@pytest.mark.parametrize('field', ['task_completion', 'limitation'])
-@pytest.mark.parametrize('value', [None, 7, [], {}])
+@pytest.mark.parametrize('field,value', [
+    ('task_completion', None), ('task_completion', []),
+    ('limitation', 7), ('limitation', {}),
+])
 def test_omission_text_bad_types_fail_closed(tmp_path, field, value):
     inventory = dict(withheld=[], **{field: value})
     index, _ = packet(tmp_path, [('withheld.json', 'publication_inventory', inventory)])

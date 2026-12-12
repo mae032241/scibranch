@@ -14,15 +14,12 @@ def test_new_prepare_uses_current_guidance_and_rejects_retired_strategy_without_
     public=tmp_path/'public';public.mkdir()
     objective=public/'objective.md';objective.write_text('Keep the original objective.')
     frozen={path:path.read_bytes() for path in (root/'settings.json',root/'settings-identity.json')}
-    for version in (1,2):
-        for existing in (None,dict(selected,research_strategy_version=version)):
-            target=tmp_path/f'rejected-{version}-{existing is not None}'
-            with pytest.raises(ValueError):
-                controller.prepare(target,objective,public,['fixture-never-launch'],
-                    max_tokens=10000,max_seconds=120,max_steps=8,model='explicit-fixture-model',
-                    reasoning_effort='high',research_strategy_version=version,
-                    _existing_settings=existing,validate_only=True)
-            assert not target.exists()
+    target=tmp_path/'rejected'
+    with pytest.raises(ValueError):
+        controller.prepare(target,objective,public,['fixture-never-launch'],
+            max_tokens=10000,max_seconds=120,max_steps=8,model='explicit-fixture-model',
+            reasoning_effort='high',research_strategy_version=2,validate_only=True)
+    assert not target.exists()
     assert all(path.read_bytes()==original for path,original in frozen.items())
 
 

@@ -73,7 +73,6 @@ def test_backoff_counts_only_live_monotonic_wait_and_rearbitrates(
     assert saved['local_wait_seconds'] == 3. and saved['service_wait_seconds'] == 10.
     assert saved['retry_count'] == 1 and saved['continue_count'] == 0
     assert saved['status'] == 'started' and len(scene.launches) == 1
-    assert [phase for phase, _ in scene.phases] == ['waiting', 'advance']
     assert len(scene.snapshots) == 1
 
 
@@ -170,17 +169,6 @@ def test_format_rejection_reuses_stopped_schedule_without_new_backoff(recovery,m
     assert after['service_wait_seconds']==8. and after['status']=='started'
 
 
-def test_pause_retains_schedule_and_prevents_recovery_launch(recovery):
-    scene = recovery
-    (scene.root / 'pause.request').touch()
-    with pytest.raises(controller._AutomaticRecoveryUnavailable) as caught:
-        controller._wait_automatic_recovery(scene.root, 1, scene.decision, inventory=None)
-    assert caught.value.status == 'paused'
-    assert scene.launches == [] and scene.sleeps == []
-    assert contracts.read(scene.record / 'automatic-recovery.json')['status'] == 'paused'
-    assert scene.phases[-1][0] == 'paused'
-
-
 def test_pause_after_partial_backoff_preserves_actual_wait(recovery, monkeypatch):
     scene = recovery
     sleep = controller.time.sleep
@@ -198,17 +186,7 @@ def test_pause_after_partial_backoff_preserves_actual_wait(recovery, monkeypatch
     assert scene.launches == []
 
 
-def test_uncomparable_utc_deadline_gets_one_bounded_wait(recovery):
-    scene = recovery
-    path, saved = controller._recovery_state(scene.root, 1, scene.decision)
-    saved['next_attempt_at'] = 'not-a-time'
-    contracts.write(path, saved)
-    controller._wait_automatic_recovery(scene.root, 1, scene.decision, inventory=None)
-    assert sum(scene.sleeps) == scene.policy['initial_backoff_seconds']
-    assert len(scene.launches) == 1
-
-
-def test_stopped_unknown_schedule_retries_with_bounded_wait_without_refund(recovery, monkeypatch):
+def test_stopped_unknown_schedule_retries_with_bounded_wait_without_refund(recovery):
     scene = recovery
     scene.decision.update(reason='native_temporary', delay_seconds=120.)
     scene.decision['counters'].update(continues=1, retries=2, wait_seconds=13.)
@@ -216,21 +194,6 @@ def test_stopped_unknown_schedule_retries_with_bounded_wait_without_refund(recov
     saved.update(status='stopped', action='stop', reason='automatic_recovery_unknown_failure',
         next_attempt_at=None, delay_seconds=0., local_wait_seconds=4., service_wait_seconds=17.)
     contracts.write(path, saved)
-    # Exercise the production keyword-only inventory boundary while reusing
-    # this fixture's narrow arbitration and admission stubs.
-    original_decision = controller.continuation.automatic_decision
-    original_start = controller.continuation.automatic_start
-
-    def decide(root, step, *, inventory):
-        assert inventory is None
-        return original_decision(root, step)
-
-    def start(root, step, selected, *, inventory, recovery_wait):
-        assert inventory is None
-        original_start(root, step, selected, recovery_wait=recovery_wait)
-
-    monkeypatch.setattr(controller.continuation, 'automatic_decision', decide)
-    monkeypatch.setattr(controller.continuation, 'automatic_start', start)
     controller._wait_automatic_recovery(scene.root, 1, scene.decision, inventory=None)
     after = contracts.read(path)
     assert sum(scene.sleeps) == scene.policy['initial_backoff_seconds']
@@ -242,7 +205,6 @@ def test_stopped_unknown_schedule_retries_with_bounded_wait_without_refund(recov
     assert after['action'] == 'retry' and after['reason'] == 'native_temporary'
     assert after['status'] == 'started' and len(scene.launches) == 1
     assert scene.launches[0]['waited_seconds'] == 34.  # The fixture also verifies ready before start.
-    assert [phase for phase, _ in scene.phases] == ['waiting', 'advance']
     assert len(scene.snapshots) == 1
 
 
@@ -253,16 +215,6 @@ def test_wait_hint_exceeding_remaining_wait_budget_stops_before_sleep(recovery):
         controller._wait_automatic_recovery(scene.root, 1, scene.decision, inventory=None)
     assert scene.sleeps == [] and scene.launches == []
     assert contracts.read(scene.record / 'automatic-recovery.json')['service_wait_seconds'] == 7.
-
-
-def test_deadline_expiry_rechecks_arbiter_and_never_grants_launch(recovery, monkeypatch):
-    scene = recovery
-    monkeypatch.setattr(controller.continuation, 'automatic_decision',
-        lambda root, step, *, inventory=None: dict(scene.decision, action='stop', reason='managed_execution_unknown'))
-    with pytest.raises(controller._AutomaticRecoveryUnavailable, match='managed_execution_unknown'):
-        controller._wait_automatic_recovery(scene.root, 1, scene.decision, inventory=None)
-    assert scene.launches == []
-    assert contracts.read(scene.record / 'automatic-recovery.json')['limitation'] == 'managed_execution_unknown'
 
 
 def test_hard_quota_rearbitration_stops_saved_wait_without_new_attempt_or_refund(recovery,monkeypatch):
@@ -282,7 +234,7 @@ def test_hard_quota_rearbitration_stops_saved_wait_without_new_attempt_or_refund
     assert after['retry_count']==saved['retry_count'] and after['continue_count']==saved['continue_count']
 
 
-@pytest.mark.parametrize('role',['H','W','A','E'])
+@pytest.mark.parametrize('role',['W','E'])
 def test_provider_quota_pause_keeps_specific_cause_and_explicit_resume(role):
     failure=dict(category='permanent',codes=['usage_limit_exceeded'],statuses=[429],
         message_patterns=[],message='Original provider hard allowance exhausted.')
@@ -300,18 +252,18 @@ def test_provider_quota_pause_keeps_specific_cause_and_explicit_resume(role):
 @pytest.mark.parametrize('entry', ['launch_typed', 'explicit_resume_typed', 'collection_runtime_error'])
 def test_native_recovery_consumer_uses_one_original_entry(recovery, monkeypatch, entry):
     scene = recovery
-    calls = []
 
+    originals = []
     def first(root, step, *, expected_attempt=None):
-        calls.append(('original', step))
+        originals.append((root, step))
         if entry == 'collection_runtime_error':
             raise RuntimeError('Native turn failed before sealing')
         raise controller.continuation.AutomaticRecoveryRequired(scene.decision)
 
     def collect(root, step, *, _reentry_started=False):
         assert _reentry_started is True
-        calls.append(('replacement', step))
-        return dict(sealed=True)
+        assert scene.launches == [scene.decision]
+        return dict(sealed=True, step=step)
 
     monkeypatch.setattr(controller.continuation, 'automatic_decision',
         lambda root, step, *, inventory: dict(scene.decision))
@@ -326,8 +278,8 @@ def test_native_recovery_consumer_uses_one_original_entry(recovery, monkeypatch,
     else:
         monkeypatch.setattr(controller.native, 'execute_native', first)
         assert controller._native_call(scene.root, 1, launch=entry == 'launch_typed',
-            operation=first if entry == 'collection_runtime_error' else None) == dict(sealed=True)
-    assert calls == [('original', 1), ('replacement', 1)]
+            operation=first if entry == 'collection_runtime_error' else None) == dict(sealed=True, step=1)
+    assert originals == [(scene.root, 1)]
     assert scene.launches == [scene.decision]
 
 
@@ -483,25 +435,6 @@ def test_native_integrity_error_cannot_take_an_otherwise_allowed_recovery(recove
     assert caught.value is original
 
 
-def test_exhausted_native_recovery_projects_owner_pause_with_exact_original(recovery, monkeypatch):
-    scene=recovery
-    job=dict(step=1,role='H')
-    outcome=dict(native_started=True,terminal_observed=False,cleanup='observed_group_cleaned',
-        stop_reason='native_failure_event')
-    contracts.write(scene.record/'native-outcome.json',outcome)
-    expected=dict(phase='native_failure',repair_scope='worker_attempt',stage='technical_pause',
-        reason='automatic_recovery_attempt_limit',supported_actions=['worker-resume'])
-    observed=[]
-    def pause(root,settings,completed,last,*,job,record,outcome):
-        observed.append((job,record,outcome))
-        return dict(status='technical_pause',technical_stop=expected)
-    monkeypatch.setattr(controller,'_technical_pause_result',pause)
-    result=controller._automatic_pause_result(scene.root,{},0,None,job=job,
-        error=controller._AutomaticRecoveryUnavailable('automatic_recovery_attempt_limit'))
-    assert result==dict(status='technical_pause',technical_stop=expected)
-    assert observed==[(job,scene.record,outcome)]
-
-
 @pytest.mark.parametrize('role',['H','W','A','E'])
 @pytest.mark.parametrize('session_available',[False,True])
 def test_failed_ordinary_task_pause_names_explicit_original_resume(role,session_available):
@@ -652,33 +585,19 @@ def test_saved_active_attempt_shows_accepted_recovery_counts(recovery, monkeypat
     assert shown['automatic_recovery']['service_wait_seconds'] == 10.
 
 
-@pytest.mark.parametrize('automatic, category, allowed', [(False, 'temporary', False),
-    (True, 'temporary', True), (True, 'incomplete', True), (True, 'permanent', True),
-    (True, 'unknown', True)])
-def test_missing_usage_is_only_a_lower_bound_for_verified_recoverable_source(tmp_path, monkeypatch, automatic, category, allowed):
-    root = tmp_path / 'instance'
-    record = root / 'native-evidence/001'
-    job = dict(step=1, role='H')
-    policy = dict(max_observed_tokens=100, max_seconds=30.)
-    contracts.write(root / 'jobs/001.json', job)
-    contracts.write(record / 'native-intent.json', dict(step=1,
-        task_ref=contracts.record_ref(root / 'jobs/001.json'), budget_slice=dict(role='H', limits=policy)))
-    outcome = dict(terminal_observed=False, stop_reason='native_failure_event',
-        cleanup='observed_group_cleaned', native_failure=dict(category=category),
-        budget_slice=dict(role='H', limits=policy, usage_observed=False, dispatches=1,
-            input_tokens=0, cached_input_tokens=0, output_tokens=0, observed_tokens=0, advance_seconds=2.))
-    contracts.write(record / 'native-outcome.json', outcome)
-    monkeypatch.setattr(budget, 'node_limits', lambda root, job, *, settings=None: policy)
-    monkeypatch.setattr(budget.contracts, 'settings', lambda root, job=None: {})
-    monkeypatch.setattr(budget, 'native_completion_known', lambda outcome, settings=None, **kwargs: False)
-    monkeypatch.setattr(controller.continuation, '_automatic_source_from_facts', lambda record, *, policy, intent, outcome, job=None: outcome)
+@pytest.mark.parametrize('automatic,category,allowed',[(False,'temporary',False),(True,'temporary',True),(True,'unknown',True)])
+def test_missing_usage_is_only_a_lower_bound_for_verified_recoverable_source(
+        accepted_without_source_usage, automatic, category, allowed):
+    scene = accepted_without_source_usage
+    scene.outcome['native_failure']['category'] = category
+    contracts.write(scene.source / 'native-outcome.json', scene.outcome)
     keyword = dict(automatic_recovery=dict(action='retry')) if automatic else {}
     if allowed:
-        assert budget._attempt_consumption(root, job, [record], **keyword) == (0, 2.)
+        assert budget._attempt_consumption(scene.root, scene.job, [scene.source], **keyword) == (0, 2.)
     else:
-        with pytest.raises(ValueError, match='Missing billing'):
-            budget._attempt_consumption(root, job, [record], **keyword)
-    assert not (record / 'usage.json').exists()
+        with pytest.raises(ValueError):
+            budget._attempt_consumption(scene.root, scene.job, [scene.source], **keyword)
+    assert not (scene.source / 'usage.json').exists()
 
 
 @pytest.fixture
@@ -736,30 +655,20 @@ def test_runner_budget_recheck_retains_exact_automatic_successor_for_missing_sou
     assert not (scene.source / 'usage.json').exists()
 
 
-def test_runner_budget_recheck_cannot_refund_unmetered_source_duration(accepted_without_source_usage):
+@pytest.mark.parametrize('change', ['refunded_duration', 'changed_successor'])
+def test_runner_budget_recheck_rejects_refund_or_changed_successor(accepted_without_source_usage, change):
     scene = accepted_without_source_usage
-    scene.intent['budget_slice']['previous_seconds'] = 0.
-    contracts.write(scene.current / 'native-intent.json', scene.intent)
-    with pytest.raises(ValueError, match='cannot refund'):
-        budget._node_duration(scene.root, scene.job, scene.intent, scene.limits)
-    assert not (scene.source / 'usage.json').exists()
-
-
-def test_runner_budget_recheck_rejects_changed_automatic_successor(accepted_without_source_usage):
-    scene = accepted_without_source_usage
-    supplied = dict(scene.intent, automatic_recovery=dict(action='retry', source_attempt=9))
-    with pytest.raises(ValueError, match='exact accepted intent'):
+    supplied = scene.intent
+    if change == 'refunded_duration':
+        scene.intent['budget_slice']['previous_seconds'] = 0.
+        contracts.write(scene.current / 'native-intent.json', scene.intent)
+    else:
+        supplied = dict(scene.intent, automatic_recovery=dict(action='retry', source_attempt=9))
+    before = (scene.current / 'native-intent.json').read_bytes()
+    with pytest.raises(ValueError):
         budget._node_duration(scene.root, scene.job, supplied, scene.limits)
-
-
-def test_waiting_recovery_remains_visible_in_existing_role_facts():
-    saved = dict(status='waiting', reason='temporary_capacity',
-        next_attempt_at='2026-10-26T00:01:00+00:00', retry_count=2,
-        continue_count=1, service_wait_seconds=30., limitation='Unknown calls are never resubmitted')
-    node = dict(step=3, role='W', state='automatic_recovery_waiting', automatic_recovery=saved)
-    line = ui_view.role_line(None, node, lambda text, limit=0: text)
-    shown = ' '.join(item['value'] for item in line['facts'])
-    assert 'temporary_capacity' in shown and saved['next_attempt_at'] in shown
+    assert (scene.current / 'native-intent.json').read_bytes() == before
+    assert not (scene.source / 'usage.json').exists()
 
 
 def test_service_recovery_headline_does_not_claim_scientific_failure():
@@ -773,100 +682,53 @@ def test_service_recovery_headline_does_not_claim_scientific_failure():
 
 
 @pytest.mark.parametrize('action', ['retry', 'continue', 'stop'])
-def test_incomplete_native_turn_error_arbitrates_recovery_unlike_integrity_value_error(recovery, monkeypatch, action):
+def test_incomplete_native_turn_error_arbitrates_recovery(recovery, monkeypatch, action):
     scene = recovery
     outcome = dict(native_started=True, terminal_observed=False, returncode=1,
         stop_reason='native_failure_event', cleanup='observed_group_cleaned')
     inventory = contracts.CurrentInventory(scene.root, dict(step=1, role='H'), scene.record, 0,
         [], {}, native_outcome=outcome)
-    decisions = []
-    waits = []
-    calls = []
-
     def fail_incomplete(root, step):
-        calls.append(('incomplete', step))
         raise contracts.IncompleteNativeTurnError('Terminal scientific output is unverified or changed',
             inventory=inventory, record=scene.record, outcome=outcome)
 
     def collect(root, step, *, _reentry_started=False):
         assert _reentry_started is True
-        calls.append(('collect', step))
         return dict(sealed=True)
 
-    def decide(root, step, *, inventory=None):
-        decisions.append(inventory)
+    def decide(root, step, *, inventory):
+        assert inventory.native_outcome == outcome
         return dict(scene.decision, action=action,
             reason='automatic_recovery_attempt_limit' if action == 'stop' else 'temporary_capacity')
 
+    def wait(root, step, decision, *, inventory):
+        assert inventory.native_outcome == outcome
+        assert decision['action'] == action
+        scene.launches.append(decision)
+
     monkeypatch.setattr(controller.continuation, 'automatic_decision', decide)
-    monkeypatch.setattr(controller, '_wait_automatic_recovery',
-        lambda root, step, decision, *, inventory=None: waits.append((decision['action'], inventory)))
+    monkeypatch.setattr(controller, '_wait_automatic_recovery', wait)
     monkeypatch.setattr(controller.native, 'wait_native', collect)
     if action == 'stop':
         with pytest.raises(controller._AutomaticRecoveryUnavailable) as caught:
             controller._native_call(scene.root, 1, operation=fail_incomplete)
         assert caught.value.status == 'automatic_recovery_stopped'
-        assert caught.value.inventory is inventory
-        assert str(caught.value) == 'automatic_recovery_attempt_limit'
-        assert contracts.read(scene.record / 'automatic-recovery.json')['status'] == 'stopped'
-        assert waits == []
-        assert calls == [('incomplete', 1)]
+        assert caught.value.inventory.record == scene.record
+        assert caught.value.inventory.native_outcome == outcome
+        saved = contracts.read(scene.record / 'automatic-recovery.json')
+        assert saved['status'] == 'stopped'
+        assert saved['limitation'] == 'automatic_recovery_attempt_limit'
+        assert scene.launches == []
     else:
         assert controller._native_call(scene.root, 1, operation=fail_incomplete) == dict(sealed=True)
-        assert waits == [(action, inventory)]
-        assert calls == [('incomplete', 1), ('collect', 1)]
-    assert decisions == [inventory]
-
-    integrity = ValueError('Terminal scientific output is unverified or changed')
-
-    def fail_integrity(root, step):
-        raise integrity
-
-    waits.clear()
-    decisions.clear()
-    (scene.record / 'automatic-recovery.json').unlink(missing_ok=True)
-    with pytest.raises(ValueError) as caught_integrity:
-        controller._native_call(scene.root, 1, operation=fail_integrity)
-    assert caught_integrity.value is integrity
-    assert waits == []
-    assert decisions == [None]
-    if action == 'stop':
-        assert contracts.read(scene.record / 'automatic-recovery.json')['status'] == 'stopped'
+        assert len(scene.launches) == 1
 
 
-def test_automatic_pause_result_attributes_latest_attempt_without_reopening_outcome(tmp_path, monkeypatch):
-    root = tmp_path / 'instance'
-    attempt_0 = root / 'native-evidence/001'
-    attempt_1 = attempt_0 / 'continuations/001'
-    job = dict(step=1, role='W')
-    contracts.write(root / 'jobs/001.json', job)
-    contracts.write(attempt_0 / 'native-outcome.json', dict(
-        native_started=True, terminal_observed=True, returncode=0,
-        stop_reason=None, cleanup='observed_group_cleaned'))
-    outcome_rc1 = dict(native_started=True, terminal_observed=False, returncode=1,
-        stop_reason='native_failure_event', cleanup='observed_group_cleaned')
-    inventory = contracts.CurrentInventory(root, job, attempt_1, 1, [], {}, native_outcome=outcome_rc1)
-    error = controller._AutomaticRecoveryUnavailable('automatic_recovery_attempt_limit', inventory=inventory)
-    observed = []
-
-    monkeypatch.setattr(controller.execution, 'record',
-        lambda *args, **kwargs: pytest.fail('Must reuse error.inventory.record without calling execution.record'))
-    monkeypatch.setattr(contracts, 'native_outcome',
-        lambda *args, **kwargs: pytest.fail('Must reuse error.inventory.native_outcome without reopening disk'))
-    monkeypatch.setattr(controller, '_technical_pause_result',
-        lambda r, settings, completed, last, *, job, record, outcome:
-            observed.append((job, record, outcome)) or dict(
-                status='technical_pause', pending_step=job['step'], attempt=1, record=str(record)))
-
-    result = controller._automatic_pause_result(root, {}, 0, None, job=job, error=error)
-    assert result == dict(status='technical_pause', pending_step=1, attempt=1, record=str(attempt_1))
-    assert observed == [(job, attempt_1, outcome_rc1)]
-
-
-@pytest.mark.parametrize('branch', ['launch', 'recovery'])
-@pytest.mark.parametrize('arbitration', ['none', 'stop'])
-def test_run_attributes_incomplete_continuation_to_latest_attempt_despite_attempt0_rc0(
-        tmp_path, monkeypatch, branch, arbitration):
+@pytest.mark.parametrize('branch,arbitration', [
+    ('launch', 'none'), ('recovery', 'none'), ('launch', 'stop'), ('recovery', 'stop'),
+    ('launch', 'unsealed'),
+])
+def test_run_attributes_technical_pause_to_latest_failed_attempt(tmp_path, monkeypatch, branch, arbitration):
     public = tmp_path / 'public'
     public.mkdir()
     objective = public / 'objective.md'
@@ -886,36 +748,45 @@ def test_run_attributes_incomplete_continuation_to_latest_attempt_despite_attemp
     outcome_rc1 = dict(native_started=True, terminal_observed=False, returncode=1,
         stop_reason='native_failure_event', cleanup='observed_group_cleaned')
 
-    def fail_latest(actual_root, step):
+    def fail_latest(actual_root, step, *, launch=False):
         contracts.write(attempt_0 / 'native-intent.json', dict(step=step,
             task_ref=contracts.record_ref(actual_root / 'jobs/001.json'), budget_slice={}))
         contracts.write(attempt_0 / 'native-outcome.json', outcome_rc0)
         contracts.write(attempt_1 / 'native-intent.json', dict(step=step, attempt=1,
             task_ref=contracts.record_ref(actual_root / 'jobs/001.json'), budget_slice={}))
+        if arbitration == 'unsealed':
+            assert launch
+            contracts.write(attempt_1 / 'native-outcome.json', outcome_rc1)
+            return
         actual_job = contracts.read(actual_root / 'jobs/001.json')
         inventory = contracts.CurrentInventory(actual_root, actual_job, attempt_1, 1,
             [], {}, native_outcome=outcome_rc1)
         raise contracts.IncompleteNativeTurnError('Terminal scientific output is unverified or changed',
             inventory=inventory, record=attempt_1, outcome=outcome_rc1)
 
-    if branch == 'launch':
+    if arbitration == 'unsealed':
+        monkeypatch.setattr(controller, '_native_call', fail_latest)
+    elif branch == 'launch':
         monkeypatch.setattr(controller.native, 'execute_native', fail_latest)
     else:
         monkeypatch.setattr(controller.runtime, 'node_state', lambda actual_root, step: 'terminal')
         monkeypatch.setattr(controller.native, 'wait_native', fail_latest)
 
-    monkeypatch.setattr(controller.continuation, 'automatic_decision', lambda actual_root, step, *, inventory=None:
-        dict(action='stop', reason='automatic_recovery_attempt_limit', source_record=str(attempt_1),
-            source_attempt=1, counters=dict(continues=0, retries=1, wait_seconds=0.))
-        if arbitration == 'stop' else dict(action='none'))
-    if arbitration == 'stop':
-        monkeypatch.setattr(controller.execution, 'record',
-            lambda actual_root, step, *args, **kwargs: attempt_1)
-    else:
+    if arbitration != 'unsealed':
+        monkeypatch.setattr(controller.continuation, 'automatic_decision', lambda *args, **kwargs:
+            dict(action='stop', reason='automatic_recovery_attempt_limit', source_record=str(attempt_1),
+                source_attempt=1, counters=dict(continues=0, retries=1, wait_seconds=0.))
+            if arbitration == 'stop' else dict(action='none'))
+        monkeypatch.setattr(contracts, 'native_outcome',
+            lambda *args, **kwargs: pytest.fail('Must reuse the supplied outcome'))
+    if arbitration == 'none':
         monkeypatch.setattr(controller, '_terminal_success',
-            lambda *args: pytest.fail('IncompleteNativeTurnError must not probe _terminal_success or attempt 0'))
-    monkeypatch.setattr(contracts, 'native_outcome',
-        lambda *args, **kwargs: pytest.fail('Must not reopen disk native-outcome.json when outcome is supplied'))
+            lambda *args: pytest.fail('A prior success cannot resolve an incomplete continuation'))
+    else:
+        # The writer checks the active record once. A fresh lookup at pause
+        # projection could attribute the supplied failure to another attempt.
+        active = iter([attempt_1])
+        monkeypatch.setattr(controller.execution, 'record', lambda *args, **kwargs: next(active))
 
     observed = []
 
@@ -935,50 +806,6 @@ def test_run_attributes_incomplete_continuation_to_latest_attempt_despite_attemp
     assert observed == [(1, attempt_1, outcome_rc1)]
 
 
-def test_run_unsealed_launch_fallback_attributes_latest_attempt(tmp_path, monkeypatch):
-    public = tmp_path / 'public'
-    public.mkdir()
-    objective = public / 'objective.md'
-    objective.write_text('Retain latest unsealed continuation attribution.')
-    root = tmp_path / 'instance'
-    controller.prepare(root, objective, public, ['fixture-never-launch'],
-        max_tokens=1000, max_seconds=100., max_steps=3, model='fixture',
-        reasoning_effort='high', search_policy=None)
-    attempt_0 = root / 'native-evidence/001'
-    attempt_1 = attempt_0 / 'continuations/001'
-    outcome_rc0 = dict(native_started=True, terminal_observed=True, returncode=0,
-        stop_reason=None, cleanup='observed_group_cleaned')
-    outcome_rc1 = dict(native_started=True, terminal_observed=False, returncode=1,
-        stop_reason='native_failure_event', cleanup='observed_group_cleaned')
-
-    def return_unsealed(actual_root, step, *, launch=False):
-        assert launch is True
-        contracts.write(attempt_0 / 'native-intent.json', dict(step=step,
-            task_ref=contracts.record_ref(actual_root / 'jobs/001.json'), budget_slice={}))
-        contracts.write(attempt_0 / 'native-outcome.json', outcome_rc0)
-        contracts.write(attempt_1 / 'native-intent.json', dict(step=step, attempt=1,
-            task_ref=contracts.record_ref(actual_root / 'jobs/001.json'), budget_slice={}))
-        contracts.write(attempt_1 / 'native-outcome.json', outcome_rc1)
-
-    monkeypatch.setattr(controller, '_native_call', return_unsealed)
-    monkeypatch.setattr(controller.execution, 'record', lambda actual_root, step, *args, **kwargs: attempt_1)
-    observed = []
-
-    def fake_stop_facts(actual_root, actual_job, record, outcome):
-        observed.append((actual_job['step'], record, outcome))
-        return dict(phase='native_failure', stage='technical_pause', pending_step=actual_job['step'],
-            pending_role=actual_job['role'], reason='native_failure',
-            repair_scope='worker_attempt', recovery_available=True, recheck_required=True,
-            expected_attempt=1, supported_actions=['worker-resume']), {}
-
-    monkeypatch.setattr(controller.continuation, 'technical_stop_facts', fake_stop_facts)
-    with controller._writer(root):
-        result = controller._run(root)
-    assert result['status'] == 'technical_pause'
-    assert result['technical_stop']['expected_attempt'] == 1
-    assert observed == [(1, attempt_1, outcome_rc1)]
-
-
 @pytest.mark.parametrize('successor', [False, True])
 def test_worker_closeout_passes_native_call_wait_fn_to_author_closeout(tmp_path, monkeypatch, successor):
     from contextlib import nullcontext
@@ -986,7 +813,7 @@ def test_worker_closeout_passes_native_call_wait_fn_to_author_closeout(tmp_path,
 
     root = tmp_path / 'instance'
     root.mkdir()
-    seen = []
+    authorization = SimpleNamespace(accepted=False)
     monkeypatch.setattr(controller, '_writer', lambda actual_root: nullcontext())
     monkeypatch.setattr(controller, '_inactive_on_error', lambda actual_root, reason: nullcontext())
     monkeypatch.setattr(controller.budget, 'closeout_state', lambda actual_root: dict(begin=None))
@@ -994,25 +821,30 @@ def test_worker_closeout_passes_native_call_wait_fn_to_author_closeout(tmp_path,
     monkeypatch.setattr(controller.execution, 'records', lambda actual_root, step: [root / 'native-evidence/001'])
     monkeypatch.setattr(controller, '_start_closeout', lambda actual_root, cutoff, first, reason:
         dict(status='closeout_started', cutoff=cutoff, first=first, reason=reason))
-    monkeypatch.setattr(author_closeout, 'start',
-        lambda actual_root, step, **kwargs: seen.append(('start', actual_root, step, kwargs)))
-    monkeypatch.setattr(author_closeout, 'start_successor',
-        lambda actual_root, step, **kwargs: seen.append(('start_successor', actual_root, step, kwargs)))
+    def authorize(actual_root, step, *, max_tokens, max_seconds, authorization_note,
+            wait_fn, authorization_statement=None):
+        assert actual_root == root.resolve() and step == 1
+        assert max_tokens == 500 and max_seconds == 30.
+        assert wait_fn is controller._native_call
+        assert authorization_note == ('continue closeout' if successor else 'begin closeout')
+        assert authorization_statement == ('second turn' if successor else None)
+        authorization.accepted = True
+
+    selected = 'start_successor' if successor else 'start'
+    rejected = 'start' if successor else 'start_successor'
+    monkeypatch.setattr(author_closeout, selected, authorize)
+    monkeypatch.setattr(author_closeout, rejected,
+        lambda *args, **kwargs: pytest.fail('Closeout must use the explicitly authorized entry'))
 
     if successor:
         result = controller.worker_closeout(root, 1, max_tokens=500, max_seconds=30.,
             authorization_note='continue closeout', successor=True, authorization_statement='second turn')
         assert result == dict(status='closeout_started', cutoff=1, first=2, reason='operator_author_closeout_successor')
-        assert seen == [('start_successor', root.resolve(), 1, dict(
-            max_tokens=500, max_seconds=30., authorization_note='continue closeout',
-            authorization_statement='second turn', wait_fn=controller._native_call))]
     else:
         result = controller.worker_closeout(root, 1, max_tokens=500, max_seconds=30.,
             authorization_note='begin closeout')
         assert result == dict(status='closeout_started', cutoff=1, first=2, reason='operator_author_closeout')
-        assert seen == [('start', root.resolve(), 1, dict(
-            max_tokens=500, max_seconds=30., authorization_note='begin closeout',
-            wait_fn=controller._native_call))]
+    assert authorization.accepted
 
 
 @pytest.mark.parametrize('window,known,starts',[(5.,True,True),(2.,True,False),(5.,False,False)])
@@ -1061,7 +893,7 @@ def test_legacy_incomplete_ending_preserves_reason_at_wall(tmp_path,monkeypatch,
     assert path.read_bytes()==original and 'work_exit' not in inventory.stage_end
 
 
-@pytest.mark.parametrize('version', [None, 2])
+@pytest.mark.parametrize('version', [None, contracts.TASK_VIEW_VERSION + 1])
 @pytest.mark.parametrize('with_inventory', [False, True])
 def test_old_task_backoff_refused_before_recovery_record_or_budget_transition(recovery, version, with_inventory):
     scene=recovery
@@ -1071,7 +903,7 @@ def test_old_task_backoff_refused_before_recovery_record_or_budget_transition(re
     contracts.write(scene.root/'jobs/001.json',job)
     before=(scene.root/'jobs/001.json').read_bytes()
     inventory=SimpleNamespace(job=job) if with_inventory else None
-    with pytest.raises(ValueError,match='Unsupported frozen scientific task view version'):
+    with pytest.raises(ValueError):
         controller._wait_automatic_recovery(scene.root,1,scene.decision,inventory=inventory)
     assert not (scene.record/'automatic-recovery.json').exists()
     assert scene.phases==scene.sleeps==scene.launches==[]

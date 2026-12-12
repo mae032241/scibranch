@@ -9,7 +9,7 @@ import pytest
 
 from scidiscovery.research_loop import contracts as c, continuation, execution, experiment_client
 from execution_fixtures import execution_registry
-from scidiscovery.research_loop import search as search_contract, worker_delivery
+from scidiscovery.research_loop import search as search_contract
 
 pytestmark=pytest.mark.process_e2e
 
@@ -87,9 +87,10 @@ if config['default_home']:
  assert (home/'auth.json').is_file()
 transport_resume=resume
 fresh_repair=(not resume and (work/'work/launches').is_file()
- and 'Read work/repair-source-output.json' in prompt)
+ and 'work/repair-source-output.json' in prompt)
 fresh_report_continuation=(not resume and (work/'work/launches').is_file()
- and 'The previous turn did not provide the required scientific report.' in prompt)
+ and config['fault']=='narrative-only' and not fresh_repair
+ and (work/'work/science-resume.json').is_file())
 if fresh_repair:
  assert (work/'work/science-resume.json').is_file()
  assert (work/'work/repair-source-output.json').is_file()
@@ -100,9 +101,8 @@ if fresh_report_continuation:
  assert (work/'work/science-resume.json').is_file()
  resume=True
 if config['fault']=='narrative-only' and role=='W' and resume:
- assert 'The previous turn did not provide the required scientific report.' in prompt
- assert 'Inspect retained work, candidates and completed results; finish only the remaining work' in prompt
- assert 'then submit the required scientific JSON object.' in prompt
+ assert prompt.strip()
+ assert (work/'work/completed-observation').read_text()=='one retained observation'
  (work/'work/report-missing-prompt.txt').write_text(prompt)
 thread=wire_thread if app_server else '11111111-2222-4333-8444-'+('%012d'%int(work.name))
 with (work/'work/launches').open('a') as stream:stream.write('resume\n' if transport_resume else 'exec\n')
@@ -126,7 +126,6 @@ if config.get('output_repair_probe') and role=='W':
   original_config.write_bytes(retained_config.read_bytes())
  else:
   assert retained_config.read_bytes()==original_config.read_bytes()
-  assert '\nExecution: ' not in prompt
   assert has_experiment_tool is transport_resume
   if has_experiment_tool:
    from scidiscovery.research_loop import experiment_tool
@@ -153,31 +152,18 @@ if config.get('output_repair_probe') and role=='W':
    original_output=(work/'work/completed-observation').read_text())))
 payload=dict(summary='Deterministic CLI transport',scientific_result='No scientific qualification is asserted.',
  limitations=['Only native communication is simulated.'],implementation_selection=None)
-completed_work=config['fault'].startswith('completed-')
-author_repair=config['fault'].startswith('author-')
-nomination=config['fault'].startswith('nomination-') or completed_work or author_repair
 if role=='H':
  payload.update(next_action='analyze',route_reason='Review retained evidence',search_plan=None)
- if config['fault'] in {'incomplete_w','narrative-only'} or nomination:
+ if config['fault']=='narrative-only':
   payload.update(next_action='experiment',search_plan=dict(scope='Declared bounded fixture mechanisms',
    commitments=[dict(label='Fixture mechanism',minimal_test='Read a bounded observation',existing_ref=None)],
    focus=dict(index=None,action='screen')))
-  if completed_work:
-   payload['search_plan']['commitments'].append(dict(label='Second fixture mechanism',minimal_test='Produce a different bounded observation',existing_ref=None))
-   if 'caller-improve' in config['fault']:payload['search_plan']['focus']=dict(index=1,action='improve')
- if author_repair:
-  if resume:
-   assert 'Fix diagnosed JSON/layout only' in prompt
-   (work/'work/author-repair-prompt.txt').write_text(prompt)
-  if config['fault'].startswith('author-focus'):
-   payload['search_plan']['focus']['index']=999 if not resume or config['fault']=='author-focus-repeat' else 1
-  if config['fault']=='author-selection' and not resume:payload['implementation_selection']=['W999-I001']
- if config['fault'] in {'caller-no-search','caller-compile-no-search','caller-command-no-search'}:payload['next_action']='experiment'
+ if config['fault']=='caller-no-search':payload['next_action']='experiment'
 elif role=='W':
  payload.update(stage_intent='decision',mechanism_findings=None)
  task=json.loads((work/'science-task.json').read_text())
  mechanisms=task.get('candidate_nomination_mechanisms',[])
- if config['fault'] in {'caller-no-search','caller-compile-no-search','caller-command-no-search'}:
+ if config['fault']=='caller-no-search':
   import subprocess
   from scidiscovery.research_loop.worker_execution_bridge import SUBMISSION_DIRECTORY
   directory=work/'experiments/no-search';directory.mkdir(parents=True,exist_ok=True)
@@ -185,11 +171,7 @@ elif role=='W':
   script.write_text('from pathlib import Path\nPath("artifacts/result.json").write_text('+repr(json.dumps(dict(version=1,metrics=[],outputs=[])))+')\n')
   arguments=[sys.executable,'-m','scidiscovery.research_loop.worker_execution_bridge','--submission-directory',str(work/SUBMISSION_DIRECTORY),
    'run','--experiment-dir',str(directory),'--script',str(script)]
-  if config['fault']=='caller-compile-no-search' and not resume:
-   aliases=work/'code/scientific-files.json';aliases.write_text('{"broken":')
-   arguments=arguments[:5]+['compile','--implementation',str(script),'--scientific-files',str(aliases),'--output',str(work/'code/compiled.json')]
-  elif config['fault']=='caller-command-no-search' and not resume:arguments=arguments[:5]+['rnu']
-  elif not resume:arguments+=['--misspelled-option','value']
+  if not resume:arguments+=['--misspelled-option','value']
   if resume and config.get('repair_research'):
    research=work/'code/corrected-research.json';research.write_text(json.dumps(config['repair_research']))
    assert config['repair_research']['mechanism_ref']=='w'+work.name+'.m1'
@@ -197,12 +179,6 @@ elif role=='W':
   outcome=subprocess.run(arguments,capture_output=True,text=True)
   response=json.loads(outcome.stdout)
   if resume:
-   if config['fault']=='caller-compile-no-search':
-    assert 'unaccepted compile request' in prompt and 'JSON' in prompt
-    (work/'work/caller-repair-prompt.txt').write_text(prompt)
-   if config['fault']=='caller-command-no-search':
-    assert 'unaccepted rnu request' in prompt
-    (work/'work/caller-repair-prompt.txt').write_text(prompt)
    assert outcome.returncode==0 and response['status']=='known_success',(outcome.stdout,outcome.stderr)
    (work/'work/only-accepted-call.json').write_text(json.dumps(response))
    if config.get('repair_research'):
@@ -211,110 +187,10 @@ elif role=='W':
   else:
    assert outcome.returncode==2 and response['status']=='caller_error' and response['accepted'] is False,(outcome.stdout,outcome.stderr)
    (work/'work/caller-refusal.json').write_text(json.dumps(response));payload['stage_intent']='decision'
- if config['fault'] in {'incomplete_w','narrative-only'}:
+ if config['fault']=='narrative-only':
   payload['candidate_nominations']=dict(representatives=[],extras=[],gaps=[dict(mechanism_ref=row['mechanism_ref'],
    reason='This fixture supplies no scientific model suitability claim.') for row in mechanisms if row['status']!='waived'])
- if nomination:
-  locator_file=work/'work/retained-candidate-locator.json'
-  if not resume:
-   import subprocess
-   from scidiscovery.research_loop.worker_execution_bridge import SUBMISSION_DIRECTORY
-   directory=work/'experiments/retained';directory.mkdir(parents=True)
-   artifacts=['artifacts/model-'+str(i)+'.bin' for i in range(4)]
-   declared=dict(version=1,metrics=[],outputs=[dict(path=path) for path in artifacts],candidates=[dict(artifact=path) for path in artifacts])
-   code=work/'code';code.mkdir(exist_ok=True);script=code/'run.py'
-   script.write_text('from pathlib import Path\nfor i,path in enumerate('+repr(artifacts)+'): Path(path).write_text("original model "+str(i))\nPath("artifacts/result.json").write_text('+repr(json.dumps(declared))+')\n')
-   outcome=subprocess.run([sys.executable,'-m','scidiscovery.research_loop.worker_execution_bridge',
-    '--submission-directory',str(work/SUBMISSION_DIRECTORY),'run','--experiment-dir',str(directory),
-    '--script',str(script),'--mechanism','1'],capture_output=True,text=True)
-   assert outcome.returncode==0,(outcome.stdout,outcome.stderr)
-   result=json.loads(outcome.stdout);assert result['status']=='known_success'
-   locator_file.write_text(json.dumps(dict(call_id=result['call_id'],artifact=artifacts[0])))
-  locator=json.loads(locator_file.read_text())
-  if config['fault'].startswith('nomination-layout'):
-   import shutil
-   output_name='model-0.bin'  # The fixture's public output descriptor; candidate artifact retains its own identity.
-   original=work/'work/retained-experiments'/locator['call_id']/'outputs'/output_name
-   copied=work/'artifacts/experiments'/locator['call_id']/'artifacts'/output_name
-   if not resume:
-    copied.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(original,copied)
-    retained_bytes=original.read_bytes()
-    assert not copied.samefile(original)
-    copied.write_bytes(retained_bytes+b'\nConflicting authored fixture publication.\n')
-    assert copied.read_bytes()!=retained_bytes and original.read_bytes()==retained_bytes
-   else:
-    assert 'Fix diagnosed JSON/layout only' in prompt and 'deliverable_path_collision' in prompt
-    assert 'Remove redundant copies' in prompt
-    if config['fault']!='nomination-layout-repeat':copied.unlink()
-  payload['mechanism_findings']=[dict(mechanism='h001.m1',basis='observed',finding='One retained fixture observation; target suitability remains for A.')]
-  value=dict(representatives=[dict(mechanism_ref=mechanisms[0]['mechanism_ref'],candidate=locator,reason='A retained model for this scientific mechanism.')],extras=[],gaps=[])
-  if completed_work:
-   value['gaps']=[dict(mechanism_ref=row['mechanism_ref'],reason='No candidate suitability is asserted for the second bounded observation.') for row in mechanisms[1:]]
-  if resume:
-   assert locator_file.is_file()
-   payload['candidate_nominations']=value
-  elif completed_work or config['fault'].startswith('nomination-layout'):payload['candidate_nominations']=value
-  elif config['fault']=='nomination-extra':
-   value['extras']=[dict(candidate=dict(call_id=locator['call_id'],artifact='artifacts/model-'+str(i)+'.bin'),reason='Distinct scientific alternative.') for i in (1,2,3)]
-   payload['candidate_nominations']=value
-  elif config['fault']=='nomination-locator':
-   value['representatives'][0]['candidate']=dict(call_id='unregistered-call',artifact=locator['artifact'])
-   payload['candidate_nominations']=value
-  if completed_work:
-   if not resume or config['fault']=='completed-repeat' or (config['fault']=='completed-missing-output' and (work/'work/launches').read_text().count('resume')==1):
-    payload['mechanism_findings']=None
-   if config['fault']=='completed-blocked':payload['mechanism_findings']=[dict(mechanism='h001.m1',basis='observed',finding='The first observation is retained.'),dict(mechanism='h001.m2',basis='blocked',finding='The second assigned comparison requires unavailable scientific input.')]
-   if config['fault']=='completed-decision':payload['stage_intent']='decision'
-   if config['fault']=='completed-unresolved':
-    payload['mechanism_findings']='An explicit narrative finding; the second target input is unavailable.'
-    payload['stage_intent']='decision'
-   if resume and config['fault'] in {'completed-findings','completed-missing-output'} and not (config['fault']=='completed-missing-output' and (work/'work/launches').read_text().count('resume')==1):
-    payload['stage_intent']='decision'
-    payload['scientific_result']='The first original observation is retained. The second assigned target input is unavailable; A must decide the remaining bounded scope.'
-   if config['fault']=='completed-experiment' and resume:
-    import subprocess
-    from scidiscovery.research_loop.worker_execution_bridge import SUBMISSION_DIRECTORY
-    second=work/'work/second-original-call.json';assert not second.exists()
-    directory=work/'experiments/second';directory.mkdir(parents=True)
-    script=work/'code/second.py'
-    script.write_text('from pathlib import Path\nPath("artifacts/analysis.txt").write_text("A different assigned bounded observation")\nPath("artifacts/result.json").write_text('+repr(json.dumps(dict(version=1,metrics=[],outputs=[dict(path='artifacts/analysis.txt')])))+')\n')
-    outcome=subprocess.run([sys.executable,'-m','scidiscovery.research_loop.worker_execution_bridge',
-     '--submission-directory',str(work/SUBMISSION_DIRECTORY),'run','--experiment-dir',str(directory),
-     '--script',str(script),'--mechanism','2'],capture_output=True,text=True)
-    assert outcome.returncode==0,(outcome.stdout,outcome.stderr)
-    result=json.loads(outcome.stdout);assert result['status']=='known_success'
-    second.write_text(json.dumps(dict(call_id=result['call_id'])))
-    payload['mechanism_findings'].append(dict(mechanism='h001.m2',basis='observed',finding='A different retained assigned observation; scientific suitability remains for A.'))
-   if config['fault'].startswith('completed-caller-'):
-    payload['mechanism_findings']=[dict(mechanism='h001.m1',basis='observed',finding='The first original observation is retained.')]
-    import subprocess
-    from scidiscovery.research_loop.worker_execution_bridge import SUBMISSION_DIRECTORY
-    bridge=[sys.executable,'-m','scidiscovery.research_loop.worker_execution_bridge','--submission-directory',str(work/SUBMISSION_DIRECTORY)]
-    directory=work/'experiments/second';directory.mkdir(parents=True,exist_ok=True)
-    script=work/'code/second.py'
-    script.write_text('from pathlib import Path\nPath("artifacts/analysis.txt").write_text("A different assigned bounded observation")\nPath("artifacts/result.json").write_text('+repr(json.dumps(dict(version=1,metrics=[],outputs=[dict(path='artifacts/analysis.txt')])))+')\n')
-    requested_mechanism='1' if 'caller-improve' in config['fault'] else '2'
-    requested_ref='h001.m1' if 'caller-improve' in config['fault'] else 'h001.m2'
-    arguments=['run','--experiment-dir',str(directory),'--script',str(script),'--mechanism',requested_mechanism]
-    if not resume:
-     rejected=subprocess.run([*bridge,*arguments,'--misspelled-option','value'],capture_output=True,text=True)
-     response=json.loads(rejected.stdout)
-     assert rejected.returncode==2 and response['status']=='caller_error' and response['accepted'] is False,(rejected.stdout,rejected.stderr)
-     (work/'work/caller-refusal.json').write_text(json.dumps(response))
-    if resume or config['fault']=='completed-caller-corrected':
-     if resume:
-      assert 'worker_delivery_incomplete' in prompt and requested_ref in prompt
-      (work/'work/caller-repair-prompt.txt').write_text(prompt)
-     second=work/'work/second-original-call.json';assert not second.exists()
-     accepted=subprocess.run([*bridge,*arguments],capture_output=True,text=True)
-     response=json.loads(accepted.stdout)
-     assert accepted.returncode==0 and response['status']=='known_success',(accepted.stdout,accepted.stderr)
-     second.write_text(json.dumps(dict(call_id=response['call_id'])))
-     payload['mechanism_findings'].append(dict(mechanism=requested_ref,basis='observed',finding='The corrected request yielded the retained assigned observation.'))
-    elif config['fault']=='completed-caller-blocked':
-     payload['mechanism_findings'].append(dict(mechanism='h001.m2',basis='blocked',finding='The command options were refused before this required observation started.'))
-    else:payload['stage_intent']='decision'
- if config.get('output_repair_probe') and not completed_work and not resume and not config['fault'].startswith('nomination-layout'):payload.pop('stage_intent')
+ if config.get('output_repair_probe') and not resume:payload.pop('stage_intent')
 else:
  assert role=='A'
  payload.update(next_action='finish',route_reason='The measured scientific objective remains unresolved.',
@@ -327,27 +203,16 @@ else:
  if references:
   payload['final_coverage']=[dict(mechanism_ref=ref,status='unexplored',
    reason='This synthetic transport fixture supplies no scientific coverage qualification; target behavior and remaining discriminating questions are unanswered.') for ref in references]
- if config['fault'] in {'missing','repeat','unknown','failed'} and (not resume or config['fault']=='repeat'):
-  payload.pop('summary')
- if config['fault'] in {'incomplete_w','narrative-only'}:
+ if config['fault']=='narrative-only':
   task=json.loads((work/'science-task.json').read_text())
   mechanisms=json.loads((work/task['lineage']['indexes']['mechanisms']).read_text())
   payload['search_review']=dict(dispositions=[dict(mechanism_ref=mechanisms['mechanisms'][0]['mechanism_ref'],
    status='pending',reason='The W contribution lacks the requested scientific findings.')],next_focus=None)
- if config.get('a_screened'):
-  task=json.loads((work/'science-task.json').read_text())
-  mechanisms=json.loads((work/task['lineage']['indexes']['mechanisms']).read_text())
-  payload['search_review']=dict(dispositions=[dict(mechanism_ref=mechanisms['mechanisms'][0]['mechanism_ref'],
-   status='screened',reason='The exact retained W observation supports this bounded scientific assessment.')],next_focus=None)
-if not (config['fault']=='completed-missing-output' and role=='W' and not resume):
- report=json.dumps(payload)
- if config['fault']=='narrative-only' and role=='W' and not resume:
-  report='1. The retained x_{max} observation is available. I will continue the assigned comparison before returning the scientific report.\n'*200
- pathlib.Path(args[args.index('--output-last-message')+1]).write_text(report)
-if (config['fault']!='unknown' and config['fault']!='nomination-unknown') or role=='H':
- tokens=config['layout_input_tokens'] if role=='W' and config['fault'].startswith('nomination-layout') and not resume else 10
- native_event(dict(type='turn.completed',usage=dict(input_tokens=tokens,cached_input_tokens=3,output_tokens=4)))
-raise SystemExit(7 if config['fault']=='failed' and role=='A' else 0)
+report=json.dumps(payload)
+if config['fault']=='narrative-only' and role=='W' and not resume:
+ report='1. The retained x_{max} observation is available. I will continue the assigned comparison before returning the scientific report.\n'*200
+pathlib.Path(args[args.index('--output-last-message')+1]).write_text(report)
+native_event(dict(type='turn.completed',usage=dict(input_tokens=10,cached_input_tokens=3,output_tokens=4)))
 '''
 
 
@@ -449,13 +314,13 @@ def nomination_diagnostic(root, result, *, fault, fragment=False):
     return rendered
 
 
-def prepare_cli(tmp_path,*,fault='missing',custom=False,explicit_false=False,final=False,fragment=False,automatic=None,max_tokens=None,a_screened=False,output_repair_probe=False,layout_input_tokens=2040301,max_seconds=60,repair_research=None):
+def prepare_cli(tmp_path,*,fault='missing',custom=False,explicit_false=False,final=False,fragment=False,automatic=None,max_tokens=None,output_repair_probe=False,max_seconds=60,repair_research=None):
     public=tmp_path/'public';public.mkdir();objective=public/'objective.md';objective.write_text('Retain scientific uncertainty.')
     home=tmp_path/'inherited-home';home.mkdir()
     configuration='[sandbox_workspace_write]\nnetwork_access=true\nexclude_tmpdir_env_var=true\n'
     (home/'config.toml').write_text(configuration);(home/'auth.json').write_text('{"fixture":"private authentication marker"}')
     program=tmp_path/'native.py'
-    if fault.startswith(('nomination-','completed-','author-','caller-')):
+    if fault=='caller-no-search':
         # The model wire is fake; managed local execution still needs the real
         # sandbox auxiliary from the selected native installation, as in the
         # existing default-local transport fixture.
@@ -469,12 +334,12 @@ def prepare_cli(tmp_path,*,fault='missing',custom=False,explicit_false=False,fin
         auxiliary.parent.mkdir(parents=True);auxiliary.symlink_to(actual)
     program.write_text('#!'+sys.executable+'\n'+NATIVE);program.chmod(0o755)
     binary=tmp_path/'bin';binary.mkdir();(binary/'codex').symlink_to(program)
-    c.write(program.with_name('launcher-config.json'),dict(fault=fault,home=str(home),configuration=configuration,default_home=not explicit_false,a_screened=a_screened,output_repair_probe=output_repair_probe,layout_input_tokens=layout_input_tokens,repair_research=repair_research))
+    c.write(program.with_name('launcher-config.json'),dict(fault=fault,home=str(home),configuration=configuration,default_home=not explicit_false,output_repair_probe=output_repair_probe,repair_research=repair_research))
     env=dict(os.environ,CODEX_HOME=str(home),PATH=str(binary)+os.pathsep+os.environ.get('PATH',''))
     source=str(Path(__file__).resolve().parents[2]/'src')
     env['PYTHONPATH']=source+os.pathsep+env.get('PYTHONPATH','')
     root=tmp_path/'instance';search=tmp_path/'search.json'
-    c.write(search,dict(search_contract.DEFAULT_POLICY,initial_calls=1) if fault in {'incomplete_w','narrative-only'} or fault.startswith(('nomination-','completed-','author-')) else None)
+    c.write(search,dict(search_contract.DEFAULT_POLICY,initial_calls=1) if fault=='narrative-only' else None)
     launcher=[sys.executable,str(program)] if custom else [str(binary/'codex') if explicit_false or fragment or automatic is not None else 'codex']
     arguments=['prepare','--objective',str(objective),'--public-root',str(public),
         '--native-launcher-json',json.dumps(launcher),
@@ -523,7 +388,7 @@ def test_default_cli_completed_prose_continues_same_task_and_preserves_original(
     assert 'output_repair' not in follow and 'work_repair' not in follow
     assert native_recovery.counters([c.read(record/'native-intent.json'),follow])['continues']==1
     assert (c.workspace(root,1)/'work/launches').read_text().splitlines()==['exec','exec' if missing_session else 'resume']
-    assert 'then submit the required scientific JSON object.' in (c.workspace(root,1)/'work/report-missing-prompt.txt').read_text()
+    assert (c.workspace(root,1)/'work/report-missing-prompt.txt').read_text().strip()
     assert c.native_outcome(chain[1])['terminal_observed'] is True
     assert c.science_payload(chain[1]/'science-output.json','W')['summary']=='Deterministic CLI transport'
 

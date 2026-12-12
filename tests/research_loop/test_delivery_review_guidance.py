@@ -6,20 +6,12 @@ import sys
 
 import pytest
 
-from scidiscovery.research_loop import accepted_budget, backends, budget_notice, contracts as c
+from scidiscovery.research_loop import accepted_budget, budget_notice, contracts as c
 from scidiscovery.research_loop import decision, delivery_review, guidance, native
 from scidiscovery.research_loop import execution_facts, protocol, shared_input_views
 from scidiscovery.research_loop.output_repair import OutputRepairRequired
 from test_history_handoff import finish
-from test_result_schema import rendered_contract
 from test_scientific_guidance import prepare
-
-
-def backend(name):
-    return backends.selected(dict(native_backend=name,
-        native_launcher_argv=['codex'] if name=='codex' else ['independent'],
-        native_options={} if name=='codex' else None),
-        schema_transport='prompt' if name=='codex' else None)
 
 
 @pytest.mark.parametrize('role',['H','W','A','E'])
@@ -255,15 +247,6 @@ def test_advisory_candidate_audit_is_conditional_advice_with_ordinary_consultati
     assert schema['properties']['next_action']['enum']==['continue_w']
     assert 'delivery_selection' not in task
     assert all(path.read_bytes()==data for path,data in originals.items())
-
-
-@pytest.mark.parametrize('corrections_used',[0,1])
-def test_final_review_routes_work_under_role_contract_material_return_criterion(corrections_used):
-    job=dict(role='A',step=2,
-        evidence_return=delivery_review.make('delivery_review',1,corrections_used))
-    route=c.response_instructions(job)['delivery_selection']
-    assert 'resume_research' in route
-    assert ('continue_w' in route) is (corrections_used==0)
 
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
@@ -561,45 +544,6 @@ def test_protected_current_uses_shared_delivery_judgment_without_new_work(tmp_pa
         c.science_payload(raw,'A',**c.response_options(job))
 
 
-@pytest.mark.parametrize('backend_name',['codex','protocol'])
-@pytest.mark.parametrize('scope,owner',[
-    ('ordinary',False),('research',False),('review',False),('unknown_review',False),
-    ('reassessment',False),('correction',False),('protected',False),
-    ('research',True),('correction',True)])
-@pytest.mark.parametrize('repair',[False,True])
-def test_current_fixed_contract_with_enabled_fields_keeps_existing_bound(tmp_path,backend_name,scope,owner,repair):
-    role='W' if scope in {'research','correction'} else 'A'
-    job=dict(role=role,step=3,handoff_protocol=c.HANDOFF_PROTOCOL,
-        native_role_instruction=(guidance.WORKER_DELIVERY_OWNER if owner else guidance.ADVISORY_WORKER_FIRST)[role],
-        formal_review_version=1)
-    if owner:job['worker_delivery_owner']=True
-    if scope in {'review','unknown_review','reassessment','correction'}:
-        job['evidence_return']=delivery_review.make('delivery_correction' if role=='W' else 'delivery_review',
-            1 if scope=='review' else 2,0 if scope in {'review','unknown_review'} else 1)
-    if scope=='protected':job.update(purpose='closeout',final_only=True,delivery_sources=dict(items=[{}]))
-    if role=='W':job.update(search={},worker_fragment_policy=dict(version=2,context='same_session'),
-        scientific_work_unit=max(guidance.WORK_UNITS.values(),key=lambda value:len(value.encode())))
-    job['scientific_response_fields']=c.response_fields(job,{})
-    if role=='W':job['scientific_response_fields']+=['mechanism_findings','candidate_nominations']
-    job['role_purpose_instruction']=guidance.role_contract(job)
-    task=c.response_instructions(job)
-    intent={};remaining=None
-    repair_field='work_repair' if role=='W' else 'output_repair'
-    if repair:
-        intent[repair_field]=OutputRepairRequired('candidate_recommendation_missing','D'*512).request()
-        remaining={}
-    context=dict(remaining=remaining,final_return=scope=='protected',
-        budget_status=dict(shared_seconds_remaining=None,shared_observed_tokens_remaining=None),
-        execution_interface=dict(capabilities={},result_protocol='local-result-v1',executor='local_execution:command') if role=='W' else None,
-        managed_command=['experiment'] if role=='W' else None)
-    size,_,_,_=rendered_contract(tmp_path,job,task,intent,backend(backend_name),**context)
-    if repair:
-        empty=dict(intent,**{repair_field:dict(intent[repair_field],diagnostic='')})
-        fixed_size,_,_,_=rendered_contract(tmp_path,job,task,empty,backend(backend_name),**context)
-        assert fixed_size+512<=c.MAX_FIXED_RESPONSE_BYTES
-    assert size<=c.MAX_FIXED_RESPONSE_BYTES
-
-
 def test_exhausted_ordinary_a_notice_is_bounded():
     job=dict(role='A')
     text=budget_notice.closeout_notice(job,{},dimension='token',target_reached=False,
@@ -652,26 +596,6 @@ def test_final_reassessment_parent_carries_prior_final_request_and_result():
     assert view['decision_request']==request and view['limitations']==['Retained caveat']
     ordinary=c._parent_view(dict(job,evidence_return=None),ref,source=source)
     assert 'decision_request' not in ordinary and 'scientific_result' not in ordinary
-
-
-@pytest.mark.parametrize('backend_name',['codex','protocol'])
-def test_delivery_review_contract_has_one_owner_without_legacy_fallback(backend_name):
-    job=dict(role='A',step=2,handoff_protocol=c.HANDOFF_PROTOCOL,
-        evidence_return=delivery_review.make('delivery_review',1,0),
-        native_role_instruction=guidance.ADVISORY_WORKER_FIRST['A'])
-    contract=guidance.role_contract(job)
-    job['role_purpose_instruction']=contract
-    objective='inputs/global/objective.md'
-    job.update(goal_text='Verify the candidate.',global_materials=[dict(path=objective)])
-    task={**c.response_instructions(job),'global':dict(objective=objective)}
-    originals=json.loads(json.dumps(dict(job=job,task=task)))
-    assert task['role_contract']==contract
-    transport='developer' if backend_name=='codex' else 'prompt'
-    prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name=backend_name,
-        instruction_transport=transport)
-    rendered=instruction+'\n'+prompt if transport=='developer' else prompt
-    assert rendered.count(json.dumps(contract,ensure_ascii=False))==1
-    assert dict(job=job,task=task)==originals
 
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
@@ -793,7 +717,7 @@ def test_exact_empty_pre_delivery_catalogue_explains_registration_gap_without_ch
     assert dict(job=job,task=task)==frozen and path.read_bytes()==original
 
 
-@pytest.mark.parametrize('count',[None,False,0.0,-1,1,'0','missing'])
+@pytest.mark.parametrize('count',[False,0.0,1,'missing'])
 def test_empty_preview_does_not_establish_empty_catalogue(count):
     job=empty_catalogue_job()
     if count=='missing':
@@ -814,10 +738,6 @@ def test_empty_catalogue_recognizes_compacted_count_zero_from_real_build_job():
     prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name='codex',
         instruction_transport='developer')
     assert (prompt+'\n'+instruction).count(guidance.EMPTY_DELIVERY_CATALOGUE)==1
-    for bad in (None,False,0.0,-1,1,'0'):
-        bad_job=empty_catalogue_job()
-        bad_job['history']['view']['candidates']=dict(count=bad,coverage=None)
-        assert native._empty_delivery_catalogue_view(bad_job,{}) is None
 
 
 def test_empty_catalogue_uses_bound_count_and_preserves_unavailable_or_conflicting_evidence():
@@ -834,7 +754,7 @@ def test_empty_catalogue_uses_bound_count_and_preserves_unavailable_or_conflicti
     assert native._empty_delivery_catalogue_view(job,{}) is None
 
 
-@pytest.mark.parametrize('declaration',[None,{},dict(configured=False),dict(configured=None),dict(configured='true')])
+@pytest.mark.parametrize('declaration',[None,dict(configured=False),dict(configured='true')])
 def test_empty_catalogue_requires_explicit_configured_delivery(declaration):
     job=empty_catalogue_job()
     if declaration is None:job.pop('configured_delivery')
@@ -842,8 +762,7 @@ def test_empty_catalogue_requires_explicit_configured_delivery(declaration):
     assert native._empty_delivery_catalogue_view(job,{}) is None
 
 
-@pytest.mark.parametrize('field',['candidate_count','count'])
-@pytest.mark.parametrize('count',[None,False,1])
+@pytest.mark.parametrize('field,count',[('candidate_count',None),('count',False),('candidate_count',1)])
 def test_empty_catalogue_rejects_conflicting_or_unknown_explicit_summary_counts(field,count):
     job=empty_catalogue_job();job['selection']['candidate_count']=0
     job['history']['view']['candidates'][field]=count

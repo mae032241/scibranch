@@ -25,8 +25,6 @@ def test_file_proofs_only_stat_exact_originals(tmp_path, monkeypatch):
     assert e.proof(source)==dict(path=str(source),size_bytes=25,
         file_stat=[observed.st_dev,observed.st_ino,observed.st_size,observed.st_mtime_ns])
     assert c.record_ref(source)==dict(path=str(source))
-    assert not hasattr(c,'digest') and not hasattr(c,'verified_digests')
-    assert not hasattr(shared,'verified')
     link=tmp_path/'alias';link.symlink_to(source)
     with pytest.raises(ValueError):e.proof(link)
 

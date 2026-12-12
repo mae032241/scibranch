@@ -7,6 +7,7 @@ import pytest
 from scidiscovery.research_loop import contracts, turn_input, ui_guidance, user_guidance
 from test_instance_ui import control_fields, post, session
 from test_execution_authority import prepare
+from ui_html import browser_result
 
 
 def test_guidance_post_current_turn_claim_and_readonly_status_poll(tmp_path, monkeypatch):
@@ -69,9 +70,23 @@ def test_guidance_claim_actions_freeze_until_proven_unsubmitted_release(claim_st
     assert not state['editable'] and not state['revocable']
 
 
-def test_proven_unsubmitted_release_restores_actions_without_reloading_page():
+@pytest.mark.process_e2e
+def test_proven_unsubmitted_release_restores_actions_without_reloading_page(tmp_path):
     released = dict(guidance_id='a'*32, status='pending', scope='research',
         last_turn_input=dict(status='unavailable'))
     state = ui_guidance.state(released, manager=True)
     assert state['editable'] and state['revocable']
-    assert 'replaceChildren' not in ui_guidance.SCRIPT and 'location.reload' not in ui_guidance.SCRIPT
+    markup = ('<main><form>' + ui_guidance.fields() + '</form>'
+        '<section data-guidance-history data-status-url="guidance/status">'
+        '<article data-guidance-id="' + released['guidance_id'] + '">'
+        '<span data-guidance-status></span><span data-guidance-delivery-note></span>'
+        '<span data-guidance-binding></span><button data-guidance-edit hidden>Edit</button>'
+        '<button data-guidance-revoke hidden>Revoke</button></article></section></main>')
+    observed = browser_result(tmp_path, markup, ui_guidance.SCRIPT, [dict(rows=[state])], """
+        return [document.querySelector('[data-guidance-edit]').hidden,
+                document.querySelector('[data-guidance-revoke]').hidden,
+                document.querySelector('textarea') === draft && draft.value === 'unsaved',
+                performance.getEntriesByType('navigation')[0].type,
+                document.querySelector('[data-guidance-status]').textContent];
+    """, setup="const draft = document.querySelector('textarea'); draft.value = 'unsaved';")
+    assert observed == [False, False, True, 'navigate', state['label']]

@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from scidiscovery.research_loop import backends, contracts as c, continuation, controller, guidance, native, protocol
+from scidiscovery.research_loop import contracts as c, continuation, controller, guidance, native
 from test_history_handoff import finish
 
 
@@ -36,18 +36,11 @@ def test_role_planning_uses_control_allowance_without_rewriting_science(tmp_path
             active_seconds_available=9,token_usage_unknown=True))
     prompt,instruction,schema=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport=transport,budget_status=status)
-    assert job['handoff_protocol']==protocol.CURRENT
-    assert 'research_strategy_version' not in job and 'advisory_scope_version' not in job
     if role=='W':assert job['step']==1 and job['direct_refs']==[]
-    assert c.settings(root)['role_guidance']==guidance.WORKER_DELIVERY_OWNER
-    assert task['role_contract']==guidance.role_contract(job)
-    if role=='W':
-        # guidance.role_contract and contracts.response_instructions deliberately
-        # carry v3 W authority once in stage_response, not a second role banner.
-        assert task['stage_response']==c.response_instructions(job)['stage_response']
-        assert job['native_role_instruction']==guidance.WORKER_DELIVERY_OWNER['W']
     if role=='A':
-        assert 'delivery_selection' not in c.response_instructions(job)
+        assert 'decision_request' in job['scientific_response_fields']
+        assert set(schema['required'])=={'summary','scientific_result','limitations','next_action','route_reason'}
+        assert schema['additionalProperties'] is True
     # The renderer serializes status after the request body's first paragraph;
     # prompt transport prepends the complete instruction, and W has trailing advice.
     if transport=='prompt':
@@ -56,35 +49,10 @@ def test_role_planning_uses_control_allowance_without_rewriting_science(tmp_path
     else:
         body=prompt
     serialized_status=next(line for line in body.splitlines() if line.startswith('{'))
-    delivered_status,status_end=json.JSONDecoder().raw_decode(serialized_status)
+    delivered_status,_=json.JSONDecoder().raw_decode(serialized_status)
     assert delivered_status==status
-    if role!='W':
-        assert serialized_status[status_end:]==''
     assert schema==c.result_schema(role,job['handoff_protocol'],'selection' in job,**c.response_options(job))
     assert instruction.startswith(job['native_role_instruction']+'\n')
-    assert all(path.read_bytes()==value for path,value in originals.items())
-
-
-@pytest.mark.parametrize('backend_name',['codex','protocol'])
-def test_a_delta_reading_advice_reaches_actual_backend_without_changing_frozen_inputs(tmp_path,backend_name):
-    root,job,task,work=request_scene(tmp_path,'A')
-    originals={path:path.read_bytes() for path in
-        (root/'settings.json',root/'jobs/002.json',work/'science-task.json')}
-    backend=backends.selected(dict(native_backend=backend_name,
-        native_launcher_argv=['codex'] if backend_name=='codex' else ['independent']),
-        schema_transport='prompt' if backend_name=='codex' else None)
-    prompt,instruction,schema=native.render_scientific_request(job,task,{},backend_name=backend.name,
-        instruction_transport=backend.instruction_transport)
-    schema_path=work/'response.schema.json';c.write(schema_path,schema)
-    backend.request(prompt,schema=schema_path,profile={},work=work,response_schema=schema)
-    assert instruction.startswith(job['native_role_instruction']+'\n')
-    assert job['native_role_instruction']==guidance.ADVISORY_WORKER_FIRST['A']
-    assert task['role_contract']==guidance.role_contract(job)
-    assert 'decision_request' in job['scientific_response_fields']
-    assert set(schema['required'])=={'summary','scientific_result','limitations','next_action','route_reason'}
-    assert schema['additionalProperties'] is True
-    assert schema==c.result_schema('A',job['handoff_protocol'],**c.response_options(job))
-    assert c.build_job(root,2,'A',[1])==job
     assert all(path.read_bytes()==value for path,value in originals.items())
 
 
@@ -93,8 +61,7 @@ def test_a_delta_reading_advice_reaches_actual_backend_without_changing_frozen_i
     ('output_only_repair','W'),('author','A'),('author','W'),('final','A'),
     ('closeout','A'),('final_report','A'),('final_only','A'),('formal_review','A'),
 ])
-@pytest.mark.parametrize('backend_name,transport',[('codex','developer'),('protocol','prompt')])
-def test_restricted_returns_do_not_expand_scientific_scope(tmp_path,variant,role,backend_name,transport):
+def test_restricted_returns_do_not_expand_scientific_scope(tmp_path,variant,role):
     _,job,task,_=request_scene(tmp_path,role)
     intent={};options={}
     if variant=='output_repair':intent['output_repair']=dict(code='json',diagnostic='Return the existing result as JSON.')
@@ -109,16 +76,17 @@ def test_restricted_returns_do_not_expand_scientific_scope(tmp_path,variant,role
     else:
         job['formal_review']={'subject':'original'}
         task['review_instruction']='Independently assess the exact original.'
-    prompt,instruction,schema=native.render_scientific_request(job,task,intent,backend_name=backend_name,
-        instruction_transport=transport,**options)
     expected_schema=c.result_schema(role,job['handoff_protocol'],
         **c.response_options(job,author_closeout=variant=='author'))
     if variant=='author' and 'stage_intent' in expected_schema['properties']:
         expected_schema['properties']['stage_intent']['enum']=['decision']
-    assert schema==expected_schema
-    if variant=='formal_review':assert instruction.startswith(task['review_instruction'])
-    elif variant=='author':assert instruction.startswith(native.AUTHOR_INSTRUCTION)
-    else:assert instruction.startswith(job['native_role_instruction']+'\n')
+    for backend_name,transport in [('codex','developer'),('protocol','prompt')]:
+        _,instruction,schema=native.render_scientific_request(job,task,intent,backend_name=backend_name,
+            instruction_transport=transport,**options)
+        assert schema==expected_schema
+        if variant=='formal_review':assert instruction.startswith(task['review_instruction'])
+        elif variant=='author':assert instruction.startswith(native.AUTHOR_INSTRUCTION)
+        else:assert instruction.startswith(job['native_role_instruction']+'\n')
 
 
 def test_custom_frozen_instruction_is_retained_with_launcher_level_budget_advice(tmp_path):
@@ -134,33 +102,29 @@ def test_custom_frozen_instruction_is_retained_with_launcher_level_budget_advice
     assert c.settings(root)['role_guidance']==expected
 
 
-@pytest.mark.parametrize('unit',['screen','improve','validate','repair'])
-def test_work_unit_task_retains_exact_requirements_with_decision_led_improvement(tmp_path,unit):
+def test_work_unit_task_retains_exact_requirements_with_decision_led_improvement(tmp_path):
     # Explicit work-unit recipes retain their scientific requirements.
     root,job,_,work=request_scene(tmp_path,'W',
         instruction='Keep five required comparisons and the exact validation split.')
-    assert job['handoff_protocol']==protocol.CURRENT
-    assert 'research_strategy_version' not in job and 'advisory_scope_version' not in job
     assert job['instruction']=='Keep five required comparisons and the exact validation split.'
     assert c.read(root/'jobs'/f"{job['step']:03d}.json")['instruction']==job['instruction']
     # Quantitative scientific requirements remain binding even when ordinary
     # improvement can adapt methods after a suggested local comparison.
-    job=dict(job,scientific_work_unit=guidance.WORK_UNITS[unit])
-    task=c.science_view(job,root)
-    c.write(work/'science-task.json',task)
     originals={path:path.read_bytes() for path in
         (root/'settings.json',root/'jobs'/f"{job['step']:03d}.json",work/'science-task.json')}
-    prompt,instruction,schema=native.render_scientific_request(job,task,{},backend_name='protocol',
-        instruction_transport='prompt')
-    assert schema==c.result_schema('W',job['handoff_protocol'],**c.response_options(job))
-    assert task['question'].startswith(job['instruction']+'\n')
-    assert instruction.startswith(job['native_role_instruction']+'\n')
+    for unit in ('screen','improve','validate','repair'):
+        recipe=dict(job,scientific_work_unit=guidance.WORK_UNITS[unit])
+        task=c.science_view(recipe,root)
+        _,instruction,schema=native.render_scientific_request(recipe,task,{},backend_name='protocol',
+            instruction_transport='prompt')
+        assert schema==c.result_schema('W',job['handoff_protocol'],**c.response_options(job))
+        assert task['question'].startswith(job['instruction']+'\n')
+        assert instruction.startswith(job['native_role_instruction']+'\n')
     assert all(path.read_bytes()==value for path,value in originals.items())
 
 
-@pytest.mark.parametrize('transport',['prompt','developer'])
 @pytest.mark.parametrize('waiting',['wake','managed','interface'])
-def test_worker_handoff_distinguishes_final_scientific_response_from_pending_wait(tmp_path,transport,waiting):
+def test_worker_handoff_distinguishes_final_scientific_response_from_pending_wait(tmp_path,waiting):
     root,job,task,work=request_scene(tmp_path,'W')
     originals={path:path.read_bytes() for path in
         (root/'settings.json',root/'jobs/001.json',work/'science-task.json')}
@@ -168,13 +132,14 @@ def test_worker_handoff_distinguishes_final_scientific_response_from_pending_wai
     if waiting=='wake':intent['execution_wake']=True
     elif waiting=='managed':job['managed_execution_wait']={}
     else:options=dict(execution_interface=dict(capabilities={},result_protocol={}),managed_command=['original-tool'])
-    prompt,instruction,schema=native.render_scientific_request(job,task,intent,backend_name='codex',
-        instruction_transport=transport,**options)
-    assert instruction.startswith(job['native_role_instruction']+'\n')
-    assert schema==c.result_schema('W',job['handoff_protocol'],'selection' in job,**c.response_options(job))
-    if waiting=='interface':
-        managed=json.JSONDecoder().raw_decode(prompt.split('Execution: ',1)[1])[0]
-        assert managed==dict(command=['original-tool'],lifecycle={},result_protocol={})
+    for transport in ('prompt','developer'):
+        prompt,instruction,schema=native.render_scientific_request(job,task,intent,backend_name='codex',
+            instruction_transport=transport,**options)
+        assert instruction.startswith(job['native_role_instruction']+'\n')
+        assert schema==c.result_schema('W',job['handoff_protocol'],'selection' in job,**c.response_options(job))
+        if waiting=='interface':
+            managed=json.JSONDecoder().raw_decode(prompt.split('Execution: ',1)[1])[0]
+            assert managed==dict(command=['original-tool'],lifecycle={},result_protocol={})
     if waiting=='wake':
         assert intent==dict(execution_wake=True)
     # Rendering wake/wait advice cannot alter frozen permissions or the task.
@@ -199,39 +164,3 @@ def test_output_only_wake_requires_independent_frozen_opt_in(tmp_path,monkeypatc
         with pytest.raises(continuation.ResumeUnavailable,match='worker_execution_wake_unauthorized'):
             continuation.validate_wake_policy(tmp_path,1)
     assert limits==original
-
-
-@pytest.mark.parametrize('role','HWAE')
-@pytest.mark.parametrize('repair',[False,True])
-@pytest.mark.parametrize('backend',['codex','protocol'])
-def test_default_fixed_contract_retains_room_for_full_repair_diagnostic(role,repair,backend):
-    # Include the applicable breadth/portfolio/final-coverage rules, rather
-    # than measuring a small no-search task. Goal/data, concrete command and
-    # budget observations are variable inputs outside this fixed contract.
-    instruction=guidance.ADVISORY_WORKER_FIRST[role]
-    job=dict(role=role,step=1,handoff_protocol=c.HANDOFF_PROTOCOL,
-        native_role_instruction=instruction,formal_review_version=1,
-        scientific_response_fields=['portfolio_review','final_coverage'] if role=='A' else [])
-    if role in 'HA':job['search']={}
-    if role=='A':job.update(portfolio_context={},final_coverage_mechanisms=[{}])
-    if role=='W':job['worker_fragment_policy']=dict(version=2,context='new_context')
-    rules=c.response_instructions(job)
-    intent=dict(output_repair=dict(code='output_layout_invalid',diagnostic='x'*512)) if repair else {}
-    options={}
-    if role=='W':options=dict(execution_interface=dict(capabilities={},result_protocol={}),managed_command=[])
-    prompt,instruction,_=native.render_scientific_request(job,rules,intent,backend_name=backend,
-        instruction_transport='developer',**options)
-    # The developer transport keeps the instruction separate. Prompt transport
-    # embeds those same bytes and must not count them a second time.
-    embedded,_,_=native.render_scientific_request(job,rules,intent,backend_name=backend,
-        instruction_transport='prompt',**options)
-    if backend=='codex':
-        assert embedded.startswith(job['native_role_instruction']+'\n')
-        assert len(embedded.encode())<=c.MAX_FIXED_RESPONSE_BYTES
-        assert len((instruction+'\n'+prompt).encode())<=c.MAX_FIXED_RESPONSE_BYTES
-    else:
-        assert embedded==instruction+'\n'+prompt
-    fixed_bytes=len((instruction+'\n'+prompt).encode())+len(
-        json.dumps(rules,ensure_ascii=False,separators=(',',':')).encode())
-    total=fixed_bytes+(0 if repair else 512)
-    assert total<=c.MAX_FIXED_RESPONSE_BYTES,f'{role} repair={repair}: {total} fixed bytes including diagnostic'

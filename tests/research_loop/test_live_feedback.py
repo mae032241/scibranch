@@ -26,12 +26,6 @@ def hint(work, *, target='within', reserve='within'):
     return path
 
 
-def live_scope(config):
-    result = dict(config['scope'])
-    result['execution_keys'] = [result.pop('execution_key')]
-    return result
-
-
 @pytest.mark.process_e2e
 def test_running_call_is_visible_before_w_or_call_finishes_and_queries_are_readonly(wrapper):
     code = wrapper.backend.read_text().replace("if mode=='failed':row", "if mode=='slow':\n import time;time.sleep(2)\nif mode=='failed':row", 1)

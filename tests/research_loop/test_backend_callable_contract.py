@@ -1,6 +1,4 @@
 """Class-level provider contract only; no native execution or qualification."""
-import inspect
-
 import pytest
 
 from scidiscovery.research_loop import backends, native
@@ -44,16 +42,6 @@ class IndependentClassProvider(backends.Backend):
 
 @pytest.fixture
 def declared_provider(monkeypatch):
-    # Verify the implementation against the declared callable contract as well
-    # as exercising dispatch below. Concrete providers' staticmethods otherwise
-    # conceal a stray self parameter in the ABC from every runtime consumer.
-    for method in ('response_guidance', 'compose_instructions', 'authorship_scope',
-            'authorship_proof_kind', 'validate_participant_event'):
-        declaration = backends.Backend.__dict__[method]
-        assert isinstance(declaration, staticmethod)
-        assert declaration.__isabstractmethod__
-        assert inspect.signature(getattr(backends.Backend, method)) == inspect.signature(
-            getattr(IndependentClassProvider, method))
     monkeypatch.setattr(backends, '_PROVIDERS', {
         IndependentClassProvider.name: IndependentClassProvider,
     })

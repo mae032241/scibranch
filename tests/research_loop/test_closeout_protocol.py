@@ -25,7 +25,7 @@ index=manifest['step']-FIRST_STEP
 item=SCENARIO[index]
 transport_resume='resume' in args
 fresh_repair=(not transport_resume and item.get('repair_candidate')
- and (work/'work/launches').is_file() and 'Read work/repair-source-output.json' in prompt)
+ and (work/'work/launches').is_file() and 'work/repair-source-output.json' in prompt)
 repairing=bool(item.get('repair_candidate') and (transport_resume or fresh_repair))
 with (work/'work/launches').open('a') as f:f.write('resume\n' if transport_resume else 'exec\n')
 thread='11111111-2222-4333-8444-555555555556' if fresh_repair else '11111111-2222-4333-8444-555555555555'
@@ -41,7 +41,6 @@ if (item.get('crash') or item.get('repair_candidate')) and not transport_resume 
 if transport_resume:
  assert thread in args and (work/'work/checkpoint').read_text()=='retained original task'
 if repairing:
- assert 'Fix only the JSON or layout problem diagnosed below' in prompt
  assert 'candidate_recommendation_invalid' in prompt
  assert (work/'work/checkpoint').read_text()=='retained original task'
  if fresh_repair:

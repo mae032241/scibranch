@@ -35,13 +35,8 @@ def fragment(tmp_path):
 
 def science(record, **changes):
     value = dict(summary='One discriminating observation', scientific_result='The target condition remains unresolved.',
-                 limitations=['Synthetic checkpoint evidence only'], implementation_selection=None)
-    root = record.parents[1]
-    job = c.read(root / 'jobs/001.json')
-    if 'stage_intent' in c.result_schema('W', job.get('handoff_protocol', 1))['properties']:
-        value['stage_intent'] = 'handoff'
-    if 'mechanism_findings' in c.result_schema('W', job.get('handoff_protocol', 1))['properties']:
-        value['mechanism_findings'] = None
+                 limitations=['Synthetic checkpoint evidence only'], implementation_selection=None,
+                 stage_intent='handoff')
     value.update(changes)
     c.write(record / 'science-output.json', value)
     outcome = c.read(record / 'native-outcome.json')

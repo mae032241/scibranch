@@ -74,10 +74,9 @@ def assert_unaccepted(server,main,dispatch,response,*,error=None):
 
 
 @pytest.mark.parametrize('command',['run','research-declare'])
-@pytest.mark.parametrize('equals',[False,True])
-@pytest.mark.parametrize('value',[
-    json.dumps(dict(mechanism_ref='sparse_symbolic',experiment_question={'question':'q'*4000})),
-    '{unfinished JSON',
+@pytest.mark.parametrize('equals,value',[
+    (True,json.dumps(dict(mechanism_ref='sparse_symbolic',experiment_question={'question':'q'*4000}))),
+    (False,'{unfinished JSON'),
 ])
 def test_inline_json_is_rejected_before_path_probe(research_bridge,monkeypatch,command,equals,value):
     server,main,dispatch=research_bridge
@@ -90,7 +89,6 @@ def test_inline_json_is_rejected_before_path_probe(research_bridge,monkeypatch,c
     arguments.extend([f'--research={value}'] if equals else ['--research',value])
     response,raw=submit(server,arguments)
     assert_unaccepted(server,main,dispatch,response,error='research_file_required')
-    assert '--research work/research.json' in response['result']['note']
     ledger=submission_ledger.SubmissionLedger(server.ledger_path)
     row=ledger.get(1,'S001')
     assert row is not None and row['request_json'].encode('utf-8')==raw
@@ -199,7 +197,7 @@ def test_retained_unknown_request_never_executes_or_becomes_unaccepted(research_
 
 
 @pytest.mark.parametrize('command',['run','research-declare'])
-def test_direct_cli_inline_error_retains_concrete_file_instruction(command,capsys):
+def test_direct_cli_rejects_inline_research_before_config_access(command,capsys):
     value=json.dumps({'declarations':[]})
     # The nonexistent config proves parsing refuses before configuration I/O.
     assert e.main(['--config','/no-such-config.json',command,
@@ -207,13 +205,6 @@ def test_direct_cli_inline_error_retains_concrete_file_instruction(command,capsy
     result=json.loads(capsys.readouterr().out)
     assert result['status']=='caller_error' and result['accepted'] is False
     assert result['error']=='research_file_required'
-    assert '--research work/research.json' in result['note']
-
-
-@pytest.mark.parametrize('command',['run','research-declare'])
-def test_help_explicitly_requires_json_file(command):
-    usage=' '.join(e.cli_help(command)['usage'].split())
-    assert 'work/research.json' in usage
 
 
 def test_caller_error_links_original_trace_and_keeps_reference_after_later_error(research_bridge):

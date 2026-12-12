@@ -4,8 +4,6 @@ from scidiscovery.research_loop import accepted_budget, budget, contracts as c, 
 from test_history_handoff import selection_explanation
 
 
-
-
 def publish(root, job, *, action='finish', tokens=10, recommendation=None):
     """Seal deterministic native facts, including the original cleanup evidence."""
     step = job['step']

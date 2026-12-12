@@ -352,7 +352,7 @@ if not marker.exists():
  time.sleep(60)
 else:
  assert marker.read_text()=='partial original W work'
- assert 'Explicit recovery of this same interrupted task' in request['prompt']
+ assert 'new_context' in request['prompt']
  payload=dict(summary='Recovered same W',scientific_result='Retained original partial work; transport fixture only.',
   limitations=['No actual experiment or scientific qualification.'],implementation_selection=None,
   mechanism_findings=None,stage_intent='review',consultation_question='Which scientific evidence remains missing beyond the retained transport checkpoint?')
@@ -399,7 +399,8 @@ else:
         result=continuation.start(root,1,**options)
     assert result['role']=='W' and (record/'result-identity.json').exists()
     successor=record/'continuations/001'
-    assert c.read(successor/'native-intent.json')['context_mode']=='new_context'
+    intent=c.read(successor/'native-intent.json')
+    assert intent['context_mode']=='new_context' and intent['explicit_recovery'] is True
     assert not (record/'native-outcome.json').exists() and not (record/'usage.json').exists()
     assert native.usage(root)['observed_tokens']==14 and 1 in native.usage(root)['unknown_steps']
     assert (c.workspace(root,1)/'work/launches').read_text()=='launch\nlaunch\n'

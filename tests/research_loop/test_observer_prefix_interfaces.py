@@ -4,6 +4,7 @@ The component fixture supplies accepted producer facts and stopped inventories;
 the real capture, immutable-file and declared-parent consumers remain exercised.
 """
 import copy
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -35,8 +36,9 @@ def capture_case(tmp_path, monkeypatch):
     controller.prepare(root,objective,public,['never-launched'],max_tokens=1000,
         max_seconds=60,max_steps=8,model='fixture',reasoning_effort='high',search_policy=None)
     adapter=tmp_path/'observer.py';adapter.write_text('# Injected read-only adapter transport\n')
-    origin=dict(goal_id=c.settings(root)['goal_id'],settings_ref=dict(path=str(root/'settings.json')))
-    prefix=accepted_prefix.empty(root,c.settings(root))
+    settings=c.settings(root)
+    origin=dict(goal_id=settings['goal_id'],settings_ref=dict(path=str(root/'settings.json')))
+    prefix=accepted_prefix.empty(root,settings)
     points={};sources={};reads=[];requests=[]
     class Head(dict):
         def row(self,name):
@@ -45,7 +47,7 @@ def capture_case(tmp_path, monkeypatch):
     head=Head(prefix=prefix,search=dict(current_facts={}))
 
     def member(current,selected,step,*,origin=None):
-        assert current==root and selected is prefix
+        assert current==root and selected == prefix
         if step not in sources or step>prefix['cutoff']:
             raise FileNotFoundError('Scientific member is absent from this branch')
         facts=sources[step]
@@ -54,7 +56,7 @@ def capture_case(tmp_path, monkeypatch):
         return dict(step=step,origin_identity=facts['owner'].origin_identity,seal_ref=facts['seal_ref'])
 
     def point(current,selected,identity):
-        assert current==root and selected is prefix
+        assert current==root and selected == prefix
         if identity not in points:
             raise ValueError('Candidate reference is outside this frozen scientific task')
         row=points[identity]
@@ -74,7 +76,7 @@ def capture_case(tmp_path, monkeypatch):
     monkeypatch.setattr(originals,'for_origin',for_origin)
     monkeypatch.setattr(handoff_state,'sealed_facts',sealed)
     def observation_from_facts(current, facts, *, head):
-        assert current == root and head is fixture_head
+        assert current == root and head == fixture_head
         return facts['observation_view']
     fixture_head = head
     monkeypatch.setattr(handoff_state,'observation_from_facts',observation_from_facts)
@@ -90,7 +92,7 @@ def capture_case(tmp_path, monkeypatch):
         sources[step]=dict(owner=owner,seal_ref=dict(path=str(root/f'native-evidence/{step:03d}/result-identity.json')),
             seal=dict(materials=list(materials)),observation_view=value)
         prefix.update(tip=dict(step=step,origin_identity=selected_origin),cutoff=step,count=len(sources))
-        for index,row in enumerate(value['candidates']):
+        for row in value['candidates']:
             points[row['id']]=dict(first_step=step,origin_identity=selected_origin,
                 observation={key:item for key,item in row.items() if key!='evidence'})
         for index,row in enumerate(value.get('contexts',[])):
@@ -185,7 +187,7 @@ def test_unchanged_adjacent_metadata_is_copied_once_and_keeps_original_inode(cap
     retained=case.root/proofs[0]['snapshot']
     assert retained.stat().st_ino!=live.stat().st_ino and live.stat().st_nlink==1
     assert retained.read_bytes()==b'first' and retained.stat().st_mode&0o222==0
-    assert case.reads==[1,2]
+    assert sorted(case.reads)==[1,2]
 
 
 def test_changed_live_metadata_keeps_both_exact_generations(capture_case):
@@ -239,10 +241,19 @@ def context_original(case,step,identity,*,parent=None,parent_status='known_succe
             for path in (directory/'accepted.json',directory/'completed.json')])
 
 
+@pytest.fixture
+def context_case(capture_case, monkeypatch):
+    monkeypatch.setattr(protocol,'stage_scope',lambda root,job:context_scope(root,job['step']))
+    monkeypatch.setattr(history,'_execution_interface',lambda root,accepted:dict(executor='fixture:context'))
+    monkeypatch.setattr(experiments,'registration',lambda executor:(SimpleNamespace(context_validator=None),None))
+    (capture_case.root/'fact.json').write_text('exact metadata')
+    return capture_case
+
+
 @pytest.mark.parametrize('negative',[None,'unknown_parent','wrong_completion','outside_prefix'])
 def test_declared_parent_context_uses_exact_prefix_producer_and_keeps_terminal_gates(
-        capture_case,monkeypatch,negative):
-    case=capture_case;(case.root/'fact.json').write_text('exact metadata')
+        context_case,negative):
+    case=context_case
     parent=context_original(case,1,'original',parent_status='unknown' if negative=='unknown_parent' else 'known_success')
     parent['proofs']=[history._proof(case.root,row['path']) for row in parent['proofs']]
     first,_=case.capture(1,observation(candidates=[candidate('original')]))
@@ -255,9 +266,6 @@ def test_declared_parent_context_uses_exact_prefix_producer_and_keeps_terminal_g
         c.write(path,altered);child['proofs'][0]['size_bytes']=path.stat().st_size
     elif negative=='outside_prefix':
         case.points['original']['first_step']=99
-    monkeypatch.setattr(protocol,'stage_scope',lambda root,job:context_scope(root,job['step']))
-    monkeypatch.setattr(history,'_execution_interface',lambda root,accepted:dict(executor='fixture:context'))
-    monkeypatch.setattr(experiments,'registration',lambda executor:(SimpleNamespace(context_validator=None),None))
     authored=observation(candidates=[candidate('child')],contexts=[child])
 
     if negative is None:
@@ -274,8 +282,8 @@ def test_declared_parent_context_uses_exact_prefix_producer_and_keeps_terminal_g
 
 @pytest.mark.parametrize('wrong_owner',[False,True])
 def test_latest_context_uses_prefix_origin_separately_from_first_candidate_origin(
-        capture_case,monkeypatch,wrong_owner):
-    case=capture_case;(case.root/'fact.json').write_text('exact metadata')
+        context_case,monkeypatch,wrong_owner):
+    case=context_case
     first,_=case.capture(1,observation(candidates=[candidate('original')]))
     case.register(1,first)
     later_origin=dict(goal_id='child-origin',settings_ref=dict(path=str(case.root/'child-settings.json')))
@@ -283,9 +291,6 @@ def test_latest_context_uses_prefix_origin_separately_from_first_candidate_origi
     parent['proofs']=[history._proof(case.root,row['path']) for row in parent['proofs']]
     case.register(2,observation(contexts=[parent]),origin_identity=later_origin)
     child=context_original(case,3,'child',parent=parent)
-    monkeypatch.setattr(protocol,'stage_scope',lambda root,job:context_scope(root,job['step']))
-    monkeypatch.setattr(history,'_execution_interface',lambda root,accepted:dict(executor='fixture:context'))
-    monkeypatch.setattr(experiments,'registration',lambda executor:(SimpleNamespace(context_validator=None),None))
     if wrong_owner:
         accepted=handoff_state.sealed_facts
         def changed(current,step,**kwargs):
@@ -304,127 +309,93 @@ def test_latest_context_uses_prefix_origin_separately_from_first_candidate_origi
         assert value['coverage']['status']=='complete'
     assert case.points['original']['origin_identity']==case.origin
     assert case.points['original']['source_step']==2
-    assert case.reads==[1,2]
+    assert sorted(case.reads)==[1,2]
 
 
-@pytest.mark.parametrize('choice,action,expected',[
-    ('original','continue_w','original'),('missing','continue_w',None),
-    ('outside','continue_w',None),('original','audit',None),
+def source_owner(root, step, *, frozen=None):
+    origin = dict(goal_id=root.name, settings_ref=dict(path=str(root/'settings.json')))
+    return originals.NodeSource(origin, step, str(root), frozen or root)
+
+
+def projected_choice(monkeypatch, root, workers, author, choice, *, cutoff, action='continue_w',
+                     unlisted=(), own_observation=None):
+    """Only listed earlier workers in the frozen prefix can supply a recommendation."""
+    sources, facts = [], {}
+    for owner, observed in [*workers, (author, own_observation)]:
+        step = owner.step
+        role = 'A' if step == author.step else 'W'
+        job = dict(step=step, role=role, direct_refs=[])
+        payload = dict(summary='Retained record', limitations=[])
+        if role == 'A':
+            job['history'] = dict(prefix=dict(version=1, count=cutoff, cutoff=cutoff))
+            payload.update(next_action=action, candidate_recommendation=choice)
+        raw = dict(path=f'raw-{step}', size_bytes=0)
+        seal = dict(materials=[], raw_ref=raw)
+        facts[step] = dict(owner=owner)
+        if observed is not None:
+            seal['observations'] = dict(path=f'obs-{step}')
+            facts[step]['observation_view'] = dict(observed, binding=dict(source_ref=dict(raw)))
+        if step not in unlisted:
+            sources.append((job, payload, seal, dict(path=f'seal-{step}')))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('In-memory projection touched filesystem metadata or contents')
+
+    with monkeypatch.context() as guard:
+        guard.setattr(Path, 'open', forbidden)
+        guard.setattr(Path, 'stat', forbidden)
+        guard.setattr('builtins.open', forbidden)
+        records = history.load_records_from_source_facts(root, sources, source_facts=facts,
+            write_cache=False, include_details=False)
+    return records[-1]['recommendation']
+
+
+@pytest.mark.parametrize('choice,action,unlisted,expected', [
+    ('original', 'continue_w', (), 'original'), ('missing', 'continue_w', (), None),
+    ('outside', 'continue_w', (), None), ('original', 'audit', (), None),
+    ('original', 'continue_w', (1,), None),
 ])
-def test_source_record_recommendation_uses_supplied_observations_and_its_frozen_cut(
-        capture_case,monkeypatch,choice,action,expected):
-    case=capture_case;(case.root/'fact.json').write_text('exact metadata')
-    first,_=case.capture(1,observation(candidates=[candidate('original')]))
-    case.register(1,first)
-    outside=observation(candidates=[candidate('outside')])
-    outside['binding']=dict(source_ref=dict(path='outside-raw',size_bytes=0))
-    sources=[];facts={}
-    for step,observed in ((1,first),(2,outside)):
-        worker=dict(step=step,role='W',direct_refs=[],history=dict(prefix=case.prefix))
-        seal=dict(materials=[],raw_ref=observed['binding']['source_ref'],observations=dict(path='provided-observation'))
-        sources.append((worker,dict(summary='Provided worker',limitations=[]),seal,dict(path=f'worker-seal-{step}')))
-        facts[step]=dict(owner=originals.NodeSource(case.origin,step,str(case.root),case.root),observation_view=observed)
-    job=dict(step=3,role='A',direct_refs=[],history=dict(prefix=case.prefix,inputs=[],view={}))
-    payload=dict(summary='Authored decision',limitations=[],next_action=action,candidate_recommendation=choice)
-    seal=dict(materials=[],raw_ref=dict(path='exact-raw',size_bytes=0))
-    sources.append((job,payload,seal,dict(path='exact-seal')))
-    facts[3]=dict(owner=originals.NodeSource(case.origin,3,str(case.root),case.root))
-    forbid_record_reads(monkeypatch)
-    rows=history.load_records_from_source_facts(case.root,sources,
-        source_facts=facts,write_cache=False,include_details=False)
-    assert rows[-1]['recommendation']==expected
-    assert case.reads==[]
+def test_recommendation_respects_listed_sources_and_frozen_cut(tmp_path, monkeypatch, choice, action, unlisted, expected):
+    workers = [(source_owner(tmp_path, step), observation(candidates=[candidate(name)]))
+               for step, name in [(1, 'original'), (2, 'outside')]]
+    assert projected_choice(monkeypatch, tmp_path, workers, source_owner(tmp_path, 3), choice,
+        action=action, cutoff=1, unlisted=unlisted) == expected
 
 
-def forbid_record_reads(monkeypatch):
-    def forbidden(*args,**kwargs):
-        raise AssertionError('From-facts record projection reopened source or prefix records')
-    for module,name in ((c,'read'),(c,'settings'),(c,'regular'),(c,'write'),
-            (candidate_refs,'is_available'),(accepted_prefix,'candidate'),(accepted_prefix,'member'),
-            (handoff_state,'observation_from_facts'),(originals,'resolve_ref'),(originals,'source_job')):
-        monkeypatch.setattr(module,name,forbidden)
-
-
-def test_record_projection_does_not_import_unlisted_source_facts(capture_case,monkeypatch):
-    case=capture_case;(case.root/'fact.json').write_text('exact metadata')
-    first,_=case.capture(1,observation(candidates=[candidate('original')]))
-    case.register(1,first)
-    job=dict(step=2,role='A',direct_refs=[],history=dict(prefix=case.prefix))
-    payload=dict(summary='Scoped projection',limitations=[],next_action='continue_w',candidate_recommendation='original')
-    facts={1:case.sources[1],2:dict(owner=originals.NodeSource(case.origin,2,str(case.root),case.root))}
-    forbid_record_reads(monkeypatch)
-    records=history.load_records_from_source_facts(case.root,[(job,payload,
-        dict(materials=[],raw_ref=dict(path='raw-a',size_bytes=0)),dict(path='seal-a'))],
-        source_facts=facts,write_cache=False,include_details=False)
-    assert records[0]['recommendation'] is None
-
-
-@pytest.mark.parametrize('choice',['raw','canonical','public'])
-def test_inherited_recommendation_projects_from_memory_after_original_root_is_removed(
-        tmp_path,monkeypatch,choice):
-    parent=tmp_path/'removed-parent'
-    origin=dict(goal_id='parent',settings_ref=dict(path=str(parent/'settings.json')))
-    canonical=candidate_refs.origin_candidate(origin,'run-7')
-    prefix=dict(version=1,branch=origin,cutoff=1,count=1,
-        visibility_root=dict(path='host-history/accepted-public/parent'))
-    worker=dict(step=1,role='W',direct_refs=[],history=dict(prefix=dict(prefix,cutoff=0,count=0)))
-    observed=observation(candidates=[dict(candidate('run-7'),id=canonical)])
-    observed['binding']=dict(source_ref=dict(path=str(parent/'native-evidence/001/science-output.json'),size_bytes=0))
-    first_seal=dict(materials=[],raw_ref=observed['binding']['source_ref'],observations=dict(path='retained-observation'))
-    author=dict(step=2,role='A',direct_refs=[],history=dict(prefix=prefix))
-    recommendation={'raw':'run-7','canonical':canonical,'public':'W001-C001'}[choice]
-    payload=dict(summary='Original authored choice',limitations=[],next_action='continue_w',candidate_recommendation=recommendation)
-    sources=[(worker,dict(summary='Retained worker',limitations=[]),first_seal,dict(path='original-worker-seal')),
-        (author,payload,dict(materials=[],raw_ref=dict(path='retained-a',size_bytes=0)),dict(path='original-a-seal'))]
-    facts={1:dict(owner=originals.NodeSource(origin,1,str(parent),tmp_path/'frozen'),observation_view=observed),
-        2:dict(owner=originals.NodeSource(origin,2,str(parent),tmp_path/'frozen'))}
+@pytest.mark.parametrize('choice', ['raw', 'canonical', 'public'])
+def test_inherited_recommendation_needs_no_original_root(tmp_path, monkeypatch, choice):
+    parent = tmp_path/'removed-parent'
+    worker, author = [source_owner(parent, step, frozen=tmp_path/'frozen') for step in (1, 2)]
+    canonical = candidate_refs.origin_candidate(worker.origin_identity, 'run-7')
+    observed = observation(candidates=[dict(candidate('run-7'), id=canonical)])
+    recommendation = {'raw':'run-7', 'canonical':canonical, 'public':'W001-C001'}[choice]
     assert not parent.exists()
-    forbid_record_reads(monkeypatch)
-    records=history.load_records_from_source_facts(tmp_path/'child',sources,source_facts=facts,
-        write_cache=False,include_details=False)
-    assert records[-1]['recommendation']==canonical
+    assert projected_choice(monkeypatch, tmp_path/'child', [(worker, observed)], author,
+        recommendation, cutoff=1) == canonical
 
 
-@pytest.mark.parametrize('choice,expected',[
-    ('run-7',None),('canonical','canonical'),('W001-C001','canonical'),
-    ('shadow','canonical'),('machine','canonical')])
-def test_ambiguous_foreign_raw_ids_need_an_exact_original_or_public_reference(tmp_path,monkeypatch,choice,expected):
-    sources=[];facts={};canonical=None
-    for step,goal in ((1,'first'),(2,'second')):
-        origin=dict(goal_id=goal,settings_ref=dict(path=str(tmp_path/goal/'settings.json')))
-        raw='W001-C001' if choice=='shadow' and step==2 else 'run-7'
-        identity=('local-001-exact-call-001' if choice=='machine'
-            else candidate_refs.origin_candidate(origin,raw))
-        if step==1:canonical=identity
-        observed=observation(candidates=[dict(candidate(raw),id=identity)])
-        if choice=='machine':
-            observed['managed_calls']=[dict(call_id='exact-call',scope=dict(step=1),
+@pytest.mark.parametrize('choice', ['run-7', 'canonical', 'W001-C001', 'shadow', 'machine'])
+def test_ambiguous_foreign_raw_ids_need_an_exact_original_or_public_reference(tmp_path, monkeypatch, choice):
+    workers = []
+    for step, goal in ((1,'first'), (2,'second')):
+        owner = source_owner(tmp_path/goal, step, frozen=tmp_path/'frozen')
+        raw = 'W001-C001' if choice == 'shadow' and step == 2 else 'run-7'
+        identity = ('local-001-exact-call-001' if choice == 'machine'
+            else candidate_refs.origin_candidate(owner.origin_identity, raw))
+        if step == 1:
+            canonical = identity
+        observed = observation(candidates=[dict(candidate(raw), id=identity)])
+        if choice == 'machine':
+            observed['managed_calls'] = [dict(call_id='exact-call', scope=dict(step=1),
                 execution=dict(result=dict(candidates=[dict(artifact='artifacts/model.bin')])))]
-        observed['binding']=dict(source_ref=dict(path=f'raw-{step}',size_bytes=0))
-        seal=dict(materials=[],raw_ref=observed['binding']['source_ref'],observations=dict(path=f'obs-{step}'))
-        sources.append((dict(step=step,role='W',direct_refs=[]),dict(summary='Retained candidate',limitations=[]),seal,dict(path=f'seal-{step}')))
-        facts[step]=dict(owner=originals.NodeSource(origin,step,str(tmp_path/goal),tmp_path/'frozen'),observation_view=observed)
-    origin=dict(goal_id='author',settings_ref=dict(path=str(tmp_path/'author/settings.json')))
-    job=dict(step=3,role='A',direct_refs=[],history=dict(prefix=dict(version=1,count=2,cutoff=2)))
-    value=canonical if choice in {'canonical','machine'} else 'W001-C001' if choice=='shadow' else choice
-    sources.append((job,dict(summary='Bounded choice',limitations=[],next_action='continue_w',candidate_recommendation=value),
-        dict(materials=[],raw_ref=dict(path='raw-a',size_bytes=0)),dict(path='seal-a')))
-    facts[3]=dict(owner=originals.NodeSource(origin,3,str(tmp_path/'author'),tmp_path/'frozen'))
-    forbid_record_reads(monkeypatch)
-    records=history.load_records_from_source_facts(tmp_path/'child',sources,source_facts=facts,
-        write_cache=False,include_details=False)
-    assert records[-1]['recommendation']==(canonical if expected=='canonical' else expected)
+        workers.append((owner, observed))
+    author = source_owner(tmp_path/'author', 3, frozen=tmp_path/'frozen')
+    value = {'canonical':canonical, 'machine':canonical, 'shadow':'W001-C001'}.get(choice, choice)
+    expected = None if choice == 'run-7' else canonical
+    assert projected_choice(monkeypatch, tmp_path/'child', workers, author, value, cutoff=2) == expected
 
 
-def test_a_cannot_recommend_a_candidate_first_observed_in_its_own_record(tmp_path,monkeypatch):
-    origin=dict(goal_id='author',settings_ref=dict(path=str(tmp_path/'settings.json')))
-    observed=observation(candidates=[candidate('self')])
-    observed['binding']=dict(source_ref=dict(path='raw-a',size_bytes=0))
-    job=dict(step=1,role='A',direct_refs=[],history=dict(prefix=dict(version=1,count=0,cutoff=0)))
-    payload=dict(summary='Authored decision',limitations=[],next_action='continue_w',candidate_recommendation='self')
-    seal=dict(materials=[],raw_ref=observed['binding']['source_ref'],observations=dict(path='obs-a'))
-    facts={1:dict(owner=originals.NodeSource(origin,1,str(tmp_path),tmp_path),observation_view=observed)}
-    forbid_record_reads(monkeypatch)
-    records=history.load_records_from_source_facts(tmp_path,[(job,payload,seal,dict(path='seal-a'))],
-        source_facts=facts,write_cache=False,include_details=False)
-    assert records[0]['recommendation'] is None
+def test_a_cannot_recommend_a_candidate_first_observed_in_its_own_record(tmp_path, monkeypatch):
+    observed = observation(candidates=[candidate('self')])
+    assert projected_choice(monkeypatch, tmp_path, [], source_owner(tmp_path, 1), 'self',
+        cutoff=0, own_observation=observed) is None

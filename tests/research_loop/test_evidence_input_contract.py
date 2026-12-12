@@ -1,38 +1,12 @@
-"""Retained identity, task inputs and call access are distinct capabilities."""
+"""Expose terminal repair status without reopening private control records."""
 import copy
 import json
 from pathlib import Path
 
 import pytest
 
-from scidiscovery.research_loop import contracts as c, experiment_client, experiments, history, originals, shared_input_views
-from scidiscovery.research_loop.protocol import stage_scope
-from test_direct_input_bindings import direct_instance, stopped_seals
-from test_history_handoff import finish
-
-
-def readonly_binding(arguments, source, target):
-    return any(arguments[index:index + 3] == ['--ro-bind', str(source), str(target)]
-        for index in range(len(arguments) - 2))
-
-
-@pytest.mark.parametrize('role', ['H', 'W', 'A', 'E'])
-def test_selection_contract_exposes_exact_history_ids_and_deferred_input_binding(role):
-    instructions = c.response_instructions(dict(role=role))
-    if role == 'A':
-        advice = instructions['implementation_reuse']
-        assert 'carry forward unchanged' in advice
-        assert 'cannot clear or replace those inputs' in advice
-        review = c.response_instructions(dict(role='A', step=2,
-            evidence_return=dict(kind='delivery_review', step=1, corrections_used=0)))
-        assert 'implementation_reuse' not in review
-    else:
-        text = instructions['stage_response' if role == 'W' else 'implementation_reuse']
-        if role != 'W':
-            assert text.count(c.IMPLEMENTATION_REUSE) == 1
-    assert 'implementation_selection' not in c.result_schema(role)['required']
-
-
+from scidiscovery.research_loop import contracts as c
+from test_direct_input_bindings import direct_instance
 
 
 @pytest.mark.parametrize('status', ['known_success', 'known_failed'])

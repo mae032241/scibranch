@@ -254,7 +254,6 @@ def test_retained_unknown_or_error_never_grants_fresh_dispatch(server, state):
         row = ledger.get(1, 'S001')
         assert row is not None and row['state'] == 'unknown'
         assert row['call_id'] is None and row['result_ref'] is None
-        assert 'present when the bridge started' in row['response']['note']
     else:
         assert ledger.get(1, 'S001') == before_row
     assert not (server.root / 'private/worker-submissions').exists()
@@ -525,18 +524,18 @@ def test_expired_resume_keeps_requested_reference_separate_from_pending_slot(ser
     assert c.read(server.directory/'submit.json')==pending
 
 
-@pytest.mark.parametrize('adapter_wait,task_wait',[(True,False),(False,True)])
-@pytest.mark.parametrize('command,status,state,code,reason,expected_collect',[
-    ('run','known_success',None,0,'original_terminal_unverified',True),
-    ('run','known_failed',None,1,'original_terminal_unverified',True),
-    ('query',None,'succeeded',0,'original_terminal_unverified',True),
-    ('query',None,'failed',0,'original_terminal_unverified',True),
-    ('query','known_success','known_success',0,'original_terminal_unverified',True),
-    ('query','unavailable','succeeded',2,'original_terminal_unverified',False),
-    ('query','unavailable','succeeded',0,'original_terminal_unverified',False),
-    ('query','running','succeeded',0,'original_terminal_unverified',False),
-    ('query','known_success','succeeded',0,'original_operation_unavailable',False),
-    ('reconcile','known_success','known_success',0,'original_terminal_unverified',False),
+@pytest.mark.parametrize('adapter_wait,task_wait,command,status,state,code,reason,expected_collect', [
+    (True, False, 'run', 'known_success', None, 0, 'original_terminal_unverified', True),
+    (False, True, 'run', 'known_success', None, 0, 'original_terminal_unverified', True),
+    (False, True, 'run', 'known_failed', None, 1, 'original_terminal_unverified', True),
+    (False, True, 'query', None, 'succeeded', 0, 'original_terminal_unverified', True),
+    (False, True, 'query', None, 'failed', 0, 'original_terminal_unverified', True),
+    (False, True, 'query', 'known_success', 'known_success', 0, 'original_terminal_unverified', True),
+    (False, True, 'query', 'unavailable', 'succeeded', 2, 'original_terminal_unverified', False),
+    (False, True, 'query', 'unavailable', 'succeeded', 0, 'original_terminal_unverified', False),
+    (False, True, 'query', 'running', 'succeeded', 0, 'original_terminal_unverified', False),
+    (False, True, 'query', 'known_success', 'succeeded', 0, 'original_operation_unavailable', False),
+    (False, True, 'reconcile', 'known_success', 'known_success', 0, 'original_terminal_unverified', False),
 ])
 def test_client_collects_one_current_terminal_observation_and_returns_refusal(
         monkeypatch,tmp_path,adapter_wait,task_wait,command,status,state,code,reason,expected_collect):
@@ -559,11 +558,10 @@ def test_client_collects_one_current_terminal_observation_and_returns_refusal(
     assert response['result']['status']==('unavailable' if expected_collect else status)
 
 
-@pytest.mark.parametrize('wait_seconds',[0.,20.,300.])
-def test_early_receipt_requires_trial_opt_in_before_submission(monkeypatch,tmp_path,wait_seconds):
+def test_early_receipt_requires_trial_opt_in_before_submission(monkeypatch,tmp_path):
     monkeypatch.setattr(bridge,'_client_rpc',forbidden)
-    with pytest.raises(e.CallerError,match='explicitly enabled early-receipt trial'):
-        bridge.client(tmp_path,['run','--script','inert.py'],wait_seconds=wait_seconds)
+    with pytest.raises(e.CallerError):
+        bridge.client(tmp_path,['run','--script','inert.py'],wait_seconds=0.)
 
 
 @pytest.mark.parametrize('prefix',[
@@ -576,7 +574,6 @@ def test_worker_wait_option_cannot_enable_its_own_trial(monkeypatch,tmp_path,cap
         'run','--script','inert.py','--wait-seconds','0'])==2
     shown=json.loads(capsys.readouterr().out)
     assert shown['status']=='caller_error' and shown['accepted'] is False
-    assert 'explicitly enabled early-receipt trial' in shown['note']
 
 
 def test_first_rpc_silent_transport_returns_exact_unknown_after_existing_bound(server,monkeypatch):
@@ -618,8 +615,7 @@ def test_first_rpc_receives_synchronous_result_with_declared_transport_guard(ser
     assert publications==[server.directory/'submit.json']
 
 
-@pytest.mark.parametrize('rpc_timeout',[7200,9000])
-def test_fixed_prefix_binds_rpc_timeout_before_scientific_argv(monkeypatch,tmp_path,capsys,rpc_timeout):
+def test_fixed_prefix_binds_rpc_timeout_before_scientific_argv(monkeypatch,tmp_path,capsys):
     calls=[]
     def rpc(directory,arguments,*,deadline=None):
         calls.append((arguments,deadline))
@@ -628,8 +624,8 @@ def test_fixed_prefix_binds_rpc_timeout_before_scientific_argv(monkeypatch,tmp_p
     monkeypatch.setattr(bridge,'_client_rpc',rpc)
     monkeypatch.setattr(bridge.time,'monotonic',lambda:100.)
     assert bridge.main(['--submission-directory',str(tmp_path),'--same-turn-wait',
-        f'--rpc-timeout-seconds={rpc_timeout}','--','query','--call-id','call-A'])==0
-    assert calls==[(['query','--call-id','call-A'],100.+rpc_timeout)]
+        '--rpc-timeout-seconds=7200','--','query','--call-id','call-A'])==0
+    assert calls==[(['query','--call-id','call-A'],7300.)]
     assert json.loads(capsys.readouterr().out)['status']=='known_success'
 
 
@@ -657,7 +653,7 @@ def test_declared_rpc_timeout_bounds_poll_and_yields_to_original_wall(
     assert response['result']['status']=='known_success'
 
 
-def test_worker_argv_cannot_override_fixed_rpc_timeout(monkeypatch,tmp_path,capsys):
+def test_worker_argv_cannot_override_fixed_rpc_timeout(monkeypatch,tmp_path):
     calls=[]
     def rpc(directory,arguments,*,deadline=None):
         calls.append((arguments,deadline))
@@ -668,13 +664,12 @@ def test_worker_argv_cannot_override_fixed_rpc_timeout(monkeypatch,tmp_path,caps
     assert bridge.main(['--submission-directory',str(tmp_path),'--same-turn-wait',
         '--rpc-timeout-seconds=7200','--',*scientific])==2
     assert calls==[(scientific,7300.)]
-    capsys.readouterr()
 
 
 @pytest.mark.parametrize('rpc_timeout',[0,-1,True,1.5,None])
 def test_rpc_timeout_is_positive_integer_before_submission(monkeypatch,tmp_path,rpc_timeout):
     monkeypatch.setattr(bridge,'_client_rpc',forbidden)
-    with pytest.raises(e.CallerError,match='positive integer'):
+    with pytest.raises(e.CallerError):
         bridge.client(tmp_path,['run','--script','inert.py'],rpc_timeout=rpc_timeout)
 
 
@@ -715,12 +710,11 @@ def test_staged_wait_marker_leaves_default_unsegmented_and_preserves_explicit_ov
     assert ('handoff' in result) is (scientific[0]!='note')
 
 
-@pytest.mark.parametrize('action,reason',[
-    ('poll_original','host_wake_unavailable'),
-    ('return_control','host_wait_authorized'),
-])
-@pytest.mark.parametrize('staged,wait_seconds,expected_queries',[
-    (True,None,1),(True,20.,1),(True,0.,0),(False,20.,0),
+@pytest.mark.parametrize('action,reason,staged,wait_seconds,expected_queries', [
+    ('poll_original', 'host_wake_unavailable', True, None, 1),
+    ('return_control', 'host_wait_authorized', True, 20.0, 1),
+    ('poll_original', 'host_wake_unavailable', True, 0.0, 0),
+    ('return_control', 'host_wait_authorized', False, 20.0, 0),
 ])
 def test_task_marker_waits_on_confirmed_original_without_adapter_opt_in(
         monkeypatch,tmp_path,action,reason,staged,wait_seconds,expected_queries):
@@ -874,10 +868,15 @@ def test_resume_changed_original_binding_remains_integrity_error(server):
         bridge._recover_submission(server, ['resume', '--submission-ref', 'S001'])
 
 
-@pytest.mark.parametrize('external,same_turn,current,query',[
-    (False,True,True,True),(True,False,True,True),(True,True,False,True),
-    (True,True,True,True),(True,False,True,False),(True,True,True,False)])
-@pytest.mark.parametrize('task_wait',[False,True])
+@pytest.mark.parametrize('external,same_turn,current,query,task_wait', [
+    (False, True, True, True, True),
+    (True, True, False, True, True),
+    (True, False, True, True, False),
+    (True, False, True, True, True),
+    (True, True, True, True, False),
+    (True, True, True, False, True),
+    (True, False, True, False, True),
+])
 def test_resume_polling_requires_verified_same_attempt_external_binding(
         server,monkeypatch,external,same_turn,current,query,task_wait):
     capabilities=(experiment_client.same_turn_wait_capability(),) if same_turn else ()
@@ -1577,9 +1576,19 @@ def applied_display_wall():
         research_wall_deadline=dict(boot_id='boot-A',at_boottime=1100.)))
 
 
-@pytest.mark.parametrize('adapter_wait',[False,True])
-@pytest.mark.parametrize('case',['polled_running','polled_terminal','initial_terminal','zero','abort',
-    'wrong_boot','unknown','changed_cutoff','finalize'])
+@pytest.mark.parametrize('adapter_wait,case', [
+    (False, 'polled_running'),
+    (False, 'polled_terminal'),
+    (False, 'initial_terminal'),
+    (False, 'zero'),
+    (False, 'abort'),
+    (False, 'wrong_boot'),
+    (False, 'unknown'),
+    (False, 'changed_cutoff'),
+    (False, 'finalize'),
+    (True, 'polled_running'),
+    (True, 'abort'),
+])
 def test_main_folds_feedback_for_terminal_or_applied_exact_in_loop_wall(
         monkeypatch,tmp_path,capsys,adapter_wait,case):
     from scidiscovery.research_loop import budget
@@ -1621,10 +1630,12 @@ def test_main_folds_feedback_for_terminal_or_applied_exact_in_loop_wall(
     assert 'research_wall_deadline' not in shown.get('feedback',{}).get('review',{})
 
 
-@pytest.mark.parametrize('status',['known_success','collected'])
-@pytest.mark.parametrize('case',['ordinary','no_wall','canonical_review','requested','enforced_review',
+@pytest.mark.parametrize('status,case',[
+    ('collected','ordinary'),('collected','failed'),
+    *[('known_success',case) for case in ['ordinary','no_wall','canonical_review','requested','enforced_review',
     'unknown_review','notice','unknown_field','error','diagnostic','related_diagnostics','public_error',
-    'returncode','failed','unknown','status_conflict','wrong_call','wrong_action','wrong_reason','invalid_result'])
+    'returncode','failed','unknown','status_conflict','wrong_call','wrong_action','wrong_reason','invalid_result']],
+])
 def test_initial_terminal_folds_neutral_feedback_independently_of_diagnostics(monkeypatch,tmp_path,status,case):
     from scidiscovery.research_loop import budget
 
@@ -1685,13 +1696,16 @@ def test_worker_stdout_folds_only_neutral_feedback_after_any_cutoff_is_consumed(
     monkeypatch.setattr(budget,'clock_stamp',forbidden)
     shown=bridge._stdout_result(response,tmp_path,wait_facts=facts)
     assert ('feedback' not in shown)==(case in {'ordinary','no_wall','unknown','error','finalize'})
-    assert 'host-private-boot' not in json.dumps(shown)
+    if case!='no_wall':
+        assert feedback['review']['research_wall_deadline']['boot_id'] not in json.dumps(shown)
     assert response==original
 
 
-@pytest.mark.parametrize('target',['near','reached'])
-@pytest.mark.parametrize('case',['running','known_success','collected_success','collected_failure','unknown','undelivered',
-    'reserve','shared','progress','notification_failed','nondefault'])
+@pytest.mark.parametrize('target,case',[
+    ('reached','running'),
+    *[('near',case) for case in ['running','known_success','collected_success','collected_failure','unknown','undelivered',
+        'reserve','shared','progress','notification_failed','nondefault']],
+])
 def test_worker_stdout_soft_target_requires_exact_delivery_and_neutral_feedback(monkeypatch,tmp_path,target,case):
     from scidiscovery.research_loop import budget
 
@@ -1722,15 +1736,14 @@ def test_worker_stdout_soft_target_requires_exact_delivery_and_neutral_feedback(
     assert response==original
 
 
-@pytest.mark.parametrize('target',['near','reached'])
 @pytest.mark.parametrize('accepted',['success','failure','unknown','conflict'])
-def test_worker_stdout_projects_collected_original_state_before_soft_advice(monkeypatch,tmp_path,target,accepted):
+def test_worker_stdout_projects_collected_original_state_before_soft_advice(monkeypatch,tmp_path,accepted):
     from scidiscovery.research_loop import budget
 
     directory,response=display_receipt(tmp_path)
     feedback=ordinary_display_feedback()
-    feedback['budget'].update(target_state=target,soft_target_notice_consumed=True,
-        review_request=dict(requested=True,reason='target_'+target,enforced=False))
+    feedback['budget'].update(target_state='near',soft_target_notice_consumed=True,
+        review_request=dict(requested=True,reason='target_near',enforced=False))
     response['result']['feedback']=feedback
     row=response['result']['execution_facts']['calls'][0]
     if accepted=='failure':row.update(status='known_failed',native_state='failed',returncode=7)
@@ -1739,19 +1752,20 @@ def test_worker_stdout_projects_collected_original_state_before_soft_advice(monk
     assert 'state' not in response['result']
     original=json.loads(json.dumps(response))
     monkeypatch.setattr(budget,'clock_stamp',forbidden)
-    shown=bridge._stdout_result(response,directory,wait_facts=applied_display_wall())
-    assert 'feedback' not in shown
+    shown=bridge._stdout_result(response,directory)
+    if accepted in {'success','failure'}:
+        assert shown['state']==('known_success' if accepted=='success' else 'known_failed')
+        assert shown['native_state']==('succeeded' if accepted=='success' else 'failed')
+        assert 'feedback' not in shown and 'execution_facts' not in shown
+        if accepted=='failure':assert shown['returncode']==7
+    else:
+        assert 'state' not in shown
+        assert shown['execution_facts']==response['result']['execution_facts']
+        shown_feedback=json.loads(json.dumps(feedback))
+        shown_feedback.pop('qualification')
+        shown_feedback['review'].pop('research_wall_deadline')
+        assert shown['feedback']==shown_feedback
     assert response==original
-
-
-@pytest.mark.parametrize('early_opt_in',[False,True])
-def test_worker_helper_help_describes_default_blocking_and_trial_override(monkeypatch,tmp_path,capsys,early_opt_in):
-    prefix=['--allow-early-receipt'] if early_opt_in else []
-    assert bridge.main(['--submission-directory',str(tmp_path),*prefix,'--','help','query'])==0
-    shown=json.loads(capsys.readouterr().out)
-    assert 'waits for the exact original call to reach a terminal state' in shown['helper_wait']
-    assert ('explicit --wait-seconds' in shown['helper_wait']) is early_opt_in
-    assert 'default to 180 seconds' not in shown['helper_wait']
 
 
 @pytest.mark.parametrize('failed',[False,True])

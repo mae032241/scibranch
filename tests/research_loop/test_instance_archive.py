@@ -1,7 +1,7 @@
-"""Retired package entry points and direct sealed-node consumers; no native runs."""
+"""Sealed-node consumers and lifecycle locks on original materials."""
 import pytest
 
-from scidiscovery.research_loop import contracts as c, controller, cli
+from scidiscovery.research_loop import contracts as c, controller
 from scidiscovery.research_loop import instance_archive as archive
 
 
@@ -32,46 +32,6 @@ def sealed_scene(tmp_path, monkeypatch):
     finish(root, 1, 'H', [], action='experiment')
     # Keep the historical helper's return shape without producing a package.
     return root, tmp_path / 'archive', material, nested
-
-
-@pytest.mark.parametrize('name', ['archive_export', 'archive_inspect', 'archive_restore_material'])
-def test_archive_public_apis_are_unavailable(name):
-    assert not hasattr(archive, name)
-
-
-@pytest.mark.parametrize('command', ['archive-export', 'archive-inspect', 'archive-restore-material'])
-def test_archive_commands_reject_before_touching_originals(tmp_path, command):
-    root = tmp_path / 'absent-instance'
-    output = tmp_path / 'new-package'
-    package = tmp_path / 'historical-package'
-    package.mkdir()
-    original = package / 'archive.json'
-    raw = b'Existing historical package bytes stay untouched.\n'
-    original.write_bytes(raw)
-    options = {
-        'archive-export': ['--root', str(root), '--output', str(output)],
-        'archive-inspect': ['--package', str(package)],
-        'archive-restore-material': ['--root', str(root), '--package', str(package), '--step', '1', '--index', '1'],
-    }
-    with pytest.raises(SystemExit) as error:
-        cli.main([command, *options[command]])
-    assert error.value.code == 2
-    assert not root.exists() and not output.exists()
-    assert original.read_bytes() == raw
-    assert [path.name for path in package.iterdir()] == ['archive.json']
-
-
-def test_help_has_no_archive_or_cold_package_commands(capsys):
-    with pytest.raises(SystemExit) as error:
-        cli.main(['--help'])
-    assert error.value.code == 0
-    help_text = capsys.readouterr().out
-    for name in ('archive-export', 'archive-inspect', 'archive-restore-material',
-                 'checkpoint-enroll', 'checkpoint-export', 'checkpoint-restore'):
-        assert name not in help_text
-    assert 'execution-recover' in help_text
-    assert 'execution-resume' in help_text
-    assert 'execution-preparation-maintain' in help_text
 
 
 def test_sealed_node_views_and_successor_reuse_originals_without_package(tmp_path, monkeypatch):

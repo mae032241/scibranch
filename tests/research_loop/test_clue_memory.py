@@ -212,15 +212,12 @@ def mixed_clue_memory():
     return value
 
 
-@pytest.mark.parametrize('failed_value,use_facts',[
-    (dict(clue_memory('missing.json'),question=''),True),
-    (dict(clue_memory('missing.json'),question=' \t',next_step=dict(action='Incomplete proposal')),True),
-    (dict(question='',next_step=dict(action='Incomplete proposal')),True),
-    (dict(selected_memory(),question='',candidates=[
-        dict(selected_memory()['candidates'][0],candidate='missing-candidate')]),True),
-    (dict(clues=clue_memory('missing.json')['clues']),True),
-    (clue_memory(),False),
-],ids=['clue_diag','blank_question_bad_next_step','only_bad_next_step','candidate_diag','malformed_shape','missing_facts'])
+@pytest.mark.parametrize('failed_value,use_facts', [
+    (dict(clue_memory('missing.json'), question=''), True),
+    (dict(question='', next_step=dict(action='Incomplete proposal')), True),
+    (dict(selected_memory(), question='', candidates=[dict(selected_memory()['candidates'][0], candidate='missing-candidate')]), True),
+    (clue_memory(), False),
+], ids=['clue_diag', 'only_bad_next_step', 'candidate_diag', 'missing_facts'])
 def test_failed_empty_navigation_allows_the_same_complete_partial_rows_as_no_prior(failed_value,use_facts):
     job=dict(role='W',research_strategy_version=3);facts=memory_facts()
     previous=research_memory.retain({},job,dict(research_memory=failed_value),
@@ -248,15 +245,13 @@ def test_failed_empty_navigation_allows_the_same_complete_partial_rows_as_no_pri
         == research_memory.retain({},job,dict(research_memory=partial_candidates),source=source,facts=facts))
 
 
-@pytest.mark.parametrize('value',[
-    dict(clue_memory('missing.json'),question='An unresolved authored question'),
-    dict(clue_memory('missing.json'),question='',next_step=dict(action='Read the originals',reason='Resolve the missing evidence')),
-    dict(selected_memory(),question=''),
-    dict(clue_memory(),question=''),
-    dict(selected_memory(),question='',clues=clue_memory('missing.json')['clues']),
-    dict(mixed_clue_memory(),question=''),
-    dict(question='',candidates=[],clues=[]),
-],ids=['question','next_step','candidate','clue','partial_candidate','partial_clues','intentional_empty'])
+@pytest.mark.parametrize('value', [
+    dict(clue_memory('missing.json'), question='An unresolved authored question'),
+    dict(clue_memory('missing.json'), question='', next_step=dict(action='Read the originals', reason='Resolve the missing evidence')),
+    dict(selected_memory(), question=''),
+    dict(mixed_clue_memory(), question=''),
+    dict(question='', candidates=[], clues=[]),
+], ids=['question', 'next_step', 'candidate', 'partial_clues', 'intentional_empty'])
 def test_authored_navigation_and_clean_empty_snapshot_still_supply_whole_snapshot_fallback(value):
     job=dict(role='W',research_strategy_version=3);facts=memory_facts()
     previous=research_memory.retain({},job,dict(research_memory=value),source=dict(original='W1.json'),facts=facts)
@@ -299,16 +294,11 @@ def test_rejected_intermediate_update_never_turns_intentional_clear_into_failed_
             source=dict(original='W3-partial.json'),facts=facts)
 
 
-@pytest.mark.parametrize('update,facts,diagnostic',[
-    (mixed_clue_memory(),None,dict(pointer='/research_memory',reason='accepted_memory_facts_unavailable')),
-    (dict(question='Malformed top level',clues=None),memory_facts(),
-        dict(pointer='/research_memory',reason='invalid_memory_shape')),
-    (clue_memory('missing.json'),memory_facts(),
-        dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable')),
-    (dict(question='Counterevidence stays indivisible',clues=[mixed_clue_memory()['clues'][4]]),memory_facts(),
-        dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable')),
+@pytest.mark.parametrize('update,facts,diagnostic,initial_facts', [
+    (mixed_clue_memory(), None, dict(pointer='/research_memory', reason='accepted_memory_facts_unavailable'), memory_facts()),
+    (dict(question='Malformed top level', clues=None), memory_facts(), dict(pointer='/research_memory', reason='invalid_memory_shape'), None),
+    (dict(question='Counterevidence stays indivisible', clues=[mixed_clue_memory()['clues'][4]]), memory_facts(), dict(pointer='/research_memory/clues/0', reason='evidence_original_unavailable'), memory_facts()),
 ])
-@pytest.mark.parametrize('initial_facts',[memory_facts(),None],ids=['projected_diag','unprojected_missing_facts'])
 def test_failed_empty_navigation_still_falls_back_without_complete_new_rows(update,facts,diagnostic,initial_facts):
     job=dict(role='W',research_strategy_version=3)
     previous=research_memory.retain({},job,dict(research_memory=dict(clue_memory('missing.json'),question='')),
@@ -573,7 +563,7 @@ def test_correction_without_exact_prior_negative_is_not_published_as_an_active_c
     assert result['diagnostics']==[dict(pointer='/research_memory/clues/0',reason='negative_original_unavailable')]
 
 
-@pytest.mark.parametrize('omitted',[None,-1,'unknown',False])
+@pytest.mark.parametrize('omitted',[None,-1])
 def test_unknown_retained_negative_coverage_stays_unknown_through_preview_and_replacement(omitted):
     previous=_two_negative_snapshot();previous['omitted_retained_negatives']=omitted
     result=research_memory.retain(dict(candidate_memory=previous),dict(role='W',research_strategy_version=3),

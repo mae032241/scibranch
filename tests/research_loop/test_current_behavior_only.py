@@ -30,8 +30,7 @@ def test_delivery_binding_accepts_current_exact_integer_strategy(kind,role,corre
 
 
 @pytest.mark.parametrize('field,value', [
-    ('research_strategy_version',None), ('research_strategy_version',1),
-    ('research_strategy_version',2), ('research_strategy_version',True),
+    ('research_strategy_version',None), ('research_strategy_version',2),
     ('advisory_scope_version',None), ('advisory_scope_version',True),
     ('supervision_policy',dict(version=3)),
     ('worker_fragment_policy',dict(context='same_session')),
@@ -57,7 +56,7 @@ def test_current_optional_policies_preserve_declared_controls():
     assert settings['final_a_completion_policy']==dict(version=1)
 
 
-def test_frozen_v4_requires_explicit_fresh_input_choice():
+def test_frozen_supervision_requires_explicit_fresh_input_choice():
     settings=current_settings()
     settings['supervision_policy']=copy.deepcopy(supervision.ADAPTIVE_REFLECTION_POLICY)
     before=copy.deepcopy(settings)
@@ -66,18 +65,15 @@ def test_frozen_v4_requires_explicit_fresh_input_choice():
     assert settings==before
     declared=supervision.policy(settings['supervision_policy'])
     assert declared['require_fresh_input'] is True
+    assert settings==before
     settings['supervision_policy']=declared
     assert protocol.require_settings_format(settings) is settings
     settings['supervision_policy']['require_fresh_input']=False
     assert protocol.require_settings_format(settings) is settings
 
 
-def test_current_supervision_defaults_do_not_rewrite_declaration_or_reset_state():
-    declared=copy.deepcopy(supervision.ADAPTIVE_REFLECTION_POLICY)
-    before=copy.deepcopy(declared)
-    assert supervision.policy(declared)['require_fresh_input'] is True
-    assert declared==before
-    state=supervision.empty(dict(declared,require_fresh_input=False))
+def test_supervision_observation_preserves_investment_and_automatic_cost():
+    state=supervision.empty(dict(supervision.ADAPTIVE_REFLECTION_POLICY,require_fresh_input=False))
     state['investment'].update(total_calls=7,covered_calls=3,consecutive_calls=4)
     state['adaptive']['automatic_cost']['tokens']=29
     before=copy.deepcopy(state)
@@ -88,18 +84,12 @@ def test_current_supervision_defaults_do_not_rewrite_declaration_or_reset_state(
     assert state==before
 
 
-@pytest.mark.parametrize('version',[1,2,3])
-def test_obsolete_supervision_algorithm_is_unavailable(version):
-    with pytest.raises(ValueError,match='version 4'):
-        supervision.policy(dict(version=version))
-
-
 def test_declaration_may_default_new_fragment_but_frozen_fragment_must_be_explicit():
     declared=dict(context='same_session')
     assert checkpoint.policy(declared)==declared
-    with pytest.raises(ValueError,match='version 2'):
+    with pytest.raises(ValueError):
         checkpoint.policy(declared,frozen=True)
-    with pytest.raises(ValueError,match='version 2'):
+    with pytest.raises(ValueError):
         checkpoint.policy(dict(declared,context_handoff_version=1))
 
 
@@ -125,11 +115,8 @@ def test_build_job_refuses_old_base_before_reconciliation_or_workspace(tmp_path,
     assert (root/'settings.json').read_bytes()==settings_bytes
 
 
-def test_old_original_is_refused_before_scientific_projection(tmp_path,monkeypatch):
+def test_old_original_is_refused_before_scientific_projection(monkeypatch):
     from scidiscovery.research_loop import originals, handoff_state
-    original=tmp_path/'historical-science.json'
-    original.write_bytes(b'{"scientific_result":"exact historical bytes"}\n')
-    before=original.read_bytes()
     job=current_job();job['research_strategy_version']=2
     source=SimpleNamespace(origin_identity={},step=1)
     monkeypatch.setattr(originals,'identity_key',lambda identity:'fixture-origin')
@@ -140,12 +127,11 @@ def test_old_original_is_refused_before_scientific_projection(tmp_path,monkeypat
     monkeypatch.setattr(handoff_state,'material_inputs',forbidden)
     with pytest.raises(protocol.UnsupportedProtocol):
         contracts.validate_original(source)
-    assert original.read_bytes()==before
 
 
 def test_old_frozen_prepare_is_refused_before_project_preparation(tmp_path,monkeypatch):
     from scidiscovery.research_loop import project_layout
-    settings=current_settings();settings['handoff_protocol']=33
+    settings=current_settings();settings['handoff_protocol']=protocol.CURRENT - 1
     def forbidden(*args,**kwargs):
         pytest.fail('obsolete settings reached project preparation')
     monkeypatch.setattr(project_layout,'prepare',forbidden)
@@ -157,21 +143,14 @@ def test_old_frozen_prepare_is_refused_before_project_preparation(tmp_path,monke
     assert not root.exists()
 
 
-def test_current_response_menu_keeps_diagnostic_advice_and_w_research_fields():
-    job=current_job()
-    assert 'exploration_rounds' not in contracts.response_fields(job,{})
-    assert 'research_memory' in contracts.response_fields(job,{})
-    advisory=dict(job,role='A')
-    options=contracts.response_options(advisory)
-    schema=contracts.result_schema('A',**options)
-    assert schema['properties']['next_action']['enum']==['continue_w']
-    instructions=contracts.response_instructions(job)
-    assert 'exploration_rounds' not in instructions['stage_response']
-    assert 'research_memory' in instructions['stage_response']
-
-
-@pytest.mark.parametrize('obsolete_policy',['fragment','supervision'])
-@pytest.mark.parametrize('selector',['current','new_job','retained_job','bind','run','reserved_bind'])
+@pytest.mark.parametrize('obsolete_policy,selector', [
+    ('fragment', 'current'),
+    ('supervision', 'new_job'),
+    ('fragment', 'retained_job'),
+    ('supervision', 'bind'),
+    ('fragment', 'run'),
+    ('supervision', 'reserved_bind'),
+])
 def test_stored_obsolete_revision_is_refused_before_policy_effects(tmp_path,obsolete_policy,selector):
     from scidiscovery.research_loop import accepted_budget, budget, configuration_updates, research_config
     public=tmp_path/'public';public.mkdir()

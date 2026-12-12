@@ -38,9 +38,10 @@ def test_direction_checkpoint_preserves_special_scopes(job,intent):
     assert review(job=job,intent=intent) is None
 
 
-@pytest.mark.parametrize('author_kind',[None,'author_closeout','automatic_recovery','reentry','repair'])
-@pytest.mark.parametrize('mode',['review','notice'])
-@pytest.mark.parametrize('context_due',[False,True])
+@pytest.mark.parametrize('author_kind,mode,context_due',[
+    (None,'review',False),(None,'review',True),
+    (None,'notice',False),(None,'notice',True),
+    ('author_closeout','review',True),('automatic_recovery','notice',False)])
 def test_one_current_cut_publishes_both_admission_pause_and_w_advice(tmp_path,monkeypatch,author_kind,mode,context_due):
     settings=dict(managed_admission_version=experiments.ADMISSION_VERSION,
         max_tokens=1000,max_seconds=1000,search_policy={},

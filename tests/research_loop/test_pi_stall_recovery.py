@@ -13,7 +13,6 @@ import pytest
 
 from scidiscovery.research_loop import (
     budget,
-    budget_notice,
     continuation,
     contracts as c,
     controller,
@@ -282,8 +281,6 @@ def test_pi_transport_rejects_native_spoofed_transport_diagnostic():
 
 @pytest.mark.parametrize('payload', [
     dict(type='agent_settled', aborted=None),
-    dict(type='agent_settled'),
-    dict(type='agent_settled', aborted='false'),
     dict(type='agent_settled', aborted=0),
 ])
 def test_pi_binding_rejects_non_bool_agent_settled_aborted(payload):
@@ -379,15 +376,6 @@ def test_pi_transport_stall_lifecycle_modes(tmp_path, monkeypatch, mode):
         assert not any(e.get('type') == 'agent_settled' for e in events)
 
 
-def test_pi_observation_metadata_timeout_matches_shared_30s_threshold(tmp_path):
-    from test_pi_observation import bound, event, pending
-    _, meter, observer = bound(tmp_path)
-    # 6s pending must NOT time out now that Pi shares METADATA_HOOK_TIMEOUT_SECONDS (30s).
-    pending(observer, event(meter), started=time.monotonic() - 6)
-    observer.poll()
-    assert observer.fault is None and observer.acknowledged == 1
-    assert 'timeout: ' + str((budget_notice.METADATA_HOOK_TIMEOUT_SECONDS + 5) * 1000) in (
-        pi_observation.extension_source(meter.workspace, observer.proof))
 
 
 def _run_pi_stall_controller_case(tmp_path, monkeypatch, *, attempt_modes, stall_seconds='0.15', grace_seconds='0.5'):

@@ -5,7 +5,7 @@ import json
 import pytest
 
 from scidiscovery.research_loop import configuration_form as form, research_config, skill_supply
-from test_configuration_form import Controls
+from test_configuration_form import Controls, submitted
 from execution_fixtures import execution_registry  # noqa: F401  (autouse local_execution registry)
 
 
@@ -29,21 +29,20 @@ def installed(tmp_path, monkeypatch):
         budget=dict(max_tokens=1000, max_seconds=120, max_steps=8)), base=tmp_path)
 
 
-def submitted(draft, *, edit=False):
-    return Controls(form.render(draft, edit=edit)).fields
-
-
 def selected(document, role):
     name = document['agent']['roles'][role]['skill_set']
     return document['skills']['sets'][name]['items']
 
 
-def test_catalog_is_collapsed_in_second_step_and_defaults_enable_no_roles(installed, tmp_path):
+def test_catalog_offers_installed_skills_without_enabling_roles(installed, tmp_path):
     html = form.render(installed)
-    assert html.index('data-setup-step="2"') < html.index('id="research-skill-picker"') < html.index('class="advanced-settings"')
-    assert 'alpha research guidance' in html
-    assert 'beta research guidance' in html
-    fields = submitted(installed)
+    controls = Controls(html)
+    for skill in ('alpha', 'beta'):
+        assert f'{skill} research guidance' in html
+    for role in 'HWAE':
+        assert {item['value'] for item in controls.inputs
+                if item['name'].startswith(f'skill_picker.item.{role}.')} == {'alpha', 'beta'}
+    fields = controls.fields
     assert not any(name.startswith('skill_picker.item.') for name in fields)
     parsed = form.parse(fields, base=tmp_path)
     assert form.declaration(parsed) == form.declaration(installed)

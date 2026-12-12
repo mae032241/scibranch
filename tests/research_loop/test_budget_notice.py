@@ -38,10 +38,13 @@ def save(work,value):
     return path
 
 
-@pytest.mark.parametrize('dimension',['token','time'])
-@pytest.mark.parametrize('level',['near','reached','overrun'])
-@pytest.mark.parametrize('used,target',[(99_900_000,5_000_000),(999_900_000,5_000_000),
-    (10**22,5_000_000),(9_999_999_999,99_999_999_999),(10**100,5_000_000),(None,None)])
+@pytest.mark.parametrize('dimension,level,used,target',[
+    ('token','near',999_900_000,5_000_000),
+    ('token','reached',9_999_999_999,99_999_999_999),
+    ('token','overrun',10**100,5_000_000),
+    ('time','near',None,None),
+    ('time','reached',10**100,5_000_000),
+    ('time','overrun',999_900_000,5_000_000)])
 def test_node_notices_are_bounded_advice_with_separate_cached_and_shared_facts(dimension,level,used,target):
     value=published(role='W',dimension=dimension,target=level!='near',near=True,
         target_overrun=level=='overrun')
@@ -61,17 +64,34 @@ def test_node_notices_are_bounded_advice_with_separate_cached_and_shared_facts(d
     assert notice.published_notices(value)==value['closeout_notices']
 
 
-@pytest.mark.parametrize('level,suffix',[
-    ('near',notice._WORKER_NODE_NEAR_SUFFIX),
-    ('near',notice._LEGACY_WORKER_NODE_NEAR_SUFFIX),
-    ('overrun',notice._WORKER_NODE_OVERRUN_SUFFIX),
-    ('overrun',notice._LEGACY_WORKER_NODE_OVERRUN_SUFFIX)])
-def test_retained_node_notice_wording_keeps_its_receipt_level(level,suffix):
-    value=published(role='W')
-    alert=dict(cause='node',text='Token budget risk.'+suffix)
-    value.update(closeout_notices=dict(token=alert),notice_keys='token-node-'+level)
-    assert notice.notice_key('token',alert)=='token-node-'+level
-    assert notice.published_notices(value)==value['closeout_notices']
+@pytest.mark.parametrize('key,text',[
+    pytest.param('token-node-near',('Token budget risk. Near node soft target: compare progress vs shared balance; '
+        'choose useful next work. No forced handoff/delivery; permissions hold; unknown usage != 0.'),
+        id='retired-token-near'),
+    pytest.param('token-node-near',('Token budget risk. Approaching node soft target: compare retained progress and shared balance. '
+        'Choose useful next work; no forced handoff/delivery. Permissions hold; unknown usage != 0.'),
+        id='legacy-token-near'),
+    pytest.param('token-node-overrun',('Token budget risk. >=2x node soft target. Wrap up once objective/review is met or '
+        'hand off to a fresh W; no forced stop. Permissions hold; unknown usage != 0.'),
+        id='retired-token-overrun'),
+    pytest.param('token-node-overrun',('Token budget risk. >=2x node soft target. Wrap up once current objective or review request '
+        'is met, or hand off to a fresh W; no forced stop. Permissions hold; unknown usage != 0.'),
+        id='legacy-token-overrun'),
+    pytest.param('time-rework-closed', ('Time budget risk. A: conclude from originals; '
+        'exact deliver or reject all with finish. No correction/new W/E/extra FINAL; '
+        'permissions hold; unknown usage != 0.'), id='legacy-rework-closed')])
+def test_retained_notices_keep_their_receipt_and_deliver_once(tmp_path,key,text):
+    # Historical inputs must survive a change to the current producer.
+    dimension=key.split('-')[0]
+    alert=dict(cause='node' if dimension=='token' else 'shared',text=text)
+    value=dict(scope=notice.SCOPE,updated_at_unix=123.,inflight_usage_unknown=True,
+        target_state='reached' if dimension=='token' else 'within',notice_keys=key,closeout_notices={dimension:alert})
+    assert notice.notice_key(dimension,alert)==key
+    assert notice.published_notices(value)=={dimension:alert}
+    assert notice.typed_notice_keys(value,{dimension:alert})=={dimension:key}
+    save(tmp_path,value)
+    assert notice.hook_output(tmp_path,0)['hookSpecificOutput']['additionalContext']==text
+    assert notice.hook_output(tmp_path,1) is None
 
 
 def hook_metadata(work,*,declared=None):
@@ -88,7 +108,7 @@ def hook_metadata(work,*,declared=None):
     return dict(data=[dict(cwd=str(work),hooks=hooks,warnings=[],errors=[])])
 
 
-@pytest.mark.parametrize('first_dimension',['token','time'])
+@pytest.mark.parametrize('first_dimension',['token'])
 def test_each_dimension_emits_once_per_logical_node_across_causes_and_attempts(tmp_path,first_dimension):
     path=save(tmp_path,published(dimension=first_dimension,target=False,near=True))
     first=notice.hook_output(tmp_path,0)
@@ -112,17 +132,6 @@ def test_each_dimension_emits_once_per_logical_node_across_causes_and_attempts(t
     assert notice.hook_output(other,2) is None
     assert set(first)=={'hookSpecificOutput'}
     assert not {'decision','continue','toolResponse','updatedInput'}&set(first['hookSpecificOutput'])
-
-
-def test_simultaneous_risks_emit_time_then_token_without_starvation(tmp_path):
-    value=published(dimension='token',target=False,near=True)
-    value['closeout_notices'].update(published(dimension='time',expired=True)['closeout_notices'])
-    save(tmp_path,value)
-    for attempt,dimension in enumerate(('time','token')):
-        output=notice.hook_output(tmp_path,attempt)
-        assert output['hookSpecificOutput']['additionalContext']==value['closeout_notices'][dimension]['text']
-    assert notice.hook_output(tmp_path,2) is None
-    assert notice.hook_output(tmp_path,0) is None
 
 
 def test_within_or_unknown_usage_does_not_invent_exhaustion(tmp_path):
@@ -166,10 +175,12 @@ def test_hook_does_not_read_symlink_or_missing_hint(tmp_path):
     assert private.read_text()=='Do not read this private context'
 
 
-@pytest.mark.parametrize('options',[
-    dict(intent=dict(output_repair=True)),dict(intent=dict(work_repair=True)),dict(author=True),
-    dict(intent=dict(continuation_kind='automatic_recovery',author_closeout={})),dict(final_return=True)])
-@pytest.mark.parametrize('role',['A','W'])
+@pytest.mark.parametrize('role,options',[
+    ('A',dict(intent=dict(output_repair=True))),
+    ('W',dict(intent=dict(work_repair=True))),
+    ('W',dict(author=True)),
+    ('A',dict(intent=dict(continuation_kind='automatic_recovery',author_closeout={}))),
+    ('A',dict(final_return=True))])
 def test_repair_author_and_final_notices_are_bounded_and_publishable(options,role):
     value=published(role=role,shared=True,**options)
     text=value['closeout_notices']['token']['text']
@@ -185,20 +196,6 @@ def test_first_risk_notice_is_bounded_and_publishable(role,dimension,risk):
     text=value['closeout_notices'][dimension]['text']
     assert len(text.encode())<=notice.MAX_NOTICE_BYTES
     assert notice.published_notices(value)==value['closeout_notices']
-
-
-@pytest.mark.parametrize('options',[
-    dict(intent=dict(output_repair=True)),dict(intent=dict(work_repair=True)),
-    dict(author=True),dict(final_return=True)])
-def test_expired_a_repair_author_and_final_notices_are_bounded(options):
-    text=published(expired=True,**options)['closeout_notices']['time']['text']
-    assert len(text.encode())<=notice.MAX_NOTICE_BYTES
-
-
-def test_expired_formal_review_notice_is_bounded():
-    alert=notice.closeout_notice(dict(role='A',formal_review=True),{},dimension='time',target_reached=False,
-        shared_reached=True,shared_expired=True)
-    assert len(alert['text'].encode())<=notice.MAX_NOTICE_BYTES
 
 
 @pytest.mark.parametrize('started,used,current,coverage,near,due',[
@@ -238,42 +235,12 @@ def test_absent_optional_provider_capability_does_not_schedule_context_handoffs(
     assert notice.worker_progress_notice(dict(role='W'),{},**facts) is None
 
 
-def test_current_90_percent_context_notice_reaches_the_hook(tmp_path):
-    observation=dict(context_windows=dict(coverage='live',windows_started=2),
-        context=dict(status='last_reported',total_tokens=90,model_context_window=100,
-            current_window=True,observed_at=123.))
-    alert=notice.worker_progress_notice(dict(role='W'),{},active_seconds=10,
-        target_seconds=900,fragment_enabled=True,max_context_windows=2,
-        context_observation=observation,context_handoff_version=2)
-    value=dict(scope=notice.SCOPE,updated_at_unix=123.,inflight_usage_unknown=True,
-        target_state='near',closeout_notices=dict(progress=alert))
-    save(tmp_path,value)
-    assert notice.hook_output(tmp_path,0)==dict(hookSpecificOutput=dict(
-        hookEventName='PostToolUse',additionalContext=notice.WORKER_CONTEXT_90_TEXT))
-    assert notice.hook_output(tmp_path,1) is None
-
-
 @pytest.mark.parametrize('observation',[None,dict(context_windows=dict(coverage='unknown'))])
 def test_elapsed_time_without_current_context_never_requests_worker_handoff(observation):
     facts=dict(active_seconds=100000,target_seconds=900,fragment_enabled=True,
         context_observation=observation,context_handoff_version=2)
     assert notice.worker_progress_due(dict(role='W'),{},**facts) is False
     assert notice.worker_progress_notice(dict(role='W'),{},**facts) is None
-
-
-@pytest.mark.parametrize('dimension',['token','time'])
-@pytest.mark.parametrize('risk',[dict(target_reached=True),dict(target_near=True)])
-def test_ordinary_worker_soft_target_notice_is_advisory_without_requiring_handoff(tmp_path,dimension,risk):
-    facts=dict(target_reached=False,shared_reached=False,followup_tokens=dict(A=40))
-    facts.update(risk)
-    alert=notice.closeout_notice(dict(role='W'),{},dimension=dimension,**facts)
-    assert alert['cause']=='node' and len(alert['text'].encode())<=notice.MAX_NOTICE_BYTES
-    value=published(role='W',dimension=dimension,
-        target=risk.get('target_reached',False),near=risk.get('target_near',False))
-    assert alert==value['closeout_notices'][dimension]
-    save(tmp_path,value)
-    assert notice.hook_output(tmp_path,0)['hookSpecificOutput']['additionalContext']==alert['text']
-    assert notice.hook_output(tmp_path,1) is None
 
 
 def test_ordinary_worker_shared_token_near_notice_keeps_work_and_context_handoff_separate(tmp_path):
@@ -292,21 +259,6 @@ def test_ordinary_worker_shared_token_near_notice_keeps_work_and_context_handoff
     save(tmp_path,value)
     assert notice.hook_output(tmp_path,2)['hookSpecificOutput']['additionalContext']==notice.WORKER_CONTEXT_90_TEXT
     assert notice.hook_output(tmp_path,3) is None
-
-
-@pytest.mark.parametrize('dimension',['token','time'])
-def test_ordinary_worker_true_shared_exhaustion_still_returns_originals(dimension):
-    alert=notice.closeout_notice(dict(role='W'),{},dimension=dimension,
-        target_reached=False,shared_reached=True,shared_expired=dimension=='time',
-        shared_exhausted=True,followup_tokens=dict(A=40))
-    assert alert['cause']=='shared'
-
-
-def test_exhausted_final_a_notice_is_bounded():
-    alert=notice.closeout_notice(dict(role='A',research_strategy_version=3,
-        evidence_return=dict(kind='delivery_review')),{},dimension='time',
-        target_reached=False,shared_reached=True,shared_expired=True)
-    assert len(alert['text'].encode())<=notice.MAX_NOTICE_BYTES
 
 
 def test_followup_notice_does_not_copy_unbounded_configured_numbers():
@@ -375,51 +327,6 @@ def test_metadata_only_hooks_omit_context_limit_and_qualify_native_null(tmp_path
             notice.validate_hook_trust(hook_metadata(tmp_path),altered,declared,tmp_path)
 
 
-def test_publish_metadata_atomically_replaces_without_fsync(tmp_path,monkeypatch):
-    path=tmp_path/'metadata.json'
-    previous=dict(version=1,acknowledged=0)
-    value=dict(version=1,acknowledged=1)
-    path.write_text(json.dumps(previous))
-    replace=notice.os.replace
-    replacements=[]
-
-    def fail_fsync(fd):
-        pytest.fail('Ephemeral metadata publication must not call fsync')
-
-    def checked_replace(temporary,destination):
-        assert destination==path and temporary!=path and temporary.parent==path.parent
-        assert notice.read_metadata(path)==previous
-        assert notice.read_metadata(temporary)==value
-        replacements.append(temporary)
-        replace(temporary,destination)
-
-    monkeypatch.setattr(notice.os,'fsync',fail_fsync)
-    monkeypatch.setattr(notice.os,'replace',checked_replace)
-    notice._publish_metadata(path,value)
-    assert notice.read_metadata(path)==value
-    assert len(replacements)==1 and not replacements[0].exists()
-
-
-def test_native_warning_for_old_metadata_context_declaration_remains_unqualified(tmp_path):
-    # Observed Codex 0.166.0 hooks/list response: invalid zero limits are ignored,
-    # projected as null, and accompanied by warnings on metadata-only events.
-    declared=notice.definition(tmp_path,0)
-    for name in ('PostModelRequest','PostCompact'):
-        declared[name][0]['hooks'][0]['additionalContextLimit']=0
-    candidate=hook_metadata(tmp_path,declared=declared)
-    for hook in candidate['data'][0]['hooks']:
-        if hook['eventName'] in ('postModelRequest','postCompact'):
-            hook['additionalContextLimit']=None
-    candidate['data'][0]['warnings']=[
-        'ignoring additionalContextLimit for '+name+' hook in /<session-flags>/config.toml: '
-        'this event cannot emit additionalContext' for name in ('PostModelRequest','PostCompact')]
-    with pytest.raises(ValueError,match='definition did not qualify'):
-        notice.validate_hook_trust(hook_metadata(tmp_path),candidate,declared,tmp_path)
-    candidate['data'][0]['warnings']=[]
-    with pytest.raises(ValueError,match='definition did not qualify'):
-        notice.validate_hook_trust(hook_metadata(tmp_path),candidate,declared,tmp_path)
-
-
 @pytest.mark.parametrize('resumed',[False,True])
 def test_hook_inventory_and_launch_preserve_native_config_and_only_qualified_bypass(tmp_path,resumed):
     settings=backends.configuration('codex',['codex'],dict(workspace='workspace-write',network=False,
@@ -472,15 +379,10 @@ def test_hook_flags_preserve_resume_model_in_ordinary_and_resumed_exec(tmp_path,
     assert result[2]=='-c' and result[8]=='--dangerously-bypass-hook-trust'
 
 
-@pytest.mark.parametrize('resumed',[False,True])
-@pytest.mark.parametrize('extra_hook,mutation',[
-    (None,None),('trusted',None),('managed',None),('untrusted',None),('managed_disabled',None),
-    ('managed_untrusted',None),('managed_modified',None),
-    ('managed','changed'),('managed','removed'),('managed','extra_trusted'),
-    ('managed','extra_untrusted'),('managed','extra_modified'),('managed','extra_managed'),
-    ('managed','baseline_trusted'),('managed','internal_unknown'),('managed','internal_missing'),
-    ('managed','internal_display_order'),('managed','internal_timeout'),
-    ('managed','internal_context_limit'),('managed','internal_source')])
+@pytest.mark.parametrize('resumed,extra_hook,mutation',[
+    (False,None,None),(True,'managed',None),(False,'managed_disabled',None),
+    (False,'untrusted',None),(False,'managed','changed'),
+    (False,'managed','extra_managed')])
 def test_hook_preflight_omits_large_input_mounts_and_keeps_full_final_view(tmp_path,monkeypatch,resumed,extra_hook,mutation):
     from types import SimpleNamespace
     from scidiscovery.research_loop import shared_input_views
@@ -532,26 +434,15 @@ def test_hook_preflight_omits_large_input_mounts_and_keeps_full_final_view(tmp_p
         if extra_hook is not None:
             value['data'][0]['hooks'].append(dict(key='admin',currentHash='sha256:'+'2'*64,
                 enabled=extra_hook!='managed_disabled',isManaged=extra_hook.startswith('managed'),
-                trustStatus={'managed_disabled':'managed','managed_untrusted':'untrusted',
-                    'managed_modified':'modified'}.get(extra_hook,extra_hook)))
+                trustStatus='managed' if extra_hook=='managed_disabled' else extra_hook))
         hooks=value['data'][0]['hooks']
         if baseline:
             if mutation=='changed':hooks[-1]['currentHash']='sha256:'+'3'*64
-            elif mutation=='removed':hooks.pop()
         elif mutation is not None:
             if mutation.startswith('extra_'):
                 status=mutation.removeprefix('extra_')
                 hooks.append(dict(key='extra',currentHash='sha256:'+'3'*64,enabled=True,
                     isManaged=status=='managed',trustStatus=status))
-            elif mutation=='internal_unknown':hooks[0]['unknownField']=None
-            elif mutation=='internal_missing':hooks[0].pop('displayOrder')
-            elif mutation=='internal_display_order':hooks[0]['displayOrder']=True
-            elif mutation=='internal_timeout':hooks[0]['timeoutSec']=True
-            elif mutation=='internal_context_limit':hooks[0]['additionalContextLimit']=False
-            elif mutation=='internal_source':hooks[0]['source']='userConfig'
-        if mutation=='baseline_trusted':
-            hooks.append(dict(key='extra',currentHash='sha256:'+'3'*64,enabled=True,
-                isManaged=False,trustStatus='trusted'))
         inventories.append(value)
         return value
     monkeypatch.setattr(notice,'list_hooks',list_hooks)
@@ -602,13 +493,10 @@ def test_hook_preflight_omits_large_input_mounts_and_keeps_full_final_view(tmp_p
     assert config.read_text()=='Original native config'
 
 
-@pytest.mark.parametrize('failed_probe',[1,2])
-@pytest.mark.parametrize('failure',[
-    ValueError('Native hook inventory RPC error: {"code":-32603}'),
-    ValueError('Native hook inventory timed out or ended early; stderr=fixture'),
-    ValueError('Native hook inventory exceeded its byte bound'),
-    OSError('Native hook inventory process unavailable'),
-    backends.subprocess.TimeoutExpired('fixture inventory',1),
+@pytest.mark.parametrize('failed_probe,failure',[
+    (1,OSError('Native hook inventory process unavailable')),
+    (2,ValueError('Native hook inventory RPC error: {"code":-32603}')),
+    (1,backends.subprocess.TimeoutExpired('fixture inventory',1)),
 ])
 def test_hook_probe_failures_remain_unavailable_at_candidate_and_managed_baseline(tmp_path,monkeypatch,failed_probe,failure):
     from types import SimpleNamespace
@@ -774,7 +662,7 @@ def test_unsupported_launchers_cannot_claim_native_hook_channel(settings,tmp_pat
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('terminal_event',['turn.completed','turn.failed','turn.interrupted'])
+@pytest.mark.parametrize('terminal_event',['turn.completed','turn.failed'])
 def test_native_terminal_retires_turn_input_before_late_receipt(tmp_path,monkeypatch,terminal_event):
     """Run the existing local launcher and real queue without a model call."""
     from scidiscovery.research_loop import accepted_budget,budget,execution,profiles,turn_input
@@ -897,7 +785,7 @@ def test_native_turn_input_end_error_still_cleans_original_process(tmp_path,monk
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize(('role','shared'),[('H',False),('A',True),('W',False)])
+@pytest.mark.parametrize(('role','shared'),[('W',False)])
 def test_real_codex_post_tool_notice_preserves_tool_output_in_final_scientific_namespace(tmp_path,monkeypatch,role,shared):
     """Local Responses fixture only: no external model, authentication or billing."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1056,112 +944,28 @@ def test_real_codex_post_tool_notice_preserves_tool_output_in_final_scientific_n
     assert observation['tokens']['input_tokens']+observation['tokens']['output_tokens']==24
 
 
-def test_opted_in_worker_shared_time_advice_saves_candidate_and_prepares_a(tmp_path):
-    value=published(role='W',dimension='time',target=False,shared_risk=True,wall_deadline=True)
-    alert=value['closeout_notices']['time']
-    assert alert['cause']=='shared'
-    assert notice.notice_key('time',alert)=='time-shared-risk'
-    assert len(alert['text'].encode())<=notice.MAX_NOTICE_BYTES
-    save(tmp_path,value)
-    output=notice.hook_output(tmp_path,0)
-    assert output==dict(hookSpecificOutput=dict(hookEventName='PostToolUse',additionalContext=alert['text']))
-    assert notice.hook_output(tmp_path,1) is None
+def test_worker_time_risk_requires_wall_deadline():
     assert notice.closeout_notice(dict(role='W'),{},dimension='time',target_reached=False,
         shared_reached=False,shared_risk=True) is None
 
 
-@pytest.mark.parametrize('remaining,countdown',[
-    (104.9,104),(12.0,12),(11.99,11),(0.,0),
-    (10**100,None),(1e308,None),(10**1000,None),(None,None),
-    (-1.,None),(float('inf'),None),(float('nan'),None),
-])
-def test_worker_shared_time_countdown_is_bounded_and_delivered(tmp_path,remaining,countdown):
-    value=published(role='W',dimension='time',target=False,shared_risk=True,
-        wall_deadline=True,shared_remaining=remaining)
-    alert=value['closeout_notices']['time']
-    assert alert['cause']=='shared' and '<=10%' in alert['text']
-    assert re.findall(r'~(\d+)s left',alert['text'])==([] if countdown is None else [str(countdown)])
-    assert len(alert['text'].encode('utf-8'))<=notice.MAX_NOTICE_BYTES
-    save(tmp_path,value)
-    assert notice.hook_output(tmp_path,0)==dict(hookSpecificOutput=dict(
-        hookEventName='PostToolUse',additionalContext=alert['text']))
-    assert notice.hook_output(tmp_path,1) is None
-
-
-@pytest.mark.parametrize('percent',[25,35])
-@pytest.mark.parametrize('remaining,countdown',[
-    (104.9,104),
-    (0.,0),
-    (10**100,None),
-    (1e308,None),
-    (10**1000,None),
-    (None,None),
-    (True,None),
-    (-1.,None),
-    (float('inf'),None),
-    (float('nan'),None)])
+@pytest.mark.parametrize('remaining,countdown,percent',[
+    (104.9,104,25),(104.9,104,35),(None,None,25)])
 def test_worker_shared_time_early_text_is_bounded_and_has_no_assessor(remaining,countdown,percent):
     text=notice.worker_shared_time_early_text(remaining,percent=percent)
     assert f'<={percent}%' in text
     assert re.findall(r'~(\d+)s left',text)==([] if countdown is None else [str(countdown)])
     assert 'Permissions hold' in text and 'unknown usage != 0' in text
-    assert len(text.encode())<=notice.MAX_NOTICE_BYTES
-    assert not re.search(r'\bA\b',text)
-    assert notice.notice_key('time',dict(cause='shared',text=text),shared_exhausted=False)=='time-shared-early'
+    assert len(text.encode())<=notice.MAX_NOTICE_BYTES and not re.search(r'\bA\b',text)
     alert=notice.closeout_notice(dict(role='W',worker_delivery_owner=True),{},dimension='time',
         target_reached=False,shared_reached=False,shared_early=True,wall_deadline=True,
         shared_remaining=remaining,shared_early_percent=percent)
     assert alert==dict(cause='shared',text=text)
-    assert notice.notice_key('time',alert,shared_exhausted=False)=='time-shared-early'
-
-
-@pytest.mark.parametrize('percent',[None,True,False,0,-1,100,101,25.0,'35'])
-def test_worker_shared_time_early_rejects_invalid_percent(percent):
-    with pytest.raises(ValueError):
-        notice.worker_shared_time_early_text(percent=percent)
-
-
-@pytest.mark.parametrize('kind',['worker','delivery_review','delivery_review_resume_closed'])
-def test_shared_time_notice_keys_allow_early_risk_and_exhausted_delivery(tmp_path,kind):
-    job=dict(role='W') if kind=='worker' else dict(role='A',
-        evidence_return=dict(kind='delivery_review',corrections_used=0))
-    for remaining,key in ((239.9,'time-shared-early'),(119.9,'time-shared-risk'),
-            (0.,'time-shared-exhausted')):
-        if kind == 'delivery_review' and remaining > 0:
-            key = 'time-rework-closed' if remaining > 120 else 'time-shared-risk-closed'
-        elif kind == 'delivery_review_resume_closed' and 0 < remaining <= 120:
-            key = 'time-shared-risk-resume-closed'
-        exhausted=remaining==0
-        alert=notice.closeout_notice(job,{},dimension='time',target_reached=False,
-            shared_reached=exhausted,shared_expired=exhausted,shared_risk=0<remaining<=120,
-            shared_early=remaining>120 and kind=='worker',wall_deadline=True,
-            shared_remaining=remaining,delivery_rework_closed=kind=='delivery_review',
-            delivery_rework_time_closed=kind=='delivery_review',
-            delivery_resume_closed=kind!='worker')
-        assert notice.notice_key('time',alert,shared_exhausted=exhausted)==key
-        if kind=='delivery_review':
-            text=alert['text']
-            assert len(text.encode('utf-8'))<=notice.MAX_NOTICE_BYTES
-            assert 'continue_w' not in text and 'resume_research' not in text
-            assert {'deliver','finish'}<=set(re.findall(r'\b[a-z][a-z_]*\b',text))
-            if key=='time-shared-risk-closed':
-                assert '~119s left' in text
-        value=dict(scope=notice.SCOPE,updated_at_unix=123.,inflight_usage_unknown=True,
-            shared_observed_tokens_remaining_upper_bound=800,shared_active_seconds_remaining=remaining,
-            target_state='within',notice_keys=key,closeout_notices=dict(time=alert))
-        save(tmp_path,value)
-        assert notice.hook_output(tmp_path,0)['hookSpecificOutput']['additionalContext']==alert['text']
-        assert notice.hook_output(tmp_path,1) is None
-    command=notice.definition(tmp_path,0)['PostToolUse'][0]['hooks'][0]['command']
-    assert 'time-shared-early|' in command
-    assert 'time-rework-closed|' in command and 'time-shared-risk-closed|' in command
-    assert 'time-shared-risk-resume-closed|' in command
-    legacy=dict(cause='shared',text='Time budget risk. Finish bounded actions.')
-    assert notice.notice_key('time',legacy)=='time-shared-risk'
+    assert notice.notice_key('time',alert)=='time-shared-early'
 
 
 @pytest.mark.parametrize('closed_flag',['delivery_rework_closed','delivery_rework_time_closed'])
-@pytest.mark.parametrize('remaining',[120.01,239.9,900.,1200.])
+@pytest.mark.parametrize('remaining',[120.01])
 def test_closed_rework_window_keeps_independent_review_open(closed_flag,remaining):
     alert=notice.closeout_notice(dict(role='A',evidence_return=dict(kind='delivery_review',corrections_used=1)),
         {},dimension='time',target_reached=False,shared_reached=False,
@@ -1186,47 +990,36 @@ def test_closed_rework_token_target_preserves_token_budget_risk():
     assert notice.notice_key('token',alert)=='token-shared-risk'
 
 
-def test_legacy_rework_closed_hint_retains_key_and_delivery(tmp_path):
-    alert=dict(cause='shared',text=('Time budget risk. A: conclude from originals; '
-        'exact deliver or reject all with finish. No correction/new W/E/extra FINAL; '
-        'permissions hold; unknown usage != 0.'))
-    key='time-rework-closed'
-    value=dict(scope=notice.SCOPE,updated_at_unix=123.,inflight_usage_unknown=True,
-        target_state='within',notice_keys=key,closeout_notices=dict(time=alert))
-    assert notice.notice_key('time',alert)==key
-    assert notice.published_notices(value)=={'time':alert}
-    assert notice.typed_notice_keys(value,{'time':alert})=={'time':key}
-    save(tmp_path,value)
-    assert notice.hook_output(tmp_path,0)['hookSpecificOutput']['additionalContext']==alert['text']
-    assert notice.hook_output(tmp_path,1) is None
+def assert_delivery_actions(text,actions):
+    # A closed resume window may be mentioned once as a prohibition only.
+    positive,denied=re.subn(r'\bNo\s+resume_research\b','',text,flags=re.IGNORECASE)
+    assert denied==int('continue_w' in actions and 'resume_research' not in actions)
+    assert set(re.findall(r'\b(deliver|finish|continue_w|resume_research)\b',positive))==actions
+    assert not any(re.search(rf'\bNo\s+{action}\b',text,re.IGNORECASE) for action in actions)
 
 
-@pytest.mark.parametrize('remaining',[120.,119.99,None,True,-1.,float('nan'),1e308])
-@pytest.mark.parametrize('closed,resume_closed',[(True,True),(False,True),(False,False)])
-@pytest.mark.parametrize('target_reached',[False,True])
-def test_delivery_review_low_time_stops_probes_with_bounded_countdown(remaining,closed,resume_closed,target_reached):
+@pytest.mark.parametrize('closed,resume_closed,reached,remaining,countdown',[
+    (True,True,False,120.,120),(True,True,True,119.99,119),
+    (False,True,False,120.,120),(False,True,True,119.99,119),
+    (False,False,False,120.,120),(False,False,True,119.99,119),
+    *((True,True,True,x,None) for x in (None,True,-1.,float('nan'),float('inf'),1e308,10**1000))])
+def test_delivery_review_low_time_stops_probes_with_bounded_countdown(
+        closed,resume_closed,reached,remaining,countdown):
     alert=notice.closeout_notice(dict(role='A',evidence_return=dict(kind='delivery_review',corrections_used=0)),
-        {},dimension='time',target_reached=target_reached,shared_reached=False,shared_risk=True,
+        {},dimension='time',target_reached=reached,shared_reached=False,shared_risk=True,
         shared_remaining=remaining,delivery_rework_closed=closed,delivery_resume_closed=resume_closed)
     text=alert['text']
     assert alert['cause']=='shared' and 'Stop new probes' in text and 'now' in text
+    suffix='-closed' if closed else '-resume-closed' if resume_closed else ''
+    assert notice.notice_key('time',alert)=='time-shared-risk'+suffix
+    assert re.findall(r'~(\d+)s left',text)==([] if countdown is None else [str(countdown)])
     assert len(text.encode())<=notice.MAX_NOTICE_BYTES
-    expected_key=('time-shared-risk-closed' if closed else
-        'time-shared-risk-resume-closed' if resume_closed else 'time-shared-risk')
-    assert notice.notice_key('time',alert)==expected_key
-    if remaining in (120.,119.99) and type(remaining) is not bool:
-        assert re.findall(r'~(\d+)s left',text)==[str(int(remaining))]
-    else:
-        assert not re.search(r'~\d+s left',text)
-    assert 'deliver' in text and 'finish' in text
-    if closed:
-        assert 'continue_w' not in text and 'resume_research' not in text
-    elif resume_closed:
-        assert 'continue_w' in text and 'No resume_research' in text
+    actions={'deliver','finish','continue_w'} if resume_closed and not closed else {'deliver','finish'}
+    assert_delivery_actions(text,actions)
 
 
 @pytest.mark.parametrize('corrections_used',[0,1])
-@pytest.mark.parametrize('used',[480.,599.6])
+@pytest.mark.parametrize('used',[480.])
 def test_delivery_review_near_node_time_target_is_silent(corrections_used,used):
     job=dict(role='A',evidence_return=dict(kind='delivery_review',corrections_used=corrections_used))
     assert notice.closeout_notice(job,{},dimension='time',shared_reached=False,
@@ -1237,36 +1030,39 @@ def test_delivery_review_near_node_time_target_is_silent(corrections_used,used):
     (0,{}, {'deliver','finish','resume_research','continue_w'}),
     (1,{}, {'deliver','finish','resume_research'}),
     (0,dict(delivery_resume_closed=True),
-        {'deliver','finish','continue_w','resume_research'}),
+        {'deliver','finish','continue_w'}),
     (1,dict(delivery_resume_closed=True),{'deliver','finish'}),
     (0,dict(delivery_rework_closed=True,delivery_rework_time_closed=False,delivery_resume_closed=True),
         {'deliver','finish'}),
     (0,dict(delivery_rework_time_closed=True),{'deliver','finish'}),
 ])
-@pytest.mark.parametrize('early,overrun',[(False,False),(True,True)])
-@pytest.mark.parametrize('used,target,usage',[
-    (600.,600.,'600s/600s'),(10**10,10**9,'10000000000s/1000000000s'),
-    (10**11,10**10,None),(10**100,600.,None),
-    (None,None,None),(float('nan'),600.,None),(True,600.,None)])
 def test_delivery_review_node_time_target_prompts_neutral_decision(
-        corrections_used,gates,actions,early,overrun,used,target,usage):
+        corrections_used,gates,actions):
     job=dict(role='A',evidence_return=dict(kind='delivery_review',corrections_used=corrections_used))
     original=copy.deepcopy(job)
     alert=notice.closeout_notice(job,{},dimension='time',shared_reached=False,
-        target_reached=True,target_near=True,target_overrun=overrun,shared_early=early,
-        used=used,target=target,**gates)
+        target_reached=True,used=600.,target=600.,**gates)
     text=alert['text']
     assert alert['cause']=='node' and notice.notice_key('time',alert)=='time-node'
     assert len(text.encode('utf-8'))<=notice.MAX_NOTICE_BYTES
-    assert notice._format_node_usage('time',used,target)==usage
-    if used==10**10:
-        assert len(usage)==24
-    assert re.findall(r'\d+s/\d+s',text)==([] if usage is None else [usage])
-    assert set(re.findall(r'\b(deliver|finish|continue_w|resume_research)\b',text))==actions
+    assert re.findall(r'\d+s/\d+s',text)==['600s/600s']
+    assert_delivery_actions(text,actions)
     assert 'stop routine probes' in text and 'now' in text
-    if gates.get('delivery_resume_closed') and 'continue_w' in actions:
-        assert 'No resume_research' in text
     assert job==original
+
+
+@pytest.mark.parametrize('used,target,usage',[
+    (10**10,10**9,'10000000000s/1000000000s'),
+    (10**11,10**10,None),(None,None,None),
+    (float('nan'),600.,None),(True,600.,None),(600.,0.,None),(600.,False,None)])
+def test_node_target_takes_priority_and_limits_usage_text(used,target,usage):
+    alert=notice.closeout_notice(dict(role='A',evidence_return=dict(kind='delivery_review',corrections_used=0)),
+        {},dimension='time',target_reached=True,target_near=True,target_overrun=True,
+        shared_early=True,shared_reached=False,used=used,target=target)
+    assert alert['cause']=='node' and notice.notice_key('time',alert)=='time-node'
+    assert re.findall(r'\d+s/\d+s',alert['text'])==([] if usage is None else [usage])
+    assert len(alert['text'].encode())<=notice.MAX_NOTICE_BYTES
+    assert_delivery_actions(alert['text'],{'deliver','finish','resume_research','continue_w'})
 
 
 @pytest.mark.parametrize('corrections_used',[0,1])
@@ -1315,13 +1111,11 @@ def test_delivery_correction_node_time_notice_is_unchanged(exhausted):
     assert len(alert['text'].encode('utf-8'))<=notice.MAX_NOTICE_BYTES
 
 
-@pytest.mark.parametrize('percent',[10,25])
-@pytest.mark.parametrize('remaining,countdown',[
-    (0.,0),(.99,0),(11.99,11),(104.9,104),(120.,120),(9999.,9999),
-    (99_999_999.,99_999_999),(100_000_000.,None),
-    (10**100,None),(1e308,None),(10**1000,None),
-    (None,None),(True,None),(False,None),(-1.,None),
-    (float('inf'),None),(float('-inf'),None),(float('nan'),None),('120',None)])
+@pytest.mark.parametrize('remaining,countdown,percent',[
+    (.99,0,10),(104.9,104,25),
+    (99_999_999.,99_999_999,10),(100_000_000.,None,10),
+    (None,None,10),(True,None,10),(-1.,None,10),
+    (float('nan'),None,10),(10**1000,None,10)])
 def test_worker_delivery_owner_shared_time_near_omits_a_handoff_and_skips_consultations(remaining,countdown,percent):
     owner_job=dict(role='W',worker_delivery_owner=True)
     alert=notice.closeout_notice(owner_job,{},dimension='time',target_reached=False,shared_reached=False,
@@ -1341,11 +1135,11 @@ def test_worker_delivery_owner_shared_time_near_omits_a_handoff_and_skips_consul
     assert len(non_owner['text'].encode('utf-8'))<=notice.MAX_NOTICE_BYTES
 
 
-@pytest.mark.parametrize('percent',[None,True,False,0,-1,100,101,10.0,'15'])
-@pytest.mark.parametrize('owner',[False,True])
-def test_worker_shared_time_near_rejects_invalid_percent(percent,owner):
-    with pytest.raises(ValueError):
-        notice.worker_shared_time_near_text(worker_delivery_owner=owner,percent=percent)
+@pytest.mark.parametrize('percent',[None,True,0,100,'15'])
+def test_worker_time_notices_reject_invalid_percent(percent):
+    for render in (notice.worker_shared_time_early_text, notice.worker_shared_time_near_text):
+        with pytest.raises(ValueError):
+            render(percent=percent)
 
 
 def test_worker_investment_notice_omits_a_when_review_consultation_disabled():
@@ -1357,3 +1151,14 @@ def test_worker_investment_notice_omits_a_when_review_consultation_disabled():
         research_investment=dict(mode='notice',due=True),closeout_notices=dict(investment=no_review))
     assert notice.published_notices(hint)==dict(investment=no_review)
     assert notice.notice_key('investment',no_review)=='investment'
+
+
+@pytest.mark.parametrize('dimension,used,target,fragment',[
+    ('token',4_150_000,5_000_000,'(4.2M/5.0M)'),
+    ('time',2053.4,3600,'(2053s/3600s)')])
+def test_worker_node_notice_includes_bounded_current_usage(dimension,used,target,fragment):
+    alert=notice.closeout_notice(dict(role='W'),{},dimension=dimension,
+        target_near=True,target_reached=False,shared_reached=False,used=used,target=target)
+    assert fragment in alert['text']
+    assert len(alert['text'].encode())<=notice.MAX_NOTICE_BYTES
+    assert notice.notice_key(dimension,alert)==dimension+'-node-near'

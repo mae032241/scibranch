@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from scidiscovery.research_loop import accepted_search, lineage, protocol, supervision
+from scidiscovery.research_loop import accepted_search, budget, contracts as c, lineage, protocol, supervision
 from current_strategy_fixtures import budget_facts
 
 
@@ -173,3 +173,10 @@ def test_research_navigation_retains_exact_round_author_original_across_a():
     following=lineage.research_navigation(first,dict(step=2,role='A'),payload,node_path='nodes/branch/002')
     assert following['latest_w']==first['latest_w']
     assert 'direction_supervision' not in following
+
+
+@pytest.mark.parametrize('tokens,seconds,expected',[(None,None,None),(20,None,.2),(None,40,.4),(20,40,.4),(120,40,1.2)])
+def test_budget_fraction_is_pure_and_retains_unknowns_and_overrun(tokens,seconds,expected,monkeypatch):
+    monkeypatch.setattr(c,'read',lambda *args:pytest.fail('Budget fraction must use supplied observations'))
+    assert budget.supervision_fraction(initial_tokens=100,initial_seconds=100,
+        observed_tokens=tokens,active_seconds=seconds)==expected

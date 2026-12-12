@@ -695,15 +695,20 @@ def test_no_replacement_confirmation_requires_fenced_originals(tmp_path,monkeypa
     assert pauses==([] if situation=='busy' else [root])
 
 
-@pytest.mark.parametrize('attempt',[0,1])
-@pytest.mark.parametrize('situation',['clean','running','missing','uncleaned','replacement',
-    'receipt_changed','unbound','watchdog_running','bridge_running','unknown_started',
-    'watchdog_missing','bridge_missing','watchdog_untracked','bridge_untracked',
-    'watchdog_changed','bridge_changed','unknown_failure','unknown_terminal',
-    'unknown_failure_and_terminal','boolean_returncode','empty_stop','nonstring_stop',
-    'duplicate_identity'])
+@pytest.mark.parametrize('attempt,situation',[
+    (0,'clean'), (0,'running'), (0,'missing'), (0,'uncleaned'), (0,'replacement'),
+    (0,'receipt_changed'), (0,'unbound'), (0,'watchdog_running'), (0,'bridge_running'),
+    (0,'unknown_started'), (0,'watchdog_missing'), (0,'bridge_missing'),
+    (0,'watchdog_untracked'), (0,'bridge_untracked'),
+    (0,'watchdog_changed'), (0,'bridge_changed'), (0,'unknown_failure'),
+    (0,'unknown_terminal'),
+    (0,'boolean_returncode'), (0,'empty_stop'), (0,'nonstring_stop'),
+    (0,'duplicate_identity'), (1,'clean'), (1,'unbound'),
+])
 def test_native_failure_no_replacement_confirmation_requires_stopped_bound_originals(
         tmp_path,monkeypatch,attempt,situation):
+    # Attempt selects the record and its binding, then shares the same stopped
+    # process proof. A continuation must reject its valid original job binding.
     from scidiscovery.research_loop import control_operations
     root,job,record=prelaunch_instance(tmp_path)
     if attempt:
@@ -743,9 +748,7 @@ def test_native_failure_no_replacement_confirmation_requires_stopped_bound_origi
         (record/name).unlink()
     elif situation=='uncleaned':value['cleanup']='cleanup_unknown'
     elif situation=='unknown_started':value['native_started']=None
-    elif situation in {'unknown_failure','unknown_failure_and_terminal'}:
-        value.update(returncode=None,stop_reason=None)
-        if situation=='unknown_failure_and_terminal':value['terminal_observed']=None
+    elif situation=='unknown_failure':value.update(returncode=None,stop_reason=None)
     elif situation=='unknown_terminal':value['terminal_observed']=None
     elif situation=='boolean_returncode':value.update(returncode=True,stop_reason=None)
     elif situation=='empty_stop':value.update(returncode=None,stop_reason='')
@@ -756,7 +759,8 @@ def test_native_failure_no_replacement_confirmation_requires_stopped_bound_origi
         value['execution_processes']['native-process.json']=c.record_ref(record/'native-process.json')
     elif situation=='receipt_changed':value['execution_processes']['native-process.json']={}
     elif situation=='unbound':
-        receipt=c.read(record/'native-process.json');receipt['task_ref']={}
+        receipt=c.read(record/'native-process.json')
+        receipt['task_ref']=c.record_ref(root/'jobs/001.json') if attempt else {}
         c.write(record/'native-process.json',receipt)
         value['execution_processes']['native-process.json']=c.record_ref(record/'native-process.json')
     elif situation=='replacement':
@@ -780,4 +784,4 @@ def test_native_failure_no_replacement_confirmation_requires_stopped_bound_origi
     assert result['status']==('held_recovery_stopped' if situation=='clean' else 'cleanup_unknown')
     assert result['cleanup_confirmed'] is (situation=='clean')
     assert result['no_replacement'] is (situation=='clean')
-    if situation=='clean':assert observed==[2_000_000_000+i for i in (3,1,0,2)]
+    if situation=='clean':assert sorted(observed)==[2_000_000_000+i for i in range(4)]

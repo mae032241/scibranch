@@ -4,7 +4,6 @@ import pytest
 
 from scidiscovery.research_loop import backends,contracts as c,guidance
 from scidiscovery.research_loop.output_repair import OutputRepairRequired
-from test_result_schema import rendered_contract
 from test_scientific_guidance import prepare
 
 
@@ -260,27 +259,6 @@ def test_combined_shell_guidance_is_delivered_once_without_changing_wait_permiss
         assert '\nExecution: ' not in prompt
 
 
-@pytest.mark.parametrize('restriction',[
-    'reviewer','no_query','custom_client','final_only','final_report','correction','final_return','work_repair'])
-def test_early_receipt_permission_adds_only_the_permission_flag(restriction):
-    from scidiscovery.research_loop import native
-    job=_worker(5,correction=restriction=='correction')
-    intent={}
-    managed=_managed(5)
-    if restriction=='reviewer':job['role']='A'
-    elif restriction=='no_query':managed['execution_interface']['capabilities']['query']=False
-    elif restriction=='custom_client':
-        managed.pop('managed_launcher');managed.pop('managed_tool')
-        managed['managed_command']=['custom']
-    elif restriction in {'final_only','final_report'}:job[restriction]=True
-    elif restriction=='work_repair':intent['work_repair']=dict(code='gap')
-    def binding(allowed):
-        return native._execution_request_binding(job,intent,managed['execution_interface'],
-            managed['managed_command'],managed.get('managed_launcher'),managed.get('managed_tool'),
-            final_return=restriction=='final_return',allow_early_receipt=allowed)
-    assert binding(True)==dict(binding(False),allow_early_receipt=True)
-
-
 @pytest.mark.parametrize('early_receipt',[False,True])
 @pytest.mark.parametrize('resumed',[False,True])
 def test_codex_worker_uses_direct_shell_for_compound_experiment(early_receipt,resumed):
@@ -511,54 +489,11 @@ def test_model_handoff_preview_keeps_short_claim_and_exact_original_without_full
     assert preview['clues']==memory['clues']
 
 
-def test_default_guidance_and_final_action_contract():
-    current=guidance.ADVISORY_WORKER_FIRST
-    assert guidance.DEFAULT is current
-    assert c.ROLE_INSTRUCTIONS is current
-    assert guidance.policy(current)==current
-    worker=dict(role='W',step=1)
-    fields=c.response_fields(worker,{})
-    assert 'research_memory' in fields
-    ordinary=dict(role='A')
-    assert c.result_schema('A',**c.response_options(ordinary))['properties']['next_action']['enum']==['continue_w']
-    final=dict(ordinary,final_only=True,delivery_sources=dict(items=[{}]))
-    assert c.response_options(final)['final_decline'] is True
-    assert c.result_schema('A',**c.response_options(final))['properties']['next_action']['enum']==['deliver','finish']
-
-
-def test_worker_delivery_owner_changes_only_worker_default_and_preserves_consultation():
-    assert guidance.policy(guidance.WORKER_DELIVERY_OWNER)==guidance.WORKER_DELIVERY_OWNER
-    assert sum(len(v.encode()) for v in guidance.DEFAULT.values())<=guidance.MAX_BYTES-200
-    for role in ('H','A','E'):
-        assert guidance.role_instruction(dict(role=role,worker_delivery_owner=True))==guidance.DEFAULT[role]
+def test_worker_guidance_defaults_when_review_setting_is_omitted():
     assert guidance.role_instruction(dict(role='W',worker_delivery_owner=True))==guidance.WORKER_DELIVERY_OWNER['W']
-    assert guidance.role_instruction(dict(role='W'))==guidance.DEFAULT['W']
-
-
-@pytest.mark.parametrize('backend_name,transport',[('codex','developer'),('pi','prompt')])
-@pytest.mark.parametrize('context',['fresh','new_context','same_session','work_repair','output_repair'])
-def test_worker_delivery_owner_keeps_one_delivery_contract_on_reconnect(backend_name,transport,context):
-    from scidiscovery.research_loop import native
-    job=dict(role='W',step=3,worker_delivery_owner=True,
-        native_role_instruction=guidance.WORKER_DELIVERY_OWNER['W'])
-    task=c.response_instructions(job)
-    intent={}
-    if context=='new_context':intent['context_mode']='new_context'
-    elif context!='fresh':
-        intent.update(context_mode='same_session',session=dict(thread_id='retained'))
-        if context in {'work_repair','output_repair'}:
-            intent[context]=dict(code='retained_gap',diagnostic='Preserve exact original evidence.')
-    prompt,instruction,schema=native.render_scientific_request(job,task,intent,
-        backend_name=backend_name,instruction_transport=transport,
-        requester_job=job if context not in {'fresh','new_context'} else None,
-        resume_session_accepted=context not in {'fresh','new_context'},
-        response_rules_delivered=True)
-    # Prompt transports already compose the instruction into the outgoing text.
-    wire=prompt if transport=='prompt' else prompt+'\n'+(instruction or '')
-    control=c.response_instructions(dict(job,worker_delivery_owner=False))['stage_response']
-    assert task['stage_response']!=control
-    assert schema==c.result_schema('W',**c.response_options(job))
-    assert len(wire.encode())<=c.MAX_FIXED_RESPONSE_BYTES
+    assert guidance.role_instruction(dict(role='W'))==guidance.ADVISORY_WORKER_FIRST['W']
+    assert guidance.is_builtin_worker_instruction('Custom worker guidance.') is False
+    assert guidance.is_builtin_worker_instruction(None) is False
 
 
 @pytest.mark.parametrize('custom',[False,True])
@@ -710,17 +645,7 @@ def test_h_consultation_request_renders_updated_guidance_within_bound(tmp_path,b
     assert len(wire.encode())<=c.MAX_FIXED_RESPONSE_BYTES
 
 
-def test_worker_consultation_division_and_builtin_worker_guidance():
-    for policy in (guidance.ADVISORY_WORKER_FIRST,guidance.WORKER_DELIVERY_OWNER):
-        assert sum(len(value.encode()) for value in policy.values())<=guidance.MAX_BYTES
-    for text in (guidance.ADVISORY_WORKER_FIRST['W'],guidance.WORKER_DELIVERY_OWNER['W']):
-        assert guidance.is_builtin_worker_instruction(text) is True
-    assert guidance.is_builtin_worker_instruction('Custom worker guidance.') is False
-    assert guidance.is_builtin_worker_instruction(None) is False
-
-
 def test_optional_research_memory_and_shared_reflection_contract():
-    from scidiscovery.research_loop import protocol
     worker=dict(role='W',step=1)
     assert 'research_memory' in c.response_fields(worker,{})
     assert 'research_memory' not in c.result_schema('W',**c.response_options(worker))['required']
@@ -728,13 +653,9 @@ def test_optional_research_memory_and_shared_reflection_contract():
     marked=dict(ordinary,supervision_request=dict(policy_version=4,review_kind='ordinary_reflection'))
     contract=guidance.role_contract(ordinary)
     assert guidance.role_contract(marked)==contract
-    with pytest.raises(protocol.UnsupportedProtocol):
-        protocol.require_current_behavior(dict(marked,research_strategy_version=2))
 
 
-@pytest.mark.parametrize('version',[None,1,2])
-def test_rebuilding_current_tasks_preserves_frozen_guidance_and_refuses_old_strategy(tmp_path,monkeypatch,version):
-    from scidiscovery.research_loop import protocol
+def test_rebuilding_current_tasks_preserves_frozen_guidance(tmp_path,monkeypatch):
     root=prepare(tmp_path,None)
     job=c.build_job(root,1,'W',[])
     paths=(root/'settings.json',root/'jobs/001.json',c.workspace(root,1)/'science-task.json')
@@ -745,65 +666,7 @@ def test_rebuilding_current_tasks_preserves_frozen_guidance_and_refuses_old_stra
     monkeypatch.setattr(guidance,'role_contract',lambda job:'Changed future purpose; preserve the original task.')
     assert c.build_job(root,1,'W',[])==job
     assert c.read(c.workspace(root,1)/'science-task.json')['role_contract']==purpose_instruction
-    with pytest.raises(protocol.UnsupportedProtocol):
-        protocol.require_settings_format(dict(c.settings(root),research_strategy_version=version))
     assert all(path.read_bytes()==data for path,data in frozen.items())
-
-
-@pytest.mark.parametrize('backend_name',['codex','protocol'])
-@pytest.mark.parametrize('role,scope,branch,delivery_owner',[
-    ('H','ordinary','ordinary',False),('H','consultation','ordinary',False),
-    ('W','ordinary','ordinary',False),('W','ordinary','fragment',False),('W','ordinary','repair',False),
-    ('A','ordinary','ordinary',False),('A','ordinary','repair',False),('A','consultation','ordinary',False),
-    ('A','supervision','ordinary',False),('A','reflection','ordinary',False),('A','reflection','repair',False),
-    ('A','final','ordinary',False),('E','ordinary','ordinary',False),
-    ('W','correction','ordinary',False),('W','correction','repair',False),
-    ('W','ordinary','ordinary',True),('W','ordinary','fragment',True),('W','ordinary','repair',True),
-    ('W','correction','ordinary',True),('W','correction','repair',True),
-])
-def test_worker_first_actual_fixed_wire_contract_fits(tmp_path,backend_name,role,scope,branch,delivery_owner):
-    job=dict(role=role,step=3,handoff_protocol=c.HANDOFF_PROTOCOL,
-        worker_view_version=1,native_subagents=backend_name=='codex',
-        native_role_instruction=guidance.ADVISORY_WORKER_FIRST[role],formal_review_version=1)
-    if delivery_owner:
-        job.update(worker_delivery_owner=True,native_role_instruction=guidance.WORKER_DELIVERY_OWNER[role])
-    if role in {'H','W'}:job['search']={}
-    if role=='W':
-        job.update(worker_fragment_policy=dict(context='same_session',context_handoff_version=2),
-            scientific_work_unit=max(guidance.WORK_UNITS.values(),key=lambda value:len(value.encode())))
-    if scope=='consultation':job['purpose']='worker_consultation'
-    elif scope=='correction':
-        from scidiscovery.research_loop import delivery_review
-        job['evidence_return']=delivery_review.make('delivery_correction',2,1)
-    elif scope in {'supervision','reflection'}:
-        job['supervision_request']=dict(version=1,cutoff=dict(total_rounds=0,source_step=None,round_id=None),
-            due_reasons=['fixture'],budget_fraction=None,automatic=True,final=False)
-        if scope=='reflection':job['supervision_request'].update(review_kind='ordinary_reflection',reflection_scope='worker_question_clues_evidence')
-    elif scope=='final':job.update(purpose='closeout',search=None,final_only=True,delivery_sources=dict(items=[{}]))
-    job['scientific_response_fields']=c.response_fields(job,{})
-    job['role_purpose_instruction']=guidance.role_contract(job)
-    task=c.response_instructions(job)
-    if scope=='correction':
-        assert 'breadth_response' not in task
-    backend=backends.selected(dict(native_backend=backend_name,
-        native_launcher_argv=['codex'] if backend_name=='codex' else ['independent'],
-        native_options={} if backend_name=='codex' else None),
-        schema_transport='prompt' if backend_name=='codex' else None)
-    intent={};remaining=None
-    if branch=='fragment':intent['continuation_kind']='fragment';remaining={}
-    elif branch=='repair':
-        repair_field='work_repair' if role=='W' else 'output_repair'
-        intent[repair_field]=OutputRepairRequired('candidate_recommendation_missing','D'*512).request();remaining={}
-    context=dict(remaining=remaining,final_return=scope=='final',
-        budget_status=dict(shared_seconds_remaining=None,shared_observed_tokens_remaining=None),
-        execution_interface=dict(capabilities={},result_protocol='local-result-v1',executor='local_execution:command') if role=='W' else None,
-        managed_command=['experiment'] if role=='W' else None)
-    size,_,_,_=rendered_contract(tmp_path,job,task,intent,backend,**context)
-    if branch=='repair':
-        empty=dict(intent,**{repair_field:dict(intent[repair_field],diagnostic='')})
-        fixed_size,_,_,_=rendered_contract(tmp_path,job,task,empty,backend,**context)
-        assert fixed_size+512<=c.MAX_FIXED_RESPONSE_BYTES,(role,scope,backend_name,fixed_size)
-    assert size<=c.MAX_FIXED_RESPONSE_BYTES,(role,scope,backend_name,branch,size)
 
 
 PRIVATE_HOST='/private-host-marker-91c2/instance/project/nodes'

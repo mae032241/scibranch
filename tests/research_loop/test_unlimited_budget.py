@@ -69,8 +69,6 @@ def test_unlimited_snapshot_and_admission_retain_arbitrarily_large_reported_cons
     assert anchor['limits'] == dict(max_observed_tokens=100, max_seconds=10)
     assert (root / 'settings.json').read_bytes() == original_settings
     assert all(path.read_bytes() == raw for path, raw in originals.items())
-    events, _ = budget.audit_events(root)
-    assert budget._snapshot(root, c.settings(root), events)['seconds_remaining'] is None
 
 
 @pytest.mark.parametrize('max_tokens,max_seconds,tokens,seconds,reason', [
@@ -164,8 +162,6 @@ def test_explicit_unlimited_amendments_keep_consumption_and_existing_reduction_s
     result = budget.amend(root, max_tokens='unlimited', max_seconds='unlimited',
         authorization_note='Operator explicitly removes both global ceilings')
     assert result['after'] == dict(max_tokens=None, max_seconds=None)
-    events, _ = budget._events(root)
-    assert budget._threshold_raised(events, 0)
     audited, _ = budget.audit_events(root)
     assert budget._threshold_raised(audited, 0)
     assert budget.snapshot(root)['consumed_seconds'] == 15

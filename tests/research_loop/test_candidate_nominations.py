@@ -9,7 +9,7 @@ from scidiscovery.research_loop import (candidate_nominations as nominations,
     candidate_refs, cli, contracts as c, delivery, execution, experiments,
     generic_results, history, budget, search)
 from execution_fixtures import execution_registry
-from test_breadth_science import prepare, h, findings, run as run_observation
+from test_breadth_science import prepare, h, findings
 from test_history_handoff import finish
 
 
@@ -24,13 +24,6 @@ def accepted_worker(root,tmp_path):
     selected=c.settings(root,job).get('execution_config') or dict(executor='local_execution:command',configuration=dict(run_argv=[sys.executable],max_seconds=30))
     config=experiments.configure(root,2,selected['executor'],selected['configuration'],c.workspace(root,2)/'work/experiment-config.json')
     return job,config
-
-
-def failed_worker_observation(root,tmp_path):
-    """Capture a genuine nonzero Local exit through the original host owner."""
-    _,config=accepted_worker(root,tmp_path)
-    reply=run_observation(root,config,'P',failed=True)
-    assert reply['status']=='known_failed'
 
 
 def declaration():

@@ -1,34 +1,12 @@
-"""Verified permanent non-submission is retained, never a scientific observation.
-
-Only the transport and gate dependencies are trusted stand-ins. Retirement,
-archival, W sealing/assessment and A screening use their production validators.
-No process, solver, actual authorization or independence qualification is claimed.
-"""
-import io
+"""Verified non-submission releases resources only against exact original evidence."""
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
 
-from scidiscovery.artifact_agent.schema.execution import ExecutionAdmission, LocalFileDescriptor
-from scidiscovery.artifact_agent.schema.common import canonical_json
-from scidiscovery.research_loop import (contracts as c, controller, execution, experiment_client,
-    experiments as e, history, search, worker_delivery)
-from scidiscovery.research_loop.output_repair import WorkRepairRequired
-from scidiscovery.research_loop.protocol import stage_scope
-from tcad_artifact.managed_execution import TCADManagedExecution
+from scidiscovery.artifact_agent.schema.execution import LocalFileDescriptor
+from scidiscovery.research_loop import budget, contracts as c, experiments as e, qualification as q
 from execution_fixtures import execution_registry
-from tests.operations.test_runtime_plugin_configuration import (
-    _ManagedTCADBackend, _small_resolved_execution_package)
-from test_breadth_science import prepare, h, worker, findings, a
-from test_history_handoff import finish
-from test_worker_delivery import output, tree
-
-
-
-
-from contextlib import nullcontext
-from copy import deepcopy
-from scidiscovery.research_loop import budget, qualification as q
 
 
 @pytest.fixture

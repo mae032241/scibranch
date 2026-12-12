@@ -3,7 +3,7 @@ import copy
 
 import pytest
 
-from scidiscovery.research_loop import accepted_budget, budget, contracts as c, controller, correction, delivery_review, guidance, supervision
+from scidiscovery.research_loop import accepted_budget, budget, contracts as c, controller, correction, delivery_review, guidance, protocol, supervision
 from scidiscovery.research_loop.output_repair import OutputRepairRequired
 from test_worker_e_consultation import QUESTION, instance, next_job, publish
 from test_adaptive_a_budget import _prepare_publication_instance
@@ -67,7 +67,7 @@ def test_explicit_operational_review_merges_exact_w_consultation_and_charges_onc
 
 
 def test_separate_current_final_contract_keeps_its_actions(tmp_path):
-    final=dict(role='A',step=2,research_strategy_version=3,advisory_scope_version=1,
+    final=dict(role='A',step=2,handoff_protocol=protocol.CURRENT,
         evidence_return=delivery_review.make('delivery_review',1,0))
     assert not guidance.advisory_assessment(final)
     assert c.result_schema('A',**c.response_options(final))['properties']['next_action']['enum']==[

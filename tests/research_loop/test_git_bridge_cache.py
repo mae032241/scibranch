@@ -13,11 +13,6 @@ from scidiscovery.research_loop import (budget,code_versions,contracts as c,expe
     submission_ledger,worker_execution_bridge as bridge)
 
 
-def _saved(path,value):
-    path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(e.encoded(value))
-    return e.proof(path)
-
-
 def _replaced(path,raw):
     replacement=path.with_name(path.name+'.replacement');replacement.write_bytes(raw);replacement.replace(path)
 

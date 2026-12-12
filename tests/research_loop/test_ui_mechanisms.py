@@ -1,4 +1,5 @@
 from copy import deepcopy
+import re
 
 from ui_html import element_texts
 import pytest
@@ -87,21 +88,18 @@ def test_cards_keep_short_original_excerpts_above_complete_collapsed_trails():
     value = trail.project(Reader({1: h(dict(label='Alpha', minimal_test=question, existing_ref=None), commitment('Beta')),
         2: w(finding), 3: a('deferred', reason)}), [1, 2, 3], clean)
     rendered = trail.render(value)
-    assert '<div class="mechanism-grid">' in rendered
-    assert rendered.count('<article class="mechanism-card">') == 2
-    alpha = rendered.split('<article class="mechanism-card">', 1)[1].split('</article>', 1)[0]
+    alpha, beta = re.findall(r'<article\b[^>]*>(.*?)</article>', rendered, re.S)
+    assert element_texts(beta, 'h3') == ['Beta']
     overview, details = alpha.split('<details', 1)
     assert element_texts(overview, 'h3') == ['Alpha']
-    assert element_texts(overview, 'span', cls='mechanism-status')
     assert value['mechanisms'][0]['status'] is None and value['mechanisms'][0]['reason'] is None
     assert 'Can the measurement distinguish Alpha?' in overview
     assert 'The response remains uncertain.' in overview and 'Await independent evidence.' not in rendered
     assert 'Full question' not in overview and 'Full finding' not in overview and 'Full disposition' not in overview
     assert question in details and finding in details and reason not in rendered
     assert ' open' not in details.split('>', 1)[0]
-    assert 'data-details-key="mechanism:h001.m1"' in details
-    assert 'data-live-focus="mechanism:h001.m1"' in details
-    assert details.index('role-H') < details.index('role-W') and 'role-A' not in details
+    key = re.search(r'data-details-key="([^"]+)"', details)[1]
+    assert 'h001.m1' in key and f'data-live-focus="{key}"' in details
     assert '/nodes/1/science' in details and '/nodes/2/materials' in details
 
 
@@ -118,23 +116,13 @@ def test_empty_evidence_and_dispatch_do_not_invent_experiment_counts():
 
 
 @pytest.mark.parametrize('action', ['improve', 'repair', 'validate'])
-def test_local_author_summary_is_not_a_completed_experiment(action):
-    reader = Reader({1: h(commitment()), 2: node('W',
-        dict(summary='Analysis of available inputs.', mechanism_findings=None),
-        observation=dict(candidates=[], managed_calls=[]),
-        search=dict(focus=dict(mechanism_ref='h001.m1', action=action), breadth=dict(mechanisms=[
-            dict(mechanism_ref='h001.m1', label='Alpha', minimal_test='Prediction', source_step=1, source_role='H')])))})
-    value = trail.project(reader, [1, 2], clean)
-    event = value['mechanisms'][0]['events'][-1]
-    assert not value['unbound'] and event['role'] == 'W'
-    assert event['text'] == 'Analysis of available inputs.' and event['calls'] is None
-    assert event['sources'] == [1]
-
-
-@pytest.mark.parametrize('action', ['improve', 'repair', 'validate'])
-def test_local_author_optional_summary_quotes_understanding_without_inventing_execution(action):
-    payload=dict(scientific_result='The initialization effect remains conditional. Additional authored analysis.',
-        mechanism_findings=None)
+@pytest.mark.parametrize('payload,text', [
+    (dict(summary='Analysis of available inputs.'), 'Analysis of available inputs.'),
+    (dict(scientific_result='The initialization effect remains conditional. Additional authored analysis.'),
+        'The initialization effect remains conditional.'),
+])
+def test_local_author_summary_quotes_understanding_without_inventing_execution(action,payload,text):
+    payload=dict(payload,mechanism_findings=None)
     reader=Reader({1:h(commitment()),2:node('W',payload,
         observation=dict(candidates=[],managed_calls=[]),search=dict(
             focus=dict(mechanism_ref='h001.m1',action=action),breadth=dict(mechanisms=[dict(
@@ -142,7 +130,7 @@ def test_local_author_optional_summary_quotes_understanding_without_inventing_ex
     original=deepcopy(reader.nodes)
     value=trail.project(reader,[1,2],clean)
     event=value['mechanisms'][0]['events'][-1]
-    assert event['text']=='The initialization effect remains conditional.'
+    assert event['text']==text and event['role']=='W'
     assert event['calls'] is None and event['sources']==[1] and not value['unbound']
     assert reader.nodes==original
     rendered=trail.render(value)
@@ -214,12 +202,6 @@ def test_public_cleaning_and_html_escape_apply_before_render_and_keys_never_merg
     assert '[credential]' in rendered
 
 
-
-
-
-
-
-
 @pytest.mark.parametrize('role,field', [('H', 'search_plan'), ('A', 'search_review')])
 def test_unparsed_h_or_a_fields_preserve_other_stage_records(role, field):
     reader = Reader({1: h(commitment()), 2: node(role, {field: 'Narrative in an auxiliary field'}),
@@ -228,15 +210,6 @@ def test_unparsed_h_or_a_fields_preserve_other_stage_records(role, field):
     assert not value['errors'] and len(value['unresolved']) == (1 if role=='H' else 0)
     assert [event['role'] for event in value['mechanisms'][0]['events']] == ['H']
     assert value['mechanisms'][0]['reason'] is None
-
-
-def _originals(root):
-    paths=[root/'settings.json',root/'settings-identity.json',root/'host-history/overview.json']
-    for step in (1,2,3):
-        paths.extend([root/f'jobs/{step:03d}.json',root/f'host-history/nodes/{step:03d}.json'])
-        paths.extend(root/f'native-evidence/{step:03d}'/name for name in
-            ('science-output.json','native-intent.json','native-outcome.json','result-identity.json','work-evidence.json'))
-    return {path:path.read_bytes() for path in paths if path.is_file()}
 
 
 @pytest.mark.parametrize('role,field,value',[

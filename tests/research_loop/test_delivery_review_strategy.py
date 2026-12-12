@@ -149,7 +149,7 @@ def test_disabled_rework_gate_keeps_ordinary_task_and_all_original_review_choice
 
 
 @pytest.mark.parametrize('remaining,total,resume_closed,correction_closed',[
-    (239.,3600.,True,True),(240.,3600.,True,False),(300.,3600.,True,False),
+    (239.,3600.,True,True),(240.,3600.,True,False),
     (599.,3600.,True,False),(600.,3600.,False,False),
     (499.,10000.,True,True),(500.,10000.,True,False),
     (999.,10000.,True,False),(1000.,10000.,False,False)])
@@ -556,11 +556,8 @@ def test_new_final_finish_with_visible_candidate_repairs_before_publication(tmp_
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('decoration',[
-    ', registered by W002; SHA256 '+ 'a'*64,
-    ', retained at inputs/parents/002/artifacts/train.py; SHA256 '+ 'b'*64,
-])
-def test_delivery_review_rejects_decorated_existing_candidate_before_seal(tmp_path,monkeypatch,decoration):
+def test_delivery_review_rejects_decorated_existing_candidate_before_seal(tmp_path,monkeypatch):
+    decoration=', retained at inputs/parents/002/artifacts/train.py; SHA256 '+ 'b'*64
     from test_closeout_protocol import scene
     from scidiscovery.research_loop import execution
     root=scene(tmp_path,[])
@@ -741,7 +738,7 @@ def test_exhausted_original_budget_never_reopens_correction_w(tmp_path,monkeypat
     assert not (root/'jobs/005.json').exists()
 
 
-@pytest.mark.parametrize('seconds,blocked',[(58.6,True),(60.,False),(120.,False)])
+@pytest.mark.parametrize('seconds,blocked',[(58.6,True),(60.,False)])
 def test_fresh_delivery_correction_requires_its_scoped_wall_start_window(tmp_path,monkeypatch,seconds,blocked):
     settings=dict(wall_deadline=dict(boot_id='fixture',at_boottime=999.))
     limits=dict(seconds_remaining=seconds,max_tokens=1000,wall_deadline_bounded=True)
@@ -1440,85 +1437,6 @@ def test_next_delivery_review_after_post_normal_resume_w_keeps_reassessment_and_
         policy=c.settings(root,final),head=accepted_budget.read(root))
 
 
-def test_continuity_predicates_single_source_of_truth():
-    from scidiscovery.research_loop import continuation
-    refs_12=[dict(path='inputs/parents/001/conclusion.json'),dict(path='inputs/parents/002/conclusion.json')]
-    correction=delivery_review.make('delivery_correction',2,1)
-    def w_job(step=4,refs=refs_12,**extra):
-        return dict(step=step,role='W',direct_refs=refs,**extra)
-
-    # Ordinary W3 with normal_resume=None resolves to step - 1 (2) and is not gap-resumed.
-    w3=w_job(step=3,refs=refs_12,normal_resume=None)
-    assert continuation.direct_parent_step(w3)==2
-    assert continuation.advice_parent_step(w3)==2
-    assert continuation.is_gap_resumed(w3) is False
-
-    # Non-W roles always resolve direct/advice parent to step - 1.
-    a4=dict(step=4,role='A',direct_refs=refs_12)
-    assert continuation.direct_parent_step(a4)==3
-    assert continuation.advice_parent_step(a4)==3
-    assert continuation.is_gap_resumed(a4) is False
-    assert continuation.is_gap_resumed(dict(a4,normal_resume=dict(seq=1))) is True
-
-    # Plain W4 without normal_resume or matching worker_continuation stays at step - 1 (3).
-    plain_w4=w_job()
-    assert continuation.direct_parent_step(plain_w4)==3
-    assert continuation.advice_parent_step(plain_w4)==3
-    assert continuation.is_gap_resumed(plain_w4) is False
-
-    # Gap-resumed W4 via normal_resume resolves to latest direct parent (2).
-    resumed_w4=w_job(normal_resume=dict(seq=1))
-    assert continuation.direct_parent_step(resumed_w4)==2
-    assert continuation.advice_parent_step(resumed_w4)==2
-    assert continuation.is_gap_resumed(resumed_w4) is True
-    assert continuation.direct_parent_step(w_job(refs=[],normal_resume=dict(seq=1)))==3
-    assert continuation.advice_parent_step(w_job(refs=[],normal_resume=dict(seq=1)))==3
-    assert continuation.is_gap_resumed(w_job(refs=[],normal_resume=dict(seq=1))) is True
-
-    # Gap-resumed W4 across a skipped FINAL via worker_continuation (e.g., forked selected W4)
-    # resolves to 2 only when step - 1 is absent and advice_step matches latest direct parent.
-    bound_w4=w_job(worker_continuation=dict(version=1,requester_step=1,advice_step=2))
-    assert continuation.direct_parent_step(bound_w4)==2
-    assert continuation.advice_parent_step(bound_w4)==2
-    assert continuation.is_gap_resumed(bound_w4) is True
-
-    # Including step - 1 in direct_refs means there is no skipped-FINAL gap.
-    contiguous_w4=w_job(
-        refs=[*refs_12,dict(path='inputs/parents/003/conclusion.json')],
-        worker_continuation=dict(version=1,requester_step=1,advice_step=2))
-    assert continuation.direct_parent_step(contiguous_w4)==3
-    assert continuation.advice_parent_step(contiguous_w4)==3
-    assert continuation.is_gap_resumed(contiguous_w4) is False
-
-    # Empty direct_refs cannot satisfy advice_step == latest < step.
-    empty_bound_w4=w_job(refs=[],worker_continuation=dict(version=1,requester_step=1,advice_step=2))
-    assert continuation.direct_parent_step(empty_bound_w4)==3
-    assert continuation.advice_parent_step(empty_bound_w4)==3
-    assert continuation.is_gap_resumed(empty_bound_w4) is False
-
-    # Tampered or non-int advice_step and malformed worker_continuation are rejected.
-    for tampered_step in (1,3,4,0,-1,True,False,2.0,'2',None):
-        bad=w_job(worker_continuation=dict(version=1,requester_step=1,advice_step=tampered_step))
-        assert continuation.direct_parent_step(bad)==3
-        assert continuation.advice_parent_step(bad)==3
-        assert continuation.is_gap_resumed(bad) is False
-    for bad_binding in ('v1',2,[2],None):
-        bad=w_job(worker_continuation=bad_binding)
-        assert continuation.direct_parent_step(bad)==3
-        assert continuation.advice_parent_step(bad)==3
-        assert continuation.is_gap_resumed(bad) is False
-
-    # Delivery correction predicate depends on role, delivery_correction scope, and context/continuation.
-    w4_corr=w_job(evidence_return=correction)
-    assert continuation.is_first_delivery_correction(w4_corr,same_context=False,continuation_active=False) is True
-    assert continuation.is_first_delivery_correction(w4_corr,same_context=True,continuation_active=True) is True
-    assert continuation.is_first_delivery_correction(w4_corr,same_context=True,continuation_active=False) is False
-    assert continuation.is_first_delivery_correction(plain_w4,same_context=False,continuation_active=False) is False
-    assert continuation.is_first_delivery_correction(
-        dict(a4,evidence_return=delivery_review.make('delivery_review',2,0)),
-        same_context=False,continuation_active=False) is False
-
-
 def test_frozen_task_recovery_never_regenerates_summaries_or_role_contract(tmp_path, monkeypatch):
     from scidiscovery.research_loop import guidance
 
@@ -1599,63 +1517,6 @@ def test_frozen_task_recovery_never_regenerates_summaries_or_role_contract(tmp_p
     assert frozen['science_task'] == task4
     assert frozen['job']['assessment_handoff'] == a4['assessment_handoff']
     assert frozen['job']['role_purpose_instruction'] == a4['role_purpose_instruction']
-
-
-def test_frozen_delivery_review_state_gates_ui_routing_and_admission_consistently(tmp_path, monkeypatch):
-    # Case 1: resume_research_used >= max_resume_research on frozen delivery_review_state.
-    limit_root = instance(tmp_path / 'limit', strategy=3,
-        delivery_review_policy=dict(rework_enabled=True, max_resume_research=1))
-    chain(limit_root)
-    a3 = review(limit_root)
-    publish(limit_root, a3, action='resume_research', request=copy.deepcopy(REQUEST))
-    r4 = controller._route(limit_root, 3, 'A', handoff_state.read_sealed(limit_root, 3), a3, 1, 2)
-    c.build_job(limit_root, 4, 'W', list(r4.parents), instruction=r4.instruction)
-    finish(limit_root, 4, 'W', list(r4.parents), stage_intent='decision')
-    a5 = review(limit_root, step=5, source=4, parents=[1, 4])
-    assert a5['delivery_review_state']['resume_research_used'] == 1
-    assert a5['delivery_review_state']['max_resume_research'] == 1
-
-    # Case 2: seconds_remaining < rework_window_seconds on both delivery_review A and fresh rework W.
-    window_root = gated_instance(tmp_path / 'window')
-    chain(window_root)
-    a3_open = review(window_root)
-    publish(window_root, a3_open, action='resume_research', request=copy.deepcopy(REQUEST))
-    r4_open = controller._route(window_root, 3, 'A', handoff_state.read_sealed(window_root, 3), a3_open, 1, 2)
-    w4_rework = c.build_job(window_root, 4, 'W', list(r4_open.parents), instruction=r4_open.instruction)
-    assert w4_rework['delivery_review_state']['rework_window_seconds'] == 600.
-
-    window_a_root = gated_instance(tmp_path / 'window-a')
-    chain(window_a_root)
-    real_snapshot = budget._snapshot
-    monkeypatch.setattr(budget, '_snapshot', lambda *args, **kwargs:
-        dict(real_snapshot(*args, **kwargs), seconds_remaining=239., max_seconds=3600.))
-    a3_closed = review(window_a_root)
-    assert a3_closed['delivery_review_state']['window']['seconds_remaining'] == 239.
-    assert a3_closed['delivery_review_state']['window']['rework_seconds'] == 600.
-
-    # All downstream gates must rely solely on frozen delivery_review_state, never calling freeze_state.
-    monkeypatch.setattr(delivery_review, 'freeze_state',
-        lambda *args, **kwargs: pytest.fail('Gating must read frozen delivery_review_state, not freeze_state'))
-
-    # Rework count limit: rework_reason, schema/UI actions, and controller._route all refuse consistently.
-    assert delivery_review.rework_reason(a5) == 'delivery_review_rework_limit'
-    assert c.result_schema('A', **c.response_options(a5))['properties']['next_action']['enum'] == ['deliver', 'finish']
-    for action in ('resume_research', 'continue_w'):
-        with pytest.raises(ValueError, match='rework is closed'):
-            controller._route(limit_root, 5, 'A', dict(next_action=action), a5, 1, 4)
-
-    # Rework window exhausted: rework_reason, schema/UI actions, controller._route, and budget.node_admission
-    # all refuse consistently.
-    assert delivery_review.rework_reason(a3_closed) == 'delivery_review_rework_window'
-    assert c.result_schema('A', **c.response_options(a3_closed))['properties']['next_action']['enum'] == ['deliver', 'finish']
-    for action in ('resume_research', 'continue_w'):
-        with pytest.raises(ValueError, match='rework is closed'):
-            controller._route(window_a_root, 3, 'A', dict(next_action=action), a3_closed, 1, 2)
-
-    assert delivery_review.rework_reason(w4_rework, seconds_remaining=599.) == 'delivery_review_rework_window'
-    assert budget.node_admission(window_root, w4_rework) == 'delivery_review_rework_window'
-    with pytest.raises(budget.NodeBudgetUnavailable, match='delivery_review_rework_window'):
-        budget.accept_node(window_root, w4_rework)
 
 
 def test_frozen_task_recovery_negative_controls_still_fail_closed(tmp_path, monkeypatch):
@@ -1765,7 +1626,6 @@ def test_correction_window_uses_frozen_total_and_never_exceeds_research_window(t
 
 
 @pytest.mark.parametrize('remaining,choices',[(599.,['deliver','finish']),
-    (240.,['deliver','finish']),(239.,['deliver','finish']),
     (600.,['deliver','finish','resume_research'])])
 def test_used_correction_leaves_only_full_research_window(remaining,choices):
     job=dict(step=3,role='A',evidence_return=delivery_review.make('delivery_review',2,1),

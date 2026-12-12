@@ -416,36 +416,3 @@ def test_file_submission_preserves_async_handle_and_terminal_append(tmp_path,mon
         (slot/'response.json').unlink();(slot/'submit.json').write_bytes(terminal_raw)
         assert wait_submission(slot,'S004',code=3)['result']['status']=='integrity_error'
         assert len(e.Records(config).calls())==1
-
-
-PUBLIC_CLI = '''import argparse,os,subprocess,sys
-from pathlib import Path
-RUN_DIR=Path(os.environ['EXP_RUN_DIR']);RUNNER=Path(os.environ['EXP_RUNNER'])
-def cmd_run(args):
- script=args.script.resolve()
- RUN_DIR.mkdir(parents=True,exist_ok=True)
- rc = subprocess.call([sys.executable, str(RUNNER), str(script)])
- sys.exit(rc)
-parser=argparse.ArgumentParser();sub=parser.add_subparsers(dest='command',required=True)
-run=sub.add_parser('run');run.add_argument('--script',type=Path,required=True)
-args=parser.parse_args();cmd_run(args)
-'''
-
-PUBLIC_RUNNER = '''import json,os,subprocess,sys
-from pathlib import Path
-RESULTS_LOG=Path(os.environ['EXP_RUN_DIR'])/'results.jsonl'
-def main():
- source=Path(sys.argv[1]).resolve()
- child=subprocess.run([sys.executable,str(source)],capture_output=True,text=True)
- print(child.stdout,end='');print(child.stderr,end='',file=sys.stderr)
- rows=RESULTS_LOG.read_text().splitlines() if RESULTS_LOG.exists() else []
- run_id=len(rows)+1;model=RESULTS_LOG.parent/f'model_run{run_id}.pkl'
- model.write_bytes(b'inert engineering transport fixture; no scientific model')
- rec=dict(run_id=run_id,script=str(source),ok=child.returncode==0,wall_seconds=.001,
-  model_path=str(model),val_score=.5,val_acc=.5)
- with open(RESULTS_LOG, 'a') as f:
-  f.write(json.dumps(rec) + '\\n')
- print(json.dumps(rec, indent=2))
- sys.exit(0 if rec.get('ok') else 1)
-if __name__=='__main__':main()
-'''

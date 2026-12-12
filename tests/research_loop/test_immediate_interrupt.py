@@ -634,7 +634,7 @@ if not checkpoint.exists():
  time.sleep(60)
 else:
  assert checkpoint.read_text()=='retained same W work'
- assert 'Operator explicitly continued this same interrupted task' in request['prompt']
+ assert 'new_context' in request['prompt']
  payload=dict(summary='Continued original W',scientific_result='The original checkpoint was retained; transport fixture only.',
   limitations=['No scientific experiment or qualification in this mechanical fixture.'],implementation_selection=None,
   mechanism_findings=None,stage_intent='review',

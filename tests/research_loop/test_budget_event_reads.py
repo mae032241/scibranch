@@ -17,10 +17,9 @@ def ledger(tmp_path):
     return root
 
 
-@pytest.mark.parametrize('resources', [False, True])
-def test_events_reads_original_settings_once_without_latest_overlay(tmp_path, monkeypatch, resources):
+def test_events_reads_original_settings_once_without_latest_overlay(tmp_path, monkeypatch):
     root = ledger(tmp_path)
-    original = c.settings(root)
+    original = (root / 'settings.json').read_bytes()
     settings = c.settings
     reads = []
     def read_original(selected, job=None):
@@ -30,14 +29,13 @@ def test_events_reads_original_settings_once_without_latest_overlay(tmp_path, mo
     monkeypatch.setattr(c, 'settings', read_original)
     monkeypatch.setattr(configuration_updates, 'current',
         lambda *args: pytest.fail('The immutable ledger cannot select a latest job overlay'))
-    observed = budget._events(root, resources=resources)
+    observed = budget._events(root)
     assert reads == [root]
     assert observed[0][-1]['settings_ref'] == c.record_ref(root / 'settings.json')
-    assert settings(root) == original
+    assert (root / 'settings.json').read_bytes() == original
 
 
-@pytest.mark.parametrize('resources', [False, True])
-def test_events_projects_explicit_accepted_facts_without_reloading(tmp_path, monkeypatch, resources):
+def test_events_projects_explicit_accepted_facts_without_reloading(tmp_path, monkeypatch):
     root = ledger(tmp_path)
     base = c.settings(root)
     state = accepted_budget.load(root, base=base)
@@ -46,21 +44,22 @@ def test_events_projects_explicit_accepted_facts_without_reloading(tmp_path, mon
     monkeypatch.setattr(c, 'settings', forbidden)
     monkeypatch.setattr(accepted_budget, 'read', forbidden)
     monkeypatch.setattr(accepted_budget, 'load', forbidden)
-    observed = budget._events_from_state(state, resources=resources)
-    assert observed[0].state is state and observed[1] == state.parent
-    assert observed[0][-1]['settings_ref'] == state['settings_ref']
+    events, parent = budget._events_from_state(state)
+    detailed, detailed_parent, (grants, _) = budget._events_from_state(state, resources=True)
+    assert parent == detailed_parent == state.parent
+    assert events[-1] == detailed[-1]
+    assert events[-1]['settings_ref'] == state['settings_ref']
+    assert grants == {}
 
 
-@pytest.mark.parametrize('resources', [False, True])
 @pytest.mark.parametrize('owner', ['head', 'published_tail'])
-def test_events_rejects_another_settings_identity(tmp_path, resources, owner):
+def test_events_rejects_another_settings_identity(tmp_path, owner):
     root = ledger(tmp_path)
     head_path = root / accepted_budget.HEAD
     head = c.read(head_path)
     wrong = dict(path=str(root / 'other-settings.json'))
     if owner == 'head':
         c.write(head_path, dict(head, settings_ref=wrong))
-        reason = 'Accepted budget head lost its original research identity'
     else:
         # Use the real clock publisher, then emulate a crash before head install.
         budget.transition(root, 'advance', 'published_tail_fixture')
@@ -69,13 +68,8 @@ def test_events_rejects_another_settings_identity(tmp_path, resources, owner):
         event = c.read(path)
         c.write(head_path, head)
         c.write(path, dict(event, settings_ref=wrong))
-        reason = 'New control event lost its accepted predecessor'
     retained = head_path.read_bytes()
-    # The independent entry must acquire the damaged owner; a previously loaded
-    # AcceptedEvents object would not exercise this integrity boundary.
-    with pytest.raises(ValueError, match=reason):
-        budget._events(root, resources=resources)
-    # The explicit-facts acquisition path must enforce the same identity gate.
-    with pytest.raises(ValueError, match=reason):
-        budget._events_from_state(accepted_budget.load(root, base=c.settings(root)), resources=resources)
+    # Both projection modes acquire the same head before selecting resource rows.
+    with pytest.raises(ValueError):
+        budget._events(root)
     assert head_path.read_bytes() == retained

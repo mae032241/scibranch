@@ -416,34 +416,6 @@ def test_prepare_freezes_effective_mode(tmp_path,launcher,mode,expected):
     assert job['experiment_mode']==expected
 
 
-NATIVE='''import json,os,pathlib,subprocess,sys
-work=pathlib.Path(os.environ['THIN_HWA_WORKSPACE']);role=os.environ['THIN_HWA_ROLE']
-task=json.loads((work/'science-task.json').read_text());prompt=sys.stdin.read()
-payload=dict(summary=role+' finding',scientific_result='Synthetic observation only.',limitations=['No scientific qualification.'],implementation_selection=None)
-if role=='H':payload.update(next_action='experiment',route_reason='Measure explicit input',search_plan=None)
-if role=='W':
- assert 'Managed local experiments:' in prompt
- exp=work/'experiments/one';exp.mkdir(parents=True)
- (exp/'input.txt').write_text('42')
- (exp/'run.py').write_text('import json,pathlib\\nvalue=int(pathlib.Path("input.txt").read_text())\\npathlib.Path("artifacts/value.txt").write_text(str(value))\\npathlib.Path("artifacts/result.json").write_text(json.dumps({"version":1,"metrics":[{"name":"observation","value":value}],"outputs":[{"path":"artifacts/value.txt","label":"measured value"}]}))\\n')
- run=subprocess.run([sys.executable,'-m','scidiscovery.research_loop.experiments','--config',str(work/'work/experiment-config.json'),'run','--experiment-dir',str(exp),'--script',str(exp/'run.py')],capture_output=True,text=True)
- assert run.returncode==0,(run.stdout,run.stderr)
- payload.update(stage_intent='review',mechanism_findings=None)
-if role=='A':
- index=json.loads((work/task['lineage']['indexes']['experiments']).read_text())
- call=index['experiments'][0]
- assert call['execution_status']=='known_success' and call['result_status']=='available',call
- assert call['metrics']==[{'name':'observation','value':42}]
- observed=next(row['path'] for row in call['outputs'] if row['path'].endswith('/value.txt'))
- assert (work/observed).read_text()=='42'
- payload.update(next_action='finish',route_reason='Retain bounded evidence',candidate_recommendation=None,search_review=None,progress_assessment=None,decision_request=None,portfolio_review=None,
-  scientific_result='Read exact retained observation: [value]('+observed+').')
-args=sys.argv[1:];pathlib.Path(args[args.index('--output-last-message')+1]).write_text(json.dumps(payload))
-print(json.dumps({'type':'thread.started','thread_id':'fixture-'+role}),flush=True)
-print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'cached_input_tokens':0,'output_tokens':5}}),flush=True)
-'''
-
-
 @pytest.mark.process_e2e
 @pytest.mark.parametrize('direction',[[],{}])
 def test_r2_structured_scientific_direction_preserves_completion(local,direction):

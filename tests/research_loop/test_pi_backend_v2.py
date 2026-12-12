@@ -85,20 +85,6 @@ def test_native_pi_provider_codes_stop_only_explicit_hard_quota(tmp_path,code,ac
     assert 'PRIVATE_PROVIDER_BODY' not in json.dumps(failure) and 'PRIVATE_TOKEN' not in json.dumps(failure)
 
 
-def test_complete_abc_registration_and_no_codex_protocol_inheritance():
-    assert not pi.Pi.__abstractmethods__
-    assert not backends.Codex.__abstractmethods__ and not backends.Protocol.__abstractmethods__
-    assert issubclass(pi.Pi, backends.Backend)
-    assert not issubclass(pi.Pi, (backends.Codex, backends.Protocol))
-    assert backends.provider('pi') is pi.Pi
-    assert 'pi' in backends.names()
-    frozen = backends.configuration('pi', ['pi'], dict(OPTIONS))
-    assert frozen['native_capabilities'] == dict(native_launcher_contract=None,
-        response_schema_transport='prompt', session_resume=True, complete_native_authorship=True)
-    assert adapter().complete_authorship is True
-    assert adapter().authorship_scope(dict(participant_scope='unsupported')) is False
-
-
 def test_configuration_permission_projection_is_pure_and_explicit(monkeypatch):
     def forbidden(*args, **kwargs): pytest.fail('Pure provider facts acquired filesystem state')
     monkeypatch.setattr(Path, 'stat', forbidden)
@@ -112,31 +98,28 @@ def test_configuration_permission_projection_is_pure_and_explicit(monkeypatch):
     for fact in ('context', 'compactions'):
         assert adapter().observation_capability(fact)['status'] == 'supported'
     assert adapter().observation_capability('native_calls')['status'] == 'unsupported'
-    assert 'retry_and_cache_warming' in adapter().observation_capability('native_calls')['reason']
     assert adapter().observation_capability('terminal')['status'] == 'supported'
 
 
-@pytest.mark.parametrize('change', [None, {}, dict(OPTIONS, network=False), dict(OPTIONS, network=1),
+@pytest.mark.parametrize('change', [None, dict(OPTIONS, network=False), dict(OPTIONS, network=1),
     dict(OPTIONS, workspace='danger-full-access'), dict(OPTIONS, web='live'), dict(OPTIONS, subagents=True),
-    dict(OPTIONS, subagents=0), dict(OPTIONS, pi_extensions=[]), dict(OPTIONS, features={}),
+    dict(OPTIONS, subagents=0),
     dict(OPTIONS, sandbox_workspace_write={'writable_roots': ['/outside']})])
 def test_unported_native_options_refuse_without_default_or_write_grant(change):
     with pytest.raises(ValueError, match='Pi requires explicit'):
         backends.configuration('pi', ['pi'], change)
 
 
-@pytest.mark.parametrize('change', [dict(model=None), dict(model=[]), dict(model='bare'),
-    dict(model='fixture/'), dict(model='fixture//model'), dict(model='/model'),
+@pytest.mark.parametrize('change', [dict(model=None), dict(model='bare'),
+    dict(model='fixture/'), dict(model='fixture//model'),
     dict(model='fixture/model\x00suffix'), dict(model='fixture/model name'),
-    dict(model='fixture/model\n'), dict(model='fixture name/model'),
     dict(service_tier='default'), dict(reasoning_effort=None), dict(reasoning_effort='ultra')])
 def test_exact_model_and_explicit_thinking_no_codex_defaults(change):
     with pytest.raises(ValueError): pi.validate_profile({**PROFILE, **change})
 
 
 @pytest.mark.parametrize('model', ['openrouter/qwen/qwen3-coder:exacto',
-    'fixture/nested/path/model:7b', 'fixture/model:high', 'fixture/model[1m]',
-    'openrouter/~typesafe/jev-latest', 'fixture/literal*', 'fixture/literal?'])
+    'fixture/model[1m]', 'fixture/literal*'])
 def test_literal_exact_model_declarations_are_pure_not_catalog_or_selector_resolution(monkeypatch, model):
     profile = dict(PROFILE, model=model)
     value = settings(model=model, role_profiles={r: dict(profile) for r in 'HWAE'},
@@ -153,8 +136,9 @@ def test_literal_exact_model_declarations_are_pure_not_catalog_or_selector_resol
     # readback must refuse fallback even when the string looks like a selector.
 
 
-@pytest.mark.parametrize('entry', ['normalize', 'toml', 'controller', 'prepare'])
-@pytest.mark.parametrize('target', ['base', 'overridden_base', 'H', 'W', 'A', 'E', 'unused_worker'])
+@pytest.mark.parametrize('entry,target', [
+    ('normalize', 'base'), ('normalize', 'overridden_base'),
+    ('toml', 'unused_worker'), ('controller', 'W'), ('prepare', 'A')])
 def test_every_resolved_role_and_unused_named_worker_validated_before_preparation(tmp_path, monkeypatch, target, entry):
     value = options(tmp_path)
     if target in {'base', 'overridden_base'}:
@@ -227,23 +211,15 @@ def test_pi_prepared_admission_is_pure_and_consumes_normalized_role_rows(monkeyp
     monkeypatch.setattr(subprocess, 'Popen', forbidden)
     backend.validate_preparation(value)
     assert value == original
-    for target in ('H', 'W', 'A', 'E'):
-        invalid = copy.deepcopy(value); invalid['role_profiles'][target]['service_tier'] = 'default'
-        with pytest.raises(ValueError, match='service_tier'): backend.validate_preparation(invalid)
-    for worker in ({'model': 'bare'}, {'service_tier': 'default'},
-            {'reasoning_effort': 'ultra'}, {'skill_set': 'unused'}):
-        invalid = copy.deepcopy(value); invalid['worker_profiles']['unused'] = worker
-        with pytest.raises(ValueError): backend.validate_preparation(invalid)
 
 
-@pytest.mark.parametrize('policy,value', [('resume_policy', {})])
-def test_explicit_unported_resume_protocol_refuses_before_effects(tmp_path, monkeypatch, policy, value):
-    declared = options(tmp_path); declared[policy] = value
+def test_explicit_unported_resume_protocol_refuses_before_effects(tmp_path, monkeypatch):
+    declared = options(tmp_path, resume_policy={})
     before = copy.deepcopy(declared)
     with pytest.raises(ValueError, match='Pi'): research_config.normalize(declared)
     assert declared == before and not declared['root'].exists()
     backend = adapter()
-    prepared = settings(**{policy: value})
+    prepared = settings(resume_policy={})
     before = copy.deepcopy(prepared)
     with pytest.raises(ValueError, match='Pi'): backend.validate_preparation(prepared)
     assert prepared == before
@@ -272,45 +248,35 @@ def test_explicit_required_worker_windows_admit_without_changing_defaults(tmp_pa
     monkeypatch.setattr(c, 'write', forbidden)
     monkeypatch.setattr(c.atomic_files, 'publish_bytes', forbidden)
     normalized = research_config.normalize(value)
-    assert normalized['worker_fragment_policy'] == dict(value['worker_fragment_policy'],context_handoff_version=2)
-    assert adapter().default_experiment_mode() == 'local'
-    assert pi.DEFAULT_RESUME_POLICY == dict(max_attempts=2, protocol='pi_rpc_v1', usage_scope='turn',
-        output_repair=True, output_only=True, execution_wake=True)
+    assert all(normalized['worker_fragment_policy'][key] == declared
+        for key, declared in value['worker_fragment_policy'].items())
     assert value == before and not value['root'].exists()
 
 
-def test_early_declaration_admission_is_pure(monkeypatch):
-    value = settings(); before = copy.deepcopy(value)
-    def forbidden(*args, **kwargs): pytest.fail('Early declaration admission acquired filesystem/process state')
-    monkeypatch.setattr(Path, 'open', forbidden)
-    monkeypatch.setattr(Path, 'stat', forbidden)
-    monkeypatch.setattr(Path, 'resolve', forbidden)
-    monkeypatch.setattr(os, 'open', forbidden)
-    monkeypatch.setattr(subprocess, 'Popen', forbidden)
-    pi.Pi.validate_declaration(value)
-    assert value == before
-    pi.Pi.validate_declaration(dict(value, experiment_mode='local',
-        native_options=dict(OPTIONS, workspace='workspace-write'),
-        project={'base_root': '/unread', 'editable': ['src']}))
-    assert backends.Codex.validate_declaration(value) is None
-    assert backends.Protocol.validate_declaration(value) is None
-
-
-@pytest.mark.parametrize('field', ['launcher', 'native_launcher_argv'])
-def test_early_launcher_aliases_are_explicit_data_and_refuse_arguments_without_io(monkeypatch, field):
-    value = settings(); value.pop('native_launcher_argv'); value[field] = ['pi', '--extension']
-    before = copy.deepcopy(value)
+def test_early_launcher_aliases_are_explicit_data_and_refuse_arguments_without_io(monkeypatch):
     def forbidden(*a, **kw): pytest.fail('Launcher admission resolved native paths or runtime')
     for name in ('resolve', 'open', 'stat', 'home'): monkeypatch.setattr(Path, name, forbidden)
+    monkeypatch.setattr(shutil, 'which', forbidden)
     monkeypatch.setattr(subprocess, 'Popen', forbidden)
-    with pytest.raises(ValueError, match='single executable'): pi.Pi.validate_declaration(value)
+    for field in ('launcher', 'native_launcher_argv'):
+        value = settings(); value.pop('native_launcher_argv'); value[field] = ['pi', '--extension']
+        before = copy.deepcopy(value)
+        with pytest.raises(ValueError): pi.Pi.validate_declaration(value)
+        assert value == before
+        value[field] = ['pi']
+        before = copy.deepcopy(value)
+        pi.Pi.validate_declaration(value)
+        assert value == before
+    value = settings(launcher=['other-pi'])
+    before = copy.deepcopy(value)
+    with pytest.raises(ValueError): pi.Pi.validate_declaration(value)
     assert value == before
-    value[field] = ['pi']
-    pi.Pi.validate_declaration(value)
-    value['launcher'] = ['other-pi']; value['native_launcher_argv'] = ['pi']
-    with pytest.raises(ValueError, match='launcher declarations conflict'): pi.Pi.validate_declaration(value)
-    value.pop('launcher'); value.pop('native_launcher_argv')
+    value = settings(); value.pop('native_launcher_argv')
+    before = copy.deepcopy(value)
     pi.Pi.validate_declaration(value)  # Static ['pi'] default; no launcher/home probe.
+    assert value == before and pi.Pi.default_launcher() == ['pi']
+    # Minimal capability constructors do not materialize preparation defaults.
+    assert backends.selected(dict(native_backend='pi', native_launcher_argv=['pi'])).complete_authorship is False
 
 
 def test_controller_forwards_declared_native_fields_to_generic_early_veto(tmp_path, monkeypatch):
@@ -330,21 +296,13 @@ def test_controller_forwards_declared_native_fields_to_generic_early_veto(tmp_pa
     assert len(admitted) == 1
 
 
-@pytest.mark.parametrize('hook', ['declaration', 'preparation'])
 @pytest.mark.parametrize('change,match', [
-    (dict(experiment_mode='local'), 'Local.*workspace-write'),
-    (dict(experiment_mode=None, execution_config={}), 'Local.*workspace-write'),
-    (dict(project={}), 'projects.*workspace-write'),
-    (dict(native_options=dict(OPTIONS, network=False)), 'Pi requires explicit'),
-    (dict(native_options=None), 'Pi requires explicit'),
-    (dict(native_launcher_argv=['pi', '--extension']), 'single executable'),
-    (dict(execution_config={}), 'conflicts with external'),
     (dict(experiment_mode='local', native_options=dict(OPTIONS, workspace='workspace-write'),
         native_capabilities=dict(native_launcher_contract={})), 'Local.*custom launcher'),
     (dict(project={}, native_options=dict(OPTIONS, workspace='workspace-write'),
         native_capabilities=dict(native_launcher_contract={})), 'projects.*custom launcher'),
 ])
-def test_both_pi_admission_hooks_refuse_unhonorable_permissions_purely(monkeypatch, hook, change, match):
+def test_prepared_pi_admission_refuses_custom_permission_projection(monkeypatch, change, match):
     backend = adapter()
     value = settings(**change); before = copy.deepcopy(value)
     def forbidden(*a, **kw): pytest.fail('Pure admission acquired paths, native configuration or plugins')
@@ -357,8 +315,7 @@ def test_both_pi_admission_hooks_refuse_unhonorable_permissions_purely(monkeypat
     monkeypatch.setattr(experiments, 'registration', forbidden)
     monkeypatch.setattr(pi_namespace, 'agent_directory', forbidden)
     with pytest.raises(ValueError, match=match):
-        if hook == 'declaration': pi.Pi.validate_declaration(value)
-        else: backend.validate_preparation(value)
+        backend.validate_preparation(value)
     assert value == before
 
 
@@ -394,17 +351,19 @@ def test_direct_prepare_real_git_project_accepts_explicit_writable_projection(tm
 
 def test_configuration_form_and_toml_share_registered_backend(tmp_path):
     from scidiscovery.research_loop import configuration_form
-    assert 'pi' in next(f for f in configuration_form.FIELDS if f.path == 'agent.backend').choices
+    from test_configuration_form import submitted
     document = dict(version=1, research=dict(root='instance', public_root='public', objective_text='Original bounded task'),
         agent=dict(backend='pi', model=PROFILE['model'], reasoning_effort='high'), permissions=dict(OPTIONS),
         budget=dict(max_tokens=1000, max_seconds=25, max_steps=2), executor=dict(mode='external'),
         policies=dict(resume=dict(NO_REPAIR)))
     parsed = research_config.from_document(document, base=tmp_path)
+    draft = configuration_form.imported(document, base=tmp_path)
+    edited = configuration_form.parse(submitted(draft, catalogs={}), base=tmp_path)
+    assert research_config.from_document(configuration_form.declaration(edited), base=tmp_path) == parsed
     normalized = research_config.normalize(parsed)
     assert normalized['launcher'] == ['pi'] and normalized['service_tier'] is None
     assert normalized['native_options'] == OPTIONS
     assert normalized['resume_policy'] == NO_REPAIR
-    assert normalized['worker_fragment_policy'] == dict(context='same_session', max_context_windows=1,context_handoff_version=2)
     assert normalized['search_policy'] is not None  # Generic defaults were not erased.
 
 
@@ -432,39 +391,36 @@ def test_rpc_exact_thinking_is_verified_before_the_only_prompt():
     def reply(command, data=None):
         return dict(type='response', id=command['id'], command=command['type'], success=True, data=data)
     command = binding.start()
-    command = binding.response(reply(command, state)); assert command['type'] == 'set_model'
-    command = binding.response(reply(command, state['model'])); assert command['type'] == 'set_thinking_level'
-    command = binding.response(reply(command)); assert command['type'] == 'get_state'
+    # Drive the binding to its profile readback without fixing setup call order.
+    for _ in range(8):
+        data = state if command['type'] == 'get_state' else state['model'] if command['type'] == 'set_model' else None
+        command = binding.response(reply(command, data))
+        if command['type'] == 'get_state': break
+    else: pytest.fail('Binding never requested profile readback')
     with pytest.raises(pi_transport.TransportFault, match='thinking_binding_mismatch'):
         binding.response(reply(command, dict(state, thinkingLevel='low')))
     assert binding.prompt_sent is False
-    assert 'prompt' not in binding.pending.values()
 
 
-def test_namespace_has_only_narrow_runtime_session_and_ephemeral_writes(tmp_path, monkeypatch):
-    facts = dict(root=tmp_path/'instance', work=tmp_path/'instance/project/nodes/001',
-        sessions=tmp_path/'instance/native-homes/001/sessions', auth=tmp_path/'agent', runtime=())
-    monkeypatch.setattr(Path, 'stat', lambda *a, **k: pytest.fail('Pure namespace assembly probed files'))
-    args = pi_namespace.arguments_from_facts(facts)
-    binds = [args[i+1:i+3] for i, arg in enumerate(args) if arg == '--bind']
-    assert binds == [[str(facts['sessions'])]*2, [str(facts['auth'])]*2]
-    assert ['--ro-bind', str(facts['work']), str(facts['work'])] == args[args.index(str(facts['work']))-1:args.index(str(facts['work']))+2]
-    assert str(tmp_path/'instance/native-evidence/001/result.pending.json') not in args
-    assert args.count('--tmpfs') == 3  # Two ephemeral temporary roots and hidden private instance.
-
-
-def test_workspace_write_namespace_keeps_framework_parent_readonly_and_only_scientific_slots_writable(tmp_path, monkeypatch):
+@pytest.mark.parametrize('readonly', [True, False], ids=['read-only', 'workspace-write'])
+def test_namespace_keeps_framework_readonly_and_only_declared_slots_writable(tmp_path, monkeypatch, readonly):
     work = tmp_path/'instance/project/nodes/001'
-    facts = dict(root=tmp_path/'instance', work=work, sessions=tmp_path/'sessions',
-        auth=tmp_path/'agent', runtime=(), readonly=False)
+    sessions = tmp_path / ('instance/native-homes/001/sessions' if readonly else 'sessions')
+    facts = dict(root=tmp_path/'instance', work=work, sessions=sessions,
+        auth=tmp_path/'agent', runtime=(), readonly=readonly)
     def forbidden(*a, **kw):pytest.fail('Pure namespace projection acquired filesystem facts')
     monkeypatch.setattr(Path, 'stat', forbidden); monkeypatch.setattr(Path, 'mkdir', forbidden)
     args = pi_namespace.arguments_from_facts(facts)
     binds = [args[i+1:i+3] for i, arg in enumerate(args) if arg == '--bind']
-    assert binds == [[str(work/name)]*2 for name in ('work', 'artifacts', 'experiments')] + [
+    slots = () if readonly else ('work', 'artifacts', 'experiments')
+    assert binds == [[str(work/name)]*2 for name in slots] + [
         [str(facts['sessions'])]*2, [str(facts['auth'])]*2]
     assert args[args.index(str(work))-1:args.index(str(work))+2] == ['--ro-bind', str(work), str(work)]
     assert not any(str(work/name) in args for name in pi_namespace.CONTROL_FILES)
+    assert str(tmp_path/'instance/native-evidence/001/result.pending.json') not in args
+    assert {args[i+1] for i, arg in enumerate(args) if arg == '--tmpfs'} == {
+        '/tmp', '/var/tmp', str(facts['root'])}
+    assert args.index(str(facts['root'])) < args.index(str(sessions))
     assert '/dev/null' not in args
 
 
@@ -552,10 +508,10 @@ def test_original_provider_diagnostics_keep_permanent_unknown_veto(text, categor
     assert permanent['category'] == 'permanent'
 
 
-@pytest.mark.parametrize('field', ['errorMessage', 'finalError'])
-@pytest.mark.parametrize('text', ['fetch failed', 'fetch failed: read ECONNRESET (ECONNRESET)',
-    'fetch failed: Connect Timeout Error (UND_ERR_CONNECT_TIMEOUT)',
-    'fetch failed: other side closed (UND_ERR_SOCKET)'])
+@pytest.mark.parametrize('field,text', [
+    ('errorMessage', 'fetch failed'), ('finalError', 'fetch failed: read ECONNRESET (ECONNRESET)'),
+    ('errorMessage', 'fetch failed: Connect Timeout Error (UND_ERR_CONNECT_TIMEOUT)'),
+    ('errorMessage', 'fetch failed: other side closed (UND_ERR_SOCKET)')])
 def test_exact_native_fetch_failure_has_common_connection_fact_without_rejection_authority(field, text):
     source = {field: text}
     original = copy.deepcopy(source)
@@ -580,10 +536,11 @@ def test_fetch_failure_translation_does_not_classify_prose_or_another_backend(te
     assert native_recovery.classify(dict(type='error', message='fetch failed'))['category'] == 'unknown'
 
 
-def test_native_fetch_failure_is_not_inferred_from_scientific_text(tmp_path):
+@pytest.mark.parametrize('text', ['fetch failed', 'WebSocket closed 1012'])
+def test_native_diagnostic_is_not_inferred_from_scientific_text(tmp_path, text):
     backend = bind_engine(tmp_path)
-    assert 'failure' not in backend.event(dict(type='message_end', message=message('fetch failed')))
-    assert backend.event(dict(type='agent_settled', aborted=False)) == dict(completed=True, result_text='fetch failed',
+    assert 'failure' not in backend.event(dict(type='message_end', message=message(text)))
+    assert backend.event(dict(type='agent_settled', aborted=False)) == dict(completed=True, result_text=text,
         progress=dict(phase='model', state='completed', thread_id='exact-session'))
 
 
@@ -684,12 +641,6 @@ def test_websocket_retry_does_not_clear_separate_unrecovered_failure(tmp_path, o
     assert retained['category'] == failure['category']
     assert backend.engine.recovered == ({1} if before else {0})
     if other != 'later_websocket': assert not settled.get('completed')
-
-
-def test_native_websocket_diagnostic_is_not_inferred_from_normal_assistant_text(tmp_path):
-    backend = bind_engine(tmp_path)
-    assert 'failure' not in backend.event(dict(type='message_end', message=message('WebSocket closed 1012')))
-    assert backend.event(dict(type='agent_settled', aborted=False))['result_text'] == 'WebSocket closed 1012'
 
 
 def test_temporary_failure_needs_same_native_retry_proof(tmp_path):

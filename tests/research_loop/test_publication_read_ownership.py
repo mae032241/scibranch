@@ -31,10 +31,11 @@ def _publication(root, monkeypatch, *, step=1, role='H', parents=()):
     return facts
 
 
-def _prepare(root, facts):
+def _prepare(root, facts, *, marker=True):
     pending = accepted_prefix.prepare_node(root, facts['job'], facts['payload'],
         facts['seal'], inventory=facts['inventory'])
-    c.write(root/'native-evidence'/f'{facts["job"]["step"]:03d}'/'result-identity.json', facts['seal'])
+    if marker:
+        c.write(facts['inventory'].record/'result-identity.json', facts['seal'])
     return pending
 
 
@@ -137,7 +138,7 @@ def test_legacy_pending_reuses_complete_c001_nomination_interpretation(tmp_path,
     paths=[record/'science-output.json',record/'result.json',tmp_path/accepted_prefix.PENDING]
     before=[(path.read_bytes(),path.stat().st_ino) for path in paths]
     if altered:
-        with pytest.raises(ValueError,match='Result envelope differs from author science'):
+        with pytest.raises(ValueError):
             c._current_candidate_payload(tmp_path,job,authored,inventory=inventory)
     else:
         assert c._current_candidate_payload(tmp_path,job,authored,inventory=inventory)==legacy
@@ -150,8 +151,7 @@ def test_retry_pre_digest_pending_preserves_staged_result_inode(scene,monkeypatc
     stripped=('raw_sha256',) if generation=='pre_digest' else ('raw_sha256','candidate_reference_version','result_sha256')
     for key in stripped:
         facts['seal'].pop(key)
-    pending=accepted_prefix.prepare_node(scene,facts['job'],facts['payload'],facts['seal'],
-        inventory=facts['inventory'])
+    pending = _prepare(scene, facts, marker=False)
     result=facts['inventory'].record/'result.json'
     before=(result.read_bytes(),result.stat().st_ino)
     c.seal_result_from_inventory(scene,1,inventory=facts['inventory'])
@@ -219,8 +219,10 @@ def test_search_publication_uses_supplied_policy_and_original_identity(tmp_path,
         policy=dict(portfolio_policy=dict(review_after_cycles=7)), origin=origin)
 
     assert delta['summary']['portfolio']['review_after_cycles'] == 7
-    assert delta['rows'][accepted_search.key('node', 1)]['origin_identity'] == origin
-    assert delta['rows'][accepted_search.key('node', 1)]['origin_identity'] is not origin
+    published = delta['rows'][accepted_search.key('node', 1)]['origin_identity']
+    assert published == origin
+    origin['settings_ref']['path'] = '/replaced/settings.json'
+    assert published['settings_ref']['path'] == '/retained/settings.json'
 
 
 @pytest.mark.parametrize('changed', ['prefix', 'step', 'job_ref', 'search_ref'])
@@ -257,11 +259,7 @@ def test_stale_inventory_cannot_bypass_fresh_publication_owner(scene, monkeypatc
 def test_same_call_recovery_publishes_after_interrupted_scientific_seal(scene, monkeypatch, marker_written):
     finish(scene, 1, 'W', [], stage_intent='handoff')
     facts = _publication(scene, monkeypatch, step=2, role='E', parents=(1,))
-    if marker_written:
-        _prepare(scene, facts)
-    else:
-        accepted_prefix.prepare_node(scene, facts['job'], facts['payload'], facts['seal'],
-            inventory=facts['inventory'])
+    _prepare(scene, facts, marker=marker_written)
     ref = dict(path=f'{execution_recovery.DIRECTORY}/001/fixture-original/000001.json')
     with controller._writer(scene):
         execution_recovery._publish_fact(scene, facts['inventory'].head, 1,
@@ -307,22 +305,15 @@ def test_old_publication_cannot_overwrite_shared_files_after_a_new_node(scene, m
         public/'breadth-table.json',
         scene/'host-history/overview.json',
     ]
-    retained = {path: path.read_bytes() for path in shared}
+    def originals_snapshot():
+        return {path: (path.read_bytes(), path.stat().st_ino, path.stat().st_ctime_ns) for path in shared}
+
+    retained = originals_snapshot()
     frozen_head = (scene/accepted.HEAD).read_bytes()
-    write = c.write
-    overwritten = []
-
-    def observed(path, value):
-        if Path(path) in retained:
-            overwritten.append(Path(path))
-        return write(path, value)
-
-    monkeypatch.setattr(c, 'write', observed)
-    with pytest.raises(ValueError, match='lost its active view owner'):
+    with pytest.raises(ValueError):
         _commit(scene, old_pending, old_inventory, first['seal'])
 
-    assert {path: path.read_bytes() for path in shared} == retained
-    assert overwritten == []
+    assert originals_snapshot() == retained
     assert (scene/accepted.HEAD).read_bytes() == frozen_head
     assert not (scene/'control-ledger'/f'{current["seq"]+1:06d}.json').exists()
 

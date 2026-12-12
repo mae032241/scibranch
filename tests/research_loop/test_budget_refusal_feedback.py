@@ -127,10 +127,7 @@ def test_provider_exception_text_cannot_claim_budget_refusal(cli, error, expecte
     e._AdmissionBudgetRefused('reserve_reached'),
 ])
 def test_accepted_provider_refusal_keeps_original_unknown(tmp_path, monkeypatch, error, remote_registry, capsys):
-    scope = dict(handoff_protocol=protocol.CURRENT, step=2, role='W',
-        job_ref=dict(path='/fixture/jobs/002.json'),
-        execution_key=dict(path='/fixture/native-evidence/002/native-intent.json'), mechanism_ref=None)
-    config = e.freeze(dict(record_dir=str(tmp_path / 'records'), scope=scope,
+    config = e.freeze(dict(record_dir=str(tmp_path / 'records'), scope=scope(),
         admission=dict(version=1, mode='hard'), max_seconds=10), 'remote_execution:fixture')
     script = tmp_path / 'science.json';script.write_text('{"message":"remote-original"}\n')
     prepared = e.LocalFileDescriptor(name='original-call', local_path=str(script),

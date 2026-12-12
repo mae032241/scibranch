@@ -66,23 +66,27 @@ def test_cli_and_prepare_cannot_create_hard_token_nodes(tmp_path):
     assert c.settings(root)['node_budget_mode'] == 'soft'
 
 
-def test_w_token_crossing_keeps_review_optional_without_stopping_original_node(tmp_path):
+def _accepted_worker(tmp_path):
     root = scene(tmp_path, tokens=10, seconds=20, search_policy=None)
     finish(root, 1, 'H', [], action='experiment')
     job = c.build_job(root, 2, 'W', [1])
-    start_clock(root, 'Original W reaches soft token target')
+    start_clock(root, 'Observe original W beyond its advisory token target')
     record = execution.record(root, 2)
     intent = dict(task_ref=c.record_ref(root / 'jobs/002.json'), budget_slice=budget.accept_node(root, job))
     accepted_budget.accept_native(root, 2, record, intent)
     meter = dict(input_tokens=12, cached_input_tokens=5, output_tokens=3)
     c.write(record / 'usage.json', meter)
+    return root, job, record, intent, meter
+
+
+def test_w_token_crossing_keeps_review_optional_without_stopping_original_node(tmp_path):
+    root, job, _, intent, meter = _accepted_worker(tmp_path)
     admission = budget.review_configuration(root, job)
     projection = c.read(Path(admission['directory']) / 'review.json')
     config = dict(admission=admission, scope=projection['scope'], native_attempt=projection['native_attempt'])
-    assert experiments.review_status(config)['reason'] is None
-    assert experiments.review_status(config)['requested'] is False
-    assert projection['targets'] is None
-    assert experiments.review_status(config)['enforced'] is False
+    review = experiments.review_status(config)
+    assert review['reason'] is None and review['requested'] is False
+    assert projection['targets'] is None and review['enforced'] is False
     assert budget.stop_node(root, job, intent, budget.snapshot(root), meter) is None
 
 
@@ -91,19 +95,12 @@ def test_w_token_crossing_keeps_review_optional_without_stopping_original_node(t
     ('unknown',1,.1,None)])
 def test_context_policy_replaces_w_time_and_token_review_but_preserves_shared_budget(
         tmp_path, coverage, windows, ratio, expected):
-    root = scene(tmp_path, tokens=10, seconds=20, search_policy=None)
-    finish(root, 1, 'H', [], action='experiment')
-    job = c.build_job(root, 2, 'W', [1])
-    start_clock(root, 'Observe W context cadence beyond the legacy time target')
-    record = execution.record(root, 2)
-    intent = dict(task_ref=c.record_ref(root / 'jobs/002.json'), budget_slice=budget.accept_node(root, job))
-    accepted_budget.accept_native(root, 2, record, intent)
-    meter = dict(input_tokens=12, cached_input_tokens=5, output_tokens=3)
-    c.write(record / 'usage.json', meter)
-    c.write(record / 'usage-observation.json', dict(context_windows=dict(
+    root, job, record, intent, meter = _accepted_worker(tmp_path)
+    observation = dict(context_windows=dict(
         coverage=coverage, windows_started=windows), context=dict(status='last_reported',
         total_tokens=int(ratio * 100), model_context_window=100, current_window=True,
-        observed_at=budget.clock_stamp()['at_unix'])))
+        observed_at=budget.clock_stamp()['at_unix']))
+    c.write(record / 'usage-observation.json', observation)
     head = accepted_budget.read(root)
     shared = accepted_budget.usage_from_facts(head, job_rows=accepted_budget.load_usage_rows(head),
         current_native=dict(record=head['current_native']['record'], meter=meter,
@@ -115,7 +112,6 @@ def test_context_policy_replaces_w_time_and_token_review_but_preserves_shared_bu
         scope=protocol.stage_scope(root, job),
         native_attempt=dict(number=0, execution_key=intent['task_ref']))
     limits = dict(budget.snapshot(root), advance_seconds=intent['budget_slice']['advance_seconds'] + 901.)
-    observation = c.read(record / 'usage-observation.json')
     budget.publish_review(root, job, intent, limits, meter, facts=facts, observed=True,
         context_observation=observation)
     admission = dict(version=experiments.ADMISSION_VERSION, mode='soft',
@@ -124,8 +120,7 @@ def test_context_policy_replaces_w_time_and_token_review_but_preserves_shared_bu
     config = dict(admission=admission, scope=projection['scope'], native_attempt=projection['native_attempt'])
     review = experiments.review_status(config)
     assert review['reason'] == expected and review['requested'] is bool(expected)
-    if expected:
-        assert review['enforced'] is True
+    assert review['enforced'] is bool(expected)
     assert budget.stop_node(root, job, intent, budget.snapshot(root), meter) is None
 
 

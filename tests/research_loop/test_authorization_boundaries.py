@@ -4,19 +4,8 @@ from pathlib import Path
 import pytest
 
 from scidiscovery.research_loop import audit_recovery, budget, candidate_audit, contracts as c, controller, delivery, execution, native
-from test_candidate_audit import audit_fixture, request
+from test_candidate_audit import audit_fixture
 from test_author_closeout_successor import pure_upgrade
-
-
-def _accepted_audit(root):
-    job, payload = request(root)
-    decision = candidate_audit._decision(root, 3)
-    operation = candidate_audit._operation(root, decision, 'run-1')
-    intent = dict(action_id=operation, action_kind='audit', operation_id=operation,
-                  decision=decision, candidate_id='run-1', max_seconds=20,
-                  advance_seconds=budget.snapshot(root)['advance_seconds'])
-    candidate_audit._save(candidate_audit._directory(root, 3)/'intent.json', intent)
-    return job, payload, intent
 
 
 def _forbid_results(monkeypatch):

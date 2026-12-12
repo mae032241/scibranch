@@ -321,8 +321,11 @@ def test_toml_declaration_keeps_source_installation_owned_and_worker_selection_e
         research_config.from_document(declaration, base=tmp_path)
 
 
-@pytest.mark.parametrize('format', ['v2', 'manifest', 'manifest-with-v3'])
-@pytest.mark.parametrize('consumer', ['prepare', 'validate', 'binding', 'project', 'inherit'])
+@pytest.mark.parametrize('consumer,format', [
+    ('validate', 'v2'), ('validate', 'manifest'), ('validate', 'manifest-with-v3'),
+    ('prepare', 'v2'), ('binding', 'manifest-with-v3'),
+    ('project', 'manifest-with-v3'), ('inherit', 'v2'),
+])
 def test_retired_skill_bindings_fail_before_reading_assets_or_launcher(tmp_path, monkeypatch, format, consumer):
     sets = dict(first=dict(items=['alpha']))
     declared = dict(root=str(tmp_path / 'missing-installation'), sets=sets,
@@ -341,7 +344,7 @@ def test_retired_skill_bindings_fail_before_reading_assets_or_launcher(tmp_path,
         raise AssertionError('Unsupported Skill bindings must fail before inspecting sources or launcher')
     monkeypatch.setattr(skill_supply, '_metadata', forbidden)
     monkeypatch.setattr(skill_supply, '_launcher_contract', forbidden)
-    with pytest.raises(ValueError, match='only version 3 installation sources.*create a new instance'):
+    with pytest.raises(ValueError, match='Unsupported frozen Skill binding'):
         if consumer == 'prepare':
             skill_supply.prepare(dict(sets=sets), backend='codex', launcher=['codex'], existing=settings)
         elif consumer == 'binding':

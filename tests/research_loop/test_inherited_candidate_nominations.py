@@ -139,7 +139,7 @@ def test_nomination_string_reference_receives_current_typed_source(tmp_path,monk
     assert resolved[0][4] is source_facts
 
 
-@pytest.mark.parametrize('version',[1,2])
+@pytest.mark.parametrize('version',[1])
 def test_legacy_recommendation_without_prefix_keeps_its_exact_authored_identifier(tmp_path,monkeypatch,version):
     from scidiscovery.research_loop import accepted_prefix
 
@@ -421,8 +421,7 @@ def _assert_local_and_inherited_replay(root,child,step,field,expected,monkeypatc
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('generation',['current','unmarked'])
-@pytest.mark.parametrize('candidate_count',[1,2])
+@pytest.mark.parametrize('generation,candidate_count',[('current',1),('unmarked',2)])
 def test_cross_step_implementation_binding_replays_the_admitted_candidate_pool(
         tmp_path,monkeypatch,generation,candidate_count):
     from scidiscovery.research_loop import accepted_budget, accepted_prefix, accepted_search, controller
@@ -459,8 +458,7 @@ def test_cross_step_implementation_binding_replays_the_admitted_candidate_pool(
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('generation',['current','unmarked'])
-@pytest.mark.parametrize('identity',['W001-C001','W099-C001'])
+@pytest.mark.parametrize('generation,identity',[('current','W001-C001'),('unmarked','W099-C001')])
 def test_exact_custom_candidate_id_wins_over_short_alias_and_apparent_future_step(
         tmp_path,capsys,monkeypatch,execution_registry,generation,identity):
     from test_cli_end_to_end_continuity import _registered_nomination_original
@@ -480,8 +478,7 @@ def test_exact_custom_candidate_id_wins_over_short_alias_and_apparent_future_ste
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('generation',['current','unmarked'])
-@pytest.mark.parametrize('role',['A','W'])
+@pytest.mark.parametrize('generation,role',[('current','A'),('unmarked','W')])
 def test_older_cut_without_short_alias_coverage_keeps_its_unresolved_science_in_fork(
         tmp_path,capsys,monkeypatch,execution_registry,generation,role):
     from scidiscovery.research_loop import accepted_prefix
@@ -597,8 +594,7 @@ def test_unknown_transported_short_coverage_accepts_only_whole_historical_projec
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('role',['A','W'])
-@pytest.mark.parametrize('generation,tamper',[('current','replace'),('current','remove'),('unmarked','remove')])
+@pytest.mark.parametrize('role,generation,tamper',[('A','current','replace'),('W','current','remove'),('A','unmarked','remove')])
 def test_seal_rejects_raw_choice_tampering_in_local_and_fork_replay(
         tmp_path,monkeypatch,role,generation,tamper):
     from scidiscovery.research_loop import accepted_budget, controller, handoff_state

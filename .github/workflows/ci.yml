@@ -31,10 +31,8 @@ jobs:
           python -m pip install -e plugins/cov_execution
           python -m pip install -e plugins/tcad_artifact
           python -m pip install -r skills/curve-analysis/requirements.txt -r skills/scientific-paper-evidence/requirements.txt
-      - name: Source tests
-        run: python scripts/run_tests.py --config scripts/test_resources_ci.json --lane source --per-file --output .test-evidence/ci-source
-      - name: Process lifecycle tests
-        run: python scripts/run_tests.py --config scripts/test_resources_ci.json --lane process --per-file --output .test-evidence/ci-process
+      - name: Source and process lifecycle tests
+        run: python scripts/run_tests.py --config scripts/test_resources_ci.json --lane functional --per-file --output .test-evidence/ci-functional
       - name: Upload test logs
         if: always()
         uses: actions/upload-artifact@v4

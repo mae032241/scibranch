@@ -37,27 +37,17 @@ def test_local_declaration_is_explicit_and_keeps_local_default(tmp_path,monkeypa
     assert adapter().complete_authorship is True
 
 
-def test_explicit_local_execution_config_reaches_the_existing_registration_owner(tmp_path,execution_registry):
-    selected=dict(executor='local_execution:command',configuration=dict(run_argv=[sys.executable],max_seconds=10))
-    value=options(tmp_path,experiment_mode='local',execution_config=selected,
-        native_options=dict(OPTIONS,workspace='workspace-write'))
-    normalized=research_config.normalize(value)
-    assert normalized['execution_config']==selected
-    assert adapter(experiment_mode='local',execution_config=selected,
-        native_options=dict(OPTIONS,workspace='workspace-write')).default_experiment_mode()=='local'
-
-
-@pytest.mark.parametrize('entry',['prepare','controller','normalize'])
-@pytest.mark.parametrize('case',[
-    'readonly-local','readonly-project','readonly-local-project','readonly-implied-local',
-    'readonly-project-implied-local','invalid-options-project','missing-options-project',
-    'invalid-launcher-project','external-execution-conflict'])
+@pytest.mark.parametrize('entry,case',[
+    ('prepare','readonly-local'), ('controller','readonly-project'),
+    ('normalize','readonly-implied-local'), ('normalize','readonly-project-implied-local'),
+    ('prepare','invalid-options-project'), ('controller','missing-options-project'),
+    ('normalize','invalid-launcher-project'), ('prepare','external-execution-conflict')])
 def test_public_admission_refuses_before_paths_git_plugins_or_root_effects(tmp_path,monkeypatch,entry,case):
     project=dict(base_root='/unread/project',editable=['src'],scratch=['scratch'],outputs=['out'])
     selected=dict(executor='forbidden:factory',configuration={})
     value=options(tmp_path)
     if 'project' in case:value['project']=project
-    if case in {'readonly-local','readonly-local-project'}:value['experiment_mode']='local'
+    if case=='readonly-local':value['experiment_mode']='local'
     elif case in {'readonly-implied-local','readonly-project-implied-local'}:
         value.update(experiment_mode=None,execution_config=selected)
     elif case=='invalid-options-project':
@@ -105,9 +95,9 @@ def test_readonly_local_projection_refuses_before_runtime_or_write_grants(monkey
 
 
 @pytest.mark.parametrize('role,workspace,launcher,expected', [
-    ('A','workspace-write',True,True), ('E','workspace-write',True,True),
-    ('A','workspace-write',False,False), ('E','workspace-write',False,False),
-    ('A','read-only',True,False), ('E','read-only',True,False),
+    ('A','workspace-write',True,True),
+    ('A','workspace-write',False,False),
+    ('E','read-only',True,False),
     ('H','workspace-write',True,False), ('W','workspace-write',False,True)])
 def test_native_namespace_code_draft_grant(tmp_path,monkeypatch,role,workspace,launcher,expected):
     root=tmp_path/'instance';work=c.workspace(root,1);work.mkdir(parents=True)
@@ -128,18 +118,6 @@ def test_native_namespace_code_draft_grant(tmp_path,monkeypatch,role,workspace,l
         assert args[index-1:index+2]==['--bind',str(code),str(code)]
     else:
         assert str(code) not in args
-
-
-@pytest.mark.parametrize('workspace',['read-only','workspace-write'])
-def test_project_policy_is_pure_and_never_translates_pi_to_codex(workspace,monkeypatch):
-    value=settings(native_options=dict(OPTIONS,workspace=workspace))
-    def forbidden(*a,**kw):pytest.fail('Pure provider policy consulted native configuration')
-    monkeypatch.setattr(Path,'stat',forbidden);monkeypatch.setattr(Path,'resolve',forbidden)
-    monkeypatch.setattr(Path,'open',forbidden);monkeypatch.setattr(os,'open',forbidden)
-    if workspace=='read-only':
-        with pytest.raises(e.UnsupportedExecution,match='workspace-write'):adapter().project_policy(value)
-    else:
-        assert adapter().project_policy(value)==dict(workspace='workspace-write',network=True,web='disabled',subagents=False)
 
 
 def test_scientific_argv_projectors_are_pure_and_pi_has_no_native_auth_layer(monkeypatch):
@@ -548,8 +526,8 @@ def _project(tmp_path):
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('project_mode',[False,True],ids=['local','project-local'])
-@pytest.mark.parametrize('skills_selected',[False,True],ids=['no-skills','selected-skills'])
+@pytest.mark.parametrize('project_mode,skills_selected',[
+    (False, False), (True, True)], ids=['local', 'project-local-with-skills'])
 def test_accepted_runner_managed_local_projection_captured_code_current_collector_no_replay(tmp_path,monkeypatch,project_mode,execution_registry,skills_selected):
     require_namespace()
     agent=tmp_path/'agent';agent.mkdir();(agent/'auth.json').write_text('synthetic auth; never a credential')

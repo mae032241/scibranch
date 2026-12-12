@@ -601,12 +601,11 @@ def test_exact_alias_beats_short_handle_on_legacy_prefix_without_version_marker(
     assert found['observation']['id'] == 'origin-cand-1'
 
 
-def test_b4_rework_window_survives_final_normal_resume_and_rework_limit_notice_forbids_rework(tmp_path):
-    # 1. Verify freeze_state & _lineage use latest direct parent (not step-1) across a FINAL step
+def test_rework_window_follows_direct_parent_across_final_step():
     job2 = dict(
         step=2,
         role='A',
-        research_strategy_version=3,
+        handoff_protocol=c.HANDOFF_PROTOCOL,
         evidence_return=delivery_review.make('delivery_review', 1, 0),
         delivery_review_state=dict(
             version=1,
@@ -619,11 +618,11 @@ def test_b4_rework_window_survives_final_normal_resume_and_rework_limit_notice_f
     job4 = dict(
         step=4,  # Step 3 was FINAL A; Step 4 W resumes directly from parents [1, 2]
         role='W',
-        research_strategy_version=3,
+        handoff_protocol=c.HANDOFF_PROTOCOL,
         direct_refs=[dict(path='inputs/parents/001/conclusion.json'), dict(path='inputs/parents/002/conclusion.json')],
     )
     sources = {
-        1: dict(job=dict(step=1, role='W', research_strategy_version=3, delivery_review_state=dict(version=1, lineage_known=True, resume_research_used=0, max_resume_research=2)), payload=dict()),
+        1: dict(job=dict(step=1, role='W', handoff_protocol=c.HANDOFF_PROTOCOL, delivery_review_state=dict(version=1, lineage_known=True, resume_research_used=0, max_resume_research=2)), payload=dict()),
         2: dict(job=job2, payload=dict(next_action='resume_research')),
     }
     state4 = delivery_review.freeze_state(job4, sources=sources, selected=dict(rework_enabled=True), limits=None)
@@ -641,25 +640,23 @@ def test_b4_rework_window_survives_final_normal_resume_and_rework_limit_notice_f
     assert delivery_review.rework_reason(correction, seconds_remaining=240.0) is None
     assert delivery_review.rework_reason(correction, seconds_remaining=239.9) == 'delivery_review_rework_window'
 
-    # 2. Verify budget_notice does NOT emit spurious Time budget risk on rework_limit,
-    #    AND DOES narrow actions to deliver/finish when a real node/token soft target fires!
+
+def test_rework_limit_only_narrows_actions_when_a_notice_is_due():
     job_limit = dict(
         step=5,
         role='A',
-        research_strategy_version=3,
+        handoff_protocol=c.HANDOFF_PROTOCOL,
         evidence_return=delivery_review.make('delivery_review', 4, 0),
     )
     intent = dict(continuation_kind='ordinary')
-    # No soft target + rework_limit (time_closed=False): no spurious time notice
     assert budget_notice.closeout_notice(
         job_limit, intent, dimension='time', target_reached=False, shared_reached=False,
         delivery_rework_closed=True, delivery_rework_time_closed=False, delivery_resume_closed=True,
     ) is None
-    # Token soft target hit + rework_limit (closed=True): must forbid resume_research / continue_w!
     notice = budget_notice.closeout_notice(
         job_limit, intent, dimension='token', target_reached=True, shared_reached=False,
         delivery_rework_closed=True, delivery_rework_time_closed=False,
     )
     assert notice is not None
     assert 'resume_research' not in notice['text'] and 'continue_w' not in notice['text']
-    assert 'exact deliver or reject all with finish' in notice['text']
+    assert 'deliver' in notice['text'] and 'finish' in notice['text']

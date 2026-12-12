@@ -67,24 +67,6 @@ def _no_host_preparation(root, config):
     assert not (records.root/'host-preparations').exists()
 
 
-def _runtime_owner_fault(monkeypatch, source):
-    """Install a controlled fault inside the actual freshly exec'd runner."""
-    from scidiscovery.research_loop import runtime
-    popen=runtime.subprocess.Popen
-    invocation='runpy.run_module("scidiscovery.research_loop.runtime",run_name="__main__")'
-    def spawn(*args,**kwargs):
-        arguments=args[0] if args else kwargs.get('args')
-        if (isinstance(arguments,(list,tuple)) and len(arguments)==8
-                and arguments[:2]==[sys.executable,'-c'] and arguments[4]=='runner'
-                and arguments[6]=='2' and invocation in arguments[2]):
-            arguments=list(arguments)
-            arguments[2]=arguments[2].replace(invocation,'exec('+repr(source)+');'+invocation,1)
-            if args:args=(arguments,*args[1:])
-            else:kwargs=dict(kwargs,args=arguments)
-        return popen(*args,**kwargs)
-    monkeypatch.setattr(runtime.subprocess,'Popen',spawn)
-
-
 @pytest.mark.parametrize('mechanism',[None,'not-authorized'])
 def test_real_instance_mechanism_refusal_precedes_local_prepare(tmp_path, monkeypatch, execution_registry, capsys, mechanism):
     root,_,config,_=case(tmp_path,monkeypatch,executor='local_execution:command')

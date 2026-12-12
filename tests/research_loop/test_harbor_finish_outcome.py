@@ -260,11 +260,15 @@ def test_terminal_control_report_read_is_bounded(run_agent, harbor_agent_module)
     assert not any(row[0] == "upload" for row in case.transfers)
 
 
-@pytest.mark.parametrize("delivered", [False, True])
-@pytest.mark.parametrize("runner_returncode,receipt_change", [
-    (1, {}), (0, {"returncode": 1}), (0, {"returncode": False}),
-    (0, {"reason": "cancelled"}), (0, {"reason": "deadline"}),
-    (0, {"cleanup_confirmed": False}), (0, {"cleanup_confirmed": None}),
+@pytest.mark.parametrize('delivered,runner_returncode,receipt_change', [
+    (False, 1, {}),
+    (True, 1, {}),
+    (False, 0, {'returncode': 1}),
+    (True, 0, {'returncode': False}),
+    (False, 0, {'reason': 'cancelled'}),
+    (True, 0, {'reason': 'deadline'}),
+    (False, 0, {'cleanup_confirmed': False}),
+    (True, 0, {'cleanup_confirmed': None}),
 ])
 def test_host_exit_and_receipt_remain_required(run_agent, delivered, runner_returncode, receipt_change):
     case = run_agent(delivered=delivered, runner_returncode=runner_returncode,

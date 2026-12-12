@@ -1,66 +1,11 @@
 """Exact original identity, bounded manifests and immutable copy boundaries."""
 import pytest
-from pathlib import Path
 
 from scidiscovery.research_loop import contracts as c, fork_sources, originals
 from test_execution_authority import prepare
 from test_fork_source import completed_source
 from test_history_handoff import finish
 from execution_fixtures import execution_registry
-from test_native_execution_inputs import chain
-
-
-def _copy_completed(root, step, child):
-    from scidiscovery.research_loop import controller
-    with controller._writer(root):
-        pass
-    plan = fork_sources.inspect_source(root, step)
-    assert plan['blocked_reasons'] == []
-    fork_sources.copy_source(plan, child / originals.FORK_DIRECTORY)
-
-
-@pytest.fixture
-def portable_native_chain(request, monkeypatch):
-    # This chain authors synthetic native identity records without launching a
-    # native process. Declare that fact at the first outcome producer, preserving
-    # any explicit real-launch fact and every already accepted original.
-    write = c.write
-    def synthetic_outcome(path, value):
-        if Path(path).name == 'native-outcome.json':
-            value = dict(value)
-            value.setdefault('native_started', False)
-        return write(path, value)
-    monkeypatch.setattr(c, 'write', synthetic_outcome)
-    return request.getfixturevalue('chain')
-
-
-def _rewrite_portable_provenance(child, identity, step, document):
-    """Keep wrapper descriptors consistent so negatives exercise relation validation."""
-    import copy
-    manifest = copy.deepcopy(originals._manifest(child))
-    store = child / originals.FORK_DIRECTORY
-    def replace(path, value):
-        entry = next(row for row in manifest['entries'] if row['origin_identity'] == identity and row['path'] == path)
-        scratch = store / 'negative-rewrite.json'
-        c.write(scratch, value)
-        entry['size_bytes'] = scratch.stat().st_size
-        entry['storage_path'] = (f'inherited/{originals.identity_key(identity)}/versions/'
-            f'{path}')
-        target = store / entry['storage_path']
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target.exists():target.chmod(0o600)
-        target.write_bytes(scratch.read_bytes())
-        scratch.unlink()
-        return {key:entry[key] for key in ('path', 'size_bytes')}
-    owner = originals.node(child, step)
-    seal = c.read(originals.source_record(owner, 'result-identity.json'))
-    seal['source_provenance'] = replace(seal['source_provenance']['path'], document)
-    ref = replace(f'native-evidence/{step:03d}/result-identity.json', seal)
-    for row in manifest['prefix_entries']:
-        if row['origin_identity'] == identity and row['step'] == step:
-            row['seal_ref'] = dict(ref, origin_identity=identity)
-    c.write(child / originals.MANIFEST, manifest)
-    return originals.node(child, step)
 
 
 @pytest.mark.parametrize('path', ['../escape', '/absolute', 'a/../b', './file', 'a//b', 'a\\b'])
@@ -232,27 +177,6 @@ def test_typed_observer_and_pending_proofs_do_not_parse_scientific_payloads(tmp_
         path=intent.relative_to(root).as_posix(), )}]))
     closure.control(source, dict(path=pending))
     assert intent.relative_to(root).as_posix() in {row['path'] for row in closure.entries.values()}
-
-
-
-
-def _completed_portable_compiled_source(portable_native_chain, capsys):
-    import json
-    from scidiscovery.research_loop import experiments as e, formal_review
-    from test_native_execution_inputs import _reviewed_execution
-    root, backend, output, active, configuration, _ = _reviewed_execution(portable_native_chain, capsys)
-    assert e.main(['--config', str(active), 'run', '--payload', str(output), '--research', str(Path(active).with_name('research.json'))]) == 2
-    call = json.loads(capsys.readouterr().out)['call_id']
-    backend.state = 'succeeded'
-    assert e.main(['--config', str(active), 'reconcile', '--call-id', call]) == 0
-    capsys.readouterr()
-    finish(root, 6, 'W', [5], preserve_native_intent=True, files={'revised.py': 'def predict(): return 44\n'})
-    finish(root, 7, 'A', [6], action='continue_w')
-    expected = formal_review.authors(root, 6)
-    assert expected['complete']
-    return root, backend, configuration, call, expected
-
-
 
 
 def test_nested_raw_payload_uses_ancestor_owner_and_preserves_logical_identity(tmp_path):

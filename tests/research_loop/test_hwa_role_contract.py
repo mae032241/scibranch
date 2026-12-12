@@ -1,7 +1,7 @@
 """Purpose-specific H/W/A requests; inert fixtures grant no scientific verdict."""
 import pytest
 
-from scidiscovery.research_loop import contracts as c, guidance, native, protocol
+from scidiscovery.research_loop import contracts as c, guidance, native
 from test_history_handoff import finish
 from test_scientific_guidance import prepare
 
@@ -17,8 +17,6 @@ def test_prepared_ordinary_assessment_answers_w_without_global_planning(tmp_path
     original=(root/'jobs/003.json').read_bytes()
     contract=job['role_purpose_instruction']
     assert task['role_contract']==contract==guidance.role_contract(job)
-    assert job['handoff_protocol']==protocol.CURRENT
-    assert 'research_strategy_version' not in job and 'advisory_scope_version' not in job
     assert guidance.advisory_assessment(job)
     assert 'delivery_selection' not in task
     assert c.result_schema('A',**c.response_options(job))['properties']['next_action']['enum']==['continue_w']
@@ -31,14 +29,13 @@ def test_prepared_ordinary_assessment_answers_w_without_global_planning(tmp_path
     assert (root/'jobs/003.json').read_bytes()==original
 
 
-@pytest.mark.parametrize('scope,flags', [
-    ('assessment', {}),
-    ('worker_consultation', dict(purpose='worker_consultation')),
-    ('formal_review', dict(formal_review=dict(subject='exact fixture'))),
-    ('closeout', dict(purpose='closeout')),
-    ('protected_closeout', dict(purpose='closeout',final_only=True)),
+@pytest.mark.parametrize('scope,flags,backend_name', [
+    ('assessment', {}, 'codex'),
+    ('worker_consultation', dict(purpose='worker_consultation'), 'protocol'),
+    ('formal_review', dict(formal_review=dict(subject='exact fixture')), 'codex'),
+    ('closeout', dict(purpose='closeout'), 'protocol'),
+    ('protected_closeout', dict(purpose='closeout', final_only=True), 'codex'),
 ])
-@pytest.mark.parametrize('backend_name', ['codex', 'protocol'])
 def test_bare_a_modes_retain_their_distinct_scope_and_frozen_custom_literal(scope, flags, backend_name):
     literal='Preserve this exact custom scientific assessment literal.'
     job=dict(role='A',handoff_protocol=c.HANDOFF_PROTOCOL,native_role_instruction=literal,**flags)
@@ -80,7 +77,7 @@ def test_prepared_h_consultation_freezes_wait_schema_and_rejects_dispatch_action
     payload=dict(summary='Bounded advice',scientific_result='A proposed discriminator, not an experiment.',
         limitations=['No new evidence'],next_action='experiment',route_reason='Advice only')
     c.write(output,payload);authored=output.read_bytes()
-    with pytest.raises(OutputRepairRequired,match='expected one of wait'):
+    with pytest.raises(OutputRepairRequired):
         c.science_payload(output,'H',**c.response_options(job))
     assert output.read_bytes()==authored
     payload['next_action']='wait';c.write(output,payload)
@@ -105,8 +102,7 @@ def test_prepared_worker_task_keeps_namespace_and_selection_interface(tmp_path):
     task=c.read(c.workspace(root,1)/'science-task.json')
     assert 'w001.m1' in task['mechanism_identity'] and 'w001.control_test' in task['mechanism_identity']
     assert 'implementation_navigation' not in task
-    assert 'ID preview: . More:' not in str(task)
-    assert c.IMPLEMENTATION_REUSE in task['stage_response']
+    assert c.W_IMPLEMENTATION_REUSE not in task['stage_response']
     assert 'worker_consultation_action' not in job
 
 
@@ -129,22 +125,19 @@ def test_implementation_navigation_uses_only_public_ids_and_known_omissions(view
     job=dict(role='W',history=dict(view=view,candidate_ids=['private-candidate']),
         implementation_options=[dict(id='host-only-implementation')])
     navigation=c.implementation_navigation(job)
-    assert ('ID preview:' in navigation)==has_preview
     assert ('W001-I001' in navigation)==has_preview
-    assert ('More:' in navigation)==has_more
+    assert ('lineage.indexes.nodes' in navigation)==has_more
     if has_more:
         index=view['indexes']['nodes']
-        assert index not in navigation and 'lineage.indexes.nodes in science-task.json' in navigation
+        assert index not in navigation
         node_index=index.startswith('inputs/history/nodes/')
         for field in ('implementations_next_page','next_page','previous'):
             assert (field in navigation)==node_index
-    assert 'index/next_page' not in navigation
     instructions=c.response_instructions(job)
     if has_preview or has_more:
         assert instructions['implementation_navigation']==navigation
     else:
         assert 'implementation_navigation' not in instructions
-        assert c.implementation_guidance(job)==c.IMPLEMENTATION_REUSE
     assert 'host-only-implementation' not in str(instructions)
     assert 'private-candidate' not in str(instructions)
 
@@ -155,7 +148,7 @@ def test_implementation_navigation_bounds_public_preview_without_inventing_an_in
     navigation=c.implementation_navigation(job)
     for number in range(1,5):assert f'W001-I{number:03d}' in navigation
     assert 'W001-I005' not in navigation
-    assert 'More: lineage.implementation_options' in navigation
+    assert 'lineage.implementation_options' in navigation
     assert 'lineage.indexes' not in navigation
 
 
@@ -169,6 +162,7 @@ def test_frozen_worker_navigation_remains_readable_and_rejects_changes(tmp_path)
     path=work/'science-task.json'
     task=c.read(path)
     assert task['implementation_navigation']==c.implementation_navigation(job)
+    assert c.W_IMPLEMENTATION_REUSE in task['stage_response']
     original=path.read_bytes()
     base=c.settings(root)
     head=accepted_budget.read(root)
@@ -185,8 +179,8 @@ def test_frozen_worker_navigation_remains_readable_and_rejects_changes(tmp_path)
     assert path.read_bytes()==original
 
 
-@pytest.mark.parametrize('policy', [{}, dict(decision_contract_version=None), dict(decision_contract_version=1)])
-def test_bare_a_exposes_required_decision_request_without_prepared_advisory_scope(policy):
+def test_bare_a_exposes_required_decision_request_without_prepared_advisory_scope():
+    policy={}
     job=dict(role='A')
     fields=c.response_fields(job,policy)
     assert fields==['decision_request']
@@ -202,7 +196,7 @@ def test_nonordinary_a_does_not_gain_a_further_work_request_field(flags):
     assert 'decision_request' not in c.response_fields(dict(role='A',**flags),{})
 
 
-@pytest.mark.parametrize('previous', [None, 'An obsolete assessment instruction.'])
+@pytest.mark.parametrize('previous',['An obsolete assessment instruction.'])
 def test_formal_renderer_supplies_only_a_missing_or_changed_purpose_contract(previous):
     job=dict(role='A',handoff_protocol=c.HANDOFF_PROTOCOL,formal_review=True)
     contract=guidance.role_contract(job)

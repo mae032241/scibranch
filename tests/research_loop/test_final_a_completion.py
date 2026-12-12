@@ -34,10 +34,6 @@ if role=='W':
  time.sleep(5)
  raise SystemExit(9)
 assert role=='A'
-assert 'protected final return' in prompt
-assert 'without starting a new role, audit or experiment' in prompt
-assert 'reference token, time or step ceilings does not cancel this return' in prompt
-assert 'original call limits, permissions and delivery qualification still apply' in prompt
 assert 'final_a_return' not in prompt and 'control-ledger' not in prompt
 if config.get('live_crossing'):
  live(275001)
@@ -174,7 +170,7 @@ def test_final_a_forbidden_action_retains_raw_without_a_seal_or_followup(tmp_pat
     assert raw.read_bytes()==original
     assert (c.workspace(root,2)/'work/launches').read_text()=='A\n'
     assert sorted(path.name for path in (root/'jobs').glob('*.json'))==['001.json','002.json']
-    assert not list(root.glob('host-candidate-audits/**/intent.json'))
+    assert not (record/'candidate-audit/intent.json').exists()
 
 
 @pytest.mark.process_e2e

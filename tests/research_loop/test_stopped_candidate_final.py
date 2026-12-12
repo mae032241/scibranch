@@ -8,7 +8,7 @@ import sys
 import pytest
 
 from execution_fixtures import execution_registry
-from test_direct_delivery_final import publish
+from delivery_fixtures import publish
 from test_local_result_contract import declaration
 from test_worker_delivery import stopped_native
 from scidiscovery.research_loop import (accepted_budget, budget, candidate_refs,

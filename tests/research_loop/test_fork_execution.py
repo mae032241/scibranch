@@ -111,8 +111,7 @@ def app_server_launcher(*, repair_source=False, repair_child=False, science=None
         "repair_child and (work.parents[2]/'host-runtime/fork/manifest.json').exists())\n"
         "if repair and not resumed:text='{bad JSON'\n"
         "if resumed:\n"
-        " assert 'Fix only the JSON or layout problem diagnosed below' in prompt\n"
-        " assert 'Do no new work, rerun nothing and resubmit nothing.' in prompt\n")
+        " assert '\"code\":\"invalid_json\"' in prompt\n")
     program = rpc_launcher[:begin] + science + rpc_launcher[end:]
     program = program.replace("start=request['params']", "start=request['params'];resumed=request['method']=='thread/resume'")
     program = program.replace(
@@ -153,30 +152,6 @@ def native_diagnostics(root, step):
             stream.seek(max(0, stream.tell() - 8192))
             values.append(stream.read().decode(errors='replace'))
     return '\n'.join(values)
-
-
-def frozen_history_steps(root, job):
-    """Follow this job's exact accepted navigation, checking each source owner."""
-    from scidiscovery.research_loop import accepted_prefix, history, originals
-    prefix = accepted_prefix.for_job(job)
-    public = accepted_prefix.visibility(root, prefix)
-    reference = prefix['tip']['navigation'] if prefix['tip'] is not None else None
-    rows = []
-    seen = set()
-    while reference is not None:
-        path = reference['path']
-        assert path not in seen
-        seen.add(path)
-        row = c.read(c.regular(public / originals.relative(path)))
-        member = accepted_prefix.member(root, prefix, row['step'])
-        owner = originals.for_origin(root, member['origin_identity'], step=row['step'])
-        assert member['navigation']['path'] == path
-        assert member['seal_ref'] == history.source_seal_ref(owner)
-        assert owner.origin_identity == member['origin_identity']
-        rows.append(row['step'])
-        reference = dict(path=row['previous']) if row['previous'] is not None else None
-    assert len(rows) == prefix['count']
-    return list(reversed(rows))
 
 
 def remove_parent_controls(parent, child):

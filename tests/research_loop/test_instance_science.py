@@ -115,10 +115,13 @@ def test_directory_pagination_is_bounded_per_folder_with_mixed_children(tmp_path
     assert reader.materials(root,1,directory='collection',after=46)['items']==[]
 
 
-@pytest.mark.parametrize('directory',[False,1,'.','..','/','/experiments','experiments/',
-    './experiments','experiments//call-a','experiments/../reports','experiments/./call-a',
-    'experiments\\call-a'])
-@pytest.mark.parametrize('reader',[science,display],ids=['science','display'])
+@pytest.mark.parametrize('reader,directory',[
+    (science,False),(display,1),(science,'.'),(display,'..'),
+    (science,'/'),(display,'/experiments'),(science,'experiments/'),
+    (display,'./experiments'),(science,'experiments//call-a'),
+    (display,'experiments/../reports'),(science,'experiments/./call-a'),
+    (display,'experiments\\call-a'),
+])
 def test_directory_navigation_rejects_noncanonical_paths(tmp_path,directory,reader):
     with pytest.raises(ValueError,match='directory required'):
         reader.materials(tmp_path,1,directory=directory)

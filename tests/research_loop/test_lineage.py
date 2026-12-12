@@ -1,6 +1,5 @@
 """Plugin v2 exact original relations; no models and no default-view rewrite."""
 import json
-import os
 from pathlib import Path
 import sys
 
@@ -47,46 +46,6 @@ def scene(tmp_path):
     cov.configure(root,2,[sys.executable,str(backend)],root/'runs',output,receipt_channel='public_runner_main')
     config=json.loads(experiments.read(output));config_ref=dict(path=str(output))
     return root,config,config_ref
-
-
-def _failure_originals(config,result):
-    """Retain only this failed call's named originals; never enumerate records."""
-    diagnostic=dict(result=result,config=config,originals={})
-    call=result.get('call_id')
-    if (not isinstance(call,str) or not call or len(call)>128 or '..' in call
-            or any(not (letter.isalnum() or letter in '-_.') for letter in call)):
-        return json.dumps(diagnostic,ensure_ascii=True)
-    directory=Path(config['record_dir'])/'calls'/call
-    def original(path,limit):
-        try:
-            with path.open('rb') as stream:data=stream.read(limit+1)
-            diagnostic['originals'][str(path)]=dict(text=data[:limit].decode('utf-8',errors='replace'),
-                truncated=len(data)>limit)
-            return data[:limit] if len(data)<=limit else None
-        except OSError as error:
-            diagnostic['originals'][str(path)]=dict(error=str(error))
-            return None
-    data=original(directory/'completed.json',65536)
-    if data is not None:
-        try:
-            completed=json.loads(data)
-            references={}
-            for reference in completed.get('proofs',[]):
-                path=Path(reference['path'])
-                if path.parent==directory and path.name in {'stdout.raw','stderr.raw'}:
-                    references[path.name]=path
-            for name in ('stdout.raw','stderr.raw'):
-                if name in references:original(references[name],16384)
-        except (ValueError,KeyError,TypeError,AttributeError) as error:
-            diagnostic['completed_error']=str(error)
-    text=json.dumps(diagnostic,ensure_ascii=True,indent=2)+'\n'
-    destination=os.environ.get('SCID_TEST_LOG_DIR')
-    if destination:
-        try:
-            (Path(destination)/('lineage-'+call+'.json')).write_text(text)
-        except OSError:
-            pass  # Diagnostic publication must not replace the failed assertion.
-    return text
 
 
 def test_v1_existing_contract_bytes_and_relations_remain_unknown(tmp_path):

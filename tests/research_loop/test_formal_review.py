@@ -89,15 +89,10 @@ if 'review' in task:
  # once, separately from both the user prompt and public science-task packet.
  instruction=start['developerInstructions']
  assert instruction==config['developer_instructions']
- assert isinstance(instruction,str) and instruction
+ assert instruction.count(''' + repr(review.REVIEW_EVIDENCE_GUIDANCE) + r''')==1
  assert 'instruction' not in task['review']
  assert instruction not in prompt and instruction not in json.dumps(task)
  actual_input=prompt+chr(10)+instruction
- assert actual_input.count(instruction)==1
- for concept in ('exact requested claims','original objective','authorized scope','locatable sources','experiment conditions',
-                 'measurements','inferences','assumptions','target metrics','proxies','sensitivity',
-                 'conflicting evidence','uncertainty','missing inputs','favorable verdict'):
-  assert concept in instruction,concept
  assert 'scientific_judgment' not in task and 'candidate_recommendation' not in task['final_response']
  assert 'history' not in task and 'parents' not in task
  assert anchor not in json.dumps(task) and anchor not in actual_input

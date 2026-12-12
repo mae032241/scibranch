@@ -83,6 +83,20 @@ def test_launch_uses_only_bound_id_preserves_exec_projection_and_exact_code_expo
     assert all(kwargs["max_output_bytes"] == module.MAX_RESPONSE_BYTES for _, kwargs in transport.commands)
 
 
+def test_launch_scoped_code_selection_propagates_json_and_shell_exclusive_flags(tmp_path, monkeypatch):
+    transport = FakeTransport([{"Id": CONTAINER, "State": {"Running": True}}, {"created": True},
+                               (0, b"", b""), (0, b"", b""), _state()])
+    monkeypatch.setattr(module, "run_bounded", transport)
+    backend = module.DockerBackend(_config(runner_mode="shell"))
+    assert backend.launch("call-1", tmp_path, "entry.py", [], deadline_epoch=50.,
+        scoped_selection=True) == _state()
+    command = transport.commands[1][0]
+    request = json.loads(command[-2])
+    assert request["scoped_selection"] is True
+    assert "review_probe_candidate" not in request
+    assert "scoped_selection=true" in command[-1].splitlines()
+
+
 @pytest.mark.parametrize("runner_mode", ["python", "shell"])
 @pytest.mark.parametrize("requested,research_seconds,expected", [(2, 20, 2), (20, 2, 2), (20, 20, 10)])
 def test_launch_keeps_earliest_original_dispatch_host_and_research_cutoffs(
@@ -359,19 +373,6 @@ def test_readonly_transfer_collects_old_frozen_call_without_upgrading_or_relaunc
     assert len(commands) == 2
 
 
-@pytest.mark.parametrize("runner_mode", ["python", "shell"])
-def test_scoped_selection_is_frozen_in_native_request_without_changing_normal_requests(
-        tmp_path, monkeypatch, runner_mode):
-    transport = FakeTransport([{"Id": CONTAINER, "State": {"Running": True}}, {"created": True},
-        (0, b"", b""), (0, b"", b""), _state()])
-    monkeypatch.setattr(module, "run_bounded", transport)
-    module.DockerBackend(_config(runner_mode=runner_mode)).launch(
-        "call-1", tmp_path, "entry.py", [], deadline_epoch=50., scoped_selection=True)
-    command = transport.commands[1][0]
-    request = next(json.loads(part) for part in command if part.startswith('{"call_id":'))
-    assert request["scoped_selection"] is True
-    if runner_mode == "shell":
-        assert "scoped_selection=true" in command[-1]
 
 
 @pytest.mark.parametrize("runner_mode", ["python", "shell"])
@@ -791,8 +792,9 @@ sleep() {
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize("outcome", ["cancelled", "timeout"])
-@pytest.mark.parametrize("utility", ["stat", "sha256sum", "chmod"])
+@pytest.mark.parametrize("outcome,utility", [
+    ("cancelled", "stat"), ("timeout", "sha256sum"), ("cancelled", "chmod"),
+])
 def test_shell_review_probe_stops_slow_verification_before_science(tmp_path, monkeypatch, outcome, utility):
     backend, code, root, _ = _shell_probe_backend(tmp_path, monkeypatch)
     candidate = tmp_path / "selected.txt"

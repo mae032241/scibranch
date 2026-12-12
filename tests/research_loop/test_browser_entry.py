@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from scidiscovery.research_loop import instance_ui
+from scidiscovery.research_loop import execution, instance_ui
 from test_execution_authority import prepare
 
 
@@ -158,7 +158,9 @@ ws.close();
                     capture_output=True, text=True, timeout=25)
                 assert result.returncode == 0, result.stderr + '\nHTTP (path, status, cookie present): ' + repr(requests)
                 assert (mount + '/', 200, True) in requests, requests
-                assert not list(root.glob('**/accepted.json'))
+                # Entering a fresh instance must not admit its first job or native call.
+                assert not (root / 'jobs/001.json').exists()
+                assert not (execution.origin(root, 1) / 'native-intent.json').exists()
                 assert not (root / 'pause.request').exists()
         finally:
             if browser is not None:

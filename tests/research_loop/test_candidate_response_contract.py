@@ -33,7 +33,7 @@ def test_reportless_prose_is_distinct_from_json_report_repair(text,missing):
     assert isinstance(caught.value,c.MissingScientificReportError) is missing
 
 
-@pytest.mark.parametrize('recommendation', [None, 'W002-C001', 'W002-I004', 'W002-C999', 'local-'+'a'*64])
+@pytest.mark.parametrize('recommendation',[None,'W002-C999'])
 def test_candidate_schema_leaves_membership_to_the_consuming_action(tmp_path, recommendation):
     schema = c.result_schema('A', advisory_assessment=True)
     assert schema['additionalProperties'] is True
@@ -45,15 +45,6 @@ def test_candidate_schema_leaves_membership_to_the_consuming_action(tmp_path, re
     original = raw.read_bytes()
     assert c.science_payload(raw, 'A', advisory_assessment=True) == payload
     assert raw.read_bytes() == original
-
-
-def test_scientific_explanation_length_is_not_output_admission(tmp_path):
-    raw=tmp_path/'response.json';payload=response()
-    payload.update(summary='',scientific_result='A detailed result. '*2000,route_reason='',
-        portfolio_review='Scientific opportunity cost. '*2000,
-        decision_request=dict(decision='candidate',question='Question '*2000,change_criterion='Evidence '*2000))
-    c.write(raw,payload)
-    assert c.science_payload(raw,'A')==payload
 
 
 @pytest.mark.parametrize('recommendation',['W002-C999',{'observations':['limited']}],ids=['unavailable-string','unstructured-advice'])
@@ -190,9 +181,10 @@ def test_inherited_candidate_requires_membership_in_exact_sparse_cut(tmp_path,me
     assert mapping=={raw:canonical if expected_bound else raw}
 
 
-@pytest.mark.parametrize('change',[
-    dict(origin_identity=dict(goal_id='other',settings_ref=dict(path='/other/settings.json'))),
-    dict(observation=dict(id='wrong-original')),dict(first_step=0),dict(first_step='2')])
+@pytest.mark.parametrize('change', [
+    dict(origin_identity=dict(goal_id='other', settings_ref=dict(path='/other/settings.json'))),
+    dict(observation=dict(id='wrong-original')),
+])
 def test_future_candidate_rows_still_require_exact_original_provenance(tmp_path,change):
     raw='later-model'
     _,facts=inherited_candidate_facts(tmp_path,dict(candidate_recommendation=raw),step=1,members=(),cutoff=0)

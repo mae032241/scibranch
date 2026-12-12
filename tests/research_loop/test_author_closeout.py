@@ -5,6 +5,7 @@ import pytest
 from execution_fixtures import execution_registry, remote_registry
 from scidiscovery.research_loop import author_closeout,budget,contracts as c,native
 from scidiscovery.research_loop.experiment_client import record_directory
+from test_composed_execution_results import composed_registry
 from test_operator_usage_reserve import unknown_original
 
 
@@ -42,51 +43,54 @@ def test_author_call_cache_still_enumerates_new_originals(tmp_path,worker_view_v
     assert author_closeout._ref(root,added/'accepted.json') in updated
 
 
-@pytest.mark.parametrize('unknown', [None, 'native', 'bridge', 'backend'])
-def test_context_export_cleanup_follows_native_group_cleanup(tmp_path, monkeypatch, unknown):
-    """Execute the real runner finalizer with only physical process boundaries replaced."""
-    import ast
-    import inspect
-    from types import SimpleNamespace
-    from scidiscovery.research_loop import code_versions, local_experiments, runtime
-    events=[];turn_input_context=object()
-    backend=SimpleNamespace(end_turn_input=lambda context:events.append(('turn_input_ended',context)))
-    identity=dict(task_ref=dict(path='original-task'),pgid=900000001)
-    def bridge_close():
-        events.append('bridge_stopped')
-        if unknown=='bridge':raise ValueError('bridge cleanup is unknown')
-    def group_cleaned(*_):
-        events.append('native_group_stopped')
-        return 'cleanup_unknown' if unknown=='native' else 'observed_group_cleaned'
-    def backend_cleaned(*_):
-        events.append('backend_stopped')
-        return 'not_configured' if unknown=='backend' else 'observed_group_cleaned'
-    monkeypatch.setattr(runtime,'process_matches',lambda *_:False)
-    monkeypatch.setattr(runtime,'cleanup_owned_group',group_cleaned)
-    monkeypatch.setattr(local_experiments,'cleanup',backend_cleaned)
-    monkeypatch.setattr(code_versions,'cleanup_export',lambda root,**kw:events.append(('export_removed',kw['step'],kw['call_id'])))
-    process=SimpleNamespace(wait=lambda **kw:events.append('native_reaped'),stdout=None,stdin=None)
-    tree=ast.parse(inspect.getsource(native.run_native))
-    finalizer=next(node for node in tree.body[0].body if isinstance(node,ast.Try)).finalbody
-    code=compile(ast.fix_missing_locations(ast.Module(body=finalizer,type_ignores=[])),'native-finalizer','exec')
-    scope=dict(native.__dict__,root=tmp_path,job=dict(step=3,role='W',experiment_mode='local'),
-        backend=backend,turn_input_context=turn_input_context,
-        scientific_lifetime=SimpleNamespace(close=bridge_close),process=process,process_id=identity,
-        experiment_config=dict(execution_interface=dict(executor='local_execution:command')),
-        code_exports=[(2,'a'*32)],launch_started=True,bridge_stopped=False,
-        cleanup=None,stop=None,error=None,progress_observation=None,progress_summary=None,output_repair=False)
-    exec(code,scope)
-    assert events[:5]==[('turn_input_ended',turn_input_context),'bridge_stopped','native_reaped','native_group_stopped','backend_stopped']
-    if unknown is None:
-        assert events[5:]==[('export_removed',2,'a'*32)]
-        assert scope['stop'] is None
-    else:
-        assert events[5:]==[] and scope['cleanup']=='cleanup_unknown'
-        assert scope['stop']=='cleanup_unknown'
-    events.clear()
-    native._cleanup_code_exports(tmp_path,[(2,'a'*32)],launch_started=True,
-        process=None,cleanup=None,bridge_stopped=True)
-    assert not events, 'An uncertain Popen failure retains the exact export'
+@pytest.mark.parametrize('process,cleanup,bridge_stopped,release', [
+    (object(), 'observed_group_cleaned', True, True),
+    (object(), 'cleanup_unknown', True, False),
+    (object(), 'observed_group_cleaned', False, False),
+    (None, 'observed_group_cleaned', True, False),
+])
+def test_export_release_requires_confirmed_reader_shutdown(
+        tmp_path, monkeypatch, process, cleanup, bridge_stopped, release):
+    from scidiscovery.research_loop import code_versions
+    removed = []
+    monkeypatch.setattr(code_versions, 'cleanup_export',
+        lambda root, step, call_id: removed.append((root, step, call_id)))
+    native._cleanup_code_exports(tmp_path, [(2, 'a'*32)], launch_started=True,
+        process=process, cleanup=cleanup, bridge_stopped=bridge_stopped)
+    assert removed == ([(tmp_path, 2, 'a'*32)] if release else [])
+
+
+@pytest.mark.process_e2e
+def test_native_managed_cleanup_unknown_preserves_code_exports(tmp_path, monkeypatch, composed_registry):
+    import sys
+    from scidiscovery.research_loop import accepted_budget, code_versions, controller, execution, local_experiments, profiles, shared_input_views
+    public=tmp_path/'public';public.mkdir()
+    objective=public/'objective.md';objective.write_text('Retain exports until managed readers stop.')
+    root=tmp_path/'instance'
+    controller.prepare(root,objective,public,[sys.executable,'-c','import sys; sys.stdin.read()'],
+        native_backend='protocol',model='deterministic-protocol-fixture',reasoning_effort=None,service_tier=None,
+        max_tokens=5000,max_seconds=180,max_steps=8,
+        node_budget_policy={role:dict(max_observed_tokens=1000,max_seconds=30) for role in 'HWAE'},
+        execution_config=dict(executor='composed_execution:fixture',configuration=dict(synchronous=True)))
+    c.write(root/'host-started.json',budget.clock_stamp());budget.transition(root,'advance','fixture')
+    job=c.build_job(root,1,'W',[]);record=execution.origin(root,1)
+    anchor=budget.accept_node(root,job)
+    intent=dict(step=1,task_ref=c.record_ref(root/'jobs/001.json'),
+        **profiles.binding(c.settings(root,job),job),budget_slice=anchor)
+    accepted_budget.accept_native(root,1,record,intent)
+    selected=[];removed=[]
+    def materialize(root, code, *, context=None, exports=None):
+        selected.append((1,'a'*32));exports.extend(selected)
+        return []
+    monkeypatch.setattr(shared_input_views,'materialize_selected_code',materialize)
+    monkeypatch.setattr(local_experiments,'cleanup',lambda *_:'cleanup_unknown')
+    monkeypatch.setattr(code_versions,'cleanup_export',lambda *a,**kw:removed.append((a,kw)))
+    with pytest.raises(RuntimeError):
+        native.run_native(root,1)
+    outcome=c.read(record/'native-outcome.json')
+    assert outcome['native_started'] and outcome['returncode']==0 and not outcome['terminal_observed']
+    assert outcome['stop_reason']==outcome['cleanup']=='cleanup_unknown'
+    assert selected==[(1,'a'*32)] and removed==[]
 
 
 @pytest.mark.parametrize('changed', ['origin_author', 'lost_author', 'changed_author', 'lost_source'])
@@ -437,8 +441,12 @@ def test_author_closeout_turn1_and_turn2_recover_with_wait_fn_and_typed_incomple
     assert sealed['stage_intent'] == 'decision' and (record / 'result-identity.json').exists()
 
 
-@pytest.mark.parametrize('version', [None, 2])
-@pytest.mark.parametrize('entry', ['start', 'new_successor', 'pending_successor', 'accepted_successor'])
+@pytest.mark.parametrize('version,entry', [
+    (None, 'start'),
+    (2, 'new_successor'),
+    (None, 'pending_successor'),
+    (2, 'accepted_successor'),
+])
 def test_author_launch_version_gate_precedes_permit_and_accounting(tmp_path, monkeypatch, version, entry):
     from scidiscovery.research_loop import configuration_updates,execution,runtime
     root=tmp_path/'instance';origin=root/'native-evidence/001'

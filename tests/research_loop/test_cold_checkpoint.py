@@ -1,12 +1,12 @@
-"""Cold package capabilities are retired; ordinary owners and paused controls remain."""
+"""Checkpoint briefs, retained originals and paused controls."""
 import sys
 import json
 from copy import deepcopy
 
 import pytest
 
-from scidiscovery.research_loop import (budget, checkpoint, cli, contracts as c, controller, execution_facts,
-    instance_archive as archive, instance_owner as owner, native, continuation)
+from scidiscovery.research_loop import (budget, checkpoint, contracts as c, controller, execution_facts,
+    instance_owner as owner, native, continuation)
 from test_direct_input_bindings import stopped_seals
 from test_history_handoff import finish
 
@@ -24,34 +24,6 @@ def cold(tmp_path, monkeypatch, request):
     budget.transition(root,'paused','Cold fixture explicit inactive boundary')
     anchor=tmp_path/'anchor';anchor.mkdir()
     return root,anchor
-
-
-@pytest.mark.parametrize('name', ['checkpoint_enroll', 'checkpoint_export', 'checkpoint_restore'])
-def test_cold_checkpoint_public_apis_are_unavailable(name):
-    assert not hasattr(archive, name)
-
-
-@pytest.mark.parametrize('command', ['checkpoint-enroll', 'checkpoint-export', 'checkpoint-restore'])
-def test_cold_checkpoint_commands_reject_before_creating_state(tmp_path, command):
-    root = tmp_path / 'absent-instance'
-    anchor = tmp_path / 'new-anchor'
-    package = tmp_path / 'historical-package'
-    package.mkdir()
-    original = package / 'checkpoint.json'
-    raw = b'Existing cold package bytes stay untouched.\n'
-    original.write_bytes(raw)
-    output = tmp_path / 'new-checkpoint'
-    options = {
-        'checkpoint-enroll': ['--root', str(root), '--anchor-directory', str(anchor)],
-        'checkpoint-export': ['--root', str(root), '--output', str(output)],
-        'checkpoint-restore': ['--root', str(root), '--package', str(package)],
-    }
-    with pytest.raises(SystemExit) as error:
-        cli.main([command, *options[command]])
-    assert error.value.code == 2
-    assert not root.exists() and not anchor.exists() and not output.exists()
-    assert original.read_bytes() == raw
-    assert [path.name for path in package.iterdir()] == ['checkpoint.json']
 
 
 def test_ordinary_owner_and_paused_controls_preserve_existing_budget(cold):

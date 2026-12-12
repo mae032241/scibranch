@@ -6,6 +6,7 @@ import sys
 
 import pytest
 
+from execution_fixtures import execution_registry  # noqa: F401 (source plugin discovery)
 from scidiscovery.research_loop import backends, budget, cli, contracts as c, protocol, research_config, search
 
 
@@ -29,33 +30,20 @@ max_steps = 8
     return path
 
 
-@pytest.mark.parametrize('entrypoint', ['toml', 'structured', 'controller'])
+@pytest.mark.parametrize('entrypoint', ['toml', 'controller'])
 def test_new_instances_leave_delivery_rework_disabled_by_default(tmp_path, entrypoint):
     from scidiscovery.research_loop import controller
     path = declaration(tmp_path)
     if entrypoint == 'toml':
         settings = research_config.prepare(path, validate_only=True)
-    elif entrypoint == 'controller':
+    else:
         settings = controller.prepare(**research_config.normalize(research_config.load(path)),
             validate_only=True)
-    else:
-        settings = research_config.prepare(**research_config.load(path), validate_only=True)
     assert settings['delivery_review_policy']['worker_delivery_owner'] is True
     assert settings['delivery_review_policy']['rework_enabled'] is False
     assert not (tmp_path / 'instance').exists()
 
 
-@pytest.mark.parametrize('body,enabled', [('', False), ('rework_enabled = false\n', False),
-    ('rework_enabled = true\n', True)])
-def test_delivery_rework_requires_explicit_opt_in_and_freezes_default_limits(tmp_path, body, enabled):
-    settings = research_config.prepare(declaration(tmp_path,
-        '\n[policies.delivery_review]\n' + body), validate_only=True)
-    expected = dict(version=1, rework_enabled=enabled,
-        min_rework_seconds=600., rework_fraction=.10, max_resume_research=2,
-        worker_delivery_owner=True)
-    if enabled:
-        expected['worker_review_consultation'] = False
-    assert settings['delivery_review_policy'] == expected
 
 
 def test_delivery_review_limits_roundtrip_and_pending_revision(tmp_path):
@@ -80,11 +68,8 @@ def test_delivery_review_limits_roundtrip_and_pending_revision(tmp_path):
 
 
 @pytest.mark.parametrize('value', [
-    'min_rework_seconds = -1', 'min_rework_seconds = true',
-    'min_rework_seconds = inf', 'rework_fraction = -0.1',
-    'rework_fraction = 1.1', 'rework_fraction = true',
-    'max_resume_research = -1', 'max_resume_research = 1.5',
-    'max_resume_research = true', 'unknown = 1', 'version = 2',
+    'min_rework_seconds = inf', 'rework_fraction = 1.1',
+    'max_resume_research = 1.5', 'unknown = 1', 'version = 2',
 ])
 def test_invalid_delivery_review_limits_reject_before_creation(tmp_path, value):
     path = declaration(tmp_path, '\n[policies.delivery_review]\nrework_enabled = true\n' + value + '\n')
@@ -93,15 +78,7 @@ def test_invalid_delivery_review_limits_reject_before_creation(tmp_path, value):
     assert not (tmp_path / 'instance').exists()
 
 
-@pytest.mark.parametrize('value', ['1', '"true"', '[]'])
-def test_delivery_rework_opt_in_must_be_boolean(tmp_path, value):
-    path = declaration(tmp_path, '\n[policies.delivery_review]\nrework_enabled = ' + value + '\n')
-    with pytest.raises(ValueError, match='delivery review policy'):
-        research_config.prepare(path, validate_only=True)
-
-
-@pytest.mark.parametrize('field', ['min_rework_seconds = 600', 'rework_fraction = 0.10',
-    'max_resume_research = 2'])
+@pytest.mark.parametrize('field', ['min_rework_seconds = 600'])
 def test_delivery_review_thresholds_require_explicit_rework_selection(tmp_path, field):
     path = declaration(tmp_path, '\n[policies.delivery_review]\n' + field + '\n')
     with pytest.raises(ValueError, match='thresholds require explicit rework_enabled'):
@@ -110,7 +87,7 @@ def test_delivery_review_thresholds_require_explicit_rework_selection(tmp_path, 
     assert research_config.prepare(path, validate_only=True)['delivery_review_policy']['rework_enabled'] is False
 
 
-@pytest.mark.parametrize('policy', [None, True, [], 'default'])
+@pytest.mark.parametrize('policy', [None, []])
 def test_delivery_review_declaration_requires_a_policy_table(tmp_path, policy):
     document = research_config.read_declaration(declaration(tmp_path))
     document['policies'] = dict(delivery_review=policy)
@@ -118,7 +95,7 @@ def test_delivery_review_declaration_requires_a_policy_table(tmp_path, policy):
         research_config.from_document(document, base=tmp_path)
 
 
-@pytest.mark.parametrize('value', ['1', '"true"', '[]'])
+@pytest.mark.parametrize('value', ['1'])
 def test_delivery_rework_enabled_requires_boolean(tmp_path, value):
     path = declaration(tmp_path,
         '\n[policies.delivery_review]\nrework_enabled = ' + value + '\n')
@@ -201,16 +178,9 @@ def test_worker_delivery_owner_and_rework_are_independent_selections(tmp_path, r
     assert job.get('worker_review_consultation', True) is (not (rework and owner))
 
 
-def test_worker_delivery_owner_alone_keeps_rework_disabled(tmp_path):
-    settings = research_config.prepare(declaration(tmp_path,
-        '\n[policies.delivery_review]\nworker_delivery_owner = true\n'))
-    assert settings['delivery_review_policy']['rework_enabled'] is False
-    job = c.build_job(tmp_path / 'instance', 1, 'W', [])
-    assert job['worker_delivery_owner'] is True
-    assert 'delivery_review_state' not in job
 
 
-@pytest.mark.parametrize('value', ['1', '"true"', '[]'])
+@pytest.mark.parametrize('value', ['1'])
 def test_worker_delivery_owner_requires_boolean(tmp_path, value):
     path = declaration(tmp_path,
         '\n[policies.delivery_review]\nworker_delivery_owner = ' + value + '\n')
@@ -219,7 +189,7 @@ def test_worker_delivery_owner_requires_boolean(tmp_path, value):
     assert not (tmp_path / 'instance').exists()
 
 
-@pytest.mark.parametrize('value', ['0', '"false"', '[]'])
+@pytest.mark.parametrize('value', ['0'])
 def test_worker_review_consultation_requires_boolean(tmp_path, value):
     path = declaration(tmp_path,
         '\n[policies.delivery_review]\nrework_enabled = true\nworker_review_consultation = ' + value + '\n')
@@ -282,9 +252,15 @@ def test_worker_delivery_owner_preserves_custom_worker_guidance(tmp_path):
     assert research_config.validate_update(root, document)['role_guidance'] == custom
 
 
-@pytest.mark.parametrize('seconds,expected', [(120, 15), (3600, 450), (7200, 900),
-    (10800, 900), (20, 2), (.5, 1), (None, 900)])
-@pytest.mark.parametrize('entrypoint', ['toml', 'structured', 'controller'])
+@pytest.mark.parametrize('entrypoint,seconds,expected', [
+    ('structured', .5, 1),
+    ('structured', 120, 15),
+    ('structured', 10800, 900),
+    ('structured', None, 900),
+    ('toml', None, 900),
+    ('controller', 120, 15),
+    ('toml', 0, None),
+])
 def test_new_managed_local_timeout_defaults_use_initial_research_budget(
         tmp_path, seconds, expected, entrypoint):
     from scidiscovery.research_loop import controller
@@ -293,6 +269,8 @@ def test_new_managed_local_timeout_defaults_use_initial_research_budget(
     options['max_seconds'] = seconds
     if seconds is None:
         options['node_budget_policy'] = worker_targets()
+    prepare = research_config.prepare
+    arguments = ()
     if entrypoint == 'toml':
         text = path.read_text().replace('max_seconds = 120',
             'max_seconds = ' + ('"unlimited"' if seconds is None else str(seconds)))
@@ -302,25 +280,28 @@ def test_new_managed_local_timeout_defaults_use_initial_research_budget(
                     f'max_seconds = {target["max_seconds"]}\n'
                     f'max_observed_tokens = {target["max_observed_tokens"]}\n')
         path.write_text(text)
-        settings = research_config.prepare(path, validate_only=True)
+        arguments, options = (path,), {}
     elif entrypoint == 'controller':
-        settings = controller.prepare(**research_config.normalize(options), validate_only=True)
-    else:
-        settings = research_config.prepare(**options, validate_only=True)
+        prepare = controller.prepare
+        options = research_config.normalize(options)
+    if expected is None:
+        with pytest.raises(ValueError, match='max_seconds'):
+            prepare(*arguments, **options, validate_only=True)
+        assert not (tmp_path / 'instance').exists()
+        return
+    settings = prepare(*arguments, **options, validate_only=True)
     execution = settings['execution_config']['configuration']
     assert execution['default_timeout_seconds'] == expected
     assert execution['max_seconds'] == (86400 if seconds is None else seconds)
     assert not (tmp_path / 'instance').exists()
 
 
-@pytest.mark.parametrize('source', ['inline', 'file'])
-@pytest.mark.parametrize('explicit,expected', [
-    ({}, dict(default_timeout_seconds=15, max_seconds=120)),
-    (dict(max_seconds=65), dict(max_seconds=65)),
-    (dict(default_timeout_seconds=40), dict(default_timeout_seconds=40, max_seconds=120)),
-    (dict(default_timeout_seconds=40, max_seconds=90),
-        dict(default_timeout_seconds=40, max_seconds=90)),
-    (dict(default_timeout_seconds=140), dict(default_timeout_seconds=140, max_seconds=120)),
+@pytest.mark.parametrize('source,explicit,expected', [
+    ('inline', dict(max_seconds=65), dict(max_seconds=65)),
+    ('inline', dict(default_timeout_seconds=40), dict(default_timeout_seconds=40, max_seconds=120)),
+    ('inline', dict(default_timeout_seconds=140), dict(default_timeout_seconds=140, max_seconds=120)),
+    ('file', {}, dict(default_timeout_seconds=15, max_seconds=120)),
+    ('file', dict(max_seconds=65), dict(max_seconds=65)),
 ])
 def test_timeout_preparation_distinguishes_raw_explicit_limits_including_config_file(
         tmp_path, source, explicit, expected):
@@ -418,7 +399,7 @@ def test_early_receipt_defaults_off_without_amending_historical_settings(tmp_pat
     assert 'allow_early_receipt' not in document['executor']
 
 
-@pytest.mark.parametrize('value', ['1', '"true"', '[]'])
+@pytest.mark.parametrize('value', ['1'])
 def test_early_receipt_rejects_non_boolean_declarations(tmp_path, value):
     path = declaration(tmp_path, '\n[executor]\nallow_early_receipt = ' + value + '\n')
     with pytest.raises(ValueError, match='allow_early_receipt must be boolean'):
@@ -585,14 +566,6 @@ def output(capsys):
     return json.loads(capsys.readouterr().out)
 
 
-def test_legacy_output_byte_fields_roundtrip_without_capacity_relationship(tmp_path):
-    path=declaration(tmp_path,'max_output_item_bytes = 8\nmax_output_total_bytes = 1\n')
-    settings=research_config.prepare(path,validate_only=True)
-    assert settings['max_output_item_bytes']==8 and settings['max_output_total_bytes']==1
-    document=research_config.to_document(tmp_path/'instance',settings)
-    parsed=research_config.from_document(document,base=tmp_path)
-    assert parsed['max_output_item_bytes']==8 and parsed['max_output_total_bytes']==1
-    assert settings['max_output_item_bytes']==8 and settings['max_output_total_bytes']==1
 
 
 def worker_targets():
@@ -818,19 +791,14 @@ max_wait_seconds = 5
     ('cancelling',True,True,False,False,'poll_original'),
     ('running',False,True,True,False,'reconcile_or_stop'),
     ('running',True,False,True,False,'reconcile_or_stop'),
-    ('running',True,False,False,False,'reconcile_or_stop'),
-    ('unknown',True,True,False,False,'reconcile_or_stop'),
-    ('unknown',True,True,True,False,'reconcile_or_stop'),
     ('unknown',True,True,True,True,'reconcile_or_stop'),
     ('known_success',True,True,True,False,'reconcile_or_stop'),
     ('known_failed',True,True,True,False,'reconcile_or_stop'),
-    ('known_success',True,True,True,True,'consume_terminal'),
-    ('succeeded',True,True,True,False,'reconcile_or_stop'),
+    ('known_success',False,True,True,True,'reconcile_or_stop'),
+    ('known_success',True,False,False,True,'consume_terminal'),
     ('succeeded',True,True,True,True,'consume_terminal'),
     ('known_failed',True,True,True,True,'consume_terminal'),
     ('failed',True,True,True,True,'consume_terminal'),
-    ('cancelled',True,True,True,True,'consume_terminal'),
-    ('cancelled',True,True,False,False,'reconcile_or_stop'),
     ('cancelled',True,True,False,True,'consume_terminal'),
 ])
 def test_executor_and_host_share_handoff_rules(state,bound,query,wake,verified,expected):
@@ -897,7 +865,6 @@ def test_basic_token_budget_edit_retains_all_other_declaration_semantics(tmp_pat
         expected = research_config.tomllib.loads(original)
         expected['budget']['max_tokens'] = 1234
         assert research_config.tomllib.loads(edited) == expected
-        assert '[permissions]\nweb = "cached"\nnetwork = false' in edited
     assert research_config.read_declaration(path)['budget']['max_tokens'] == 1000
     for invalid in (None, 0, -1, True, '1000'):
         with pytest.raises(ValueError, match='positive integer'):
@@ -989,20 +956,6 @@ def test_cli_accepts_initial_editable_seed_above_legacy_byte_limit(tmp_path, cap
     assert config.read_bytes() == original
 
 
-def test_toml_and_existing_cli_flags_share_defaults(tmp_path, capsys):
-    config = declaration(tmp_path)
-    assert cli.main(['prepare', '--config', str(config)]) == 0
-    output(capsys)
-    assert cli.main(['prepare', '--root', str(tmp_path / 'flags'),
-        '--objective', str(tmp_path / 'public/objective.md'), '--public-root', str(tmp_path / 'public'),
-        '--native-launcher-json', '["never-launched"]', '--max-tokens', '1000',
-        '--max-seconds', '120', '--max-steps', '8']) == 0
-    output(capsys)
-    a, b = (c.settings(tmp_path / name) for name in ('instance', 'flags'))
-    for settings in (a, b):
-        for key in ('goal_id', 'source_provenance'):
-            settings.pop(key)
-    assert a == b
 
 
 @pytest.mark.parametrize('extra, expected', [

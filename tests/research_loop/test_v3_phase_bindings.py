@@ -10,7 +10,7 @@ from scidiscovery.research_loop.breadth import OpportunityRequired
 
 @pytest.mark.parametrize('actions',[('revise','revise'),('retire','resume')])
 def test_duplicate_batch_target_is_rejected_before_evolution_or_publication(tmp_path,monkeypatch,actions):
-    config=dict(research_strategy_version=3,record_dir=str(tmp_path/'records'),
+    config=dict(record_dir=str(tmp_path/'records'),
         worker_research_goal_id='goal',scope=dict(step=1,role='W',job_ref=dict(path='/instance/jobs/001.json')))
     state=worker_research.initial(config)
     value=dict(declarations=[dict(mechanism_ref='w001.initial',action=action,question='Question '+str(index))
@@ -32,9 +32,9 @@ def test_unique_merge_dependencies_remain_a_valid_batch_request():
     assert worker_research.request(value)==value
 
 
-def test_engineering_scope_uses_legacy_binding_but_ordinary_v3_stays_strict():
+def test_engineering_scope_uses_legacy_binding_but_ordinary_work_stays_strict():
     scope=dict(job_ref=dict(path='/instance/jobs/003.json'))
-    ordinary=dict(role='W',step=3,research_strategy_version=3,search=None)
+    ordinary=dict(role='W',step=3,search=None)
     assert worker_research.applicable(ordinary)
     with pytest.raises(ValueError):history._check_call_binding(ordinary,None,scope)
     with pytest.raises(ValueError):history._check_call_binding(dict(ordinary,purpose='delivery_correction'),None,scope)
@@ -43,7 +43,7 @@ def test_engineering_scope_uses_legacy_binding_but_ordinary_v3_stays_strict():
     assert history._check_call_binding(repair,None,scope) is None
 
 
-def test_retired_v3_historical_call_keeps_its_eight_key_binding_in_observation(tmp_path,execution_registry):
+def test_retired_historical_call_keeps_its_exact_binding_in_observation(tmp_path,execution_registry):
     """Trusted accepted history; real retirement/observation, no new acceptance.
 
     Socket preparation remains unsupported. Historical native preparation and
@@ -54,14 +54,14 @@ def test_retired_v3_historical_call_keeps_its_eight_key_binding_in_observation(t
     from scidiscovery.research_loop import accepted_budget,execution,experiment_client,experiments as e
     from scidiscovery.research_loop.protocol import stage_scope
     from test_scientific_guidance import prepare
-    root=prepare(tmp_path,None,research_strategy_version=3)
+    root=prepare(tmp_path,None)
     job=c.build_job(root,1,'W',[]);work=c.workspace(root,1);record=execution.record(root,1)
     intent=dict(task_ref=c.record_ref(root/'jobs/001.json'))
     c.write(record/'native-intent.json',intent);accepted_budget.accept_native(root,1,record,intent)
     config=dict(transport='socket',socket_path=str(tmp_path/'unused.socket'),scope=stage_scope(root,job),
         record_dir=str(experiment_client.record_directory(root,1)),breadth=None,max_seconds=60,
         native_attempt=dict(number=0,execution_key=execution.identity(root,1)),admission=dict(version=1,mode='hard'),
-        research_strategy_version=3,worker_research_goal_id=c.settings(root)['goal_id'])
+        worker_research_goal_id=c.settings(root)['goal_id'])
     config['execution_interface']=dict(version=e.VERSION,executor='tcad_execution:tcad',
         code=[e.proof(Path(__file__).resolve())],observation_version=e.OBSERVATION_VERSION,
         terminal_evidence=fixture.TCADManagedExecution.terminal_evidence_kind,
@@ -117,7 +117,6 @@ def test_retired_v3_historical_call_keeps_its_eight_key_binding_in_observation(t
     frozen_source.chmod(0o400);accepted['script']=e.proof(frozen_source)
     c.write(directory/'accepted.json',accepted);(directory/'accepted.json').chmod(0o400)
     assert wrapper.records.accepted(prepared.name)==accepted
-    assert len(accepted['mechanism_binding'])==8
     wrapper.dispatch_lease(accepted)
     assert e.retire_original(config,wrapper,payload.name)['status']=='not_submitted'
     (directory/'submission-retirement.json').chmod(0o400)
@@ -125,6 +124,6 @@ def test_retired_v3_historical_call_keeps_its_eight_key_binding_in_observation(t
     observation=history._observe_managed_calls(root,job,call_ids=[prepared.name])
     row,=observation
     history._validate_managed(root,job,observation)
-    assert row['status']=='not_submitted' and row['mechanism_binding']==accepted['mechanism_binding']
+    assert row['status']=='not_submitted' and row['mechanism_binding']==binding
     assert row['completed'] is None and row['retirement'] is not None
     assert 'submit' not in backend.events

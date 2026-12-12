@@ -124,19 +124,19 @@ def test_automatic_context_acceptance_tail_preserves_one_step_and_consumption(
     root = facts.root
     before = accepted.read(root)
     head_bytes = (root/accepted.HEAD).read_bytes()
+    def interrupt_acceptance(*_args):
+        raise OSError('interrupted acceptance')
     with monkeypatch.context() as crash:
         if crash_at == 'before_indexes':
-            def fail(*_args):
-                raise OSError('fixture crash before indexes')
-            crash.setattr(accepted, '_install_indexes', fail)
+            crash.setattr(accepted, '_install_indexes', interrupt_acceptance)
         else:
             replace = accepted._replace
-            def fail(path, value):
+            def replace_until_head(path, value):
                 if Path(path) == root/accepted.HEAD:
-                    raise OSError('fixture crash before head')
+                    interrupt_acceptance()
                 return replace(path, value)
-            crash.setattr(accepted, '_replace', fail)
-        with pytest.raises(OSError, match='fixture crash'):
+            crash.setattr(accepted, '_replace', replace_until_head)
+        with pytest.raises(OSError):
             accepted.accept_native(root, 1, record, intent)
     assert (root/accepted.HEAD).read_bytes() == head_bytes
     pending = accepted.read(root)

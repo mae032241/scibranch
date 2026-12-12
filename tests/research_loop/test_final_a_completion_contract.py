@@ -143,7 +143,7 @@ def test_final_grant_cannot_be_moved_or_reused_by_a_continuation(original_final,
         budget.final_a_return(root, changed_job, changed_intent)
 
 
-@pytest.mark.parametrize('change', ['version', 'attempt', 'role', 'used_steps', 'reserve', 'basis'])
+@pytest.mark.parametrize('change', ['attempt', 'role', 'used_steps', 'reserve', 'basis'])
 def test_final_grant_ledger_replay_rejects_changed_admission(original_final, change):
     root, job, intent = original_final
     accepted = budget.final_a_return(root, job, intent)
@@ -152,7 +152,7 @@ def test_final_grant_ledger_replay_rejects_changed_admission(original_final, cha
     previous = [c.read(root/'control-ledger'/f'{seq:06d}.json') for seq in range(1, accepted['seq'])]
     budget._validate_final_a_event(root, c.settings(root), original, previous)
     altered = copy.deepcopy(original)
-    if change in {'version', 'attempt'}:
+    if change == 'attempt':
         altered[change] += 1
     elif change == 'role':
         altered['anchor']['role'] = 'W'

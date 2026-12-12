@@ -134,7 +134,7 @@ def test_inherited_investment_counts_can_overlap_without_double_counting_total()
     assert ui_saved_status._public_investment(value,{}) is None
 
 
-def test_consultation_does_not_decide_round_and_delivery_review_has_exact_label(monkeypatch):
+def test_consultation_does_not_decide_round_and_delivery_review_remains_distinct(monkeypatch):
     reader=FakeReader({1:sealed(1,'W',dict(summary='Observed')),
         2:sealed(2,'A',dict(summary='Advice',next_action='finish',candidate_recommendation='unavailable'),
             purpose='worker_consultation',research_strategy_version=3),
@@ -144,7 +144,7 @@ def test_consultation_does_not_decide_round_and_delivery_review_has_exact_label(
     nodes=[dict(step=step,role=reader.node(step)['job']['role'],state='seal_present_unverified') for step in (1,2,3)]
     item,=ui_view.rounds(reader,nodes,clean)['rounds']
     assert len(item['a'])==1 and item['others'][0]['kind']=='consultation'
-    assert item['a'][0]['kind']=='delivery_review' and item['a'][0]['role_label']=='A · 提交前最终评估'
+    assert item['a'][0]['kind']=='delivery_review'
 
 
 @pytest.mark.parametrize('advice',[None,'local-b'])
@@ -180,10 +180,9 @@ def test_consultation_audit_text_never_becomes_an_audit_request():
     assert card['delivery_state']=='consultation' and card['audit_target'] is None
 
 
-@pytest.mark.parametrize('strategy',[3])
-def test_paused_ordinary_a_finish_is_not_completed_but_final_a_finish_is(strategy):
+def test_paused_ordinary_a_finish_is_not_completed_but_final_a_finish_is():
     ui=object.__new__(instance_ui.InstanceUI)
-    job=dict(step=3,role='A',research_strategy_version=strategy)
+    job=dict(step=3,role='A',research_strategy_version=3)
     conclusion=dict(step=3,ordinary=ui_semantics.terminal_finish(job),payload=dict(next_action='finish'))
     saved=dict(result_step=None,closeout=None)
     snapshot=dict(view=dict(nodes=[dict(step=3,role='A',state='seal_present_unverified')],paused=True),

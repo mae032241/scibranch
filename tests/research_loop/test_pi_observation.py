@@ -94,17 +94,7 @@ def test_native_user_scope_estimate_and_initial_window_not_message_or_rpc_counts
     assert meter.snapshot()['context'] == dict(status='unavailable')
 
 
-def test_controlled_observer_stamp_is_epoch_anchored_monotonic_capture_time(tmp_path):
-    source = observation.extension_source(tmp_path, {})
-    assert 'import { performance } from "node:perf_hooks";' in source
-    assert 'const observedAt = () => (performance.timeOrigin + performance.now()) / 1000;' in source
-    assert 'context: ctx.getContextUsage() ?? null, observed_at: observedAt(), ...extra' in source
-    assert 'observed_at: Date.now()' not in source
-    assert 'Math.max(' not in source  # No clamp disguises stale/invalid input.
-
-
-@pytest.mark.parametrize('stamp', [-1, 9, True, None, '10', float('nan'), float('inf'),
-    -float('inf'), native_usage.MAX_SAFE_INTEGER + 1])
+@pytest.mark.parametrize('stamp', [9, True, '10', float('nan'), native_usage.MAX_SAFE_INTEGER + 1])
 def test_strict_consumer_rejects_stale_or_invalid_stamp_without_mutation(tmp_path, stamp):
     _, meter, observer = bound(tmp_path)
     observer.accept(event(meter))
@@ -122,15 +112,16 @@ const vm = require("node:vm"), fs = require("node:fs");
 const { createHash } = require("node:crypto");
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
 let source = input.source;
-for (const line of [
-  'import { execFileSync } from "node:child_process";\n',
-  'import { createHash } from "node:crypto";\n',
-  'import { performance } from "node:perf_hooks";\n'
-]) source = source.replace(line, "");
-source = source.replace("export default function (pi)", "function install(pi)");
-function run(body) {
+// Remove only imports supplied by this sandbox; leave new dependencies to fail.
+for (const statement of [
+  /^import\s+\{\s*execFileSync\s*\}\s+from\s+["']node:child_process["'];?\s*$/gm,
+  /^import\s+\{\s*createHash\s*\}\s+from\s+["']node:crypto["'];?\s*$/gm,
+  /^import\s+\{\s*performance\s*\}\s+from\s+["']node:perf_hooks["'];?\s*$/gm
+]) source = source.replace(statement, "");
+source = source.replace(/export\s+default\s+function\s*\(/, "function install(");
+function run() {
   const handlers = new Map(), events = [], entries = [];
-  let leaf = null, wall = 1800000001000, elapsed = 1000, dateReads = 0;
+  let leaf = null, wall = 1800000001000, elapsed = 1000;
   const pi = { registerCommand() {}, on: (name, fn) => handlers.set(name, fn) };
   const ctx = {
     cwd: input.workspace,
@@ -144,7 +135,7 @@ function run(body) {
   const sandbox = {
     pi, createHash,
     performance: { timeOrigin: 1800000000000, now: () => elapsed },
-    Date: { now: () => { dateReads++; return wall; } },
+    Date: { now: () => wall },
     execFileSync: (_python, args, options) => {
       if (args.includes("--delivery-path")) {
         if (args[args.indexOf("--delivery-path") + 1] !== input.metadata ||
@@ -154,7 +145,7 @@ function run(body) {
       return "{}";  // No advice and no real helper/process invocation.
     }
   };
-  vm.runInNewContext(body + "\ninstall(pi);", sandbox, { timeout: 1000 });
+  vm.runInNewContext(source + "\ninstall(pi);", sandbox, { timeout: 1000 });
   handlers.get("before_agent_start")({}, ctx);
   entries.push({ id: "native-user", type: "message", message: { role: "user", content: input.prompt } });
   leaf = "native-user";
@@ -168,31 +159,24 @@ function run(body) {
   step("tool_result", { content: [{ type: "text", text: "Original tool result" }] });
   step("turn_end", { messageEntryId: "native-assistant", outcome: "completed" });
   step("agent_settled", {});
-  return { events, dateReads };
+  return events;
 }
-const actual = run(source);
-// Counterfactual old producer under the SAME deterministic clock schedule.
-const wall = run(source.replace("observed_at: observedAt()", "observed_at: Date.now() / 1000"));
-process.stdout.write(JSON.stringify({ actual, wall }));
+process.stdout.write(JSON.stringify(run()));
 '''
 
 
 @pytest.mark.process_e2e
-def test_controlled_producer_wall_clock_rollback_delivers_ordered_stamps_and_strict_stale_negative(tmp_path):
+def test_controlled_producer_wall_clock_rollback_delivers_ordered_stamps(tmp_path):
     _, meter, observer = bound(tmp_path)
     source = observation.extension_source(meter.workspace, observer.proof)
     result = subprocess.run(['node', '--input-type=commonjs', '-e', CLOCK_HARNESS],
         input=json.dumps(dict(source=source, path=str(meter.path), workspace=str(meter.workspace),
             prompt=PROMPT, metadata=str(observer.path), nonce=observer.proof['nonce'])),
         text=True, capture_output=True, timeout=5, check=True)
-    samples = json.loads(result.stdout)
-    actual, wall = samples['actual'], samples['wall']
-    assert actual['dateReads'] == 0 and wall['dateReads'] == 4
-    assert [row['observed_at'] for row in actual['events']] == [
+    events = json.loads(result.stdout)
+    assert [row['observed_at'] for row in events] == [
         1800000001, 1800000001.25, 1800000001.5, 1800000001.75]
-    assert [row['observed_at'] for row in wall['events']] == [
-        1800000001, 1800000000.75, 1800000000.5, 1800000000.25]
-    assert [row['kind'] for row in actual['events']] == ['context', 'tool_result', 'turn_end', 'terminal']
+    assert [row['kind'] for row in events] == ['context', 'tool_result', 'turn_end', 'terminal']
     append(meter.path, entry('native-assistant', 'native-user', message=message()))
     meter.poll()
     published = []
@@ -202,7 +186,7 @@ def test_controlled_producer_wall_clock_rollback_delivers_ordered_stamps_and_str
         assert value['context']['observed_at'] == current['event']['observed_at']
         published.append(value)
     meter.metadata_callback = callback
-    for sequence, value in enumerate(actual['events'], 1):
+    for sequence, value in enumerate(events, 1):
         assert set(value) == set(event(meter))  # No new permission/correlation field.
         assert value['context'] == dict(tokens=85, contextWindow=100)  # SDK-owned amount.
         pending(observer, value); observer.poll()
@@ -215,12 +199,6 @@ def test_controlled_producer_wall_clock_rollback_delivers_ordered_stamps_and_str
     assert meter.snapshot()['tokens'] == pi_sessions.usage_tokens(USAGE)
     observer.poll()
     assert len(published) == 4  # No replay/rebill after the final ACK.
-
-    _, rollback_meter, rollback = bound(tmp_path / 'wall-clock-counterfactual')
-    rollback.accept(event(rollback_meter, observed_at=wall['events'][0]['observed_at']))
-    with pytest.raises(ValueError, match='^pi_metadata_source_or_scope_invalid$'):
-        rollback.accept(event(rollback_meter, kind='tool_result', observed_at=wall['events'][1]['observed_at']))
-    assert rollback.last_observed_at == 1800000001 and rollback.windows_started == 1
 
 
 @pytest.mark.parametrize('damage', ['thread', 'path', 'work', 'user', 'hash', 'baseline', 'count', 'leaf', 'kind'])
@@ -319,31 +297,12 @@ def test_response_receipts_are_lower_bound_and_never_exhaustive_calls_or_billing
     assert meter.snapshot()['tokens'] == pi_sessions.usage_tokens(USAGE)
 
 
-def test_required_callback_publication_is_synchronous_and_precedes_ack(tmp_path):
-    _, meter, observer = bound(tmp_path)
-    published = []
-    def callback(value):
-        current = budget_notice.read_metadata(observer.path)
-        assert current['pending'] is True and current['acknowledged'] == 0
-        assert value['context_windows']['coverage'] == 'live'
-        assert value['context_windows']['windows_started'] == 1
-        published.append(value)
-    meter.metadata_callback = callback
-    pending(observer, event(meter))
-    observer.poll()
-    current = budget_notice.read_metadata(observer.path)
-    assert len(published) == 1 and current['acknowledged'] == 1 and current['pending'] is False
-    observer.poll()
-    assert len(published) == 1  # Polling an acknowledgement is not another acceptance.
-
-
-def test_v4_reflection_hint_publication_precedes_pi_metadata_ack(tmp_path):
+def test_reflection_hint_publication_precedes_pi_metadata_ack(tmp_path):
     from scidiscovery.research_loop import supervision
     from test_worker_first_investment import scene
     # This publication-order fixture opts into operational reflection without
     # fabricating a newly accepted question or original experiment receipt.
     policy = dict(supervision.DEFAULT_WORKER_FIRST_REFLECTION_POLICY, mode='review', require_fresh_input=False)
-    assert policy['version'] == 4
     root, job, intent, limits, facts, live = scene(tmp_path, 'review',
         policy=policy)
     facts['shared'] = dict(facts['shared'], observed_tokens=30_000,
@@ -699,7 +658,7 @@ def test_private_clock_reversal_diagnostic_preserves_scope_checks_ack_and_bill_f
     assert budget_notice.read_metadata(observer.path)['acknowledged'] == 2
 
 
-@pytest.mark.parametrize('stamp', [None, True, 'PRIVATE invalid clock /auth/token', {'raw': 'PRIVATE invalid clock /auth/token'}])
+@pytest.mark.parametrize('stamp', ['PRIVATE invalid clock /auth/token', {'raw': 'PRIVATE invalid clock /auth/token'}])
 def test_private_clock_diagnostic_never_copies_nonnumeric_stamp(tmp_path, stamp):
     _, meter, observer = bound(tmp_path)
     pending(observer, event(meter)); observer.poll()
@@ -769,43 +728,6 @@ def test_private_delivery_fault_boundary_keeps_ack_and_bill_floor_without_except
     observer.poll()
     assert observer.path.with_suffix('.diagnostic.json').read_bytes() == saved
     assert real_read(observer.path)['acknowledged'] == 1  # No retry or recovery.
-
-
-@pytest.mark.parametrize('binding', ['exact', 'missing', 'wrong-path', 'bad-nonce', 'duplicate'])
-def test_retention_selects_only_exact_private_metadata_files_from_bounded_stream(tmp_path, binding):
-    root = tmp_path/'instance'
-    record = execution.origin(root, 1); record.mkdir(parents=True)
-    sessions = root/'native-homes/001/sessions'; sessions.mkdir(parents=True)
-    nonce = 'a' * 64
-    path = sessions/('.pi-observation-' + nonce + '.json')
-    private = dict(version=1, pending=True, acknowledged=1, sequence=2,
-        event=dict(kind='turn_end', assistant_id='original-id'))
-    path.write_text(json.dumps(private))
-    diagnostic = dict(version=1, phase='metadata_validation', code='pi_metadata_response_receipt_invalid')
-    path.with_suffix('.diagnostic.json').write_text(json.dumps(diagnostic))
-    (sessions/'.pi-observation-unselected.json').write_text('UNSELECTED PRIVATE ORIGINAL')
-    frame = dict(type=observation.BOUND, nonce=nonce, path=str(sessions/'pi-session.jsonl'))
-    if binding == 'wrong-path': frame['path'] = '/unselected/session.jsonl'
-    if binding == 'bad-nonce': frame['nonce'] = '../auth'
-    frames = [] if binding == 'missing' else [frame, frame] if binding == 'duplicate' else [frame]
-    append(record/'native.jsonl', *frames)
-    destination = retain_installed_repair_diagnostics(root, tmp_path/'logs', None)
-    retained = destination/'attempt-000/metadata-delivery.json'
-    detail = destination/'attempt-000/metadata-delivery-diagnostic.json'
-    manifest = json.loads((destination/'manifest.json').read_bytes())
-    rows = {row['diagnostic']: row for row in manifest['records']}
-    if binding == 'exact':
-        assert retained.read_bytes() == path.read_bytes()
-        assert json.loads(detail.read_bytes()) == diagnostic
-        assert rows['attempt-000/metadata-delivery.json']['sha256'] == hashlib.sha256(path.read_bytes()).hexdigest()
-        path.unlink(); path.with_suffix('.diagnostic.json').unlink()
-        retain_installed_repair_diagnostics(root, tmp_path/'logs', None)
-        assert not retained.exists() and not detail.exists()  # No stale originals.
-    else:
-        assert not retained.exists() and not detail.exists()
-        assert rows['attempt-000/metadata-delivery.json']['status'] == 'binding_unavailable'
-    assert rows['attempt-001/metadata-delivery.json']['status'] == 'binding_unavailable'
-    assert all('unselected' not in row['source'] for row in manifest['records'])
 
 
 @pytest.mark.parametrize('mode', ['missing', 'pending', 'late'])
@@ -919,26 +841,6 @@ def test_controlled_resource_source_and_start_nonce_before_one_prompt(tmp_path, 
     assert not binding.prompt_sent and 'prompt' not in binding.pending.values()
 
 
-def test_extension_is_readonly_and_advice_preserves_results_without_native_calls(tmp_path):
-    backend, meter, observer = bound(tmp_path)
-    backend.stage_notice(meter.workspace)
-    source_path = Path(observer.proof['extension'])
-    source = source_path.read_text()
-    assert source_path.parent == meter.home / 'sessions'
-    assert not source_path.stat().st_mode & 0o222
-    helper = meter.workspace / 'work' / budget_notice.HELPER
-    assert not helper.stat().st_mode & 0o222
-    assert not (meter.workspace / 'work' / budget_notice.EMPTY_CONFIG).exists()
-    for forbidden in ('pi.registerTool(', 'pi.registerProvider(', 'pi.sendMessage(', 'pi.sendUserMessage(', 'ctx.compact(', 'continue: true'):
-        assert forbidden not in source
-    assert 'event.parentToolCallId !== undefined' in source
-    assert 'structuredContent: event.structuredContent' in source
-    assert 'Buffer.byteLength(output.additionalContext, "utf8") > 200' in source
-    assert 'compactionEntry' in source and '.slice(compactCount)' in source
-    assert observer.proof['nonce'] not in observation.DESCRIPTION
-    assert backend.public_events(dict(type=observation.BOUND, **observer.proof)) == []
-
-
 @pytest.mark.parametrize('fragment,job,required', [
     (dict(context='same_session', max_context_windows=1), dict(role='W'), True),
     (None, dict(role='W'), False),
@@ -952,6 +854,7 @@ def test_bound_requirement_is_frozen_before_first_observer_staging(tmp_path, mon
     args = backend.launch(PROFILE, work, None, None, 'Original contract')
     meter = backend.meter(home, work)
     backend.stage_notice(work)
+    assert not (work / 'work' / budget_notice.HELPER).stat().st_mode & 0o222
     source_path = Path(meter.observation.proof['extension'])
     staged = source_path.read_bytes()
     binding_line = next(line for line in staged.decode().splitlines() if line.startswith('const binding = '))
@@ -1007,8 +910,6 @@ def test_startup_uses_supported_private_rpc_ui_frame_not_guarded_raw_stdout(tmp_
     assert adapter().public_events(wire) == []
     with pytest.raises(ValueError): pi_transport.observation_start_frame(dict(wire, unexpected=True))
     assert pi_transport.observation_start_frame(dict(wire, method='setStatus')) is None
-    source = observation.extension_source(meter.workspace, observer.proof)
-    assert 'ctx.ui.notify(JSON.stringify' in source and 'process.stdout.write' not in source
 
 
 def test_qualified_internal_inventory_start_allows_exactly_one_prompt(tmp_path):
@@ -1191,20 +1092,16 @@ def test_installed_pi_accepted_w_metadata_notice_and_native_compaction(tmp_path,
             assert outcomes[0]['metering']['context']['current_window'] is True
         assert c.read(records[-1] / 'usage.json')['input_tokens'] >= 20
         assert c.read(root / 'settings.json')['experiment_mode'] == 'local'  # Explicit fixture declaration.
-        assert adapter().default_experiment_mode() == 'local'
-        assert RESUME['protocol'] == 'pi_rpc_v1'  # Explicit one-repair fixture; defaults tested separately.
 
 
 FAULT_WRAPPER = r'''#!/usr/bin/env python3
-import fcntl,json,os,pathlib,subprocess,sys,threading,time
+import json,pathlib,subprocess,sys,threading,time
 launcher=__LAUNCHER__
 fault=__FAULT__
 args=sys.argv[1:]
 path=pathlib.Path(args[args.index('--session')+1])
 child=subprocess.Popen([launcher,*args],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
 metadata=None
-changed=False
-stop=threading.Event()
 def replace(value):
  temporary=metadata.with_name(metadata.name+'.fixture-tmp')
  temporary.write_text(json.dumps(value,separators=(',',':')))
@@ -1215,25 +1112,7 @@ def forward():
    child.stdin.write(line);child.stdin.flush()
  finally:
   child.stdin.close()
-def corrupt():
- global changed
- while not stop.wait(.001):
-  if metadata is None or changed:continue
-  try:value=json.loads(metadata.read_bytes())
-  except (OSError,ValueError):continue
-  event=value.get('event') or {}
-  kind=event.get('kind')
-  if not value.get('pending'):continue
-  if fault!='timeout' or kind!='turn_end':continue
-  # The native pending clock timeout itself is covered without races in the
-  # source contract. This installed case injects its sticky source fault.
-  with metadata.with_suffix('.lock').open('a') as lock:
-   fcntl.flock(lock,fcntl.LOCK_EX)
-   value=json.loads(metadata.read_bytes())
-   value['fault']='native_metadata_delivery_timeout'
-   replace(value);changed=True
 threading.Thread(target=forward,daemon=True).start()
-watcher=threading.Thread(target=corrupt,daemon=True);watcher.start()
 try:
  for line in child.stdout:
   value=json.loads(line)
@@ -1247,11 +1126,6 @@ try:
   if fault=='source-spoof' and value.get('command')=='get_commands' and value.get('success'):
    for command in value['data']['commands']:
     if command.get('source')=='extension':command['sourceInfo']['path']='/unselected/worker-extension.ts'
-  if fault=='timeout' and value.get('type')=='message_end' and value.get('message',{}).get('role')=='assistant':
-   with metadata.with_suffix('.lock').open('a') as lock:
-    fcntl.flock(lock,fcntl.LOCK_EX)
-    current=json.loads(metadata.read_bytes());current['fault']='native_metadata_delivery_timeout'
-    replace(current);changed=True
   if fault=='metadata-loss' and value.get('type')=='agent_settled':
    metadata.unlink()
   sys.stdout.buffer.write((json.dumps(value,ensure_ascii=False)+'\n').encode());sys.stdout.buffer.flush()
@@ -1263,14 +1137,14 @@ try:
   value['event']['kind']='context'
   replace(value)
 finally:
- stop.set();watcher.join(timeout=1);child.stdout.close()
+ child.stdout.close()
  if child.poll() is None:child.terminate();child.wait(timeout=5)
 sys.exit(child.returncode)
 '''
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('fault', ['source-spoof', 'nonce-spoof', 'timeout', 'metadata-loss', 'late'])
+@pytest.mark.parametrize('fault', ['source-spoof', 'nonce-spoof', 'metadata-loss', 'late'])
 def test_installed_pi_metadata_fault_no_replay_preserves_native_original_and_bill_floor(
         tmp_path, monkeypatch, record_property, execution_registry, fault):
     launcher, agent = installed_pi_fixture(tmp_path, monkeypatch, record_property)

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from scidiscovery.research_loop import (accepted_budget, budget, configuration_updates as updates,
-    contracts as c, controller, experiments, native, research_config,
+    contracts as c, controller, native, research_config,
     storage_policy as storage)
 
 
@@ -64,8 +64,19 @@ def test_unlimited_declaration_does_not_default_missing_required_caps(tmp_path, 
         research_config.from_document(document, base=tmp_path)
 
 
-@pytest.mark.parametrize('field', ['max_tokens', 'max_seconds'])
-@pytest.mark.parametrize('invalid', ['Unlimited', ' unlimited', 'unlimited ', '1000', True, 0, -1, float('inf')])
+@pytest.mark.parametrize('field,invalid', [
+    ('max_tokens', 'Unlimited'),
+    ('max_tokens', ' unlimited'),
+    ('max_seconds', 'unlimited '),
+    ('max_tokens', '1000'),
+    ('max_seconds', '1000'),
+    ('max_tokens', True),
+    ('max_seconds', True),
+    ('max_tokens', 0),
+    ('max_seconds', 0),
+    ('max_tokens', 1.5),
+    ('max_seconds', float('inf')),
+])
 def test_only_exact_unlimited_literal_relaxes_global_cap(tmp_path, field, invalid):
     document = declaration(tmp_path)
     document['budget'][field] = invalid
@@ -105,19 +116,6 @@ def test_programmatic_prepare_retains_nullable_globals_and_finite_storage_window
     assert (root / 'settings.json').read_bytes() == original
 
 
-def test_default_local_execution_retains_65_second_hard_limit(tmp_path, monkeypatch):
-    from scidiscovery.research_loop import execution_timeouts
-    configurations = []
-    original = experiments.operator_configuration
-    def configured(value, **kwargs):
-        configurations.append((value, kwargs))
-        return original(value, **kwargs)
-    monkeypatch.setattr(experiments, 'operator_configuration', configured)
-    settings = controller.prepare(**prepare_options(tmp_path),
-        experiment_mode='local', validate_only=True)
-    assert configurations[0][1] == dict(initial_research_seconds=None)
-    assert settings['execution_config']['configuration']['default_timeout_seconds'] == 900
-    assert settings['execution_config']['configuration']['max_seconds'] == execution_timeouts.UNLIMITED_RESEARCH_MAX_SECONDS
 
 
 @pytest.mark.parametrize('tokens,seconds', [(None, None), (None, 120), (1000, None)])

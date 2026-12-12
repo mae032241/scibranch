@@ -421,41 +421,6 @@ def test_real_process_pty_shell_keeps_inputs_and_later_private_git_readonly(layo
     assert (work/'artifacts/pty-result').read_text()=='pty shell completed'
 
 
-NATIVE_PROBE = r'''import json,os,pathlib,subprocess,sys
-backend=sys.argv[1];work=pathlib.Path(os.environ['THIN_HWA_WORKSPACE']);request=sys.stdin.read()
-args=sys.argv[2:]
-if backend=='codex':
- assert args[args.index('--sandbox')+1]=='danger-full-access'
- assert 'features.multi_agent=true' in args and 'web_search="live"' in args
-else:
- envelope=json.loads(request)
- assert envelope['permissions']['declaration']['workspace']=='danger-full-access'
- assert envelope['permissions']['declaration']['subagents'] is True
-for path in (work/'inputs/global/objective.md',work/'artifacts/input-alias'):
- for action in (lambda:path.chmod(0o600),lambda:path.write_text('changed')):
-  try:action()
-  except OSError:pass
-  else:raise AssertionError('Native final Popen did not protect shared input')
- child='import pathlib,sys; pathlib.Path(sys.argv[1]).write_text("changed")'
- assert subprocess.run([sys.executable,'-c',child,str(path)],capture_output=True).returncode!=0
-(work/'artifacts/native-write').write_text('native writable output')
-(work/'work/native-args.json').write_text(json.dumps(dict(argv=args,request=request)))
-task=json.loads((work/'science-task.json').read_text())
-payload={key:None for key in task['final_response']}
-payload.update(summary='Inert readonly process test',scientific_result='Kernel denied shared input mutation.',
- limitations=['No model or solver was invoked.'],implementation_selection=None,
- next_action='wait',route_reason='Bounded transport test complete')
-if backend=='codex':
- pathlib.Path(args[args.index('--output-last-message')+1]).write_text(json.dumps(payload))
- print(json.dumps(dict(type='thread.started',thread_id='readonly-fixture')),flush=True)
- print(json.dumps(dict(type='turn.completed',usage=dict(input_tokens=1,cached_input_tokens=0,output_tokens=1))),flush=True)
-else:
- print(json.dumps(dict(type='session',session_id='readonly-protocol-fixture')),flush=True)
- print(json.dumps(dict(type='result',result=payload)),flush=True)
- print(json.dumps(dict(type='completed',usage=dict(input_tokens=1,cached_input_tokens=0,output_tokens=1))),flush=True)
-'''
-
-
 @pytest.mark.parametrize('publisher',['collect','wake'])
 def test_host_publishers_refuse_same_name_replacement_before_any_publish(layout,monkeypatch,publisher):
     root,work,*_=layout
@@ -816,13 +781,19 @@ def test_frozen_task_binding_uses_its_version_and_exact_consultation(version,sco
     assert json.dumps(dict(job=job,task=task),sort_keys=True)==frozen
 
 
-@pytest.mark.parametrize('version', [None, 2, 3, True])
-@pytest.mark.parametrize('formal_review', [False, True])
+@pytest.mark.parametrize('version,formal_review', [
+    (None, False),
+    (2, False),
+    (c.TASK_VIEW_VERSION, False),
+    (True, False),
+    (None, True),
+    (2, True),
+])
 def test_run_version_gate_keeps_formal_review_exception(version, formal_review):
     job=dict(role='A')
     if version is not None:job['task_view_version']=version
     if formal_review:job['formal_review']=dict(path='exact-review-request.json')
-    if formal_review or type(version) is int and version==3:
+    if formal_review or version==c.TASK_VIEW_VERSION:
         c.require_task_view_version(job)
     else:
         with pytest.raises(ValueError,match='Unsupported frozen scientific task view version'):

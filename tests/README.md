@@ -34,12 +34,14 @@
 - 角色提示检查捕获实际 launcher argv/request，核对规则只传一次及权限不漂移；配置 inspect 检查 active/pending 与原件无写入。
 - 独立审查默认只读，不另起验收批次。禁止并行测试/安装；必要锁竞争用例中的子进程不等于并行测试批次。
 
+浏览器流程默认验证页面交互、权限和布局溢出。开发时需要人工检查截图，可在运行 `test_instance_ui.py` 的 process 组时设置 `SCID_TEST_SCREENSHOTS=1`，图片保存在对应批次的 `fixture-logs/` 下。截图不参与通过判定。
+
 串行入口为 `scripts/run_tests.py`。确认资源条件与执行范围后，使用精确目标和仓库本地持久日志目录。例如功能目标选择 `--lane source --output .trial/check-name tests/research_loop/<文件>::<用例>`；独立安装选择 `--lane installed --installation-cohort core --output .trial/check-name <精确目标>`；
 Cov 和 Docker 独立插件分别使用 `--installation-cohort cov`、`--installation-cohort docker`，目标为 `tests/installation/test_packaging.py`。日志属于本地检查证据，不进入源码跟踪。
 
-`--per-file` 会重复启动解释器与session fixture，不作为默认全目录执行方式；安装组禁止该选项。数据/进程用例显式标记 `stress`/`process_e2e`。collect-only也会导入测试，不视为无成本静态检查。
+`--lane functional --per-file` 是 CI 的串行入口。每个文件在 source 收集时记录本次选出的 process 用例 ID，全部 source 批次成功后仅为有进程用例的文件单独启动 process 批次。两次收集的进程用例不一致或已排入的进程批次没有用例时，检查失败。单独选择 source 或 process 仍可独立执行。安装组禁用 `--per-file`，stress 和 live 仍需显式选择。collect-only 也会导入测试。
 
-全量执行前按真实分组和已有耗时记录准备精确目标清单，串行分成可在现有 300 秒时限内结束的批次；长文件可按 node ID 拆分。时限属于每批而非整轮，不应把所有文件合成一个超大批次或提高限额绕过失败。CI 当前仍逐文件执行两组，存在空组重复收集成本；调整分批必须同时核对完整覆盖与耗时，不能仅为减少启动次数取消边界。失败、超时、跳过和未运行分别保留记录。
+全量执行前按真实分组和已有耗时记录准备精确目标清单，串行分成可在现有 300 秒时限内结束的批次。长文件可按 node ID 拆分。每批独立限时，调整分批必须同时核对完整覆盖与耗时。失败、超时、跳过和未运行分别保留记录。
 
 五项生命周期缺陷的专项回归可直接运行 `python scripts/verify_lifecycle_fixes.py`，默认依次执行 `test_instance_delete.py`、`test_fork_consumer_recovery.py`、`test_remote_runner_recovery.py` 各自的 source/process，共六个小批次。`--list` 只静态列出范围，不导入 pytest；`--case delete|fork|remote` 可选择其中一组。脚本从自身位置定位仓库，可在其他工作目录使用绝对脚本路径调用；所有批次使用同一个 Python 解释器与现有 `scripts/run_tests.py` 默认资源限制，首个失败即停止，不自动重试。
 

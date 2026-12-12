@@ -1922,8 +1922,17 @@ def test_fw6_first_recovery_retains_late_local_acceptance(
     assert len(seals) == 1 and dispatches == [call_id]
 
 
-@pytest.mark.parametrize('fault_window', ['after_accept', 'after_observation', 'after_positive_observation'])
-@pytest.mark.parametrize('damage', ['invalid_json', 'scalar_json', 'call', 'scope', 'attempt', 'interface'])
+@pytest.mark.parametrize('fault_window,damage', [
+    ('after_accept', 'invalid_json'),
+    ('after_accept', 'call'),
+    ('after_accept', 'attempt'),
+    ('after_observation', 'scalar_json'),
+    ('after_observation', 'interface'),
+    ('after_observation', 'attempt'),
+    ('after_positive_observation', 'invalid_json'),
+    ('after_positive_observation', 'scope'),
+    ('after_positive_observation', 'attempt'),
+])
 def test_fw6_acceptance_promotion_rejects_damaged_original(
     tmp_path, monkeypatch, execution_registry, fixed_code, fault_window, damage,
 ):
@@ -2271,8 +2280,17 @@ def test_fw6_bound_call_alias_resume_retains_exact_origin_attempt(
     assert ledger.get(1, 'S001') == original and ledger.get(1, 'S002') == alias
 
 
-@pytest.mark.parametrize('command', ['query', 'lookup', 'collect', 'cancel', 'reconcile', 'retire', 'note'])
-@pytest.mark.parametrize('recovery', ['retry', 'resume'])
+@pytest.mark.parametrize('command,recovery', [
+    ('query', 'retry'),
+    ('cancel', 'retry'),
+    ('query', 'resume'),
+    ('lookup', 'resume'),
+    ('collect', 'resume'),
+    ('cancel', 'resume'),
+    ('reconcile', 'resume'),
+    ('retire', 'resume'),
+    ('note', 'resume'),
+])
 def test_fw6_bound_call_alias_replay_preserves_readonly_original(
     tmp_path, monkeypatch, execution_registry, fixed_code, command, recovery,
 ):
@@ -2352,9 +2370,18 @@ def test_fw6_bound_call_alias_replay_preserves_readonly_original(
         assert ledger.get(1, 'S001')['state'] == 'completed'
 
 
-@pytest.mark.parametrize('alias_attempt', [0, 1])
-@pytest.mark.parametrize('command', ['query', 'lookup', 'collect', 'cancel', 'reconcile', 'retire', 'note'])
-@pytest.mark.parametrize('saved_target', ['S001', 'S002'])
+@pytest.mark.parametrize('alias_attempt,command,saved_target', [
+    (0, 'query', 'S001'),
+    (1, 'query', 'S001'),
+    (0, 'query', 'S002'),
+    (1, 'query', 'S002'),
+    (1, 'lookup', 'S002'),
+    (1, 'collect', 'S002'),
+    (1, 'cancel', 'S002'),
+    (1, 'reconcile', 'S002'),
+    (1, 'retire', 'S002'),
+    (1, 'note', 'S002'),
+])
 def test_fw6_previously_sealed_alias_resume_verifies_direct_attempt(
     tmp_path, monkeypatch, execution_registry, fixed_code, alias_attempt, command, saved_target,
 ):

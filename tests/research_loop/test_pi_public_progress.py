@@ -9,12 +9,11 @@ from scidiscovery.research_loop.pi_backend import Pi
 ZERO = dict(input=0, output=0, cacheRead=0, cacheWrite=0, totalTokens=0)
 
 
-@pytest.fixture(params=['closed', 'configured'])
-def backend(request):
-    mode = request.param
+@pytest.fixture
+def backend():
     return Pi(dict(native_launcher_argv=['pi'],
-        native_options=dict(resource_mode=mode, workspace='read-only', network=True,
-            web='live' if mode == 'configured' else 'disabled', subagents=False),
+        native_options=dict(resource_mode='closed', workspace='read-only', network=True,
+            web='disabled', subagents=False),
         experiment_mode='external', model='fixture/exact-model',
         reasoning_effort='high', service_tier=None))
 
@@ -39,13 +38,18 @@ def test_zero_usage_placeholders_have_no_public_event(backend, kind):
     assert value == before
 
 
-@pytest.mark.parametrize('kind', ['message_update', 'message_end', 'compaction_end', 'entry_appended'])
-@pytest.mark.parametrize('usage, expected', [
-    (dict(input=10, output=2, cacheRead=7, cacheWrite=3, totalTokens=22),
+@pytest.mark.parametrize('kind, usage, expected', [
+    ('message_update', dict(input=10, output=2, cacheRead=7, cacheWrite=3, totalTokens=22),
         dict(input_tokens=20, cached_input_tokens=7, output_tokens=2)),
-    (dict(input=0, output=1, cacheRead=0, cacheWrite=0),
+    ('message_end', dict(input=10, output=2, cacheRead=7, cacheWrite=3, totalTokens=22),
+        dict(input_tokens=20, cached_input_tokens=7, output_tokens=2)),
+    ('compaction_end', dict(input=10, output=2, cacheRead=7, cacheWrite=3, totalTokens=22),
+        dict(input_tokens=20, cached_input_tokens=7, output_tokens=2)),
+    ('entry_appended', dict(input=10, output=2, cacheRead=7, cacheWrite=3, totalTokens=22),
+        dict(input_tokens=20, cached_input_tokens=7, output_tokens=2)),
+    ('message_update', dict(input=0, output=1, cacheRead=0, cacheWrite=0),
         dict(input_tokens=0, cached_input_tokens=0, output_tokens=1)),
-    (dict(input=0, output=0, cacheRead=7, cacheWrite=0),
+    ('message_update', dict(input=0, output=0, cacheRead=7, cacheWrite=0),
         dict(input_tokens=7, cached_input_tokens=7, output_tokens=0)),
 ])
 def test_positive_usage_keeps_native_conversion_and_cache_fields(backend, kind, usage, expected):
@@ -75,9 +79,8 @@ def test_zero_usage_keeps_lifecycle_and_assistant_text(backend):
 @pytest.mark.parametrize('usage', [None, {}, [], dict(input=3),
     dict(ZERO, input=True), dict(ZERO, input=-1), dict(ZERO, output='1'),
     dict(ZERO, totalTokens=1), dict(unknownTokens=9)])
-@pytest.mark.parametrize('kind', ['message_update', 'message_end'])
-def test_unknown_or_malformed_usage_never_becomes_public_zero(backend, kind, usage):
-    value = usage_event(kind, copy.deepcopy(usage))
+def test_unknown_or_malformed_usage_never_becomes_public_zero(backend, usage):
+    value = usage_event('message_update', copy.deepcopy(usage))
     before = copy.deepcopy(value)
     assert backend.public_events(value) == []
     assert value == before

@@ -257,14 +257,6 @@ def _local_writer(root, config, boundary='partial', *, payload=None):
         yield process, materialized.parent, counter
 
 
-def _killed_local(root, config, boundary='partial'):
-    with _local_writer(root, config, boundary) as (process, snapshot, counter):
-        process.send_signal(signal.SIGKILL)
-        assert process.wait(timeout=5) == -signal.SIGKILL
-    assert counter.read_text().splitlines() == ['prepare']
-    return snapshot, counter
-
-
 @pytest.mark.parametrize('damage', ['clean', 'unknown_file', 'source_symlink'])
 def test_legacy_copied_snapshot_consumer_uses_retained_originals(tmp_path, monkeypatch, damage):
     records = tmp_path / 'records'
@@ -312,10 +304,6 @@ def test_legacy_copied_snapshot_consumer_uses_retained_originals(tmp_path, monke
         recovery._tree(snapshot, value, config, complete=True)
     assert neighbor.read_bytes() == b'untouched neighbor\n'
     assert binding.read_bytes() == originals[binding] and accepted_path.read_bytes() == originals[accepted_path]
-
-
-
-
 
 
 @pytest.mark.process_e2e
@@ -567,8 +555,6 @@ def test_discard_retry_refuses_replacement_directory_after_original_was_removed(
     with pytest.raises(recovery.PreparationError):
         _maintain(root, row, 'discard-partial')
     assert protected.read_bytes() == b'new inode must survive'
-
-
 
 
 @pytest.mark.process_e2e
@@ -927,8 +913,6 @@ def test_no_authority_pending_capture_failure_does_not_seek_nonexistent_contract
         execution_recovery.pending(root)
     with pytest.raises(history.ObserverIntegrityError, match='pending namespace was unavailable'):
         budget.execution_blocked(root)
-
-
 
 
 @pytest.mark.process_e2e

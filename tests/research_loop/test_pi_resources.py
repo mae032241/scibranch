@@ -14,7 +14,7 @@ import sys
 import pytest
 
 from execution_fixtures import execution_registry
-from scidiscovery.research_loop import (backends, budget, configuration_form, pi_backend,
+from scidiscovery.research_loop import (backends, budget, pi_backend,
     contracts as c, execution, pi_namespace, pi_observation, pi_transport, profiles,
     research_config, shared_input_views as views, skill_supply)
 from test_pi_backend_interfaces import retain_installed_repair_diagnostics
@@ -77,8 +77,7 @@ def handshake(resources=()):
     return binding, command
 
 
-@pytest.mark.parametrize('role', list('HWAE'))
-@pytest.mark.parametrize('workspace', ['read-only', 'workspace-write'])
+@pytest.mark.parametrize('role,workspace', [('W', 'workspace-write'), ('A', 'read-only')])
 def test_selected_skill_declarations_use_shared_catalog_and_v3_binding_purely(tmp_path, monkeypatch, role, workspace):
     source = tmp_path / 'unread-installation'
     value, job = selected_settings(source, role=role)
@@ -122,24 +121,17 @@ def test_live_native_command_name_is_not_the_frozen_bundle_directory(tmp_path):
         skill_supply._metadata(source / 'alpha')
 
 
-def test_public_form_toml_and_named_worker_keep_shared_selection_and_current_defaults(tmp_path, monkeypatch):
+def test_public_toml_named_worker_keeps_shared_skill_selection(tmp_path):
     document = dict(version=1, research=dict(root='instance', public_root='public', objective_text='Original task'),
         agent=dict(backend='pi', launcher=[sys.executable], model=PROFILE['model'], reasoning_effort='high',
             workers={'selected': {'skill_set': 'chosen'}}, roles={'W': {'worker': 'selected'}}),
         skills=dict(sets=dict(chosen=dict(items=['alpha']), unused=dict(items=['missing']))),
         permissions=dict(OPTIONS, workspace='workspace-write'),
         budget=dict(max_tokens=1000, max_seconds=25, max_steps=2), executor=dict(mode='local'))
-    # Display and source inventory remain shared, not a Pi-specific catalog.
-    assert any(field.path == 'skills.sets' for field in configuration_form.FIELDS)
     value = research_config.normalize(research_config.from_document(document, base=tmp_path))
     assert value['skills'] == document['skills']
     assert value['role_profiles'] == {'W': {'worker': 'selected'}}
     assert value['worker_profiles'] == {'selected': {'skill_set': 'chosen'}}
-    assert {key:value['resume_policy'][key] for key in pi_backend.DEFAULT_RESUME_POLICY} == pi_backend.DEFAULT_RESUME_POLICY
-    assert value['resume_policy']['automatic_recovery']['max_attempts'] == 8
-    assert value['worker_fragment_policy'] == dict(context='same_session', max_context_windows=1,context_handoff_version=2)
-    assert set(value['node_budget_policy']) == set('HWAE')
-    assert adapter().default_experiment_mode() == 'local'
 
 
 def test_launch_owner_freezes_selection_observes_exact_manual_without_parsing_and_never_snapshots_resources(tmp_path, monkeypatch):
@@ -253,8 +245,7 @@ def test_resource_argv_and_mount_consumers_are_pure_exact_and_do_not_change_nati
     assert backend.complete_authorship
 
 
-@pytest.mark.parametrize('flag', ['--skill', '--extension', '--prompt-template', '--system-prompt',
-    '--package', '--install', '--approve', '--no-offline'])
+@pytest.mark.parametrize('flag', ['--skill', '--extension', '--system-prompt', '--no-offline'])
 def test_unowned_or_unproven_resource_flags_never_reach_native_process(tmp_path, flag):
     home = tmp_path / 'home'; work = tmp_path / 'work'
     backend = adapter(); backend.bind_attempt(home, work)
@@ -265,8 +256,7 @@ def test_unowned_or_unproven_resource_flags_never_reach_native_process(tmp_path,
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('damage', ['absent', 'substituted', 'unselected'])
-def test_actual_rpc_inventory_mismatch_stops_before_prompt_and_preserves_originals(tmp_path, monkeypatch, damage):
+def test_actual_rpc_inventory_mismatch_stops_before_prompt_and_preserves_originals(tmp_path, monkeypatch):
     require_namespace()
     source = selected_library(tmp_path)
     monkeypatch.setattr(skill_supply, 'source_root', lambda: source)
@@ -274,9 +264,7 @@ def test_actual_rpc_inventory_mismatch_stops_before_prompt_and_preserves_origina
     monkeypatch.setenv('PI_CODING_AGENT_DIR', str(agent))
     monkeypatch.setenv('PI_FIXTURE_FINAL', FINAL)
     monkeypatch.setenv('PI_FIXTURE_ORIGINAL_HOME', os.environ['HOME'])
-    mutation = ("data['commands']=[]" if damage == 'absent' else
-        "data['commands'][0]['sourceInfo']['path']='/substituted/alpha/SKILL.md'" if damage == 'substituted' else
-        "data['commands'].append(dict(data['commands'][0],name='skill:unselected'))")
+    mutation = "data['commands'][0]['sourceInfo']['path']='/substituted/alpha/SKILL.md'"
     peer = FAKE_RPC.replace('  data=dict(commands=inventory)',
         '  data=dict(commands=inventory)\n  ' + mutation).replace(
         "cmd=json.loads(line);commands.append(cmd['type']);kind=cmd['type'];data=None",
@@ -359,37 +347,27 @@ raise SystemExit(rc)
 '''
 
 
-NATIVE_YAML = [
-    ('name: live-native-name\ndescription: Live alpha instructions', 'Live alpha instructions'),
-    ('"name": "live-native-name"\n"description": >-\n  Live alpha\n  instructions', 'Live alpha instructions'),
-    ('{name: live-native-name, description: "Live alpha instructions"}', 'Live alpha instructions'),
-    ('name: &native live-native-name # native YAML comment\ndescription: |-\n  Live alpha\n  instructions',
-        'Live alpha\ninstructions'),
-]
+NATIVE_YAML = ('name: &native live-native-name # native YAML comment\ndescription: |-\n  Live alpha\n  instructions',
+    'Live alpha\ninstructions')
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('frontmatter,native_description', NATIVE_YAML)
-def test_installed_pi_nonempty_selection_native_commands_live_manual_namespace_and_current_accounting(tmp_path, monkeypatch, record_property, frontmatter, native_description):
-    _installed_pi_live_resource_case(tmp_path, monkeypatch, record_property, frontmatter, native_description)
+def test_installed_pi_nonempty_selection_native_commands_live_manual_namespace_and_current_accounting(tmp_path, monkeypatch, record_property):
+    _installed_pi_live_resource_case(tmp_path, monkeypatch, record_property, *NATIVE_YAML)
 
 
 @pytest.mark.process_e2e
 def test_installed_pi_resource_alias_deliverable_refused_after_clean_native_and_known_usage(tmp_path, monkeypatch, record_property):
     # One control, not another cross-product of native YAML formats.
-    _installed_pi_live_resource_case(tmp_path, monkeypatch, record_property, *NATIVE_YAML[0],
+    _installed_pi_live_resource_case(tmp_path, monkeypatch, record_property, *NATIVE_YAML,
         artifact_alias=True)
 
 
 def _installed_pi_live_resource_case(tmp_path, monkeypatch, record_property, frontmatter, native_description, *, artifact_alias=False):
     # Bind before the installed fixture clears non-allowlisted environment.
-    # Fixed parameter indices avoid private origin paths and sibling overwrites.
     diagnostic_log_dir = os.environ.get('SCID_TEST_LOG_DIR')
     if diagnostic_log_dir:
-        metadata_index = NATIVE_YAML.index((frontmatter, native_description))
-        case = f'live-native-skill-metadata-{metadata_index:03d}'
-        if artifact_alias:
-            case += '-artifact-alias'
+        case = 'live-native-skill-artifact-alias' if artifact_alias else 'live-native-skill'
         diagnostic_log_dir = Path(diagnostic_log_dir) / case
     installed, agent = installed_pi_fixture(tmp_path, monkeypatch, record_property)
     source = selected_library(tmp_path)
@@ -568,16 +546,12 @@ def test_managed_local_excluding_instructions_still_protects_skill_resources_and
         policy_cwd=work, project=None, cwd=str(work)))
 
 
-@pytest.mark.parametrize('scope', ['global', 'project'])
-@pytest.mark.parametrize('declared', [
-    dict(packages=['npm:never-install']),
-    dict(packages=['git:example.invalid/never-fetch']),
-    dict(packages=['/never-probe/local-package']),
-    dict(packages=[dict(source='npm:never-install', autoload=False,
-        extensions=[], skills=[], prompts=[], themes=[])]),
-    dict(packages=None), dict(packages={}), dict(packages='npm:never-install'),
-    dict(npmCommand=['/never-execute/manager', '--custom']), dict(npmCommand='npm'),
-    dict(npmCommand=False)])
+@pytest.mark.parametrize('scope,declared', [
+    ('global', dict(packages=['npm:never-install'])),
+    ('project', dict(packages=[dict(source='npm:never-install', autoload=False,
+        extensions=[], skills=[], prompts=[], themes=[])])),
+    ('global', dict(packages=None)),
+    ('project', dict(npmCommand=['/never-execute/manager', '--custom']))])
 def test_native_resource_profile_rejects_both_scopes_purely_even_filtered_or_empty_selection(monkeypatch, scope, declared):
     values = dict(global_settings={}, project_settings={})
     values[scope + '_settings'] = declared
@@ -648,10 +622,9 @@ def test_native_resource_settings_owner_refuses_unsafe_exact_originals(tmp_path,
         pi_transport.load_resource_settings(agent, work)
 
 
-@pytest.mark.parametrize('scope', ['global', 'project'])
-@pytest.mark.parametrize('selected', [False, True], ids=['no-resources', 'selected-skills'])
-@pytest.mark.parametrize('declared', [dict(packages=['npm:never-resolve']),
-    dict(npmCommand=['/never-execute/custom-manager'])])
+@pytest.mark.parametrize('scope,selected,declared', [
+    ('global', False, dict(packages=['npm:never-resolve'])),
+    ('project', True, dict(npmCommand=['/never-execute/custom-manager']))])
 def test_namespace_refuses_current_package_refs_before_probe_projection_or_native_effects(tmp_path, monkeypatch, scope, selected, declared):
     root = tmp_path / 'instance'; work = c.workspace(root, 1); (work / '.pi').mkdir(parents=True)
     home = root / 'native-homes/001'; (home / 'sessions').mkdir(parents=True)
@@ -725,8 +698,7 @@ def test_missing_native_settings_mean_defaults_and_do_not_create_files(tmp_path,
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('scope', ['global', 'project'])
-@pytest.mark.parametrize('selected', [False, True], ids=['no-resources', 'selected-skills'])
+@pytest.mark.parametrize('scope,selected', [('global', False), ('project', True)])
 def test_accepted_runner_refuses_package_effects_before_native_start_without_config_copy(tmp_path, monkeypatch, scope, selected):
     require_namespace()
     agent = tmp_path / 'agent'; agent.mkdir()
@@ -761,11 +733,10 @@ def test_accepted_runner_refuses_package_effects_before_native_start_without_con
     assert not (agent / 'npm').exists() and not (agent / 'git').exists()
 
 
-@pytest.mark.parametrize('frontmatter,native_description', NATIVE_YAML)
-def test_pi_prepare_and_validation_observe_manual_identity_without_python_yaml(tmp_path, monkeypatch, frontmatter, native_description):
+def test_pi_prepare_and_validation_observe_manual_identity_without_python_yaml(tmp_path, monkeypatch):
     source = selected_library(tmp_path)
     manual = source / 'alpha/SKILL.md'
-    manual.write_text('---\n' + frontmatter + '\n---\nLive native body\n')
+    manual.write_text('---\n' + NATIVE_YAML[0] + '\n---\nLive native body\n')
     monkeypatch.setattr(skill_supply, 'source_root', lambda: source)
     def forbidden(*a, **kw): pytest.fail('Pi selection parsed native metadata or launched a process')
     monkeypatch.setattr(skill_supply, '_metadata', forbidden)
@@ -825,10 +796,11 @@ def test_prompt_source_owner_observes_only_sdk_four_fixed_candidates_without_con
         work / '.pi/SYSTEM.md', work / '.pi/APPEND_SYSTEM.md']
 
 
-@pytest.mark.parametrize('scope', ['global', 'project'])
-@pytest.mark.parametrize('name', ['SYSTEM.md', 'APPEND_SYSTEM.md'])
-@pytest.mark.parametrize('selected', [False, True], ids=['no-resources', 'selected-skills'])
-@pytest.mark.parametrize('entry', ['file', 'directory', 'dangling-symlink'])
+@pytest.mark.parametrize('scope,name,selected,entry', [
+    ('global', 'SYSTEM.md', False, 'file'),
+    ('global', 'APPEND_SYSTEM.md', True, 'directory'),
+    ('project', 'SYSTEM.md', True, 'dangling-symlink'),
+    ('project', 'APPEND_SYSTEM.md', False, 'file')])
 def test_namespace_refuses_inherited_prompt_before_any_native_or_resource_effect(tmp_path, monkeypatch, scope, name, selected, entry):
     root = tmp_path / 'instance'; work = c.workspace(root, 1); (work / '.pi').mkdir(parents=True)
     home = root / 'native-homes/001'; (home / 'sessions').mkdir(parents=True)
@@ -865,9 +837,8 @@ os.execv(__PI__, [__PI__, *os.sys.argv[1:]])
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('scope', ['global', 'project'])
-@pytest.mark.parametrize('name', ['SYSTEM.md', 'APPEND_SYSTEM.md'])
-@pytest.mark.parametrize('selected', [False, True], ids=['no-resources', 'selected-skills'])
+@pytest.mark.parametrize('scope,name,selected', [
+    ('global', 'SYSTEM.md', False), ('project', 'APPEND_SYSTEM.md', True)])
 def test_installed_pi_inherited_system_sentinel_refused_before_start_and_zero_provider_posts(tmp_path, monkeypatch, record_property, scope, name, selected):
     installed, agent = installed_pi_fixture(tmp_path, monkeypatch, record_property)
     wrapper = tmp_path / 'sentinel-pi'

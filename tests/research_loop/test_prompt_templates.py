@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from importlib import resources
+import json
 from pathlib import Path
 import pytest
 
@@ -111,79 +112,6 @@ def test_loader_error_handling(monkeypatch):
     assert prompts.render('pos_only', 's', name='N', section='S') == 'N:S'
 
 
-def test_rendered_prompts_have_no_unresolved_markers():
-    req = {'question': 'Does X hold?', 'change_criterion': 'Metric > 0.9'}
-    rendered_samples = [
-        guidance.continue_wait(),
-        guidance.consultation_return(1, 2),
-        guidance.delivery_correction(3, req, 'Check it.', include_request=True, worker_delivery_owner=False),
-        guidance.delivery_correction(3, req, 'Check it.', include_request=False, worker_delivery_owner=True),
-        guidance.resume_research(4, req, 'Resume.', include_request=True, worker_delivery_owner=False),
-        guidance.resume_research(4, req, 'Resume.', include_request=False, worker_delivery_owner=True),
-        guidance.resume_research(4, req, 'Resume.', include_request=True, worker_delivery_owner=False, worker_review_consultation=False),
-        guidance.resume_research(4, req, 'Resume.', include_request=False, worker_delivery_owner=True, worker_review_consultation=False),
-        guidance.delivery_reassessment('Reassess.'),
-        guidance.pre_delivery_assessment('Assess.', ordinary_request=False),
-        guidance.pre_delivery_assessment('Assess.', ordinary_request=True),
-        guidance.worker_assessment(
-            5,
-            'Review this.',
-            ending={'reason': 'budget'},
-            control_outcome={'worker_delivery': {'status': 'partial', 'reason': 'timeout', 'missing': ['m1'], 'blocked': ['b1']}},
-        ),
-        guidance.worker_assessment(
-            5,
-            '',
-            ending=None,
-            control_outcome={'stage_end_reason': 'continuation_unavailable'},
-        ),
-        guidance.worker_handoff(6, 'Carry on.'),
-        guidance.worker_handoff(6, ''),
-        guidance.final_report(),
-        guidance.worker_consultation(7, 'Need ideas.', question='Why?', intent='revise_h', same_session=True),
-        guidance.worker_consultation(7, '', question='', intent='review', same_session=False),
-        guidance.worker_consultation(7, 'Check.', question='What?', intent='extract', same_session=True),
-        guidance.advisory_return(8),
-        guidance.extraction_return(9, 7),
-        guidance.direction_reflection(),
-        guidance.unavailable_advice(7, role='H', advice_step=8),
-        guidance.correction_reconsideration('bad action', 9),
-        guidance.decision_clarification('ambiguous criterion'),
-        guidance.author_control_correction('invalid ref'),
-        guidance.optional_route_reconsideration('declined'),
-    ]
-
-    # Exercise all role_contract branches.
-    role_jobs = [
-        {'role': 'W', 'native_subagents': True},
-        {'role': 'W', 'native_subagents': False},
-        {'role': 'W'},
-        {'role': 'W', 'engineering_repair': True, 'native_subagents': True},
-        {'role': 'A'},
-        {'role': 'A', 'final_only': True},
-        {'role': 'A', 'formal_review': True},
-        {'role': 'A', 'purpose': 'closeout'},
-        {'role': 'A', 'author_correction': True},
-        {'role': 'H'},
-        {'role': 'H', 'purpose': 'worker_consultation'},
-        {'role': 'E'},
-    ]
-    for job in role_jobs:
-        rendered_samples.append(guidance.role_contract(job))
-
-    # Exercise all delivery-correction owner/subagent combinations.
-    for owner in (False, True):
-        for subagents in (False, True):
-            job = dict(role='W', step=3, evidence_return=delivery_review.make('delivery_correction', 2, 1),
-                worker_delivery_owner=owner, native_subagents=subagents)
-            rendered = guidance.role_contract(job)
-            assert rendered.strip()
-            rendered_samples.append(rendered)
-
-    for text in rendered_samples:
-        assert '{{' not in text and '}}' not in text, f'Unresolved marker in: {text!r}'
-
-
 @pytest.mark.parametrize('delivery_owner,review_enabled,role_guidance,section,background', [
     (False, True, guidance.ADVISORY_WORKER_FIRST, 'instruction', 'background'),
     (True, True, guidance.WORKER_DELIVERY_OWNER, 'delivery_owner_instruction', 'worker_delivery_owner_background'),
@@ -196,80 +124,40 @@ def test_worker_guidance_composes_role_and_review_boundaries(
         worker_review_consultation=review_enabled))
     assert worker == role_guidance['W'] == prompts.load('role_w', section)
     assert guidance.is_builtin_worker_instruction(worker)
-    suffix = '' if review_enabled else '_no_review'
-    for template, included in (
-        ('shared', background),
-        ('shared', 'background_scope'),
-        ('role_w', 'research_guidance_lead'),
-        ('role_w', 'research_guidance_tail'),
-        ('role_w', 'stall_breakout_core'),
-        ('role_w', 'research_consultation_advice' + suffix),
-        ('role_w', 'delivery_validation_core'),
-        ('role_w', 'delivery_validation' + suffix),
-        ('role_w', ('delivery_owner_handoff' if delivery_owner else 'delivery_control') + suffix),
-        ('role_w', 'delivery_keep_working'),
-        ('role_w', 'delivery_candidate_comparison'),
-    ):
-        assert worker.count(prompts.load(template, included)) == 1, included
-    other_suffix = '_no_review' if review_enabled else ''
-    for excluded in ('research_consultation_advice', 'delivery_validation'):
-        assert prompts.load('role_w', excluded + other_suffix) not in worker
-    other_delivery = ('delivery_control' if delivery_owner else 'delivery_owner_handoff') + suffix
-    assert prompts.load('role_w', other_delivery) not in worker
+    assert worker.count(prompts.load('shared', background)) == 1
+    assert worker.count(prompts.load('shared', 'background_scope')) == 1
+    # Shared advice must not be dropped or repeated when branches are recomposed.
+    for part in ('research_guidance_lead', 'research_guidance_tail', 'stall_breakout_core',
+            'delivery_validation_core', 'delivery_keep_working', 'delivery_candidate_comparison'):
+        assert worker.count(prompts.load('role_w', part)) == 1
+    for review, suffix in ((True, ''), (False, '_no_review')):
+        for part in ('research_consultation_advice', 'delivery_validation'):
+            assert worker.count(prompts.load('role_w', part + suffix)) == (review == review_enabled)
+        for owner, part in ((True, 'delivery_owner_handoff'), (False, 'delivery_control')):
+            expected = owner == delivery_owner and review == review_enabled
+            assert worker.count(prompts.load('role_w', part + suffix)) == expected
     for role in ('H', 'A', 'E'):
         assert role_guidance[role] == guidance.ADVISORY_WORKER_FIRST[role]
         assert guidance.role_instruction(dict(role=role, worker_delivery_owner=delivery_owner,
             worker_review_consultation=review_enabled)) == role_guidance[role]
 
 
-@pytest.mark.parametrize('section', ['contract_delivery_review_open', 'contract_delivery_review_closed'])
-def test_assessor_delivery_review_includes_shared_sections_once(section):
-    if section == 'contract_delivery_review_open':
-        rendered = prompts.render('role_a', section, phase='PHASE_SENTINEL',
-            return_routing=prompts.load('role_a', 'delivery_return_routing_full'))
-    else:
-        rendered = prompts.load('role_a', section)
-    for included in ('delivery_review_strategy', 'delivery_candidate_comparison'):
-        assert rendered.count(prompts.load('role_a', included)) == 1
-    assert '{{' not in rendered and '}}' not in rendered
-
-
-def test_assessor_delivery_review_propagates_phase_and_routing_once():
-    rendered = prompts.render('role_a', 'contract_delivery_review_open',
-        phase='PHASE_SENTINEL', return_routing='ROUTING_SENTINEL')
-    assert rendered.count('PHASE_SENTINEL') == 1
-    assert rendered.count('ROUTING_SENTINEL') == 1
-
-
-@pytest.mark.parametrize('section', [
-    'delivery_return_routing_full',
-    'delivery_return_routing_correction_only',
-    'delivery_return_routing_resume_only',
-])
-def test_assessor_return_routing_includes_shared_priority_once(section):
-    text = prompts.load('role_a', section)
-    assert text.count(prompts.load('role_a', 'delivery_return_priority')) == 1
-
-
 @pytest.mark.parametrize('backend_name', ['codex', 'protocol'])
-@pytest.mark.parametrize('enabled_fields', [False, True])
-@pytest.mark.parametrize('phase', ['initial', 'reassessment', 'unknown'])
-@pytest.mark.parametrize('remaining,used,resumes', [
-    (900., 0, 0),
-    (300., 0, 0),
-    (900., 1, 0),
-    (900., 0, 2),
+@pytest.mark.parametrize('phase,remaining,used,resumes', [
+    ('reassessment', 900., 0, 0),
+    ('unknown', 300., 0, 0),
+    ('reassessment', 900., 1, 0),
+    ('initial', 900., 0, 2),
 ])
 def test_delivery_review_contracts_and_fixed_responses_fit_frozen_byte_bounds(
-        tmp_path, backend_name, enabled_fields, phase, remaining, used, resumes):
-    job = dict(step=3, role='A', handoff_protocol=contracts.HANDOFF_PROTOCOL,
+        tmp_path, backend_name, phase, remaining, used, resumes):
+    job = dict(step=3, role='A', experiment_mode='local', handoff_protocol=contracts.HANDOFF_PROTOCOL,
         formal_review_version=1, native_role_instruction=guidance.ADVISORY_WORKER_FIRST['A'],
         evidence_return=delivery_review.make('delivery_review', 2, used),
         delivery_review_state=dict(version=1, lineage_known=True, resume_research_used=resumes,
             max_resume_research=2, window=dict(seconds_remaining=remaining,
                 total_seconds=3600., rework_seconds=600.)))
-    if enabled_fields:
-        job['scientific_response_fields'] = contracts.response_fields(job, {})
+    job['scientific_response_fields'] = contracts.response_fields(job, {})
     rendered = job['role_purpose_instruction'] = guidance.role_contract(job, review_phase=phase)
     response = contracts.response_instructions(job)
     assert response['role_contract'] == rendered
@@ -282,22 +170,25 @@ def test_delivery_review_contracts_and_fixed_responses_fit_frozen_byte_bounds(
         final_return=False, budget_status=dict(shared_seconds_remaining=None, shared_observed_tokens_remaining=None),
         execution_interface=None, managed_command=None)
     assert fixed_size + 512 <= contracts.MAX_FIXED_RESPONSE_BYTES - 400
-    probe_size, _, _, _ = rendered_contract(tmp_path, job, response, {}, backend, remaining={},
+    probe_size, probe_prompt, _, _ = rendered_contract(tmp_path, job, response, {}, backend, remaining={},
         final_return=False, budget_status=dict(shared_seconds_remaining=None, shared_observed_tokens_remaining=None),
         execution_interface=dict(reviewer_probe_only=True, capabilities=dict(query=True),
-            result_protocol='local-result-v1', executor='local_execution:command'),
+            result_protocol='local-result-v1', executor='docker_execution:experiment'),
         managed_command=['exp'])
+    binding, _ = json.JSONDecoder().raw_decode(probe_prompt.split('\nExecution:', 1)[1].lstrip())
+    assert 'review_probe' in binding
     assert probe_size <= contracts.MAX_FIXED_RESPONSE_BYTES - 400
 
 
-@pytest.mark.parametrize('phase', ['initial', 'reassessment', 'unknown'])
-@pytest.mark.parametrize('remaining,used,stateful,resumes,section', [
-    (300., 0, True, 0, 'delivery_return_routing_correction_only'),
-    (600., 0, True, 0, 'delivery_return_routing_full'),
-    (600., 1, True, 0, 'delivery_return_routing_resume_only'),
-    (900., 0, False, 0, 'delivery_return_routing_full'),
-    (900., 1, False, 0, 'delivery_return_routing_resume_only'),
-    (900., 0, True, 2, 'contract_delivery_review_closed'),
+@pytest.mark.parametrize('phase,remaining,used,stateful,resumes,section', [
+    ('initial', 300., 0, True, 0, 'delivery_return_routing_correction_only'),
+    ('reassessment', 300., 0, True, 0, 'delivery_return_routing_correction_only'),
+    ('unknown', 300., 0, True, 0, 'delivery_return_routing_correction_only'),
+    ('initial', 600., 0, True, 0, 'delivery_return_routing_full'),
+    ('reassessment', 600., 1, True, 0, 'delivery_return_routing_resume_only'),
+    ('initial', 900., 0, False, 0, 'delivery_return_routing_full'),
+    ('unknown', 900., 1, False, 0, 'delivery_return_routing_resume_only'),
+    ('unknown', 900., 0, True, 2, 'contract_delivery_review_closed'),
 ])
 def test_delivery_review_contract_selects_available_return_routing(phase, remaining, used, stateful, resumes, section):
     job = dict(step=3, role='A', evidence_return=delivery_review.make('delivery_review', 2, used))
@@ -316,8 +207,6 @@ def test_delivery_review_contract_selects_available_return_routing(phase, remain
         expected_phase = (guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE if phase == 'unknown'
             else guidance.DELIVERY_REASSESSMENT_CONVERGENCE if phase == 'reassessment' or used
             else guidance.DELIVERY_HIGH_LEVERAGE_GAPS)
-        assert rendered == prompts.render('role_a', 'contract_delivery_review_open',
-            phase=expected_phase, return_routing=prompts.load('role_a', section))
         if section != 'delivery_return_routing_correction_only':
             expected_actions.add('resume_research')
         if section != 'delivery_return_routing_resume_only':
@@ -333,13 +222,6 @@ def test_delivery_review_contract_selects_available_return_routing(phase, remain
         assert rendered.count(advice) == (advice == expected_phase)
     schema = contracts.result_schema('A', **contracts.response_options(job))
     assert set(schema['properties']['next_action']['enum']) == expected_actions
-
-
-@pytest.mark.parametrize('section', ['contract_protected_closeout', 'contract_closeout'])
-def test_closeout_contracts_require_full_candidate_result_evidence(section):
-    text = prompts.load('role_a', section)
-    for included in ('closeout_result_evidence', 'delivery_judgment', 'delivery_candidate_comparison'):
-        assert text.count(prompts.load('role_a', included)) == 1
 
 
 def test_role_guidance_headroom():

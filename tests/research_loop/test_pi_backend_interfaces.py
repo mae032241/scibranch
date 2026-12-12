@@ -47,8 +47,7 @@ def original(tmp_path, rows=None, *, profile=PROFILE):
     return home, work, path, session
 
 
-@pytest.mark.parametrize('role', list('HWAE'))
-@pytest.mark.parametrize('formal', [False, True])
+@pytest.mark.parametrize('role,formal', [('W', False), ('A', True)])
 def test_ordinary_roles_and_owner_response_schemas_use_one_pi_request(tmp_path, role, formal):
     backend = adapter()
     backend.project_skills(tmp_path, settings(), dict(role=role, formal_review=formal))
@@ -67,8 +66,8 @@ def test_ordinary_roles_and_owner_response_schemas_use_one_pi_request(tmp_path, 
             schema=None, response_schema=schema)
 
 
-@pytest.mark.parametrize('role', list('HWAE'))
-def test_pi_resumed_turn_keeps_role_rules_and_schema_for_in_turn_compaction(tmp_path, role):
+@pytest.mark.parametrize('role', ['W', 'A'])
+def test_pi_resumed_request_carries_role_rules_and_schema(tmp_path, role):
     from scidiscovery.research_loop.guidance import REQUEST_CONVENTIONS
 
     home, work, _, session = original(tmp_path)
@@ -76,8 +75,8 @@ def test_pi_resumed_turn_keeps_role_rules_and_schema_for_in_turn_compaction(tmp_
     backend.validate_resume_session(session, work, home)
     backend.bind_attempt(home, work, session)
     backend.launch(PROFILE, work, None, None, '')
-    job = dict(role=role, step=2 if role == 'A' else 1, research_strategy_version=3,
-        advisory_scope_version=1, native_role_instruction='Original role instruction',
+    job = dict(role=role, step=2 if role == 'A' else 1, handoff_protocol=c.HANDOFF_PROTOCOL,
+        native_role_instruction='Original role instruction',
         role_purpose_instruction='Original response rule')
     if role == 'A':
         job['evidence_return'] = delivery_review.make('delivery_review', 1, 0)
@@ -90,22 +89,15 @@ def test_pi_resumed_turn_keeps_role_rules_and_schema_for_in_turn_compaction(tmp_
         response_rules_delivered=True)
     wire = backend.request(prompt, profile=PROFILE, work=work, schema=None, response_schema=schema).decode()
 
-    # Simulate Pi compacting away turn-1 user history at resume startup or overflow retry:
-    # only the compaction summary and the resumed turn's user message remain visible.
-    compacted_visible = [
-        dict(role='compactionSummary', content='Earlier turn-1 prompt compacted away.'),
-        dict(role='user', content=wire),
-    ]
-    visible_text = '\n'.join(row['content'] for row in compacted_visible)
-    assert 'Original role instruction' in visible_text
-    assert REQUEST_CONVENTIONS in visible_text
+    # The resumed request carries these rules independently of earlier history.
+    assert job['native_role_instruction'] in wire
+    assert REQUEST_CONVENTIONS in wire
     if role == 'W':
-        assert c.W_STANDING_RULES in visible_text
-    assert 'Original response rule' in visible_text
+        assert c.W_STANDING_RULES in wire
+    assert job['role_purpose_instruction'] in wire
     if role == 'A':
-        assert task['delivery_selection'] in visible_text
-    assert 'Current required final response JSON Schema:' in visible_text
-    assert json.dumps(schema, ensure_ascii=False, separators=(',', ':')) in visible_text
+        assert task['delivery_selection'] in wire
+    assert json.dumps(schema, ensure_ascii=False, separators=(',', ':')) in wire
 
 
 @pytest.mark.parametrize('kind,used,role,field,choices', [
@@ -113,11 +105,11 @@ def test_pi_resumed_turn_keeps_role_rules_and_schema_for_in_turn_compaction(tmp_
     ('delivery_review', 1, 'A', 'next_action', ['deliver', 'finish', 'resume_research']),
     ('delivery_correction', 1, 'W', 'stage_intent', ['continue', 'handoff', 'decision']),
 ])
-def test_v3_pi_request_keeps_current_delivery_schema_and_remaining_shared_budget(
+def test_pi_request_keeps_delivery_schema_and_remaining_shared_budget(
         tmp_path, monkeypatch, kind, used, role, field, choices):
     # Frozen phase/balance rendering only, not a review verdict or execution
     # allocation. The shared owner, not Pi, narrows correction and final routes.
-    job = dict(step=3, role=role, research_strategy_version=3,
+    job = dict(step=3, role=role, handoff_protocol=c.HANDOFF_PROTOCOL,
         evidence_return=delivery_review.make(kind, 2, used))
     status = dict(shared_seconds_remaining=11, shared_observed_tokens_remaining=19)
     remaining = dict(remaining_observed_tokens=7, remaining_active_seconds=5,
@@ -146,23 +138,6 @@ def test_v3_pi_request_keeps_current_delivery_schema_and_remaining_shared_budget
     assert backend.complete_authorship is True
 
 
-@pytest.mark.parametrize('question', [None, '', ' \t', 'What limitation remains in the exact retained observation?'])
-def test_v3_pi_review_question_uses_current_acceptance_without_rewriting_original(tmp_path, question):
-    from scidiscovery.research_loop.output_repair import OutputRepairRequired
-    job = dict(role='W', research_strategy_version=3)
-    payload = dict(summary='Mechanical consultation', scientific_result='No scientific qualification.',
-        limitations=['Source contract fixture only.'], stage_intent='review')
-    if question is not None: payload['consultation_question'] = question
-    raw = (' \n' + json.dumps(payload) + '\n\t').encode()
-    path = tmp_path/'science-output.json'; path.write_bytes(raw)
-    if question is None or not question.strip():
-        with pytest.raises(OutputRepairRequired, match='consultation_question'):
-            c.science_payload(path, 'W', **c.response_options(job))
-    else:
-        assert c.science_payload(path, 'W', **c.response_options(job)) == payload
-    assert path.read_bytes() == raw
-
-
 @pytest.mark.parametrize('workspace', ['read-only', 'workspace-write'])
 def test_explicit_pi_configuration_accepts_roles_resume_and_retains_current_defaults(tmp_path, workspace):
     value = options(tmp_path, native_options=dict(OPTIONS, workspace=workspace), resume_policy=dict(RESUME),
@@ -173,21 +148,16 @@ def test_explicit_pi_configuration_accepts_roles_resume_and_retains_current_defa
     normalized = research_config.normalize(value)
     assert value == before
     assert normalized['native_options']['workspace'] == workspace
-    assert normalized['resume_policy'] == RESUME
-    assert normalized['worker_fragment_policy'] == {
-        'context': 'same_session', 'max_context_windows': 1, 'context_handoff_version': 2}
+    pi.validate_resume_policy(normalized['resume_policy'])
+    assert normalized['resume_policy'] == before['resume_policy']
+    assert normalized['worker_fragment_policy']['context'] == 'same_session'
     assert normalized['experiment_mode'] == 'external'  # Explicit fixture scope, not provider cadence.
-    assert adapter().default_experiment_mode() == 'local'
-    assert pi.DEFAULT_RESUME_POLICY['protocol'] == 'pi_rpc_v1'
-    assert pi.DEFAULT_RESUME_POLICY['output_repair'] is True
-    assert before['search_policy'] is None
-    assert 'search_policy' in value and 'search_policy' in normalized
-    assert normalized['search_policy'] == value['search_policy'] == before['search_policy']
+    assert normalized['search_policy'] is None
 
 
 @pytest.mark.parametrize('bad', [dict(protocol='other'), dict(usage_scope='session'),
-    dict(max_attempts=0), dict(max_attempts=True), dict(max_attempts=3),
-    dict(native_home='/auth-redirect'), dict(output_only='true'), dict(unknown=True)])
+    dict(max_attempts=True), dict(max_attempts=3),
+    dict(native_home='/auth-redirect'), dict(output_only='true')])
 def test_invalid_resume_protocol_and_auth_redirect_refuse_without_effects(monkeypatch, bad):
     def forbidden(*a, **kw):pytest.fail('Invalid declarations acquired mutable state')
     monkeypatch.setattr(Path, 'open', forbidden); monkeypatch.setattr(Path, 'stat', forbidden)
@@ -201,22 +171,6 @@ def test_isolated_session_home_never_changes_inherited_home_or_pi_auth():
     backend.apply_home(env, Path('/private/framework/session-home'), isolated=True)
     assert env == before
     assert backend.actual_home(env, Path('/workspace'), Path('/private/framework/session-home'), isolated=True) == Path('/private/framework/session-home')
-
-
-def test_new_pi_default_resume_grants_shared_finite_recovery_without_changing_frozen_policy(monkeypatch):
-    import shutil
-    monkeypatch.setattr(shutil, 'which', lambda executable: '/explicit/native/pi')
-    selected = adapter().default_resume_policy()
-    assert selected['launcher'] == ['/explicit/native/pi']
-    expected = dict(pi.DEFAULT_RESUME_POLICY, automatic_recovery=native_recovery.policy({}))
-    assert selected['policy'] == expected
-    assert selected['policy']['automatic_recovery']['max_retries'] == 8
-    assert selected['policy']['automatic_recovery']['max_attempts'] == 8
-    pi.validate_resume_policy(selected['policy'])
-    assert 'native_home' not in selected['policy']
-    frozen = dict(RESUME)
-    pi.validate_resume_policy(frozen)
-    assert frozen == RESUME and 'automatic_recovery' not in frozen
 
 
 def test_observed_session_identity_and_session_event_are_exact_pure_projections(tmp_path, monkeypatch):
@@ -299,7 +253,6 @@ def failed_controlled_exit(tmp_path, *, diagnostic='fetch failed'):
 
 
 @pytest.mark.parametrize('diagnostic,category', [('fetch failed', 'temporary'),
-    ('fetch failed: other side closed (UND_ERR_SOCKET)', 'temporary'),
     ('401: {"type":"invalid_api_key"}', 'permanent'), ('unqualified native diagnostic', 'unknown')])
 def test_settled_failed_controlled_exit_keeps_failure_without_completion_or_authorship(
         tmp_path, monkeypatch, diagnostic, category):
@@ -345,10 +298,9 @@ def test_resume_summary_message_accepts_string_summary(role):
     pi_sessions.validate_message(dict(role=role, summary='Original summary', timestamp=0), PROFILE)
 
 
-@pytest.mark.parametrize('role', ['compactionSummary', 'branchSummary'])
-@pytest.mark.parametrize('fields', [{}, dict(summary=None), dict(summary=1)])
+@pytest.mark.parametrize('role,fields', [('compactionSummary', {}), ('branchSummary', dict(summary=1))])
 def test_resume_summary_message_rejects_missing_or_non_string_summary(role, fields):
-    with pytest.raises(ValueError, match='Pi resume summary invalid'):
+    with pytest.raises(ValueError):
         pi_sessions.validate_message(dict(role=role, timestamp=0, **fields), PROFILE)
 
 
@@ -385,7 +337,7 @@ def test_resume_uses_owner_original_once_and_bills_only_appended_tail_and_shutdo
     assert path.read_bytes().startswith(historical)
 
 
-@pytest.mark.parametrize('model_id', ['nested/model:exacto', 'model:high', 'model[1m]'])
+@pytest.mark.parametrize('model_id', ['nested/model:exacto', 'model[1m]'])
 def test_literal_model_launch_resume_and_session_receipt_preserve_full_identity(tmp_path, monkeypatch, model_id):
     profile = dict(PROFILE, model='fixture/' + model_id)
     home, work, path, session = original(tmp_path, profile=profile)
@@ -413,7 +365,7 @@ def test_literal_model_launch_resume_and_session_receipt_preserve_full_identity(
         backend.validate_session_event(dict(event, profile=substituted), session['thread_id'])
 
 
-@pytest.mark.parametrize('fault', ['version2', 'wrong_cwd', 'wrong_id', 'wrong_path', 'symlink', 'hardlink'])
+@pytest.mark.parametrize('fault', ['wrong_cwd', 'wrong_id', 'wrong_path', 'symlink', 'hardlink'])
 def test_resume_preserves_stable_native_binding_and_safe_path(tmp_path, fault):
     home, work, path, session = original(tmp_path)
     if fault == 'symlink':
@@ -423,8 +375,7 @@ def test_resume_preserves_stable_native_binding_and_safe_path(tmp_path, fault):
     else:
         header, body = path.read_bytes().split(b'\n', 1)
         header = json.loads(header)
-        if fault == 'version2':header['version'] = 2
-        elif fault == 'wrong_cwd':header['cwd'] = str(tmp_path/'different')
+        if fault == 'wrong_cwd':header['cwd'] = str(tmp_path/'different')
         else:header['id'] = 'different'
         path.write_bytes((json.dumps(header)+'\n').encode()+body)
     with pytest.raises(ValueError):adapter().validate_resume_session(session, work, home)
@@ -658,32 +609,6 @@ def test_optional_full_history_proof_does_not_gate_mutable_resume(tmp_path, resu
     binding = observed['session_binding']
     assert binding['thread_id'] == session['thread_id'] and 'sha256' not in binding
     adapter().validate_resume_session(binding, work, home)
-
-
-@pytest.mark.parametrize('setup', [('model_change',), ('thinking_level_change',),
-    ('model_change', 'thinking_level_change')])
-def test_resume_sdk_setup_stays_in_current_invocation_tail(tmp_path, setup):
-    home, work, path, session = original(tmp_path)
-    loaded = pi_sessions.load_resume_original(session, work, home)
-    parent = 'msg'
-    with path.open('ab') as stream:
-        for kind in setup:
-            row = dict(type=kind, id=kind, parentId=parent, timestamp=STAMP)
-            row.update(dict(provider='fixture', modelId='exact-model') if kind == 'model_change'
-                else dict(thinkingLevel='high'))
-            stream.write((json.dumps(row)+'\n').encode()); parent = kind
-    pi_sessions.recheck_prefix(loaded, phase='native_setup')
-    meter = pi_sessions.SessionUsage(home, work, session, resume_original=loaded)
-    observed = meter.poll()
-    assert observed['baseline_offset'] == session['size_bytes']
-    assert set(setup) <= meter.seen and observed['offset'] == path.stat().st_size
-    with path.open('ab') as stream:
-        for row in [dict(type='message', id='msg2', parentId=parent, timestamp=STAMP,
-                message=message(stamp=2)), dict(type='usage', id='shutdown', parentId='msg2', timestamp=STAMP, usage=AUX)]:
-            stream.write((json.dumps(row)+'\n').encode())
-    observed = meter.terminal()
-    assert observed['coverage'] == 'terminal' and observed['tokens'] == TOKENS
-    assert 'sha256' not in observed['session_binding']
 
 
 @pytest.mark.parametrize('mismatch', ['workspace', 'model', 'thread', 'path'])

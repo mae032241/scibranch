@@ -6,17 +6,8 @@ import subprocess
 
 import pytest
 
-from scidiscovery.research_loop import contracts as c, history, lineage, originals, protocol
+from scidiscovery.research_loop import contracts as c, history, lineage, protocol
 from test_history_handoff import finish, source, scene, OMIT_SUMMARY, REUSED
-
-
-def bind(root, step):
-    return lineage.bind(root, step, 'H', protocol.CURRENT)[0]
-
-
-def bound_history_file(root, work, binding, path):
-    row=next(item for item in binding['files'] if item['path']==path)
-    return originals.resolve_root_ref(root,dict(row,path=str(work/path)))
 
 
 def read_pages(work, start, key):
@@ -24,14 +15,6 @@ def read_pages(work, start, key):
     while path:
         page = c.read(work / path);rows += page[key];path = page['next_page']
     return rows
-
-
-
-
-
-
-
-
 
 
 def test_worker_seals_without_summary_and_preserves_its_original_through_successor(scene):
@@ -131,10 +114,6 @@ print(json.dumps({"current_candidate":None,"coverage":{"status":"complete","note
     assert c.read(scene / first['path']) == observation
 
 
-
-
-
-
 def test_observer_tool_upgrade_preserves_the_original_observation(scene, tmp_path):
     adapter = setup_observer(scene, tmp_path, 'print(\'{"candidates":[],"current_candidate":null,"actual_submission":null,"coverage":{"status":"complete","note":"Fixture"}}\')')
     source(scene)
@@ -183,8 +162,6 @@ def test_current_history_packets_stay_fixed_and_legacy_write_schema_is_rejected(
     c.validate(work)
 
 
-
-
 def test_nodes_paginate_by_bytes_as_well_as_row_count(scene):
     source(scene)
     work = c.workspace(scene, 3);work.mkdir()
@@ -219,8 +196,6 @@ print(json.dumps({"candidates":[],"current_candidate":None,"coverage":{"status":
         c.validate(c.workspace(scene, 2))
 
 
-
-
 def test_actual_unknown_id_is_unavailable_not_a_false_submission(scene, tmp_path):
     setup_observer(scene, tmp_path, '''print('{"candidates":[],"current_candidate":null,"coverage":{"status":"complete","note":"Fixture"},"actual_submission":{"candidate_id":"invented","artifact":"artifact.bin","evidence":["fact.json"]}}')''')
     (scene / 'fact.json').write_text('{}');(scene / 'artifact.bin').write_bytes(b'unknown')
@@ -245,8 +220,6 @@ def test_cov_adapter_retains_all_new_records_and_excludes_known_identities(scene
     value = adapter.observe(request)
     assert len(value['candidates']) == 200 and value['coverage']['status'] == 'complete'
     assert {row['id'] for row in value['candidates']} == {f'run-{i}' for i in range(1, 201)}
-
-
 
 
 def test_unknown_a_recommendation_preserves_science_with_local_diagnostic(scene):

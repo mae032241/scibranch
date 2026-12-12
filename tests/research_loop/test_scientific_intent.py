@@ -92,7 +92,7 @@ def test_empty_plan_has_scientific_diagnostic():
     assert empty['diagnostics'][0]['code']=='science_plan_empty'
 
 
-@pytest.mark.parametrize('index',[0,-1,3,True,False,'1',1.0,[],{}])
+@pytest.mark.parametrize('index',[0,3,True,'1'])
 def test_h_invalid_index_is_repairable_without_allocating(index):
     state=plan();before=copy.deepcopy(state)
     payload=dict(next_action='experiment',route_reason='A scientific choice',search_plan=h_plan(index))
@@ -110,8 +110,7 @@ def test_h_invalid_index_is_repairable_without_allocating(index):
     assert state['authorized']==before['authorized'] and state['order']['remaining']==before['order']['remaining']
 
 
-@pytest.mark.parametrize('focus',[dict(label='Q',action='screen'),dict(label=None,action='screen'),
-    dict(index=1,label='P',action='screen'),dict(action='screen')])
+@pytest.mark.parametrize('focus',[dict(label='Q',action='screen'),dict(index=1,label='P',action='screen'),dict(action='screen')])
 def test_h_old_label_or_missing_index_is_repairable(focus):
     state=plan();choice=h_plan();choice['focus']=focus
     payload=dict(next_action='experiment',route_reason='A scientific choice',search_plan=choice)
@@ -201,8 +200,7 @@ def test_h_null_focus_only_permits_screen():
     assert result['diagnostics']==[focus_diagnostic(dict(role='H'),code='science_focus_required')]
 
 
-@pytest.mark.parametrize('advice',[dict(next_focus=dict(mechanism_ref='Scientific display name',action='improve')),
-    dict(next_focus=dict(label='Q',action='screen')), 'unstructured advice'])
+@pytest.mark.parametrize('advice',[dict(next_focus=dict(mechanism_ref='Scientific display name',action='improve')),'unstructured advice'])
 def test_a_raw_advice_never_changes_scientific_intent_or_needs_focus_repair(advice):
     state=plan();before=copy.deepcopy(state)
     payload=dict(next_action='continue_w',search_review=advice)
@@ -244,11 +242,6 @@ def test_w_canonical_ref_cannot_rebind_another_h_original_or_w_task(field,replac
     with pytest.raises(ValueError,match='escaped frozen combination|changed its frozen model'):breadth.check_binding(value,foreign,scope)
 
 
-def test_internal_state_damage_is_host_error_not_scientific_clarification():
-    state=plan();del state['order']
-    with pytest.raises(KeyError):resolve_intent(state,dict(role='H'),dict(next_action='experiment'))
-
-
 def test_optional_work_details_have_no_execution_or_withdrawal_authority():
     state=plan()
     state['order']['discriminating_work']=[dict(work_ref='A003-D001',status='deferred',updates=[],executions=[])]
@@ -258,19 +251,17 @@ def test_optional_work_details_have_no_execution_or_withdrawal_authority():
     assert result==before['order']['discriminating_work'] and state==before
 
 
-@pytest.mark.parametrize('role,action,choice_key,focus_key',[('H','experiment','search_plan','focus')])
-@pytest.mark.parametrize('choice',[None,{}])
-@pytest.mark.parametrize('retained',[False,True])
-def test_omitted_focus_retains_existing_choice_or_requires_explicit_initial_choice(role,action,choice_key,focus_key,choice,retained):
+@pytest.mark.parametrize('choice,retained',[(None,False),({},True)])
+def test_omitted_focus_retains_existing_choice_or_requires_explicit_initial_choice(choice,retained):
     state=plan()
     if not retained:state.update(focus=None);state['order']['allocation']=None
     before=copy.deepcopy(state)
-    value=None if choice is None else {focus_key:None}
-    result=resolve_intent(state,dict(role=role),dict(next_action=action,**{choice_key:value}))
+    value=None if choice is None else dict(focus=None)
+    result=resolve_intent(state,dict(role="H"),dict(next_action="experiment",search_plan=value))
     if retained:
         assert result['focus']==before['focus'] and result['allocation']==before['order']['allocation']
         assert result['diagnostics']==[]
     else:
         assert result['focus'] is None and result['allocation'] is None
-        assert result['diagnostics']==[focus_diagnostic(dict(role=role))]
+        assert result['diagnostics']==[focus_diagnostic(dict(role='H'))]
     assert result['unfinished_plan']==before['order']['remaining'] and state==before

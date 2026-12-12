@@ -693,7 +693,7 @@ def authorized_delivery_instance(tmp_path, *, enabled):
 @pytest.mark.parametrize('restart', [False, True])
 def test_authorized_delivery_uses_bound_adapter_when_pending_configuration_disables_it(tmp_path, monkeypatch, restart):
     from scidiscovery.research_loop import delivery
-    from test_direct_delivery_final import publish
+    from delivery_fixtures import publish
     root, job, _ = authorized_delivery_instance(tmp_path, enabled=True)
     document = updates.status(root)['configuration']
     document.pop('delivery')
@@ -728,7 +728,7 @@ def test_authorized_delivery_uses_bound_adapter_when_pending_configuration_disab
 
 def test_pending_adapter_does_not_authorize_delivery_from_existing_a(tmp_path, monkeypatch):
     from scidiscovery.research_loop import delivery
-    from test_direct_delivery_final import publish
+    from delivery_fixtures import publish
     root, job, declaration = authorized_delivery_instance(tmp_path, enabled=False)
     document = updates.status(root)['configuration']
     document['delivery'] = declaration
@@ -745,7 +745,7 @@ def test_pending_adapter_does_not_authorize_delivery_from_existing_a(tmp_path, m
 
 def test_pending_selection_policy_does_not_change_authorized_delivery_projection(tmp_path, monkeypatch):
     from scidiscovery.research_loop import shortlist
-    from test_direct_delivery_final import publish
+    from delivery_fixtures import publish
     root, job, _ = authorized_delivery_instance(tmp_path, enabled=True)
     document = updates.status(root)['configuration']
     document['policies']['selection'] = dict(version=2)

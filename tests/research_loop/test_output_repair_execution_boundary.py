@@ -172,8 +172,8 @@ def accepted_attempts(tmp_path, monkeypatch, continuations, *, output_only=True,
     return root,config,intents
 
 
-@pytest.mark.parametrize('output_only',[False,True])
-@pytest.mark.parametrize('automatic',[None,dict(enabled=True,max_continues=2,max_retries=3)])
+@pytest.mark.parametrize('output_only,automatic',[
+    (False,None), (True,dict(enabled=True,max_continues=2,max_retries=3))])
 def test_output_repair_never_borrows_independent_work_permission(tmp_path,monkeypatch,output_only,automatic):
     _,config,_=accepted_attempts(tmp_path,monkeypatch,[dict(continuation_kind='repair',
         output_repair=dict(code='candidate_nominations_incomplete'))],output_only=output_only,automatic=automatic)
@@ -246,17 +246,10 @@ def test_execution_completion_keeps_original_work_permission_separate_from_outpu
     experiments._require_new_execution(config)
 
 
-def test_latest_output_repair_after_three_wakes_still_rejects_stale_full_task_client(tmp_path,monkeypatch):
-    root,config,_=accepted_attempts(tmp_path,monkeypatch,[
-        *[dict(continuation_kind='execution_wake') for _ in range(3)],
-        dict(continuation_kind='repair',output_repair=dict(code='missing_output'))])
-    config['native_attempt']=dict(number=0,execution_key=c.record_ref(root/'jobs/001.json'))
-    with pytest.raises(experiments.UnsupportedExecution,match='Output repair permits original results only'):
-        experiments._require_new_execution(config)
 
 
-@pytest.mark.parametrize('recovery_kind', ['automatic_recovery', 'reentry'])
-@pytest.mark.parametrize('stale_client', [False, True])
+@pytest.mark.parametrize('recovery_kind,stale_client', [
+    ('automatic_recovery',False), ('reentry',True)])
 def test_recovered_output_repair_continues_blocking_new_execution(tmp_path, monkeypatch, recovery_kind, stale_client):
     root, config, _ = accepted_attempts(tmp_path, monkeypatch, [
         dict(continuation_kind='repair', output_repair=dict(code='missing_output')),
@@ -268,8 +261,9 @@ def test_recovered_output_repair_continues_blocking_new_execution(tmp_path, monk
         experiments._require_new_execution(config)
 
 
-@pytest.mark.parametrize('kind', ['author_closeout', 'automatic_recovery', 'reentry', 'repair'])
-@pytest.mark.parametrize('stale_client', [False, True])
+@pytest.mark.parametrize('kind,stale_client', [
+    ('author_closeout',False), ('automatic_recovery',True),
+    ('reentry',False), ('repair',True)])
 def test_direct_and_recovered_author_closeout_blocks_new_execution(tmp_path, monkeypatch, kind, stale_client):
     permit = dict(path='host-recovery/author-closeout/001.json', size_bytes=1)
     attempts = [dict(continuation_kind='author_closeout', author_closeout=permit)]

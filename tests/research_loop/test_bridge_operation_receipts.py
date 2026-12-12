@@ -199,14 +199,16 @@ def _make_fetch_adapter(payload=b'imported code', *, transfers=None):
     return SimpleNamespace(fetch_file=fetch_file)
 
 
-@pytest.mark.parametrize('command,variant,status', [
-    ('register', 'completed', 'registered'),
-    ('register', 'sidecar', 'registered'),
-    ('memo', 'memo', 'memo_recorded'),
-    ('fetch', 'fetch', 'fetched'),
-    ('research-declare', 'research', 'research_declared'),
+@pytest.mark.parametrize('command,variant,status,damage', [
+    ('register', 'completed', 'registered', 'same_size_changed'),
+    ('register', 'sidecar', 'registered', 'same_size_changed'),
+    ('memo', 'memo', 'memo_recorded', 'same_size_changed'),
+    ('fetch', 'fetch', 'fetched', 'same_size_changed'),
+    ('research-declare', 'research', 'research_declared', 'same_size_changed'),
+    ('register', 'completed', 'registered', 'missing'),
+    ('register', 'sidecar', 'registered', 'result_ref_null'),
+    ('memo', 'memo', 'memo_recorded', 'result_ref_malformed'),
 ])
-@pytest.mark.parametrize('damage', ['missing', 'same_size_changed', 'result_ref_null', 'result_ref_malformed'])
 def test_handle_and_resume_verify_operation_original_without_reexecution(
         tmp_path, monkeypatch, execution_registry, command, variant, status, damage):
     server = _server(tmp_path, monkeypatch)

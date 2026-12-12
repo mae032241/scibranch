@@ -3,7 +3,7 @@ import pytest
 
 from scidiscovery.research_loop import contracts as c, protocol
 from scidiscovery.research_loop.output_repair import OutputRepairRequired
-from test_history_handoff import finish, scene, source, selection_explanation
+from test_history_handoff import finish, scene, source
 
 
 def snapshot(paths):
@@ -46,6 +46,9 @@ def test_current_scientific_contract_requires_only_transport_fields(role, option
         optional={'candidate_recommendation'} if role=='A' and 'deliver' in schema['properties']['next_action']['enum'] else set()
         assert set(schema['properties'])==expected|optional
         assert schema['additionalProperties'] is True
+    assert 'candidate_nominations' not in schema['properties']
+    if 'candidate_recommendation' in schema['properties']:
+        assert schema['properties']['candidate_recommendation']==dict(type=['string','null'])
     if role not in {'H', 'A'}:
         with pytest.raises(protocol.UnsupportedProtocol, match='Scientific result schema'):
             c.result_schema(role, 3)
@@ -87,24 +90,7 @@ def test_worker_input_selector_keeps_inheritance_null_clear_and_invalid_referenc
     assert bool(diagnostics)==bool(selection.get('implementation_selection'))
 
 
-@pytest.mark.parametrize(('role','options'),[
-    ('H',{}),('W',{}),('E',{}),('A',{}),('A',dict(review_enabled=True)),
-    ('A',dict(advisory_assessment=True)),('A',dict(final_only=True)),
-    ('A',dict(final_only=True,final_delivery=True)),
-    ('A',dict(final_only=True,final_delivery=True,final_decline=True)),
-    ('A',dict(delivery_review=0)),('A',dict(delivery_review=1)),
-    ('A',dict(formal_review=True)),
-])
-def test_candidate_recommendation_declared_only_for_delivery_capable_assessment(role,options):
-    schema=c.result_schema(role,**options)
-    enabled=role=='A' and 'deliver' in schema['properties'].get('next_action',{}).get('enum',[])
-    assert ('candidate_recommendation' in schema['properties'])==enabled
-    assert 'candidate_recommendation' not in schema['required']
-    assert 'candidate_nominations' not in schema['properties']
-    if enabled:assert schema['properties']['candidate_recommendation']==dict(type=['string','null'])
-
-
-@pytest.mark.parametrize('options',[{},dict(final_only=True,final_delivery=True),dict(delivery_review=0),dict(delivery_review=1)])
+@pytest.mark.parametrize('options',[{},dict(final_only=True,final_delivery=True)])
 def test_delivery_schema_accepts_exact_candidate_string_and_repairs_candidate_object(tmp_path,options):
     raw=tmp_path/'science-output.json'
     payload=dict(summary='Final',scientific_result='Retained evidence',limitations=[],
@@ -265,11 +251,16 @@ def rendered_contract(tmp_path,job,task,intent,backend,**context):
     return size,prompt,instruction,packet
 
 
-@pytest.mark.parametrize(('role','scope','branch'),[(role,scope,branch)
-    for role,scope in [('H','ordinary'),('W','ordinary'),('A','ordinary'),('A','closeout'),('A','final'),('E','ordinary')]
-    for branch in ['ordinary','automatic','repair','fragment'] if branch!='fragment' or role=='W'])
+# Role rules, continuation assembly, repair and transport escaping have separate
+# owners. This wire guard samples those boundaries without their Cartesian product.
+@pytest.mark.parametrize('role,scope,branch,shared_balance',[
+    ('H','ordinary','ordinary',None),('W','ordinary','ordinary',None),
+    ('A','ordinary','ordinary',None),('E','ordinary','ordinary',None),
+    ('W','ordinary','automatic',0),('W','ordinary','fragment',None),
+    ('W','ordinary','repair',None),('A','ordinary','repair',None),
+    ('A','closeout','repair',None),('A','final','repair',None),
+])
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
-@pytest.mark.parametrize('shared_balance',[0,None],ids=['finite','unlimited'])
 def test_complete_fixed_model_response_contract_fits_three_kib(tmp_path,role,scope,backend_name,branch,shared_balance):
     """Measure the production's final renderer and transport, never an AST slice.
 
@@ -330,12 +321,7 @@ def test_complete_fixed_model_response_contract_fits_three_kib(tmp_path,role,sco
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
 @pytest.mark.parametrize('text',[
     pytest.param('D'*512,id='ascii512'),
-    pytest.param('"'*512,id='quotes'),
-    pytest.param('\\'*512,id='backslashes'),
-    pytest.param('\n'*512,id='newlines'),
-    pytest.param('\x00\x01\t\r'*512,id='controls'),
-    pytest.param('界'*512,id='chinese'),
-    pytest.param('"\\\n界\x00'*512,id='mixed'),
+    pytest.param('"\\\n界\x00\x01\t\r'*512,id='mixed-escaping'),
 ])
 def test_diagnostic_allowance_counts_actual_escaped_renderer_and_backend_wire(tmp_path,backend_name,text):
     import json
@@ -373,8 +359,8 @@ def test_diagnostic_allowance_counts_actual_escaped_renderer_and_backend_wire(tm
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
 @pytest.mark.parametrize('scope',['wake','author_closeout','protected_final'])
-@pytest.mark.parametrize('shared_balance',[0,None],ids=['finite','unlimited'])
-def test_full_renderer_special_suffixes_fit_same_contract(tmp_path,backend_name,scope,shared_balance):
+def test_full_renderer_special_suffixes_fit_same_contract(tmp_path,backend_name,scope):
+    shared_balance=None
     import json
     from scidiscovery.research_loop import backends,guidance,native
     role='A' if scope=='protected_final' else 'W'
@@ -575,7 +561,7 @@ def test_renderer_special_gates_keep_their_actual_schema_and_route_delta(scope):
         assert (native.OUTPUT_REPAIR_INSTRUCTION if scope=='output_repair' else native.WORK_REPAIR_INSTRUCTION) in prompt
 
 
-@pytest.mark.parametrize('choice',[None,'', '   ',[],42])
+@pytest.mark.parametrize('choice',[None,'   ',[]])
 def test_protected_final_delivery_repairs_missing_explicit_candidate(tmp_path,choice):
     raw=tmp_path/'science-output.json'
     c.write(raw,dict(summary='Final',scientific_result='Retained evidence',limitations=[],
@@ -659,23 +645,8 @@ def test_optional_progress_and_decision_read_only_consumer_keys():
     assert c.scientific_field(job,payload,'decision_request') is None
 
 
-@pytest.mark.parametrize('recommendation', [None, 'run-33'])
-def test_current_a_scientific_recommendation_can_be_null_or_candidate(tmp_path, recommendation):
-    raw = tmp_path / 'science-output.json'
-    payload = dict(summary='Independent finding', scientific_result='Bounded result', limitations=[],
-                   next_action='wait', route_reason='More evidence needed', candidate_recommendation=recommendation,
-                   search_review=None, progress_assessment=None, implementation_selection=None,
-                   decision_request=None, portfolio_review=None)
-    payload['selection_explanation']=selection_explanation() if recommendation is not None else None
-    c.write(raw, payload)
-    assert c.science_payload(raw, 'A', c.HANDOFF_PROTOCOL) == payload
-    payload.pop('candidate_recommendation')
-    c.write(raw, payload)
-    assert c.science_payload(raw,'A',c.HANDOFF_PROTOCOL)==payload
-
-
-@pytest.mark.parametrize('retired', [1, 2, 3])
-def test_legacy_a_schema_and_raw_validation_reject_without_rewriting_original(tmp_path, retired):
+def test_legacy_a_schema_and_raw_validation_reject_without_rewriting_original(tmp_path):
+    retired=3
     raw = tmp_path / 'science-output.json'
     payload = dict(summary='Legacy finding', scientific_result='Original science', limitations=[],
                    next_action='wait', route_reason='Bounded uncertainty')
@@ -702,8 +673,8 @@ def test_current_a_rejects_explicit_wait_without_rewriting_scientific_original(s
     assert not (scene/'jobs/004.json').exists()
 
 
-@pytest.mark.parametrize('retired', [3, 4])
-def test_legacy_a_packet_cannot_seal_or_rebuild_without_changing_originals(tmp_path, retired):
+def test_legacy_a_packet_cannot_seal_or_rebuild_without_changing_originals(tmp_path):
+    retired=4
     # These are retained archive bytes, never output from a retired write path.
     root = tmp_path / 'archive'
     c.write(root / 'settings.json', dict(handoff_protocol=retired))

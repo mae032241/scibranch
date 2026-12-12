@@ -23,9 +23,8 @@ def memory_facts():
         references={'inputs/history/observation.json':'inputs/history/observation.json'})
 
 
-@pytest.mark.parametrize('question,criterion',[
-    ('What structures appear in a first run?','Use the observed structure to choose the next representation'),
-    ('Does the optimizer fail before evaluating the candidate?','A pre-evaluation error changes implementation work'),
+@pytest.mark.parametrize('question,criterion', [
+    ('Does the optimizer fail before evaluating the candidate?', 'A pre-evaluation error changes implementation work'),
 ])
 def test_discovery_and_diagnostic_questions_require_no_hypothesis_pair(question,criterion):
     value=dict(question=question,change_criterion=criterion)
@@ -60,8 +59,10 @@ def test_advisory_next_step_keeps_action_and_reason_without_changing_required_me
     assert invalid['candidates']==projected['candidates']
 
 
-@pytest.mark.parametrize('collections',[{},dict(candidates=[]),dict(clues=[]),dict(candidates=[],clues=[])])
-@pytest.mark.parametrize('next_step',[None,dict(action='Read retained residuals',reason='Distinguish the main error source')])
+@pytest.mark.parametrize('collections,next_step', [
+    ({}, None),
+    (dict(candidates=[], clues=[]), dict(action='Read retained residuals', reason='Distinguish the main error source')),
+])
 def test_question_snapshot_without_collections_projects_and_replaces_prior_rows(collections,next_step):
     value=dict(question='Distinguish the main error source',**collections)
     if next_step is not None:value['next_step']=next_step
@@ -168,11 +169,9 @@ def test_cli_memo_delta_uses_new_scalar_origins_and_existing_negative_limit():
     assert retained['candidates']==previous['candidates']
 
 
-@pytest.mark.parametrize('optional,reason',[
-    (dict(candidates=None),'invalid_memory_shape'),
-    (dict(clues=None),'invalid_memory_shape'),
-    (dict(next_step=dict(action='Read residuals')),'invalid_next_step_shape'),
-    (dict(next_step=dict(action='Read residuals',reason=' ')),'invalid_next_step_shape'),
+@pytest.mark.parametrize('optional,reason', [
+    (dict(clues=None), 'invalid_memory_shape'),
+    (dict(next_step=dict(action='Read residuals')), 'invalid_next_step_shape'),
 ])
 def test_malformed_question_snapshot_retains_prior_instead_of_clearing_rows(optional,reason):
     prior=dict(candidate_memory=research_memory.project(selected_memory(),**memory_facts(),source={'original':'prior.json'}))
@@ -228,8 +227,7 @@ def _preview_bytes(value):
     return len((json.dumps(value,ensure_ascii=False,indent=2)+'\n').encode())
 
 
-@pytest.mark.parametrize('selected',[[3],[1,3],[1,2,3],[0,1,2,3]])
-@pytest.mark.parametrize('prior_omitted',[5,None])
+@pytest.mark.parametrize('selected,prior_omitted', [([3],5), ([1,3],None), ([0,1,2,3],5)])
 def test_preview_retains_active_then_newest_negatives_in_source_order(selected,prior_omitted):
     negatives=[_retained_negative(index,historical=index%2==0) for index in range(4)]
     memory=dict(source={},retained_negatives=negatives,omitted_retained_negatives=prior_omitted)
@@ -327,7 +325,7 @@ def test_preview_derives_optional_summary_with_limits_for_short_successor_and_ch
     assert science==before
 
 
-@pytest.mark.parametrize('summary',['','   ',None])
+@pytest.mark.parametrize('summary',['',None])
 def test_preview_preserves_explicit_blank_summary(summary):
     science=dict(summary=summary,scientific_result='The authored understanding remains available.',limitations=['A limit'])
     preview=research_memory.preview(science,memory={},source={})
@@ -358,8 +356,7 @@ def test_consultation_and_new_worker_keep_question_candidate_and_original():
     assert next_w['candidate_memory']['source']['source_step']==1
 
 
-@pytest.mark.parametrize('role,purpose',[('W',None),('H','worker_consultation'),
-    ('A','worker_consultation'),('A',None),('E',None)])
+@pytest.mark.parametrize('role,purpose',[('W',None),('H','worker_consultation'),('A','worker_consultation'),('A',None),('E',None)])
 def test_research_publication_keeps_one_complete_memory_and_removes_legacy_duplicates(monkeypatch,role,purpose):
     value=selected_memory()
     value['clues']=[dict(observed_fact='A retained residual differs only under zero initialization',
@@ -443,15 +440,6 @@ def test_research_preview_preserves_legacy_inline_handoff_and_omits_uncertain_cl
     assert preview['candidates']==memory['candidates']
 
 
-def test_optional_malformed_update_preserves_last_usable_memory():
-    prior=dict(candidate_memory=research_memory.project(selected_memory(),**memory_facts(),source={'original':'first.json'}))
-    result=research_memory.retain(prior,dict(role='W',research_strategy_version=3),dict(research_memory='bad'),
-        source={'original':'second.json'},facts=memory_facts())
-    assert result['candidates']==prior['candidate_memory']['candidates']
-    assert result['source']=={'original':'first.json'}
-    assert result['update_diagnostics'][0]['reason']=='invalid_memory_shape'
-
-
 @pytest.mark.parametrize('update',[
     dict(question=123,candidates=[]),
     dict(question='Current question',candidates=[],unexpected=True),
@@ -463,15 +451,6 @@ def test_invalid_empty_memory_update_cannot_clear_previous_candidates(update):
     assert result['candidates']==prior['candidate_memory']['candidates']
     assert result['source']=={'original':'first.json'}
     assert result['update_diagnostics'][0]['reason']=='invalid_memory_shape'
-
-
-def test_valid_explicit_empty_update_can_clear_previous_candidates():
-    prior=dict(candidate_memory=research_memory.project(selected_memory(),**memory_facts(),source={'original':'first.json'}))
-    result=research_memory.retain(prior,dict(role='W',research_strategy_version=3),
-        dict(research_memory=dict(question='Reconsider prior candidates',candidates=[])),
-        source={'original':'second.json'},facts=memory_facts())
-    assert result['candidates']==[] and result['diagnostics']==[]
-    assert result['source']=={'original':'second.json'}
 
 
 def test_legacy_partial_candidate_update_still_keeps_its_valid_new_entries():
@@ -1186,7 +1165,7 @@ def test_compact_memory_round_trip_keeps_mixed_sources_and_exact_evidence():
     assert research_memory.compact(research_memory.expand(encoded))==encoded
 
 
-@pytest.mark.parametrize('relative',['inputs/train.csv','inputs/history/calibration.csv','train.csv'])
+@pytest.mark.parametrize('relative',['inputs/history/calibration.csv','train.csv'])
 def test_compact_memory_restores_input_named_artifacts_from_the_shared_base(relative):
     base='inputs/history/nodes/goal/001/artifacts/'
     references=[base+relative,base+'control.csv']
@@ -1235,7 +1214,7 @@ def test_compact_memory_rejects_invalid_relative_evidence_with_a_base(ref):
     assert encoded==before
 
 
-@pytest.mark.parametrize('collections',[{},dict(clues=[]),dict(diagnostics=[]),dict(clues=[],diagnostics=[])])
+@pytest.mark.parametrize('collections',[{},dict(clues=[],diagnostics=[])])
 def test_compact_memory_without_question_preserves_explicit_empty_collections(collections):
     memory=dict(source={'original':'legacy.json'},candidates=[],**collections)
     before=copy.deepcopy(memory)

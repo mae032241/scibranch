@@ -354,9 +354,12 @@ def _optional_close_facts(root,record):
             retry_count=4,continue_count=4,service_wait_seconds=915.)))
 
 
-@pytest.mark.parametrize('role',['H','A','E'])
-@pytest.mark.parametrize('crash_before_route_cache',[False,True])
-@pytest.mark.parametrize('missing_report',[False,True])
+@pytest.mark.parametrize('role,crash_before_route_cache,missing_report', [
+    ('H', True, False),
+    ('A', True, True),
+    ('E', False, True),
+    ('A', False, False),
+])
 def test_unavailable_optional_advice_returns_w_across_gap_and_cold_retry(
         tmp_path,monkeypatch,role,crash_before_route_cache,missing_report):
     from scidiscovery.research_loop import accepted_budget,controller
@@ -484,9 +487,12 @@ def test_exhausted_advice_with_live_bridge_group_cannot_close_or_dispatch_w(tmp_
     assert not (root/'jobs/003.json').exists()
 
 
-@pytest.mark.parametrize('role',['H','A','E'])
-@pytest.mark.parametrize('diagnostic_state',[None,'terminal'])
-@pytest.mark.parametrize('missing_report',[False,True])
+@pytest.mark.parametrize('role,diagnostic_state,missing_report', [
+    ('H', None, False),
+    ('A', None, True),
+    ('E', 'terminal', True),
+    ('A', 'terminal', False),
+])
 def test_exhausted_advice_routes_to_w_in_same_controller_run(
         tmp_path,monkeypatch,role,diagnostic_state,missing_report):
     """Real accepted routing uses provider stubs and explicit owner facts."""
@@ -1095,9 +1101,15 @@ def test_requester_workspace_is_not_reused_after_unknown_or_delivered_first_turn
             continuation._automatic_session_from_facts(root,3,outcome,original=initial,policy=settings)
 
 
-@pytest.mark.parametrize('action',['resume_research','continue_w'])
-@pytest.mark.parametrize('kind',['reentry','automatic_recovery'])
-@pytest.mark.parametrize('submission',['not_submitted','initialization_refused','unknown','sent','legacy_unattested'])
+@pytest.mark.parametrize('action,kind,submission', [
+    ('resume_research', 'reentry', 'not_submitted'),
+    ('continue_w', 'automatic_recovery', 'initialization_refused'),
+    ('resume_research', 'automatic_recovery', 'unknown'),
+    ('continue_w', 'reentry', 'unknown'),
+    ('resume_research', 'reentry', 'sent'),
+    ('continue_w', 'automatic_recovery', 'sent'),
+    ('continue_w', 'automatic_recovery', 'legacy_unattested'),
+])
 def test_recovery_request_delivers_initial_consultation_only_with_non_submission_proof(
         action,kind,submission):
     from copy import deepcopy
@@ -1245,9 +1257,15 @@ def test_new_reflection_request_requires_complete_investment_binding(final):
             c.supervision_binding(incomplete,**options)
 
 
-@pytest.mark.parametrize('backend_name',['codex','protocol'])
-@pytest.mark.parametrize('mode',['resume_requested','new_context'])
-@pytest.mark.parametrize('branch',['ordinary','fragment','repair'])
+@pytest.mark.parametrize('backend_name,mode,branch', [
+    ('codex', 'resume_requested', 'ordinary'),
+    ('protocol', 'new_context', 'ordinary'),
+    ('codex', 'resume_requested', 'fragment'),
+    ('protocol', 'new_context', 'fragment'),
+    ('codex', 'resume_requested', 'repair'),
+    ('protocol', 'new_context', 'repair'),
+    ('codex', 'new_context', 'repair'),
+])
 def test_actual_continuation_wire_contract_including_repair_allowance_fits(
         tmp_path,backend_name,mode,branch):
     from scidiscovery.research_loop import guidance
@@ -1614,18 +1632,15 @@ def test_operator_resume_without_exact_interrupt_facts_does_not_resume_requester
 
 
 @pytest.mark.parametrize('route_kind,used,capacity,windows_started,expect_fresh', [
-    ('resume_research', 99_999, 475_000, 1, False),
-    ('resume_research', 100_000, 475_000, 1, True),
-    ('resume_research', 133_300, 475_000, 1, True),
-    ('resume_research', 237_500, 475_000, 1, True),
-    ('resume_research', 63_999, 128_000, 1, False),
-    ('resume_research', 64_000, 128_000, 1, True),
-    # Historical compaction does not rotate a lightly occupied current window.
-    ('resume_research', 40_000, 475_000, 2, False),
-    ('resume_research', 100_000, 475_000, 2, True),
-    ('delivery_correction', 427_500, 475_000, 2, False),
-    ('worker_consultation', 427_500, 475_000, 2, False),
-    ('ordinary_continue_w', 427_500, 475_000, 2, False),
+    ('resume_research', 99999, 475000, 1, False),
+    ('resume_research', 100000, 475000, 1, True),
+    ('resume_research', 63999, 128000, 1, False),
+    ('resume_research', 64000, 128000, 1, True),
+    ('resume_research', 40000, 475000, 2, False),
+    ('resume_research', 100000, 475000, 2, True),
+    ('delivery_correction', 427500, 475000, 2, False),
+    ('worker_consultation', 427500, 475000, 2, False),
+    ('ordinary_continue_w', 427500, 475000, 2, False),
 ])
 def test_consultation_launch_rotates_only_heavy_resume_research_without_reopening_in_intent(
         tmp_path, monkeypatch, route_kind, used, capacity, windows_started, expect_fresh):

@@ -78,7 +78,13 @@ def test_existing_time_and_token_risk_notices_keep_priority_and_individual_once_
 ])
 def test_non_worker_and_special_scopes_never_receive_ordinary_progress_advice(job, intent, options):
     assert notice.worker_progress_notice(job, intent,
-        active_seconds=1000., target_seconds=10., fragment_enabled=True, **options) is None
+        active_seconds=1000., target_seconds=10., fragment_enabled=True, max_context_windows=2,
+        context_observation=dict(context_windows=dict(coverage='live', windows_started=3)), **options) is None
+    if not options and not (intent.get('output_repair') or intent.get('work_repair')):
+        alert = notice.closeout_notice(job, intent, dimension='time',
+            target_reached=True, shared_reached=False)
+        assert alert is not None and alert['cause'] == 'node'
+        assert len(alert['text'].encode()) <= notice.MAX_NOTICE_BYTES
 
 
 @pytest.mark.parametrize('active_seconds,target_seconds', [
@@ -281,28 +287,10 @@ def test_shared_limits_keep_priority_and_unknown_usage_retains_worker_review_cad
     assert publish()['reason'] == 'reserve_reached'
 
 
-@pytest.mark.parametrize('job_changes,intent_changes', [
-    (dict(role='H'), {}), (dict(role='A'), {}), (dict(role='E'), {}),
-    (dict(formal_review=True), {}), (dict(purpose='closeout'), {}),
-    (dict(final_report=True), {}), (dict(final_only=True), {}),
-    ({}, dict(continuation_kind='author_closeout')),
-    ({}, dict(budget_slice=dict(final_return='original'))),
-])
-def test_special_stage_scopes_keep_finite_target_advice_and_exclude_ordinary_context_cadence(job_changes, intent_changes):
-    # Scope reduction consumes supplied facts; no altered job is presented as
-    # the original frozen job to the instance or acceptance owners.
-    job = dict(dict(role='W'), **job_changes)
-    assert notice.worker_progress_due(job, intent_changes, active_seconds=10., target_seconds=10.,
-        fragment_enabled=True, max_context_windows=2,
-        context_observation=dict(context_windows=dict(coverage='live', windows_started=3))) is False
-    alert = notice.closeout_notice(job, intent_changes, dimension='time',
-        target_reached=True, shared_reached=False)
-    assert alert is not None and alert['cause'] == 'node'
-    assert len(alert['text'].encode()) <= notice.MAX_NOTICE_BYTES
 
 
-@pytest.mark.parametrize('role', ['H', 'A', 'E'])
-def test_real_non_worker_scope_retains_finite_time_target_review(tmp_path, role):
+def test_real_non_worker_scope_retains_finite_time_target_review(tmp_path):
+    role = 'A'
     root = scene(tmp_path, tokens=1000, seconds=10., total_tokens=100000, total_seconds=100000.)
     job = c.build_job(root, 1, role, [])
     start_clock(root, 'Accepted non-worker advice fixture; no native process')

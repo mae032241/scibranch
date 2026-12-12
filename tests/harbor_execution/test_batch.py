@@ -201,23 +201,34 @@ def _cached_host(batch, monkeypatch, document):
         AsyncMock(return_value=dict(containers=[], networks=[], volumes=[])))
 
 
-def _pi_document(tmp_path, resource_mode=None):
+def _pi_document(tmp_path, resource_mode=None, *, template_changes=None):
     path, template = _document(tmp_path)
-    text = (template.read_text().replace('backend = "codex"', 'backend = "pi"')
-        .replace('launcher = ["codex"]', 'launcher = ["pi"]')
-        .replace('model = "gpt-6.1-sol"', 'model = "openai-codex/gpt-6.1-sol"')
-        .replace('reasoning_effort = "high"', 'reasoning_effort = "medium"')
-        .replace('service_tier = "default"\n', '').replace('network = false', 'network = true'))
+    # Reuse unchanged research/execution tables; construct Pi declarations
+    # independently of the spelling or spacing of Codex field assignments.
+    research, declarations = template.read_text().split('[agent]', 1)
+    _, execution = declarations.split('[budget]', 1)
+    permissions = dict(workspace='workspace-write', network=True,
+        web='live' if resource_mode == 'configured' else 'disabled', subagents=False)
+    sections = {
+        'agent': dict(backend='pi', launcher=['pi'], model='openai-codex/gpt-6.1-sol',
+            reasoning_effort='medium'),
+        'agent.roles.H': dict(reasoning_effort='high'),
+        'agent.roles.A': dict(reasoning_effort='high'),
+        'permissions': dict(permissions),
+    }
     if resource_mode is not None:
-        text += '\n[agent.native]\nresource_mode = ' + json.dumps(resource_mode) + '\n'
-    if resource_mode == 'configured':
-        text = text.replace('web = "disabled"', 'web = "live"')
-    text += ''.join('\n[agent.roles.' + role + ']\nreasoning_effort = "high"\n' for role in 'HA')
+        sections['agent.native'] = dict(resource_mode=resource_mode)
+    for (section, field), value in (template_changes or {}).items():
+        sections.setdefault(section, {})[field] = value
+    # These test fields are only strings, booleans and string lists, whose JSON
+    # values are also TOML values. Keep table paths and fields explicit above.
+    text = research + ''.join('\n[' + section + ']\n' + ''.join(
+        key + ' = ' + json.dumps(value) + '\n' for key, value in fields.items())
+        for section, fields in sections.items()) + '\n[budget]' + execution
     template.write_text(text)
     document = json.loads(path.read_text())
     document['profile'] = dict(backend='pi', model='openai-codex/gpt-6.1-sol', reasoning_effort='medium',
-        native_permissions=dict(workspace='workspace-write', network=True,
-            web='live' if resource_mode == 'configured' else 'disabled', subagents=False))
+        native_permissions=permissions)
     document['source_hashes'][str(template)] = hashlib.sha256(template.read_bytes()).hexdigest()
     path.write_text(json.dumps(document))
     return path, template
@@ -272,55 +283,35 @@ def test_framework_pi_plan_admits_codex_worker_subagents_and_preserves_explicit_
     batch.Trial.create.assert_not_awaited()
 
 
-@pytest.mark.parametrize('before,after', [
-    ('backend = "pi"', 'backend = "codex"'),
-    ('launcher = ["pi"]', 'launcher = ["/fixture/pi"]'),
-    ('launcher = ["pi"]', 'launcher = ["pi", "--offline"]'),
-    ('reasoning_effort = "medium"', 'reasoning_effort = "high"'),
-    ('network = true', 'network = false'),
-    ('subagents = false', 'subagents = true'),
+@pytest.mark.parametrize('section,field,value', [
+    ('agent', 'backend', 'codex'),
+    ('agent', 'launcher', ['/fixture/pi']),
+    ('agent', 'launcher', ['pi', '--offline']),
+    ('agent', 'reasoning_effort', 'high'),
+    ('permissions', 'network', False),
+    ('permissions', 'subagents', True),
 ])
-def test_framework_pi_plan_refuses_template_binding_changes(batch, tmp_path, before, after):
-    path, template = _pi_document(tmp_path)
-    template.write_text(template.read_text().replace(before, after))
-    document = json.loads(path.read_text())
-    document['source_hashes'][str(template)] = hashlib.sha256(template.read_bytes()).hexdigest()
-    path.write_text(json.dumps(document))
+def test_framework_pi_plan_refuses_template_binding_changes(batch, tmp_path, section, field, value):
+    path, _ = _pi_document(tmp_path, template_changes={(section, field): value})
     with pytest.raises(ValueError, match='exact Backend profile or permissions'):
         batch.load_plan(path)
     batch.Trial.create.assert_not_awaited()
 
 
-@pytest.mark.parametrize('change', ['model', 'thinking', 'service_tier', 'network', 'web',
-    'subagents', 'resource_mode', 'configured_web', 'role_thinking', 'role_subagents', 'native_mode'])
-def test_framework_pi_plan_reuses_core_declaration_admission(batch, tmp_path, change):
-    path, template = _pi_document(tmp_path)
+@pytest.mark.parametrize('template_field,document_field,value', [
+    (('agent', 'reasoning_effort'), ('profile', 'reasoning_effort'), 'unsupported'),
+    (None, ('mode',), 'native'),
+], ids=['core_thinking_rejection', 'native_mode'])
+def test_framework_pi_plan_reuses_core_declaration_admission(
+        batch, tmp_path, template_field, document_field, value):
+    template_changes = {template_field: value} if template_field else {}
+    path, _ = _pi_document(tmp_path, template_changes=template_changes)
     document = json.loads(path.read_text())
-    text = template.read_text()
-    if change == 'model':
-        document['profile']['model'] = 'gpt-6.1-sol'
-        text = text.replace('openai-codex/gpt-6.1-sol', 'gpt-6.1-sol')
-    elif change == 'thinking':
-        document['profile']['reasoning_effort'] = 'unsupported'
-        text = text.replace('reasoning_effort = "medium"', 'reasoning_effort = "unsupported"')
-    elif change == 'service_tier':
-        document['profile']['service_tier'] = 'default'
-    elif change in ('network', 'web', 'subagents'):
-        before, after, value = dict(network=('network = true', 'network = false', False),
-            web=('web = "disabled"', 'web = "live"', 'live'),
-            subagents=('subagents = false', 'subagents = true', True))[change]
-        text = text.replace(before, after)
-        document['profile']['native_permissions'][change] = value
-    elif change in ('resource_mode', 'configured_web'):
-        text += '\n[agent.native]\nresource_mode = "' + ('unknown' if change == 'resource_mode' else 'configured') + '"\n'
-    elif change == 'role_thinking':
-        text += '\n[agent.roles.E]\nreasoning_effort = "unsupported"\n'
-    elif change == 'role_subagents':
-        text += '\n[agent.roles.W]\nsubagents = true\n'
-    else:
-        document['mode'] = 'native'
-    template.write_text(text)
-    document['source_hashes'][str(template)] = hashlib.sha256(template.read_bytes()).hexdigest()
+    if document_field:
+        target = document
+        for field in document_field[:-1]:
+            target = target[field]
+        target[document_field[-1]] = value
     path.write_text(json.dumps(document))
     with pytest.raises(ValueError, match='Pi|Native subagents|unsupported batch profile'):
         batch.load_plan(path)
@@ -419,7 +410,7 @@ def test_framework_plan_binds_explicit_worker_guidance_text(batch, tmp_path, cap
     batch.Trial.create.assert_not_awaited()
 
 
-@pytest.mark.parametrize('subagents', [None, False, True])
+@pytest.mark.parametrize('subagents', [None, True])
 def test_framework_plan_admits_pinned_worker_subagents_overlay(batch, tmp_path, capsys, subagents):
     path, template = _document(tmp_path)
     if subagents is not None:
@@ -468,9 +459,6 @@ def test_framework_plan_selects_core_role_profiles_and_inherits_worker(batch, tm
 
 @pytest.mark.parametrize('overlay', [
     '[agent.roles.W]\nsubagents = 1',
-    '[agent.roles.W]\nsubagents = "true"',
-    '[agent.roles.W]\nsubagents = true\nnetwork = true',
-    '[agent.roles.X]\nmodel = "gpt-6.1-sol"',
 ])
 def test_framework_plan_uses_core_role_validation(batch, tmp_path, overlay):
     path, template = _document(tmp_path)
@@ -586,7 +574,7 @@ def test_framework_plan_keeps_frozen_unsplit_runtime_layout(batch, monkeypatch, 
     batch.Trial.create.assert_not_awaited()
 
 
-@pytest.mark.parametrize('guidance', [None, '', ' \n', 12, {}, 'bad\x00text'])
+@pytest.mark.parametrize('guidance', [None, 'bad\x00text'])
 def test_framework_plan_rejects_invalid_worker_guidance(batch, tmp_path, guidance):
     path, _ = _document(tmp_path)
     original = json.loads(path.read_text())

@@ -169,15 +169,7 @@ if role=='W':
    (work/'work/final-handoff.json').write_text(json.dumps(handoff))
  else:
   assert (app_server or fresh_wake or thread in args) and (work/'work/original-call').exists()
-  repair='Fix only the JSON or layout problem diagnosed below and return the complete JSON.' in prompt
-  if not repair:
-   if app_server:
-    assert 'Continue your original work from the execution data below.' in prompt
-    assert 'Never rerun an accepted call.' in prompt
-    if resume:assert 'Continue from the existing task and the updates below.' in prompt
-   else:
-    assert 'This continues the same task, with the same scope, permissions and budget.' in prompt
-    assert 'Do not rerun an accepted call or one whose outcome is unknown.' in prompt
+  assert 'work/execution-results.json' in prompt
   (work/'work/wake-prompt').write_text(prompt)
   packet=json.loads((work/'work/execution-results.json').read_text())
   assert len(packet['executions'])==1
@@ -226,10 +218,6 @@ if role=='W':
    calls.append(dict(call_id=next_call['call_id'],payload=package.read_text()))
    (work/'work/managed-calls.json').write_text(json.dumps(calls))
    (work/'work/new-call-accepted').write_text(next_call['call_id'])
-  if repair and options.get('repeat_output_repair'):
-   code,refused=request(['run','--payload',str(work/'code/package'),'--new-plan','--mechanism','1'])
-   assert code==2 and refused['status']=='unavailable' and 'call_id' not in refused,refused
-   with (work/'work/repair-refusals.jsonl').open('a') as stream:stream.write(json.dumps(refused)+'\n')
  consumed=(work/'work/consumed-result').exists()
  # The explicit legacy helper asks for ordinary A waiting, not an A
  # consultation returning to another W. Preserve any requested initial fragment.
@@ -243,8 +231,6 @@ elif role=='A':
    final_coverage=[dict(mechanism_ref=row['mechanism_ref'],status='unexplored',reason='No scientific assessment or qualified candidate is supplied.') for row in catalog['mechanisms']])
  else:
   payload.update(candidate_recommendation=None,progress_assessment=None,portfolio_review=None,search_review=dict(dispositions=[dict(mechanism_ref='h001.m1',status='screened',reason='Review original W result')],next_focus=dict(mechanism_ref='h001.m1',action='improve')),next_action='wait',route_reason='Bounded engineering test complete',decision_request=dict(decision='mechanism',question='What changes the mechanism?',change_criterion='A discriminating observation'))
-if role=='W' and resume and options.get('repeat_output_repair') and len(calls)==options['adaptive_batches']:
- payload.pop('summary')
 previous=dict(input_tokens=0,cached_input_tokens=0,output_tokens=0)
 for line in p.read_text().splitlines():
  event=json.loads(line)
@@ -332,7 +318,7 @@ def run_cli(root,*,on_wait=None):
 
 
 def standard_instance(tmp_path,monkeypatch,*,wake='default',adaptive_batches=2,same_focus=False,
-        repeat_output_repair=False,temporary_wake_failure=False,seconds=120,node_seconds=20,wall_deadline=None,
+        temporary_wake_failure=False,seconds=120,node_seconds=20,wall_deadline=None,
         recovery_backoff=None):
     """Use the real prepare CLI and its standard Codex defaulting path."""
     public=tmp_path/'public';public.mkdir()
@@ -348,7 +334,7 @@ def standard_instance(tmp_path,monkeypatch,*,wake='default',adaptive_batches=2,s
     launcher=(['codex'] if wake=='default' and not temporary_wake_failure and recovery_backoff is None
         else [str(executable)])
     options=dict(collect=True,terminal_status='known_success',adaptive_batches=adaptive_batches,worker_first=True,
-        same_focus=same_focus,repeat_output_repair=repeat_output_repair,temporary_wake_failure=temporary_wake_failure)
+        same_focus=same_focus,temporary_wake_failure=temporary_wake_failure)
     selection=tmp_path/'execution.json';c.write(selection,dict(executor='composed_execution:fixture',configuration=options))
     arguments=['prepare','--root',str(root),'--objective',str(objective),'--public-root',str(public),
         '--native-launcher-json',json.dumps(launcher),'--execution-config',str(selection),'--max-tokens','1000',
@@ -438,7 +424,7 @@ def test_default_cli_completion_wake_keeps_distinct_followup_execution_under_ori
     assert (work/'work/consumed-result').read_text()=='known_success'
     assert (work/'work/new-call-accepted').read_text()!=call
     prompt=(work/'work/wake-prompt').read_text()
-    assert 'Continue from the existing task and the updates below.' in prompt
+    assert 'work/execution-results.json' in prompt
     assert (work/'work/new-call-accepted').read_text() in prompt and 'known_success' in prompt
     assert result['reason']=='scientific_delivery_declined'
     assert c.read(root/'jobs/002.json')['role']=='A' and not (root/'jobs/003.json').exists()
