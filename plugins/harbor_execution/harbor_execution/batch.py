@@ -59,7 +59,8 @@ def framework_configuration(document, case, config, template):
         max_seconds=budget['max_seconds'], model_name=profile['model'],
         closeout_seconds=config.agent.kwargs['closeout_seconds'],
         wall_deadline=dict(boot_id=harbor_agent.boot_id(), at_boottime=harbor_agent.boottime()
-            + budget['max_seconds'] - config.agent.kwargs['closeout_seconds']))
+            + budget['max_seconds'] - config.agent.kwargs['closeout_seconds']),
+        workspace_projection=shape.get('workspace_projection'))
     backend = profile.get('backend', 'codex')
     profile_fields = ('model', 'reasoning_effort', 'service_tier') if backend == 'codex' else ('model', 'reasoning_effort')
     expected_profile = {key: profile[key] for key in profile_fields}

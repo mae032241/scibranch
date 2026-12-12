@@ -390,6 +390,22 @@ def test_plan_uses_maintained_two_mode_dependencies_and_original_resources(batch
     batch.Trial.create.assert_not_awaited()
 
 
+def test_framework_plan_rejects_workspace_projection_conflicting_with_task_profile(batch, tmp_path):
+    path, template = _document(tmp_path)
+    batch.load_plan(path)
+    document = json.loads(path.read_text())
+    agent = importlib.import_module('harbor_execution.harbor_agent')
+    projection = agent.task_shape(document['cases'][0]['id'])['workspace_projection']
+    projection['source'] = str(Path(projection['source']) / 'alternate')
+    template.write_text(template.read_text() + '\n[executor.config.configuration.workspace_projection]\n'
+        + ''.join(key + ' = ' + json.dumps(value) + '\n' for key, value in projection.items()))
+    document['source_hashes'][str(template)] = hashlib.sha256(template.read_bytes()).hexdigest()
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError):
+        batch.load_plan(path)
+    batch.Trial.create.assert_not_awaited()
+
+
 def test_framework_plan_binds_explicit_worker_guidance_text(batch, tmp_path, capsys):
     path, _ = _document(tmp_path)
     original = json.loads(path.read_text())

@@ -174,6 +174,17 @@ def test_workspace_projection_reaches_real_backend_and_original_target_only_when
     assert e.encoded(real.config) == original
 
 
+def test_workspace_projection_rejects_escape_and_cross_kind_prefix_overlap():
+    from docker_execution.config import validate
+    config = dict(container_id=CONTAINER, container_root="/tmp/scid-trial")
+    projection = dict(source="/app", copy=["source/config"], share=[".cache/packages"])
+    assert validate(dict(config, workspace_projection=projection))["workspace_projection"] == projection
+    with pytest.raises(ValueError):
+        validate(dict(config, workspace_projection=dict(source="/app", copy=["../escape"], share=[])))
+    with pytest.raises(ValueError):
+        validate(dict(config, workspace_projection=dict(source="/app", copy=["source"], share=["source/cache"])))
+
+
 @pytest.mark.parametrize("timeout", [None, True, 0, -1, 1.5, "2"])
 def test_container_default_timeout_requires_positive_integer(timeout):
     from docker_execution.config import configure as docker_configure

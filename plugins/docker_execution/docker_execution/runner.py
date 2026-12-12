@@ -312,7 +312,7 @@ case "$operation" in
       printf -v remaining_seconds '%d.%02d' "$((remaining / 100))" "$((remaining % 100))"
       command_argv=("${science_argv[@]}")
       if [[ -n ${workspace_projection_source-} ]]; then
-        command_argv=(/bin/bash "$0" execute "$root")
+        command_argv=(/bin/bash "$control/runner.sh" execute "$root")
       fi
       setsid timeout --signal=TERM --kill-after=1s "${remaining_seconds}s" "${command_argv[@]}" \
         > "$control/stdout.pipe" 2> "$control/stderr.pipe" & science=$!
@@ -508,7 +508,7 @@ def project_workspace(work, projection):
                             # The original supervisor bounds this whole process,
                             # including a slow or changing native source.
                             shutil.copyfileobj(original, destination)
-                        target.chmod(0o700 if mode & 0o111 else 0o600)
+                            os.fchmod(destination.fileno(), 0o700 if mode & 0o111 else 0o600)
                 finally:
                     os.close(directory)
     finally:

@@ -23,8 +23,11 @@ def test_live_usage_publication_skips_repeats_and_retries_after_failed_replace(t
     monkeypatch.setattr(atomic_files, 'replace_bytes', persist)
     meter = dict(input_tokens=0, cached_input_tokens=0, output_tokens=0)
     observation, published = dict(coverage='live'), {}
-    def publish():
-        native._publish_live_usage(tmp_path, meter, observation, observed=True, published=published)
+    def publish(*, observed=True):
+        native._publish_live_usage(tmp_path, meter, observation, observed=observed, published=published)
+    publish(observed=False); publish(observed=False)
+    assert writes == {'usage.json': 0, 'usage-observation.json': 1}
+    assert not (tmp_path / 'usage.json').exists()
     publish(); publish()
     assert writes == {'usage.json': 1, 'usage-observation.json': 1}
     observation['coverage'] = 'unknown'
