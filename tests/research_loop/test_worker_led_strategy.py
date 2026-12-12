@@ -10,7 +10,7 @@ from test_history_handoff import finish, fixture_final_coverage, fixture_portfol
 DEFAULT_STRATEGY = object()
 
 
-def instance(tmp_path, *, strategy=3, existing=None, guidance_value=None, validate_only=False,
+def instance(tmp_path, *, strategy=DEFAULT_STRATEGY, existing=None, guidance_value=None, validate_only=False,
         delivery_review_policy=None):
     public = tmp_path / 'public'
     public.mkdir(parents=True, exist_ok=True)
@@ -122,7 +122,7 @@ def test_explicit_ordinary_a_action_is_rejected_without_rewriting_original(tmp_p
 def test_worker_decision_requests_exact_pre_delivery_assessment(tmp_path):
     selected=controller._route(tmp_path,2,'W',dict(stage_intent='decision',
         route_reason='Are the original requirements satisfied?'),
-        dict(role='W',research_strategy_version=3,advisory_scope_version=1),1,None)
+        dict(role='W'),1,None)
     assert selected.role=='A' and selected.parents==(1,2)
     assert selected.evidence_return==dict(kind='delivery_review',step=2,corrections_used=0)
     assert selected.current_w==2
@@ -131,4 +131,4 @@ def test_worker_decision_requests_exact_pre_delivery_assessment(tmp_path):
 def test_ordinary_a_route_cannot_dispatch_work_even_with_authored_terminal_text(tmp_path):
     with pytest.raises(ValueError,match='Ordinary advisory A'):
         controller._route(tmp_path,2,'A',dict(next_action='deliver'),
-            dict(role='A',research_strategy_version=3,advisory_scope_version=1),None,1)
+            dict(role='A'),None,1)

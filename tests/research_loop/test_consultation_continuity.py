@@ -649,8 +649,7 @@ def test_only_ordinary_advice_binds_the_exact_requester(tmp_path,purpose,role,ac
 
 def delta_worker(step, *, statements=(), correction=False, options=()):
     from scidiscovery.research_loop import guidance
-    job=dict(role='W',step=step,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
-        worker_continuity_version=2,advisory_scope_version=1,worker_view_version=1,
+    job=dict(role='W',step=step,handoff_protocol=c.HANDOFF_PROTOCOL,worker_view_version=1,
         native_role_instruction=guidance.ADVISORY_WORKER_FIRST['W'],scientific_response_fields=[],
         global_materials=[dict(path='inputs/global/objective.md')],goal_text='Retain the exact objective.',
         global_update_texts=[],user_guidance=list(statements),search={},
@@ -675,21 +674,24 @@ def render_delta(job, requester, *, received=(), intent=None, binding=True, resp
 
 def test_same_thread_worker_rules_reuse_static_stage_and_field_menu_with_new_ids():
     first=delta_worker(1,options=['I-old']);third=delta_worker(3,options=['I-new'])
-    prompt,instruction,_=render_delta(third,first)
+    prompt,instruction,schema=render_delta(third,first)
     assert '"mechanism_identity":' in prompt and 'w003.' in prompt
     assert '"implementation_navigation":' in prompt and 'I-new' in prompt
     assert '"stage_response":' not in prompt and '"role_contract":' not in prompt
-    assert 'Required: ' not in prompt and 'Task updates:' not in prompt
+    assert backends.renderer('codex').response_guidance(schema) not in prompt
+    assert 'Task updates:' not in prompt
     assert c.response_instructions(first)['stage_response']==c.response_instructions(third)['stage_response']
     assert c.response_instructions(first)['implementation_navigation']!=c.response_instructions(third)['implementation_navigation']
 
 
 @pytest.mark.parametrize('before,after',[(False,True),(True,False)])
 def test_same_thread_scope_transition_refreshes_full_rules_and_schema(before,after):
-    prompt,_,_=render_delta(delta_worker(5,correction=after),delta_worker(3,correction=before))
+    prompt,_,schema=render_delta(delta_worker(5,correction=after),delta_worker(3,correction=before))
     assert '"stage_response":' in prompt and '"role_contract":' in prompt
-    assert 'Required: ' in prompt
-    assert ('one bounded focused check' in prompt)==after
+    assert backends.renderer('codex').response_guidance(schema) in prompt
+    assert schema['properties']['stage_intent']['enum']==(
+        ['continue','handoff','decision'] if after
+        else ['continue','handoff','revise_h','review','extract','decision'])
 
 
 @pytest.mark.parametrize('remaining',[[],['a']])
@@ -825,22 +827,25 @@ def _response_delivery(job, *, requester=None, intent=None, proven=False, execut
 
 def test_independent_response_receipt_keeps_changed_execution_binding_visible_and_chains_delta():
     first=delta_worker(1);third=delta_worker(3);fifth=delta_worker(5)
-    prompt,_,_,receipt=_response_delivery(first)
-    assert '"stage_response":' in prompt and 'Required: ' in prompt
+    prompt,_,schema,receipt=_response_delivery(first)
+    assert '"stage_response":' in prompt
+    assert backends.renderer('codex').response_guidance(schema) in prompt
     assert 'request_response_binding_sha256' in receipt
     source=dict(native_started=True,native_activity_observed=True,thread_id='exact',**receipt)
     session=dict(thread_id='exact')
     assert native._delivered_response_rules(first,source,session,intent={})
-    prompt,_,_,next_receipt=_response_delivery(third,requester=first,proven=True)
-    assert '"stage_response":' not in prompt and 'Required: ' not in prompt
+    prompt,_,schema,next_receipt=_response_delivery(third,requester=first,proven=True)
+    assert '"stage_response":' not in prompt
+    assert backends.renderer('codex').response_guidance(schema) not in prompt
     assert '"mechanism_identity":' in prompt and 'w003.' in prompt
     assert 'Execution: ' in prompt and 'changed-exp' in prompt and 'changed-v2' in prompt
     assert not native._delivered_execution_binding_unchanged(third,first,source,session,'changed')
     assert next_receipt and next_receipt!=receipt
     source=dict(source,**next_receipt)
     assert native._delivered_response_rules(third,source,session,intent={})
-    prompt,_,_,last_receipt=_response_delivery(fifth,requester=third,proven=True)
-    assert '"stage_response":' not in prompt and 'Required: ' not in prompt and last_receipt
+    prompt,_,schema,last_receipt=_response_delivery(fifth,requester=third,proven=True)
+    assert '"stage_response":' not in prompt and last_receipt
+    assert backends.renderer('codex').response_guidance(schema) not in prompt
 
 
 def test_response_receipt_requires_observed_exact_thread_and_full_prior_contract():
@@ -867,8 +872,9 @@ def test_response_receipt_requires_observed_exact_thread_and_full_prior_contract
 
 def test_execution_receipt_alone_cannot_attest_response_rules():
     first=delta_worker(1);third=delta_worker(3)
-    prompt,_,_,receipt=_response_delivery(third,requester=first,execution=True)
-    assert '"stage_response":' in prompt and '"role_contract":' in prompt and 'Required: ' in prompt
+    prompt,_,schema,receipt=_response_delivery(third,requester=first,execution=True)
+    assert '"stage_response":' in prompt and '"role_contract":' in prompt
+    assert backends.renderer('codex').response_guidance(schema) in prompt
     assert receipt  # This full fallback now establishes an independent receipt.
     source=dict(native_started=True,native_activity_observed=True,thread_id='exact',
         request_execution_binding_sha256='modern-execution-calibration')
@@ -877,27 +883,32 @@ def test_execution_receipt_alone_cannot_attest_response_rules():
 
 def test_response_receipt_does_not_claim_task_file_rules_were_rendered():
     job=delta_worker(1)
-    prompt,_,_,receipt=_response_delivery(job,intent={})
-    assert 'Read science-task.json' in prompt and 'Required: ' in prompt
+    prompt,_,schema,receipt=_response_delivery(job,intent={})
+    assert native._direct_task_brief(job,{}) is None
+    assert 'science-task.json' in prompt
+    assert backends.renderer('codex').response_guidance(schema) in prompt
     assert receipt=={}
     task=dict(c.response_instructions(job),**{'global':dict(objective=job['global_materials'][0]['path'])})
-    prompt,_,_,receipt=_response_delivery(job,intent={},task=task)
-    assert '"stage_response":' in prompt and 'Required: ' in prompt and receipt
+    prompt,_,schema,receipt=_response_delivery(job,intent={},task=task)
+    assert '"stage_response":' in prompt and receipt
+    assert backends.renderer('codex').response_guidance(schema) in prompt
 
 
 @pytest.mark.parametrize('kind',['output_repair','work_repair'])
 def test_repair_turn_renders_full_rules_menu_without_attesting_ordinary_delivery(kind):
     first=delta_worker(1);third=delta_worker(3)
     intent=dict(context_mode='same_context',**{kind:dict(code='fixture',diagnostic='Exact gap.')})
-    prompt,_,_,receipt=_response_delivery(third,requester=first,intent=intent,proven=True,execution=True)
-    assert '"stage_response":' in prompt and '"role_contract":' in prompt and 'Required: ' in prompt
+    prompt,_,schema,receipt=_response_delivery(third,requester=first,intent=intent,proven=True,execution=True)
+    assert '"stage_response":' in prompt and '"role_contract":' in prompt
+    assert backends.renderer('codex').response_guidance(schema) in prompt
     assert receipt=={}
 
 
 def test_response_scope_and_schema_transitions_render_full_menu_despite_prior_receipt(monkeypatch):
     first=delta_worker(1);third=delta_worker(3,correction=True)
-    prompt,_,_,receipt=_response_delivery(third,requester=first,proven=True,execution=True)
-    assert '"stage_response":' in prompt and 'Required: ' in prompt and receipt=={}
+    prompt,_,schema,receipt=_response_delivery(third,requester=first,proven=True,execution=True)
+    assert '"stage_response":' in prompt and receipt=={}
+    assert backends.renderer('codex').response_guidance(schema) in prompt
     original_schema=c.result_schema
     def changed_schema(role,protocol,selection,**options):
         schema=original_schema(role,protocol,selection,**options)
@@ -907,8 +918,9 @@ def test_response_scope_and_schema_transitions_render_full_menu_despite_prior_re
         return schema
     monkeypatch.setattr(c,'result_schema',changed_schema)
     third=delta_worker(3);third['selection']={}
-    prompt,_,_,receipt=_response_delivery(third,requester=first,proven=True,execution=True)
-    assert '"stage_response":' in prompt and 'Required: ' in prompt and 'new_exact_field' in prompt
+    prompt,_,schema,receipt=_response_delivery(third,requester=first,proven=True,execution=True)
+    assert '"stage_response":' in prompt and 'new_exact_field' in prompt
+    assert backends.renderer('codex').response_guidance(schema) in prompt
     assert receipt
 
 
@@ -929,13 +941,17 @@ def test_same_thread_inline_update_content_has_one_total_ceiling():
 def test_prompt_distinguishes_requested_resume_and_explicit_fallback(tmp_path):
     # Rendering is pure; no provider invocation or model defaults are needed.
     job=dict(role='W',step=3,handoff_protocol=c.HANDOFF_PROTOCOL,scientific_response_fields=[],
-        native_role_instruction='Own the current W question.',research_strategy_version=3)
-    for mode,text in [('resume_requested','This continues the same W session'),('new_context','This is a new context')]:
+        native_role_instruction='Own the current W question.')
+    rendered={}
+    for mode in ('resume_requested','new_context'):
         intent=dict(worker_continuation=dict(version=1,requester_step=1,advice_step=2,
             mode=mode,fallback_reason=None))
-        prompt,_,_=native.render_scientific_request(job,{},intent,
+        prompt,instruction,schema=native.render_scientific_request(job,{},intent,
             backend_name='protocol',instruction_transport='prompt')
-        assert text in prompt
+        assert 'inputs/parents/002/conclusion.json' in prompt
+        rendered[mode]=(prompt,instruction,schema)
+    assert rendered['resume_requested'][0]!=rendered['new_context'][0]
+    assert rendered['resume_requested'][1:]==rendered['new_context'][1:]
 
 
 @pytest.mark.parametrize('role',['H','A','E'])
@@ -947,7 +963,7 @@ def test_w_receives_only_bound_public_advice_once_with_originals_and_omissions(r
     artifact='inputs/parents/002/artifacts/observation.csv'
     evidence=dict(label='Measurement',path=artifact)
     job=dict(role='W',step=3,handoff_protocol=c.HANDOFF_PROTOCOL,scientific_response_fields=[],
-        research_strategy_version=3,direct_refs=[other,ref],direct_entry_points=[evidence],
+        direct_refs=[other,ref],direct_entry_points=[evidence],
         worker_continuation=dict(advice_step=2),goal_text='Test the retained observation.',
         global_materials=[dict(path='inputs/global/objective.md')])
     result='Advisor observed a partial trend. '+'測'*550
@@ -967,7 +983,7 @@ def test_w_receives_only_bound_public_advice_once_with_originals_and_omissions(r
     assert prompt.count(advice['scientific_result'])==1 and advice['scientific_result'] not in instruction
     assert prompt.count(artifact)==1 and 'Small sample.' in prompt and original in prompt
     assert '"scientific_result_truncated":true' in prompt and '"limitations_omitted_count":1' in prompt
-    assert 'Read the new advice' not in prompt and 'Private original bytes' not in prompt
+    assert 'Private original bytes' not in prompt
 
 
 def test_same_thread_historical_consultation_without_inline_advice_keeps_original():
@@ -977,7 +993,7 @@ def test_same_thread_historical_consultation_without_inline_advice_keeps_origina
     intent=dict(context_mode='same_context',worker_continuation=dict(mode='resume_requested',advice_step=2))
     prompt,_,_=native.render_scientific_request(job,task,intent,backend_name='protocol',
         instruction_transport='prompt')
-    assert f'Read the new advice in {original}.' in prompt
+    assert original in prompt
     assert 'Consultation advice:' not in prompt
 
 
@@ -986,31 +1002,33 @@ def test_same_thread_historical_consultation_without_inline_advice_keeps_origina
 def test_same_session_extraction_return_reminds_w_to_verify_without_changing_static_prefix(role,inline):
     original='inputs/parents/002/conclusion.json'
     job=dict(role='W',step=3,handoff_protocol=c.HANDOFF_PROTOCOL,scientific_response_fields=[],
-        research_strategy_version=3,worker_continuation=dict(advice_step=2))
+        worker_continuation=dict(advice_step=2))
     parent=dict(conclusion=original,role=role)
     if inline:
         parent.update(relation='consultation_advice',scientific_result='Extracted table values.')
-    task=dict(parents=[parent])
     intent=dict(context_mode='same_session',worker_continuation=dict(version=1,requester_step=1,
         advice_step=2,mode='resume_requested'))
-    prompt,instruction,_=native.render_scientific_request(job,task,intent,
-        backend_name='codex',instruction_transport='developer')
-    check='Verify key decision-relevant numbers, units, scope and boundary items against exact source originals'
-    recall='check recall for omissions after any lossy or single-pass scan (such as OCR)'
-    assert (check in prompt)==(role=='E')
-    assert (recall in prompt)==(role=='E')
-    assert check not in instruction and recall not in instruction
+    def render(advisor_role,current_intent):
+        prompt,instruction,schema=native.render_scientific_request(job,
+            dict(parents=[dict(parent,role=advisor_role)]),current_intent,
+            backend_name='codex',instruction_transport='developer')
+        # Remove only the changing structured role value before comparing the
+        # additional turn guidance selected for extraction advice.
+        prompt=prompt.replace('"role":"'+advisor_role+'"','"role":"advisor"')
+        return prompt,instruction,schema
+    prompt,instruction,schema=render(role,intent)
+    control=render('H',intent)
+    assert original in prompt
+    assert (prompt!=control[0]) is (role=='E')
+    assert (instruction,schema)==control[1:]
     if role=='E':
-        fresh_prompt,fresh_instruction,_=native.render_scientific_request(job,task,
-            dict(context_mode='new_context',worker_continuation=dict(version=1,requester_step=1,
-                advice_step=2,mode='new_context')),
-            backend_name='codex',instruction_transport='developer')
-        assert fresh_instruction==instruction
-        assert check not in fresh_prompt
-        repair_prompt,_,_=native.render_scientific_request(job,task,
-            dict(intent,output_repair=dict(code='bad_json',diagnostic='fix')),
-            backend_name='codex',instruction_transport='developer')
-        assert check not in repair_prompt
+        fresh_intent=dict(context_mode='new_context',worker_continuation=dict(version=1,
+            requester_step=1,advice_step=2,mode='new_context'))
+        fresh=render(role,fresh_intent)
+        assert fresh==render('H',fresh_intent)
+        assert fresh[1]==instruction
+        repair_intent=dict(intent,output_repair=dict(code='bad_json',diagnostic='fix'))
+        assert render(role,repair_intent)==render('H',repair_intent)
 
 
 def _unsubmitted_consultation_outcome(session):
@@ -1167,7 +1185,7 @@ def test_pending_consultation_handoff_is_exact_and_legacy_omission_is_readable()
 def test_blank_consultation_result_uses_authored_summary_or_exact_original(mode,summary):
     original='inputs/parents/002/conclusion.json';ref=dict(path=original)
     job=dict(role='W',step=3,handoff_protocol=c.HANDOFF_PROTOCOL,scientific_response_fields=[],
-        research_strategy_version=3,direct_refs=[ref],worker_continuation=dict(advice_step=2),
+        direct_refs=[ref],worker_continuation=dict(advice_step=2),
         goal_text='Assess the retained evidence.',global_materials=[dict(path='inputs/global/objective.md')])
     source=dict(public=dict(scientific_result=' \n ',summary=summary,limitations=['Unverified transfer.']),
         facts=dict(job=dict(role='A')),member=dict(navigation=dict(path='nodes/fixture/002/index.json')))
@@ -1185,9 +1203,8 @@ def test_blank_consultation_result_uses_authored_summary_or_exact_original(mode,
         assert 'scientific_result' not in advice and advice['summary_truncated']
         assert len(advice['summary'].encode())<=1536
         assert prompt.count(advice['summary'])==1
-        assert f'Read the new advice in {original}.' not in prompt
     else:
-        assert f'Read the new advice in {original}.' in prompt
+        assert not advice.get('scientific_result','').strip() and not advice.get('summary','').strip()
         assert 'Consultation advice:' not in prompt
 
 

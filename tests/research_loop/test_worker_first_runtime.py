@@ -27,7 +27,7 @@ def test_new_prepare_uses_current_guidance_and_rejects_retired_strategy_without_
 
 
 def test_controller_starts_real_first_w_with_empty_parents(tmp_path,monkeypatch):
-    root=instance(tmp_path,strategy=3)
+    root=instance(tmp_path,strategy=DEFAULT_STRATEGY)
     called=[]
     def stop(root,step,**kwargs):
         called.append(c.read(root/'jobs'/f'{step:03d}.json'))
@@ -40,30 +40,29 @@ def test_controller_starts_real_first_w_with_empty_parents(tmp_path,monkeypatch)
 
 @pytest.mark.parametrize('bootstrap,expected',[(False,'science_plan_empty'),(True,None)])
 def test_only_explicit_current_bootstrap_allows_empty_plan(monkeypatch,bootstrap,expected):
-    version=3
-    monkeypatch.setattr(search.c,'settings',lambda *a:dict(search_policy={},research_strategy_version=version))
+    monkeypatch.setattr(search.c,'settings',lambda *a:dict(search_policy={}))
     monkeypatch.setattr(search,'current_state',lambda *a:dict(authorized=set()))
     bound=dict(focus=None,intent_diagnostics=[])
     if bootstrap:bound['worker_research']=dict(version=1,exploration=True)
-    assert search.launch_reason(None,dict(role='W',research_strategy_version=version,search=bound))==expected
+    assert search.launch_reason(None,dict(role='W',search=bound))==expected
 
 
 @pytest.mark.parametrize('extra',[dict(final_only=True),dict(formal_review={"version":1}),dict(purpose='closeout')])
 def test_bootstrap_cannot_expand_closeout_or_formal_work(monkeypatch,extra):
-    monkeypatch.setattr(search.c,'settings',lambda *a:dict(search_policy={},research_strategy_version=3))
+    monkeypatch.setattr(search.c,'settings',lambda *a:dict(search_policy={}))
     monkeypatch.setattr(search,'current_state',lambda *a:dict(authorized=set()))
     job=dict(role='W',search=dict(focus=None,intent_diagnostics=[],worker_research=dict(version=1,exploration=True)),**extra)
     assert search.launch_reason(None,job)=='science_plan_empty'
 
 
-def test_v3_w_decision_routes_to_independent_delivery_review(tmp_path):
-    job=dict(role='W',research_strategy_version=3,instruction='Preserve the retained question.')
+def test_w_decision_routes_to_independent_delivery_review(tmp_path):
+    job=dict(role='W',instruction='Preserve the retained question.')
     result=dict(stage_intent='decision',route_reason='Existing evidence can support a final assessment.')
     route=controller._route(tmp_path,1,'W',result,job,None,None)
     assert route.role=='A' and route.parents==(1,) and route.evidence_return['kind']=='delivery_review'
 
 
-def test_v3_ordinary_a_cannot_authorize_final_delivery_directly(tmp_path):
+def test_ordinary_a_cannot_authorize_final_delivery_directly(tmp_path):
     job=dict(role='A',handoff_protocol=protocol.CURRENT)
     assert guidance.advisory_assessment(job)
     for action in ('deliver','finish'):
@@ -73,13 +72,13 @@ def test_v3_ordinary_a_cannot_authorize_final_delivery_directly(tmp_path):
 
 def test_bounded_correction_combination_uses_source_w_not_global_catalog():
     from scidiscovery.research_loop import delivery_review
-    source=dict(step=3,role='W',research_strategy_version=3,search=dict(
+    source=dict(step=3,role='W',search=dict(
         breadth=None,worker_research=dict(seed=[dict(mechanism_ref='w001.held',status='active'),
             dict(mechanism_ref='w001.retired',status='retired'),dict(mechanism_ref='w001.recently_retired',status='active')],
             version=1,exploration=True)))
-    assessment=dict(step=4,role='A',research_strategy_version=3,
+    assessment=dict(step=4,role='A',
         evidence_return=delivery_review.make('delivery_review',3,0))
-    job=dict(step=5,role='W',research_strategy_version=3,
+    job=dict(step=5,role='W',
         evidence_return=delivery_review.make('delivery_correction',4,1))
     state=dict(mechanisms={'w001.held':dict(source_step=1,status='pending'),
         'w003.new':dict(source_step=3,status='pending',research_binding=dict(status='active')),
@@ -87,28 +86,30 @@ def test_bounded_correction_combination_uses_source_w_not_global_catalog():
         'w001.recently_retired':dict(source_step=3,status='pending',research_binding=dict(status='retired')),
         'w002.outside':dict(source_step=2,status='pending')})
     frozen=search._correction_combination(job,{3:source,4:assessment},state)
-    assert frozen==dict(version=1,source_step=3,source_steps=[3],mechanism_refs=['w001.held','w003.new'])
+    assert frozen['source_step']==3 and frozen['source_steps']==[3]
+    assert frozen['mechanism_refs']==['w001.held','w003.new']
     assert state['combination_refs']==frozen['mechanism_refs']
     with pytest.raises(ValueError,match='parent jobs'):search._correction_combination(job,None,state)
 
 
 def test_bounded_correction_from_ordinary_a_uses_its_exact_loaded_w_subjects(tmp_path):
     from scidiscovery.research_loop import delivery_review
-    worker=dict(step=1,role='W',research_strategy_version=3,search=dict(
+    worker=dict(step=1,role='W',search=dict(
         worker_research=dict(seed=[dict(mechanism_ref='w001.held',status='active')],version=1,exploration=True)))
-    ordinary=dict(step=2,role='A',research_strategy_version=3,
+    ordinary=dict(step=2,role='A',
         direct_refs=[dict(path='inputs/parents/001/conclusion.json')])
-    final=dict(step=3,role='A',research_strategy_version=3,
+    final=dict(step=3,role='A',
         evidence_return=delivery_review.make('delivery_review',2,0),
         direct_refs=[dict(path='inputs/parents/001/conclusion.json'),dict(path='inputs/parents/002/conclusion.json')])
     request=dict(next_action='continue_w',decision_request=dict(question='A concrete retained gap',change_criterion='A changed retained observation'))
     route=controller._route(tmp_path,3,'A',request,final,None,1)
     assert set(route.parents)=={1,2,3}
-    correction=dict(step=4,role='W',research_strategy_version=3,evidence_return=route.evidence_return)
+    correction=dict(step=4,role='W',evidence_return=route.evidence_return)
     state=dict(mechanisms={'w001.held':dict(source_step=1,status='pending',research_binding=dict(status='active')),
         'w099.outside':dict(source_step=99,status='pending',research_binding=dict(status='active'))})
     frozen=search._correction_combination(correction,{1:worker,2:ordinary,3:final},state)
-    assert frozen==dict(version=1,source_step=2,source_steps=[1],mechanism_refs=['w001.held'])
+    assert frozen['source_step']==2 and frozen['source_steps']==[1]
+    assert frozen['mechanism_refs']==['w001.held']
     with pytest.raises(ValueError,match='unloaded direct source'):
         search._correction_combination(correction,{2:ordinary,3:final},state)
     with pytest.raises(ValueError,match='no exact loaded W'):

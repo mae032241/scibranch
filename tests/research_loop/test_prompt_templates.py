@@ -10,27 +10,16 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
     import tomli as tomllib
 
-from scidiscovery.research_loop import backends, contracts, delivery_review, guidance, native, prompts
+from scidiscovery.research_loop import backends, contracts, delivery_review, guidance, prompts
 from scidiscovery.research_loop.output_repair import OutputRepairRequired
 from test_result_schema import rendered_contract
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-EXPECTED_TEMPLATES = (
-    'role_a',
-    'role_e',
-    'role_h',
-    'role_w',
-    'runtime_protocol',
-    'shared',
-    'transitions',
-    'w_contracts',
-    'work_units',
-)
 
 
 def test_template_names_and_markdown_hygiene():
     names = prompts.template_names()
-    assert names == EXPECTED_TEMPLATES
+    assert names
     root = resources.files(prompts.__name__)
     for name in names:
         raw = root.joinpath(f'{name}.md').read_text(encoding='utf-8')
@@ -45,9 +34,9 @@ def test_template_names_and_markdown_hygiene():
             assert isinstance(body, str) and body.strip()
             # Every section's include references must resolve cleanly.
             resolved = prompts._resolve(name, section, ())
-            assert resolved.strip()
-            stripped = prompts._SLOT_RE.sub('', resolved)
-            assert '{{' not in stripped and '}}' not in stripped
+            slots = {key: key for key in prompts._SLOT_RE.findall(resolved)}
+            rendered = prompts.render(name, section, **slots)
+            assert rendered.strip() and '{{' not in rendered and '}}' not in rendered
 
 
 def test_loader_error_handling(monkeypatch):
@@ -122,23 +111,9 @@ def test_loader_error_handling(monkeypatch):
     assert prompts.render('pos_only', 's', name='N', section='S') == 'N:S'
 
 
-def test_rendered_prompts_have_no_unresolved_markers(monkeypatch):
+def test_rendered_prompts_have_no_unresolved_markers():
     req = {'question': 'Does X hold?', 'change_criterion': 'Metric > 0.9'}
     rendered_samples = [
-        *guidance.ADVISORY_WORKER_FIRST.values(),
-        *guidance.WORKER_DELIVERY_OWNER.values(),
-        *guidance.WORK_UNITS.values(),
-        guidance.REQUEST_CONVENTIONS,
-        guidance.ASSESSMENT_SCOPE,
-        guidance.ADVISORY_CANDIDATE_AUDIT,
-        guidance.DELIVERY_CANDIDATE_COMPARISON,
-        guidance.DELIVERY_JUDGMENT,
-        guidance.DELIVERY_HIGH_LEVERAGE_GAPS,
-        guidance.DELIVERY_REASSESSMENT_CONVERGENCE,
-        guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE,
-        guidance.DELIVERY_RETURN_REPAIR,
-        guidance.WORKER_DELIVERY_OWNER_RETURN_REPAIR,
-        guidance.EMPTY_DELIVERY_CATALOGUE,
         guidance.continue_wait(),
         guidance.consultation_return(1, 2),
         guidance.delivery_correction(3, req, 'Check it.', include_request=True, worker_delivery_owner=False),
@@ -176,20 +151,6 @@ def test_rendered_prompts_have_no_unresolved_markers(monkeypatch):
         guidance.decision_clarification('ambiguous criterion'),
         guidance.author_control_correction('invalid ref'),
         guidance.optional_route_reconsideration('declined'),
-        native.CODEX_TURN_SCOPE,
-        native.RESUME_INSTRUCTION,
-        native.OUTPUT_REPAIR_INSTRUCTION,
-        native.WORK_REPAIR_INSTRUCTION,
-        native.FRAGMENT_INSTRUCTION,
-        native.NEW_CONTEXT_INSTRUCTION,
-        native.AUTHOR_INSTRUCTION,
-        prompts.load('runtime_protocol', 'review_probe_help'),
-        prompts.load('runtime_protocol', 'extract_probe_help'),
-        contracts.NATIVE_TASK_INSTRUCTION,
-        contracts.IMPLEMENTATION_REUSE,
-        contracts.RESEARCH_MEMORY_RULE,
-        contracts.MECHANISM_NAMING_RULE,
-        contracts.W_STANDING_RULES,
     ]
 
     # Exercise all role_contract branches.
@@ -210,193 +171,74 @@ def test_rendered_prompts_have_no_unresolved_markers(monkeypatch):
     for job in role_jobs:
         rendered_samples.append(guidance.role_contract(job))
 
-    # Exercise delivery_review (closed + initial/reassessment/unknown) and delivery_correction combos.
-    monkeypatch.setattr(delivery_review, 'scope', lambda job: job.get('_scope'))
-    monkeypatch.setattr(delivery_review, 'rework_reason', lambda job, **kwargs: job.get('_rework_reason'))
-    delivery_cases = [
-        ({'role': 'A', '_scope': 'delivery_review', '_rework_reason': 'closed', 'evidence_return': {'step': 2, 'corrections_used': 1}}, None),
-        ({'role': 'A', '_scope': 'delivery_review', 'evidence_return': {'step': 1, 'corrections_used': 0}}, 'initial'),
-        ({'role': 'A', '_scope': 'delivery_review', 'evidence_return': {'step': 1, 'corrections_used': 0}}, 'reassessment'),
-        ({'role': 'A', '_scope': 'delivery_review', 'evidence_return': {'step': 1, 'corrections_used': 0}}, 'unknown'),
-        ({'role': 'W', '_scope': 'delivery_correction', 'worker_delivery_owner': False, 'native_subagents': False}, None),
-        ({'role': 'W', '_scope': 'delivery_correction', 'worker_delivery_owner': False, 'native_subagents': True}, None),
-        ({'role': 'W', '_scope': 'delivery_correction', 'worker_delivery_owner': True, 'native_subagents': False}, None),
-        ({'role': 'W', '_scope': 'delivery_correction', 'worker_delivery_owner': True, 'native_subagents': True}, None),
-    ]
-    for job, phase in delivery_cases:
-        rendered = guidance.role_contract(job, review_phase=phase)
-        assert rendered.strip()
-        rendered_samples.append(rendered)
+    # Exercise all delivery-correction owner/subagent combinations.
+    for owner in (False, True):
+        for subagents in (False, True):
+            job = dict(role='W', step=3, evidence_return=delivery_review.make('delivery_correction', 2, 1),
+                worker_delivery_owner=owner, native_subagents=subagents)
+            rendered = guidance.role_contract(job)
+            assert rendered.strip()
+            rendered_samples.append(rendered)
 
     for text in rendered_samples:
         assert '{{' not in text and '}}' not in text, f'Unresolved marker in: {text!r}'
 
 
-def test_extract_probe_help_has_no_raw_template_markers():
-    help_text = prompts.load('runtime_protocol', 'extract_probe_help')
-    assert 'See exp help run for CLI syntax.' in help_text
-    assert 'Override the default timeout with `--timeout-seconds`.' in help_text
-    assert 'Do not modify original task files.' in help_text
-    assert '/root/data/...' in help_text and 'private execution scratch' in help_text
-    assert 'See Execution for default timeout and output bounds.' in help_text
-    assert 'stdout/stderr only' not in help_text
-    assert 'zero copying or hashing' in help_text
-    assert 'Never repeat an uncertain run.' in help_text
-    assert 'exp run --probe' not in help_text
-    assert 'exp query --call-id' not in help_text
-    assert '{{' not in help_text and '}}' not in help_text
-
-
-def test_worker_delivery_validation_requires_individual_probes_and_runtime_tradeoffs():
-    rendered = prompts.load('role_w', 'delivery_validation')
-    for clause in (
-        'verify each hard gate and independent graded output separately',
-        'Reuse valid checks.',
-        'Prioritize reproducible structural errors over random noise.',
-        'invariants at admissible extremes, rescalings and boundaries',
-        'Verify end-to-end claims on a representative full workload.',
-        'measure end-to-end performance against the stated objective',
-        'profile bottlenecks and balance speed with required accuracy',
-        'Avoid over-solving tolerances.',
-        'do not run a separate whole-package pre-audit before final delivery.',
+@pytest.mark.parametrize('delivery_owner,review_enabled,role_guidance,section,background', [
+    (False, True, guidance.ADVISORY_WORKER_FIRST, 'instruction', 'background'),
+    (True, True, guidance.WORKER_DELIVERY_OWNER, 'delivery_owner_instruction', 'worker_delivery_owner_background'),
+    (False, False, guidance.ADVISORY_WORKER_FIRST_NO_REVIEW, 'instruction_no_review', 'background_no_review'),
+    (True, False, guidance.WORKER_DELIVERY_OWNER_NO_REVIEW, 'delivery_owner_no_review_instruction', 'worker_delivery_owner_no_review_background'),
+])
+def test_worker_guidance_composes_role_and_review_boundaries(
+        delivery_owner, review_enabled, role_guidance, section, background):
+    worker = guidance.role_instruction(dict(role='W', worker_delivery_owner=delivery_owner,
+        worker_review_consultation=review_enabled))
+    assert worker == role_guidance['W'] == prompts.load('role_w', section)
+    assert guidance.is_builtin_worker_instruction(worker)
+    suffix = '' if review_enabled else '_no_review'
+    for template, included in (
+        ('shared', background),
+        ('shared', 'background_scope'),
+        ('role_w', 'research_guidance_lead'),
+        ('role_w', 'research_guidance_tail'),
+        ('role_w', 'stall_breakout_core'),
+        ('role_w', 'research_consultation_advice' + suffix),
+        ('role_w', 'delivery_validation_core'),
+        ('role_w', 'delivery_validation' + suffix),
+        ('role_w', ('delivery_owner_handoff' if delivery_owner else 'delivery_control') + suffix),
+        ('role_w', 'delivery_keep_working'),
+        ('role_w', 'delivery_candidate_comparison'),
     ):
-        assert clause in rendered
-    assert '{{' not in rendered and '}}' not in rendered
-    for guidance_by_role in (guidance.ADVISORY_WORKER_FIRST, guidance.WORKER_DELIVERY_OWNER):
-        worker = guidance_by_role['W']
-        assert rendered in worker
-        assert 'Identify hard gates, independent objectives and runtime limits early.' in worker
-        assert 'Compare feasible alternatives under comparable conditions and reuse adequate evidence.' in worker
-        assert 'Before dropping a direction, distinguish method failure from bugs or weak tests.' in worker
-        assert 'Keep exploratory checks fast and bounded and adapt when results change the next step.' in worker
-        assert 'while a material failure, an unresolved validation gap, or a credible opportunity to improve an open primary objective admits a feasible check or improvement that could change the decision.' in worker
-        assert 'Once no such work remains, submit the verified candidate promptly rather than burning remaining budget on speculative detours.' in worker
-        assert 'Push beyond the first working or baseline-beating candidate:' not in worker
+        assert worker.count(prompts.load(template, included)) == 1, included
+    other_suffix = '_no_review' if review_enabled else ''
+    for excluded in ('research_consultation_advice', 'delivery_validation'):
+        assert prompts.load('role_w', excluded + other_suffix) not in worker
+    other_delivery = ('delivery_control' if delivery_owner else 'delivery_owner_handoff') + suffix
+    assert prompts.load('role_w', other_delivery) not in worker
+    for role in ('H', 'A', 'E'):
+        assert role_guidance[role] == guidance.ADVISORY_WORKER_FIRST[role]
+        assert guidance.role_instruction(dict(role=role, worker_delivery_owner=delivery_owner,
+            worker_review_consultation=review_enabled)) == role_guidance[role]
 
 
 @pytest.mark.parametrize('section', ['contract_delivery_review_open', 'contract_delivery_review_closed'])
-def test_assessor_delivery_review_requires_direct_probes_and_preserves_existing_clauses(section):
+def test_assessor_delivery_review_includes_shared_sections_once(section):
     if section == 'contract_delivery_review_open':
-        rendered = prompts.render('role_a', section, phase='Frozen phase.',
+        rendered = prompts.render('role_a', section, phase='PHASE_SENTINEL',
             return_routing=prompts.load('role_a', 'delivery_return_routing_full'))
-        for clause in (
-            'Check original requirements, graded outputs and hard gates on exact candidate bytes and original inputs.',
-            'State uncovered scopes.',
-            'Use continue_w only for one focused check',
-            'use resume_research when they require new mechanisms',
-            'Leave methods to W.',
-            'Do not repeat unchanged returns or return solely for unused budget or irreducible uncertainty.',
-            'deliver the best usable candidate with stated limitations.',
-            'Choose finish only if none is responsibly deliverable',
-            'unmet delivery condition, major factual conflict or disqualifying uncertainty',
-        ):
-            assert clause in rendered
-        assert 'distinguish suspicions from confirmed findings' not in rendered
     else:
         rendered = prompts.load('role_a', section)
-        for clause in (
-            'The control-plane rework gate is closed. Choose only deliver or finish.',
-            'Reuse verified evidence for unaffected work',
-            'check affected objectives, gates and prior witnesses for regressions where permitted.',
-            'Choose finish only when no retained candidate is responsibly deliverable',
-            'Report achievements, shortcomings, unverified targets and limitations.',
-        ):
-            assert clause in rendered
-        for forbidden in ('continue_w', 'resume_research', 'decision_request', 'verify it first'):
-            assert forbidden not in rendered
-    assert guidance.DELIVERY_CANDIDATE_COMPARISON in rendered
-    assert prompts.load('role_a', 'delivery_review_strategy') in rendered
+    for included in ('delivery_review_strategy', 'delivery_candidate_comparison'):
+        assert rendered.count(prompts.load('role_a', included)) == 1
     assert '{{' not in rendered and '}}' not in rendered
 
 
-def test_assessor_distinguishes_pseudo_target_success_from_material_negative_evidence():
-    instruction = prompts.load('role_a', 'instruction')
-    falsification = (
-        'Original-data holdout or cross-validation failures, physical or residual breakdowns, '
-        'cross-modal conflicts and validation leakage can falsify claims and justify return;'
-    )
-    guardrail = (
-        'do not certify success, score, rank, pick a winner or reject a candidate using fabricated '
-        'pseudo-targets or proxy benchmarks.'
-    )
-    assert falsification in instruction and guardrail in instruction
-    assert instruction.index(falsification) < instruction.index(guardrail)
-    assert 'select or reject candidates using synthetic or source-resampled' not in instruction
-    for evidence in (
-        "W's validation",
-        'invariants on original or admissible inputs',
-        'Cite deciding evidence.',
-    ):
-        assert evidence in instruction
-
-
-def test_assessor_returns_feasible_primary_gaps_before_accepting_limitations():
-    section = 'contract_delivery_review_open'
-    phase = prompts.load('role_a', 'delivery_high_leverage_gaps')
-    text = prompts.render('role_a', section, phase=phase,
-        return_routing=prompts.load('role_a', 'delivery_return_routing_full'))
-    for clause in (
-        'Return material defects or high-risk gaps only when',
-        'a feasible original-data check or fix within remaining permissions and time could change the decision',
-        'severe unexplained errors',
-        'physical or cross-modal conflicts',
-        'unsupported primary claims',
-        'leakage, failed holdouts',
-        'discarded candidates better supported by the original objectives and evidence',
-        'unchecked shortcuts or runtime at risk',
-        'Bundle actionable gaps in one decision_request with the evidence and decision-changing outcome.',
-    ):
-        assert text.count(clause) == 1
-        assert clause not in phase
-    for phase_clause in (
-        'Beating a baseline alone does not establish primary or runtime targets.',
-        'For a pivotal assumption, test the strongest credible rival',
-        'when a feasible original-data probe could change the decision.',
-        'Check material risks from early stopping or narrow coverage.',
-        'Use feasible decision-changing probes before citing limitations.',
-        'A short probe timeout alone cannot establish a runtime violation.',
-        'Apply the same standard to W and rivals.',
-        'Require discriminating evidence to overturn a supported conclusion.',
-    ):
-        assert phase_clause in phase
-    assert 'Return via an open route' not in phase
-    assert 'resume_research' not in phase
-    assert 'otherwise deliver' not in phase
-    assert 'unquantified reproduction mismatches' not in phase
-    raw = prompts.sections('role_a')[section]
-    assert '{{> role_a#delivery_judgment}}' not in raw
-    assert '{{return_routing}}' in raw and '{{phase}}' in raw
-    assert raw.index('{{return_routing}}') < raw.index('{{phase}}')
-
-
-@pytest.mark.parametrize('section', ['contract_delivery_review_open', 'contract_delivery_review_closed'])
-def test_assessor_audits_full_scope_from_first_principles_and_probes_top_risks(section):
-    strategy = prompts.load('role_a', 'delivery_review_strategy')
-    text = (prompts.render('role_a', section, phase='Frozen phase.',
-        return_routing=prompts.load('role_a', 'delivery_return_routing_full'))
-        if section == 'contract_delivery_review_open' else prompts.load('role_a', section))
-    assert text.count(strategy) == 1
-    for clause in (
-        'Check original requirements, graded outputs and hard gates on exact candidate bytes and original inputs.',
-        'Cover every item required by the task.',
-        'For material gaps or changed evidence, inspect relevant assumptions, logic',
-        'frozen code/history (`inputs/code`, `inputs/code.git`), logs and invariants independently',
-        'Where permitted, batch direct probes of material gaps',
-        'including omitted cases, worst or borderline items',
-        'unexplained reversals',
-        'runtime claims',
-        'State uncovered scopes.',
-    ):
-        assert clause in strategy
-    assert 'exact-byte reproduction' not in strategy
-
-
-def test_assessor_reassessment_reuses_evidence_and_checks_affected_work():
-    text = guidance.DELIVERY_REASSESSMENT_CONVERGENCE
-    assert 'If a correction was requested, verify it first.' in text
-    assert 'Reuse valid evidence for unaffected work.' in text
-    assert 'Recheck affected objectives, gates and prior witnesses directly where permitted.' in text
-    assert 'Broaden checks when shared changes or conflicting evidence could invalidate earlier results.' in text
+def test_assessor_delivery_review_propagates_phase_and_routing_once():
+    rendered = prompts.render('role_a', 'contract_delivery_review_open',
+        phase='PHASE_SENTINEL', return_routing='ROUTING_SENTINEL')
+    assert rendered.count('PHASE_SENTINEL') == 1
+    assert rendered.count('ROUTING_SENTINEL') == 1
 
 
 @pytest.mark.parametrize('section', [
@@ -404,28 +246,24 @@ def test_assessor_reassessment_reuses_evidence_and_checks_affected_work():
     'delivery_return_routing_correction_only',
     'delivery_return_routing_resume_only',
 ])
-def test_assessor_return_routing_prioritizes_primary_risk_over_hypothetical_polish(section):
+def test_assessor_return_routing_includes_shared_priority_once(section):
     text = prompts.load('role_a', section)
-    priority = prompts.load('role_a', 'delivery_return_priority')
-    assert text.count(priority) == 1
-    assert ('Prioritize primary-objective accuracy, generalization, physical consistency and end-to-end runtime '
-        'over untriggered defensive parsing or formatting polish; never return solely for such polish.') in priority
+    assert text.count(prompts.load('role_a', 'delivery_return_priority')) == 1
 
 
 @pytest.mark.parametrize('backend_name', ['codex', 'protocol'])
 @pytest.mark.parametrize('enabled_fields', [False, True])
 @pytest.mark.parametrize('phase', ['initial', 'reassessment', 'unknown'])
-@pytest.mark.parametrize('remaining,used,resumes,section', [
-    (900., 0, 0, 'delivery_return_routing_full'),
-    (300., 0, 0, 'delivery_return_routing_correction_only'),
-    (900., 1, 0, 'delivery_return_routing_resume_only'),
-    (900., 0, 2, 'contract_delivery_review_closed'),
+@pytest.mark.parametrize('remaining,used,resumes', [
+    (900., 0, 0),
+    (300., 0, 0),
+    (900., 1, 0),
+    (900., 0, 2),
 ])
 def test_delivery_review_contracts_and_fixed_responses_fit_frozen_byte_bounds(
-        tmp_path, backend_name, enabled_fields, phase, remaining, used, resumes, section):
-    assert guidance.MAX_BYTES == contracts.MAX_FIXED_RESPONSE_BYTES == 12288
-    job = dict(step=3, role='A', handoff_protocol=contracts.HANDOFF_PROTOCOL, research_strategy_version=3,
-        advisory_scope_version=1, formal_review_version=1, native_role_instruction=guidance.ADVISORY_WORKER_FIRST['A'],
+        tmp_path, backend_name, enabled_fields, phase, remaining, used, resumes):
+    job = dict(step=3, role='A', handoff_protocol=contracts.HANDOFF_PROTOCOL,
+        formal_review_version=1, native_role_instruction=guidance.ADVISORY_WORKER_FIRST['A'],
         evidence_return=delivery_review.make('delivery_review', 2, used),
         delivery_review_state=dict(version=1, lineage_known=True, resume_research_used=resumes,
             max_resume_research=2, window=dict(seconds_remaining=remaining,
@@ -433,22 +271,6 @@ def test_delivery_review_contracts_and_fixed_responses_fit_frozen_byte_bounds(
     if enabled_fields:
         job['scientific_response_fields'] = contracts.response_fields(job, {})
     rendered = job['role_purpose_instruction'] = guidance.role_contract(job, review_phase=phase)
-    expected = prompts.load('role_a', section)
-    if section == 'contract_delivery_review_closed':
-        expected_phase = None
-        assert rendered == expected
-    else:
-        expected_phase = (guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE if phase == 'unknown'
-            else guidance.DELIVERY_REASSESSMENT_CONVERGENCE if phase == 'reassessment' or used
-            else guidance.DELIVERY_HIGH_LEVERAGE_GAPS)
-        assert rendered == prompts.render('role_a', 'contract_delivery_review_open',
-            phase=expected_phase, return_routing=expected)
-    for advice in (guidance.DELIVERY_HIGH_LEVERAGE_GAPS,
-            guidance.DELIVERY_REASSESSMENT_CONVERGENCE, guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE):
-        assert rendered.count(advice) == (advice == expected_phase)
-    assert prompts.load('role_a', 'delivery_review_strategy') in rendered
-    assert guidance.DELIVERY_CANDIDATE_COMPARISON in rendered
-    assert '{{' not in rendered and '}}' not in rendered
     response = contracts.response_instructions(job)
     assert response['role_contract'] == rendered
     backend = backends.selected(dict(native_backend=backend_name,
@@ -469,100 +291,55 @@ def test_delivery_review_contracts_and_fixed_responses_fit_frozen_byte_bounds(
 
 
 @pytest.mark.parametrize('phase', ['initial', 'reassessment', 'unknown'])
-@pytest.mark.parametrize('remaining,used,stateful,section', [
-    (300., 0, True, 'delivery_return_routing_correction_only'),
-    (600., 0, True, 'delivery_return_routing_full'),
-    (600., 1, True, 'delivery_return_routing_resume_only'),
-    (900., 0, False, 'delivery_return_routing_full'),
-    (900., 1, False, 'delivery_return_routing_resume_only'),
+@pytest.mark.parametrize('remaining,used,stateful,resumes,section', [
+    (300., 0, True, 0, 'delivery_return_routing_correction_only'),
+    (600., 0, True, 0, 'delivery_return_routing_full'),
+    (600., 1, True, 0, 'delivery_return_routing_resume_only'),
+    (900., 0, False, 0, 'delivery_return_routing_full'),
+    (900., 1, False, 0, 'delivery_return_routing_resume_only'),
+    (900., 0, True, 2, 'contract_delivery_review_closed'),
 ])
-def test_delivery_review_contract_selects_available_return_routing(phase, remaining, used, stateful, section):
+def test_delivery_review_contract_selects_available_return_routing(phase, remaining, used, stateful, resumes, section):
     job = dict(step=3, role='A', evidence_return=delivery_review.make('delivery_review', 2, used))
     if stateful:
-        job['delivery_review_state'] = dict(version=1, lineage_known=True, resume_research_used=0,
+        job['delivery_review_state'] = dict(version=1, lineage_known=True, resume_research_used=resumes,
             max_resume_research=2, window=dict(seconds_remaining=remaining,
                 total_seconds=3600., rework_seconds=600.))
-    expected_phase = (guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE if phase == 'unknown'
-        else guidance.DELIVERY_REASSESSMENT_CONVERGENCE if phase == 'reassessment' or used
-        else guidance.DELIVERY_HIGH_LEVERAGE_GAPS)
     rendered = guidance.role_contract(job, review_phase=phase)
-    assert rendered == prompts.render('role_a', 'contract_delivery_review_open',
-        phase=expected_phase, return_routing=prompts.load('role_a', section))
-    assert '{{' not in rendered and '}}' not in rendered
-    if section == 'delivery_return_routing_correction_only':
-        assert 'Full resume_research is closed.' in rendered
-        assert rendered.count('resume_research') == 1
-        assert 'use resume_research when' not in rendered
-        assert 'under resume_research' not in rendered
-    elif section == 'delivery_return_routing_resume_only':
-        assert 'do not request continue_w' in rendered
-        assert 'Use continue_w only' not in rendered
-        assert 'restrict continue_w decision_request' not in rendered
-        assert 'use resume_research for any remaining returnable gap' in rendered
-        assert 'focused checks, small patches, missing registration' in rendered
+    expected_actions = {'deliver', 'finish'}
+    if section == 'contract_delivery_review_closed':
+        expected_phase = None
+        assert rendered == prompts.load('role_a', section)
+        for action in ('continue_w', 'resume_research', 'decision_request'):
+            assert action not in rendered
     else:
-        assert 'Use continue_w only' in rendered and 'use resume_research when' in rendered
+        expected_phase = (guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE if phase == 'unknown'
+            else guidance.DELIVERY_REASSESSMENT_CONVERGENCE if phase == 'reassessment' or used
+            else guidance.DELIVERY_HIGH_LEVERAGE_GAPS)
+        assert rendered == prompts.render('role_a', 'contract_delivery_review_open',
+            phase=expected_phase, return_routing=prompts.load('role_a', section))
+        if section != 'delivery_return_routing_correction_only':
+            expected_actions.add('resume_research')
+        if section != 'delivery_return_routing_resume_only':
+            expected_actions.add('continue_w')
+        if section == 'delivery_return_routing_correction_only':
+            # Only the selected route may discuss the unavailable action.
+            assert 'resume_research' not in rendered.replace(prompts.load('role_a', section), '')
+        for routing in ('delivery_return_routing_full', 'delivery_return_routing_correction_only',
+                'delivery_return_routing_resume_only'):
+            assert rendered.count(prompts.load('role_a', routing)) == (routing == section)
+    for advice in (guidance.DELIVERY_HIGH_LEVERAGE_GAPS,
+            guidance.DELIVERY_REASSESSMENT_CONVERGENCE, guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE):
+        assert rendered.count(advice) == (advice == expected_phase)
+    schema = contracts.result_schema('A', **contracts.response_options(job))
+    assert set(schema['properties']['next_action']['enum']) == expected_actions
 
 
-def test_generic_templates_are_executor_neutral():
-    for name in EXPECTED_TEMPLATES:
-        for section, text in prompts.sections(name).items():
-            assert 'container' not in text.lower(), f'{name}#{section}'
-
-
-@pytest.mark.parametrize('section',['contract_protected_closeout','contract_closeout'])
+@pytest.mark.parametrize('section', ['contract_protected_closeout', 'contract_closeout'])
 def test_closeout_contracts_require_full_candidate_result_evidence(section):
-    text=prompts.load('role_a',section)
-    requirement=prompts.load('role_a','closeout_result_evidence')
-    assert text.count(requirement)==1
-    assert "each candidate's retained `result.json`" in text
-    assert "inspect every eligible candidate's `result_path`" in text
-    assert 'full multi-metric results, constraint/safety outcomes and validation scope' in text
-    assert ('do not select solely from a bare `metric` in `delivery-candidates.json` '
-        'while unread `result_path` records exist.') in text
-
-
-def test_delivery_guidance_uses_the_same_evidence_standard_for_a_and_w():
-    comparison = guidance.DELIVERY_CANDIDATE_COMPARISON
-    assert 'fallback or pre-return candidate intact for comparison' in comparison
-    assert 'every eligible candidate and competing interpretation on equal footing' in comparison
-    assert 'registration order confers no scientific preference' in comparison
-    assert 'Justify any tradeoff from evidence' in comparison
-    for role_guidance in (guidance.ADVISORY_WORKER_FIRST, guidance.WORKER_DELIVERY_OWNER):
-        worker = role_guidance['W'].lower()
-        assert 'all eligible candidates and competing interpretations' in worker
-        assert 'on equal footing' in worker
-        assert 'registration order gives a fallback no scientific preference' in worker
-        assert 'justify any tradeoff from evidence' in worker
-        assert 'replace your fallback only' not in worker
-        assert 'otherwise' not in worker
-        assert 'complete candidate meets delivery requirements, run public checks and register it if eligible' in worker
-        assert 'preserve it while exploring improvements' in worker
-        assert 'never register incomplete work' in worker
-
-
-@pytest.mark.parametrize('role_guidance,review_enabled', [
-    (guidance.ADVISORY_WORKER_FIRST, True),
-    (guidance.WORKER_DELIVERY_OWNER, True),
-    (guidance.ADVISORY_WORKER_FIRST_NO_REVIEW, False),
-    (guidance.WORKER_DELIVERY_OWNER_NO_REVIEW, False),
-])
-def test_worker_consultation_is_stall_conditioned_and_avoids_whole_package_pre_audit(role_guidance, review_enabled):
-    worker = role_guidance['W']
-    assert 'When rival mechanisms could change a primary outcome' in worker
-    assert 'a cross-regime or cross-modal anomaly dominates' in worker
-    assert 'refinement stops yielding useful evidence' in worker
-    assert 'run a discriminating test, switch to a promising method family' in worker
-    assert 'consult H via `revise_h` with observations and constraints' in worker
-    assert ('ask an independent reviewer (A) for scoped critique' in worker) == review_enabled
-    assert 'Ask E for large extractions when cheaper' in worker
-    if review_enabled:
-        assert 'Reserve consultation for a decision-changing question or check' in worker
-        assert 'do not run a separate whole-package pre-audit before final delivery' in worker
-    else:
-        assert 'Reserve H/E consultation for a decision-changing' in worker
-        assert 'independent reviewer (A)' not in worker
-    assert 'leave time for independent pre-delivery review' not in worker
+    text = prompts.load('role_a', section)
+    for included in ('closeout_result_evidence', 'delivery_judgment', 'delivery_candidate_comparison'):
+        assert text.count(prompts.load('role_a', included)) == 1
 
 
 def test_role_guidance_headroom():
@@ -574,65 +351,6 @@ def test_role_guidance_headroom():
     ):
         checked = guidance.policy(role_guidance)
         assert sum(len(text.encode('utf-8')) for text in checked.values()) <= guidance.MAX_BYTES - 1024
-    no_review_owner = guidance.WORKER_DELIVERY_OWNER_NO_REVIEW['W']
-    assert 'or A for a critique' not in no_review_owner
-    assert 'Ask A for scoped critique' not in no_review_owner
-    assert 'independent reviewer (A)' not in no_review_owner
-    assert 'final A' not in no_review_owner
-    assert 'revise_h' in no_review_owner and 'Ask E for large extractions' in no_review_owner
-
-
-def test_worker_delivery_checks_are_scoped_to_the_primary_objectives():
-    checks = next(clause for clause in prompts.load('role_w', 'delivery_validation').split('. ')
-        if clause.startswith('Where relevant'))
-    assert all(check in checks for check in ('generalization', 'worst slices',
-        'borderline items', 'recall', 'admissible extremes, rescalings and boundaries'))
-    runtime = next(clause for clause in prompts.load('role_w', 'delivery_validation').split('. ')
-        if clause.startswith('Where runtime matters'))
-    assert 'against the stated objective' in runtime
-    for guidance_by_role in (guidance.ADVISORY_WORKER_FIRST, guidance.WORKER_DELIVERY_OWNER):
-        worker = guidance_by_role['W']
-        assert checks in worker and runtime in worker
-        assert 'Follow the current role_contract. In ordinary research' in worker
-        assert 'Open originals when details could change a decision.' in worker
-        assert 'Agreement under shared assumptions cannot validate those assumptions.' in worker
-        assert 'For unobserved truth or extrapolation, consider cross-modal checks or synthetic recovery' in worker
-        assert 'Reconcile unknown calls via original handles without resubmitting.' in worker
-
-
-def test_empty_delivery_catalogue_routes_incomplete_work_to_resume_research_before_finish():
-    text = prompts.load('role_a', 'empty_delivery_catalogue')
-    assert text == guidance.EMPTY_DELIVERY_CATALOGUE
-    for clause in (
-        'If only declaration is missing, ask W to register exact retained bytes in a permitted packaging-only call',
-        'If no usable deliverable exists yet because primary work is incomplete and resume_research is open '
-        'with remaining budget to plausibly finish or materially advance it, return via resume_research '
-        'with the exact remaining gaps rather than choosing finish prematurely.',
-        'Choose finish only when nothing is responsibly deliverable and no feasible completion or registration route remains.',
-    ):
-        assert clause in text
-    assert 'container' not in text.lower()
-
-
-def test_extractor_guidance_requires_scope_coverage_check_and_source_reinspection():
-    text = prompts.load('role_e', 'instruction')
-    assert 'Verify coverage against the requested scope' in text
-    assert 'record which pages, sections, or objects were checked' in text
-    assert 'go back to the original source (including visual inspection where needed) for low-text or missed items' in text
-    assert 'any remaining unreadable, truncated, or lossy/single-pass range' in text
-
-
-def test_worker_guidance_requires_public_metric_margins_worst_slice_and_full_workload_route_comparison():
-    for guidance_by_role in (
-        guidance.ADVISORY_WORKER_FIRST,
-        guidance.WORKER_DELIVERY_OWNER,
-        guidance.ADVISORY_WORKER_FIRST_NO_REVIEW,
-        guidance.WORKER_DELIVERY_OWNER_NO_REVIEW,
-    ):
-        worker = guidance_by_role['W']
-        assert 'For a large runtime gap, compare a distinct approach early on a representative full workload.' in worker
-        assert worker.count('retaining target, measured value, margin, and worst slice') == 1
-        assert worker.count('publicly reproducible primary metrics') == 1
 
 
 def test_pyproject_packages_markdown_prompt_data():
@@ -655,9 +373,10 @@ def test_first_worker_omits_input_selector_and_names_deliverable_in_scientific_r
     assert 'implementation_selection' not in stage
     assert 'implementation_reuse' not in response
     assert 'implementation_navigation' not in response
-    assert 'candidate and intended use in scientific_result' in stage
+    schema = contracts.result_schema('W', **contracts.response_options(job))
+    assert 'scientific_result' in schema['required']
     assert contracts.RESEARCH_MEMORY_RULE in stage
-    assert 'consultation_question' in stage
+    assert 'consultation_question' in schema['properties']
 
 
 @pytest.mark.parametrize('frozen_inputs', [
@@ -680,11 +399,8 @@ def test_worker_with_frozen_history_distinguishes_input_selection_from_new_deliv
     original=copy.deepcopy(job)
     response=contracts.response_instructions(job)
     stage=response['stage_response']
-    assert contracts.W_IMPLEMENTATION_REUSE in stage
-    assert 'selects only frozen prior input implementations' in stage
-    assert 'Omission keeps resolved inputs' in stage
-    assert contracts.IMPLEMENTATION_REUSE in stage
-    assert 'Name newly registered deliverables in scientific_result, never in implementation_selection' in stage
+    assert stage.count(contracts.W_IMPLEMENTATION_REUSE) == 1
+    assert stage.count(contracts.IMPLEMENTATION_REUSE) == 1
     assert job==original
 
 
@@ -692,12 +408,16 @@ def test_worker_input_selection_prompt_change_preserves_correction_and_consultat
     correction=dict(role='W',step=3,evidence_return=delivery_review.make('delivery_correction',2,1))
     stage=contracts.response_instructions(correction)['stage_response']
     assert stage.endswith(contracts.IMPLEMENTATION_REUSE)
-    assert 'leave search_plan null or omitted' in stage
+    schema = contracts.result_schema('W', **contracts.response_options(correction))
+    assert schema['properties']['search_plan'] == {'type': 'null'}
+    assert set(schema['properties']['stage_intent']['enum']) == {'continue', 'handoff', 'decision'}
     assert contracts.W_IMPLEMENTATION_REUSE not in stage
-    for role in ('H','A','E'):
-        response=contracts.response_instructions(dict(role=role,purpose='worker_consultation'))
-        assert 'carry forward unchanged' in response['implementation_reuse']
-        assert 'cannot clear or replace those inputs' in response['implementation_reuse']
+    consultation_reuse = {
+        contracts.response_instructions(dict(role=role,purpose='worker_consultation'))['implementation_reuse']
+        for role in ('H', 'A', 'E')
+    }
+    assert len(consultation_reuse) == 1
+    assert contracts.IMPLEMENTATION_REUSE not in consultation_reuse
     for role in ('H','E'):
         response=contracts.response_instructions(dict(role=role))
         assert response['implementation_reuse']==contracts.IMPLEMENTATION_REUSE

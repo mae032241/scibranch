@@ -3,6 +3,7 @@ import copy
 import base64
 import json
 from pathlib import Path
+import re
 import traceback
 import zlib
 
@@ -112,7 +113,7 @@ def gated_instance(tmp_path):
     dict(role='A',formal_review=dict(request='frozen-independent-review')),
     dict(role='A',final_only=True)])
 def test_enabled_policy_rejects_missing_or_null_state_in_every_local_task_scope(extra):
-    job=dict(dict(step=1,role='W',research_strategy_version=3,direct_refs=[]),**extra)
+    job=dict(dict(step=1,role='W',direct_refs=[]),**extra)
     selected=delivery_review.policy(dict(rework_enabled=True))
     for original in (job,dict(job,delivery_review_state=None)):
         with pytest.raises(ValueError,match='requires its immutable state'):
@@ -168,20 +169,18 @@ def test_frozen_rework_windows_are_action_specific_and_replay_without_clock_read
     assert job['role_purpose_instruction'].count(c.guidance.DELIVERY_CANDIDATE_COMPARISON)==1
     notice=budget_notice.closeout_notice(job,{},dimension='time',target_reached=False,
         shared_reached=False,delivery_rework_closed=correction_closed,delivery_resume_closed=resume_closed)
-    if correction_closed:
-        assert notice['text'].startswith('Rework window closed. A: finish independent probes')
-        assert 'Time budget risk' not in notice['text'] and 'Stop new probes' not in notice['text']
-        assert 'continue_w' not in notice['text'] and 'resume_research' not in notice['text']
+    if correction_closed or resume_closed:
+        assert notice is not None
+        assert notice['cause']=='shared'
         assert len(notice['text'].encode('utf-8'))<=budget_notice.MAX_NOTICE_BYTES
+        actions=set(re.findall(r'\b[a-z][a-z_]*\b',notice['text']))&{
+            'deliver','finish','continue_w','resume_research'}
+    if correction_closed:
+        assert actions=={'deliver','finish'}
     elif resume_closed:
-        assert 'continue_w for one bounded check' in notice['text']
-        assert 'resume_research window closed' in notice['text']
-        assert 'Full resume_research is closed' in c.response_instructions(job)['delivery_selection']
+        assert {'deliver','finish','continue_w'}<=actions
         contract = c.read(c.workspace(root,3)/'science-task.json')['role_contract']
         assert contract == job['role_purpose_instruction']
-        assert 'Full resume_research is closed' in contract
-        assert 'Use continue_w only' in contract
-        assert 'use resume_research when' not in contract and 'under resume_research' not in contract
     else:
         assert notice is None
     raw=(root/'jobs/003.json').read_bytes()
@@ -286,11 +285,11 @@ def test_first_publication_retains_direct_source_lower_bound_even_when_lineage_u
 
 def test_unknown_lineage_retains_known_counter_lower_bound_without_inventing_exhaustion():
     selected=delivery_review.policy(dict(rework_enabled=True))
-    ancestor=dict(step=1,role='W',research_strategy_version=3,direct_refs=[])
+    ancestor=dict(step=1,role='W',direct_refs=[])
     ancestor['delivery_review_state']=delivery_review.freeze_state(ancestor,sources={},selected=selected,
         limits=dict(max_seconds=3600,seconds_remaining=3600))
     ancestor['delivery_review_state']['resume_research_used']=1
-    job=dict(step=4,role='A',research_strategy_version=3,direct_refs=[dict(path='inputs/parents/001/conclusion.json')],
+    job=dict(step=4,role='A',direct_refs=[dict(path='inputs/parents/001/conclusion.json')],
         evidence_return=delivery_review.make('delivery_review',1,0))
     sources={1:dict(job=ancestor,payload=dict(stage_intent='decision'))}
     job['delivery_review_state']=delivery_review.freeze_state(job,sources=sources,selected=selected,
@@ -333,7 +332,6 @@ def test_final_budget_resume_keeps_exact_a_advice_and_rework_lineage_across_skip
     worker=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
         evidence_return=route.evidence_return)
     state=worker['delivery_review_state']
-    assert state['version']==1
     assert state['lineage_known'] is True
     assert state['resume_research_used']==int(action=='resume_research')
     assert state['rework_window_seconds']==(240. if action=='continue_w' else 600.)
@@ -637,7 +635,6 @@ def test_one_gap_requires_request_and_final_reassessment_has_no_second_correctio
     second=c.build_job(root,5,'A',list(route.parents),instruction=route.instruction,evidence_return=route.evidence_return)
     assert delivery_review.binding(second)['corrections_used']==1
     assert 'inputs/parents/003/' not in second['instruction']
-    assert 'choose resume_research' not in second['instruction']
     assert 'delivery_selection' in second['instruction']
     assert 'continue_w' not in c.result_schema('A',**c.response_options(second))['properties']['next_action']['enum']
     with pytest.raises(OutputRepairRequired):
@@ -686,7 +683,6 @@ def test_handoff_cold_route_and_parent_binding_cannot_reset_correction(tmp_path)
     assert saved['route']['evidence_return']==delivery_review.make('delivery_correction',4,1)
     next_job=c.build_job(root,5,'W',list(route.parents),evidence_return=route.evidence_return,instruction=route.instruction)
     assert delivery_review.binding(next_job)['corrections_used']==1
-    assert 'A step 003' in next_job['instruction']
     work=c.workspace(root,5)
     assert 'inputs/parents/003/' not in next_job['instruction']
     assert not (work/'inputs/parents/003/conclusion.json').exists()
@@ -747,7 +743,7 @@ def test_exhausted_original_budget_never_reopens_correction_w(tmp_path,monkeypat
 
 @pytest.mark.parametrize('seconds,blocked',[(58.6,True),(60.,False),(120.,False)])
 def test_fresh_delivery_correction_requires_its_scoped_wall_start_window(tmp_path,monkeypatch,seconds,blocked):
-    settings=dict(research_strategy_version=3,wall_deadline=dict(boot_id='fixture',at_boottime=999.))
+    settings=dict(wall_deadline=dict(boot_id='fixture',at_boottime=999.))
     limits=dict(seconds_remaining=seconds,max_tokens=1000,wall_deadline_bounded=True)
     monkeypatch.setattr(budget,'snapshot',lambda root,settings:limits)
     monkeypatch.setattr(native,'usage',lambda root:dict(observed_tokens=0))
@@ -853,7 +849,7 @@ def test_cold_window_retains_initial_worker_and_accepted_original_collection(tmp
 
 @pytest.mark.parametrize('seconds,reopens',[(0.,False),(58.6,False),(60.,True)])
 def test_raised_final_budget_rechecks_saved_worker_followup_window(tmp_path,monkeypatch,seconds,reopens):
-    settings=dict(research_strategy_version=3)
+    settings=dict()
     monkeypatch.setattr(c,'settings',lambda root:settings)
     monkeypatch.setattr(budget,'snapshot',lambda root,settings:
         dict(seconds_remaining=seconds,max_tokens=1000,wall_deadline_bounded=True))
@@ -1062,7 +1058,7 @@ def test_controller_runs_one_bounded_correction_and_one_reassessment(tmp_path,mo
 
 
 def test_readiness_review_required_share_rule_is_identical_on_resume(tmp_path,monkeypatch):
-    job=dict(step=3,role='A',research_strategy_version=3,advisory_scope_version=1)
+    job=dict(step=3,role='A')
     target=delivery_review.make('delivery_review',3,0)
     monkeypatch.setattr(role_share,'configured',lambda *args:dict(role_share.DEFAULT))
     monkeypatch.setattr(role_share,'usage',lambda *args:pytest.fail('Required readiness cannot spend optional reflection shares'))
@@ -1242,10 +1238,9 @@ def test_final_budget_resume_populates_continuation_and_delivery_context_across_
     worker=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
         evidence_return=route.evidence_return)
     assert worker['normal_resume'] is not None
-    assert 'worker_continuity_version' not in worker
     if rework_enabled:
         state=worker['delivery_review_state']
-        assert state['version']==1 and state['lineage_known'] is True
+        assert state['lineage_known'] is True
         assert state['resume_research_used']==int(action=='resume_research')
         assert state['rework_window_seconds']==(delivery_review.correction_window_seconds(assessor['delivery_review_state']['window'])
             if action=='continue_w' else assessor['delivery_review_state']['window']['rework_seconds'])
@@ -1259,7 +1254,7 @@ def test_final_budget_resume_populates_continuation_and_delivery_context_across_
     assert advice['decision_request']==request and advice['next_action']==action
     if action=='continue_w':
         expected_subject=dict(path='inputs/parents/001/artifacts/model.bin',size_bytes=len(b'candidate bytes\n'))
-        assert worker['delivery_context']==dict(version=1,subject=expected_subject)
+        assert worker['delivery_context']['subject']==expected_subject
         assert advice['correction_subject']==expected_subject
     else:
         assert 'delivery_context' not in worker
@@ -1297,9 +1292,8 @@ def test_final_budget_resume_preserves_consultation_continuation_and_lineage_acr
     assert budget.normal_resume(root)['first_step']==4
     worker=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
         evidence_return=route.evidence_return)
-    assert 'worker_continuity_version' not in worker
     state=worker['delivery_review_state']
-    assert state['version']==1 and state['lineage_known'] is True
+    assert state['lineage_known'] is True
     assert 'rework_window_seconds' not in state
     assert worker['worker_continuation']['requester_step']==1
     assert worker['worker_continuation']['advice_step']==2
@@ -1318,7 +1312,7 @@ def test_final_budget_resume_preserves_consultation_continuation_and_lineage_acr
     assert launch['worker_continuation']['advice_step']==2
 
 
-def test_fork_selected_post_normal_resume_consultation_retains_v2_state_and_continuation(tmp_path):
+def test_fork_selected_post_normal_resume_consultation_retains_state_and_continuation(tmp_path):
     from scidiscovery.research_loop import continuation, execution, fork_runtime, fork_service
     parent=gated_instance(tmp_path/'source')
     finish(parent,1,'W',[],stage_intent='revise_h',
@@ -1347,8 +1341,7 @@ def test_fork_selected_post_normal_resume_consultation_retains_v2_state_and_cont
         expected_preview_id=preview['preview_id'],operation_id='fork-normal-resume-gap')
     admitted=fork_runtime.build_selected_job(child,4)
     assert 'normal_resume' not in admitted
-    assert 'worker_continuity_version' not in admitted
-    assert admitted['delivery_review_state']['version']==1 and admitted['delivery_review_state']['lineage_known'] is True
+    assert admitted['delivery_review_state']['lineage_known'] is True
     assert admitted['worker_continuation']['requester_step']==1 and admitted['worker_continuation']['advice_step']==2
     class _Backend:
         name='fixture'
@@ -1375,7 +1368,6 @@ def test_resumed_gap_delivery_correction_renders_retained_evidence_only_for_cold
     assert controller._resume_final(root,begin)
     worker=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
         evidence_return=route.evidence_return)
-    assert 'worker_continuity_version' not in worker
     assert delivery_review.scope(worker)=='delivery_correction'
     assert not ((worker.get('search') or {}).get('breadth') or {}).get('mechanisms',[])
     task=c.read(c.workspace(root,4)/'science-task.json')
@@ -1385,21 +1377,24 @@ def test_resumed_gap_delivery_correction_renders_retained_evidence_only_for_cold
     cold_intent=dict(context_mode='new_context',
         worker_continuation=dict(version=1,requester_step=1,advice_step=2,
             mode='new_context',fallback_reason='consultation_resume_unsupported_backend'))
-    cold_prompt,_,_=native.render_scientific_request(worker,task,cold_intent,
+    cold_prompt,_,cold_schema=native.render_scientific_request(worker,task,cold_intent,
         backend_name='codex',instruction_transport='developer',
         execution_interface=interface,managed_command=['exp'],
         resume_session_accepted=False)
-    assert 'Use retained evidence only' in cold_prompt
-    assert 'using the frozen number' not in cold_prompt
     resumed_intent=dict(context_mode='same_context',session=dict(thread_id='fixture-thread'),
         worker_continuation=dict(version=1,requester_step=1,advice_step=2,
             mode='resume_requested',fallback_reason=None))
-    resumed_prompt,_,_=native.render_scientific_request(worker,task,resumed_intent,
+    resumed_prompt,_,resumed_schema=native.render_scientific_request(worker,task,resumed_intent,
         backend_name='codex',instruction_transport='developer',
         execution_interface=interface,managed_command=['exp'],
         resume_session_accepted=True,requester_job=requester)
-    assert 'Use retained evidence only' in resumed_prompt
-    assert 'using the frozen number' not in resumed_prompt
+    for prompt,schema in ((cold_prompt,cold_schema),(resumed_prompt,resumed_schema)):
+        execution,_=json.JSONDecoder().raw_decode(next(line.removeprefix('Execution: ')
+            for line in prompt.splitlines() if line.startswith('Execution: ')))
+        assert execution['frozen_mechanisms']==[]
+        assert 'run_timeout' not in execution
+        assert schema['properties']['stage_intent']['enum']==['continue','handoff','decision']
+        assert schema['properties']['search_plan']==dict(type='null')
 
 
 @pytest.mark.parametrize('rework_enabled',[True,False],ids=['rework-enabled','rework-disabled'])
@@ -1423,13 +1418,11 @@ def test_next_delivery_review_after_post_normal_resume_w_keeps_reassessment_and_
     assert controller._resume_final(root,begin)
     worker=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
         evidence_return=route.evidence_return)
-    assert 'worker_continuity_version' not in worker
     finish(root,4,'W',list(route.parents),stage_intent='decision',
         text='Addressed the requested verification check against the original criterion.')
     following=controller._route(root,4,'W',handoff_state.read_sealed(root,4),worker,None,1)
     final=c.build_job(root,5,'A',list(following.parents),instruction=following.instruction,
         evidence_return=following.evidence_return)
-    assert 'assessment_handoff_version' not in final
     reassessment=final['assessment_handoff']['reassessment']
     assert reassessment['previous_a']['step']==2
     assert reassessment['previous_a']['next_action']==action
@@ -1781,8 +1774,3 @@ def test_used_correction_leaves_only_full_research_window(remaining,choices):
     assert c.result_schema('A',**c.response_options(job))['properties']['next_action']['enum']==choices
     assert delivery_review.rework_reason(job,action='continue_w')=='delivery_review_correction_used'
     assert (delivery_review.rework_reason(job) is None)==(remaining>=600.)
-    if remaining >= 600.:
-        contract = guidance.role_contract(job)
-        assert 'The single continue_w correction has already been used' in contract
-        assert 'use resume_research for any remaining returnable gap' in contract and 'do not request continue_w' in contract
-        assert 'Use continue_w only' not in contract

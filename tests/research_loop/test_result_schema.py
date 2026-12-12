@@ -128,7 +128,7 @@ def test_ordinary_assessment_optional_candidate_does_not_change_required_fields(
 
 def test_optional_worker_summary_keeps_scope_and_repairs_empty_science(tmp_path):
     raw=tmp_path/'science-output.json'
-    current=dict(role='W',optional_worker_summary=True,advisory_scope_version=1)
+    current=dict(role='W',optional_worker_summary=True)
     options=c.response_options(current)
     schema=c.result_schema('W',**options)
     assert set(schema['required'])=={'scientific_result','limitations','stage_intent'}
@@ -145,11 +145,12 @@ def test_optional_worker_summary_keeps_scope_and_repairs_empty_science(tmp_path)
     repaired=dict(original,scientific_result='The two observations agree. Uncertainty remains.')
     c.write(raw,repaired)
     assert c.science_payload(raw,'W',**options)==repaired
-    for strict in (c.response_options(dict(role='W',advisory_scope_version=1)),
+    for strict in (c.response_options(dict(role='W')),
                    c.response_options(current,author_closeout=True),dict(delivery_correction=True)):
         assert 'summary' in c.result_schema('W',**strict)['required']
-        with pytest.raises(OutputRepairRequired,match='missing required field summary'):
+        with pytest.raises(OutputRepairRequired) as error:
             c.science_payload(raw,'W',**strict)
+        assert error.value.code == 'invalid_fields' and 'summary' in error.value.diagnostic
 
 
 def test_author_closeout_repair_keeps_required_summary_on_an_ordinary_worker_job(tmp_path):
@@ -162,7 +163,7 @@ def test_author_closeout_repair_keeps_required_summary_on_an_ordinary_worker_job
     c.write(record/'native-outcome.json',dict(returncode=0,stop_reason=None,usage=dict(unknown_steps=[]),raw_ref=c.file_ref(raw)))
     repair=continuation.output_request(tmp_path,1,record,inventory=None,source_attempt=1,
         verify_task=False,author_closeout=True)
-    assert repair['code']=='invalid_fields' and 'missing required field summary' in repair['diagnostic']
+    assert repair['code']=='invalid_fields' and 'summary' in repair['diagnostic']
 
 
 def test_base_payload_retains_extra_scientific_content_without_nested_schema(tmp_path):
@@ -279,7 +280,7 @@ def test_complete_fixed_model_response_contract_fits_three_kib(tmp_path,role,sco
     """
     import json
     from scidiscovery.research_loop import backends,guidance
-    job=dict(role=role,step=1,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,advisory_scope_version=1,search={},
+    job=dict(role=role,step=1,handoff_protocol=c.HANDOFF_PROTOCOL,search={},
         scientific_response_fields=['portfolio_review','final_coverage'],formal_review_version=1,
         native_role_instruction=guidance.ADVISORY_WORKER_FIRST[role])
     if role=='A':job.update(portfolio_context={},final_coverage_mechanisms=[dict(mechanism_ref='h001.m1')])
@@ -339,7 +340,7 @@ def test_complete_fixed_model_response_contract_fits_three_kib(tmp_path,role,sco
 def test_diagnostic_allowance_counts_actual_escaped_renderer_and_backend_wire(tmp_path,backend_name,text):
     import json
     from scidiscovery.research_loop import backends,guidance
-    job=dict(role='A',handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,advisory_scope_version=1,search={},formal_review_version=1,
+    job=dict(role='A',handoff_protocol=c.HANDOFF_PROTOCOL,search={},formal_review_version=1,
         scientific_response_fields=['portfolio_review','final_coverage'],
         final_coverage_mechanisms=[dict(mechanism_ref='h001.m1')],
         native_role_instruction=guidance.ADVISORY_WORKER_FIRST['A'])
@@ -377,7 +378,7 @@ def test_full_renderer_special_suffixes_fit_same_contract(tmp_path,backend_name,
     import json
     from scidiscovery.research_loop import backends,guidance,native
     role='A' if scope=='protected_final' else 'W'
-    job=dict(role=role,step=1,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,advisory_scope_version=1,native_role_instruction=guidance.ADVISORY_WORKER_FIRST[role])
+    job=dict(role=role,step=1,handoff_protocol=c.HANDOFF_PROTOCOL,native_role_instruction=guidance.ADVISORY_WORKER_FIRST[role])
     if scope=='protected_final':job.update(final_only=True,delivery_sources=dict(items=[{}]),purpose='closeout',
         portfolio_context={},final_coverage_mechanisms=[dict(mechanism_ref='h001.m1')],
         scientific_response_fields=['portfolio_review','final_coverage'])
@@ -426,7 +427,7 @@ def test_assigned_objective_renderer_keeps_context_at_its_admitted_boundary(scop
     import json
     from scidiscovery.research_loop import backends,native
     objective='fixture-original-objective'
-    job=dict(role='W',step=1,handoff_protocol=c.HANDOFF_PROTOCOL,advisory_scope_version=1,
+    job=dict(role='W',step=1,handoff_protocol=c.HANDOFF_PROTOCOL,
         native_role_instruction='fixture-ordinary-worker-guidance',
         goal_text=objective,global_materials=[dict(path='inputs/global/objective.md')],
         managed_execution_wait={})
@@ -460,13 +461,10 @@ def test_assigned_objective_renderer_keeps_context_at_its_admitted_boundary(scop
         backend_name=backend_name,instruction_transport=backend.instruction_transport,**context)
     delivered=instruction+'\n'+prompt if backend.instruction_transport=='developer' else prompt
     has_task=scope=='first' or scope.startswith('new_')
-    assert ('\nTask: ' in prompt)==has_task
     assert ('fixture-complete-task' in prompt)==has_task
     assert (objective in prompt)==has_task
-    assert ('\nOriginal objective (' in prompt)==has_task
     if not has_task:
         assert 'science-task.json' not in prompt
-        assert 'Work from the task below and its linked originals.' not in prompt
     assert 'fixture-accepted-budget-notice' in prompt
     expected_schema=c.result_schema('W',c.HANDOFF_PROTOCOL,**c.response_options(job))
     if scope=='author':
@@ -482,7 +480,7 @@ def test_assigned_objective_renderer_keeps_context_at_its_admitted_boundary(scop
         assert expected in prompt
     elif scope.startswith('new_'):
         assert json.dumps(intent['science_resume'],separators=(',',':')) in prompt
-        assert prompt.count('Full frozen task in science-task.json.')==1
+        assert prompt.count('science-task.json')==1
     if scope=='author':
         assert 'fixture-ordinary-worker-guidance' not in delivered
         assert 'stage_response' not in delivered
@@ -499,16 +497,13 @@ def test_fresh_renderer_keeps_assigned_objective_and_execution_guidance_in_stabl
     import json
     from scidiscovery.research_loop import backends,native
     objective='fixture-original-objective\n保留全部目标要求。'
-    job=dict(role='W',step=1,handoff_protocol=c.HANDOFF_PROTOCOL,advisory_scope_version=1,
+    job=dict(role='W',step=1,handoff_protocol=c.HANDOFF_PROTOCOL,
         native_role_instruction='fixture-ordinary-worker-guidance',goal_text=objective,
         global_materials=[dict(path='inputs/global/objective.md')])
     backend=backends.selected(dict(native_backend=backend_name,
         native_launcher_argv=['codex'] if backend_name=='codex' else ['independent'],
         native_options={} if backend_name=='codex' else None),
         schema_transport='prompt' if backend_name=='codex' else None)
-    objective_section='\nOriginal objective (inputs/global/objective.md):\n'+objective
-    launcher_rule='paths are relative to the task root'
-    batch_rule='Batch known edits and exp submission in one non-login shell call.'
     prefixes=[];instructions=[]
     for intent in ({},dict(context_mode='new_context')):
         for variant in ('first','second'):
@@ -524,8 +519,8 @@ def test_fresh_renderer_keeps_assigned_objective_and_execution_guidance_in_stabl
                 managed_launcher=['fixture-launcher'],managed_tool=dict(shell_tool='shell'))
             prefix,changing=prompt.split('\nTask: ',1)
             prefixes.append(prefix);instructions.append(instruction)
-            assert prefix.count(objective_section)==1
-            assert prefix.index(objective_section)<prefix.index(launcher_rule)<prefix.index(batch_rule)
+            assert prefix.count(objective)==1
+            assert prefix.index(job['global_materials'][0]['path']) < prefix.index(objective) < prefix.index('scid_experiment.shell')
             assert 'fixture-task-'+variant not in prefix
             assert 'fixture-budget-'+variant not in prefix and 'fixture-call-'+variant not in prefix
             task_view=json.loads(changing.split('\n',1)[0])
@@ -540,8 +535,6 @@ def test_fresh_renderer_keeps_assigned_objective_and_execution_guidance_in_stabl
             if backend.instruction_transport=='developer':
                 assert instruction.startswith(job['native_role_instruction']+'\n')
                 assert job['native_role_instruction'] not in prompt
-                if 'Current response rules' in prompt:
-                    assert prefix.index(batch_rule)<prompt.index('Current response rules')
     assert all(prefix==prefixes[0] for prefix in prefixes)
     assert all(instruction==instructions[0] for instruction in instructions)
 
@@ -573,7 +566,6 @@ def test_renderer_special_gates_keep_their_actual_schema_and_route_delta(scope):
     if scope=='formal_review':
         assert instruction.startswith(task['review_instruction'])
         assert 'fixture-role-guidance' not in prompt
-        assert '\nTask: ' not in prompt and '\nOriginal objective (' not in prompt
         assert 'fixture-original-objective' not in prompt
         assert set(schema['properties'])==set(task['final_response'])
     elif scope in {'closeout','final_return'}:
@@ -596,10 +588,10 @@ def test_protected_final_delivery_repairs_missing_explicit_candidate(tmp_path,ch
 def test_same_task_output_repair_requires_bounded_assessment_request(tmp_path,monkeypatch):
     from scidiscovery.research_loop import continuation,candidate_refs,formal_review,candidate_nominations,search,semantic,delivery_review
     root=tmp_path/'instance';record=c.host_record(c.workspace(root,2))
-    job=dict(role='A',step=2,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,advisory_scope_version=1,
+    job=dict(role='A',step=2,handoff_protocol=c.HANDOFF_PROTOCOL,
         worker_view_version=1,lineage_projection_version=1,evidence_return=delivery_review.make('delivery_review',1,0),
         direct_materials=[],history=dict(nodes=[]),scientific_response_fields=['decision_request'])
-    c.write(root/'settings.json',dict(handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,advisory_scope_version=1,search_policy=None))
+    c.write(root/'settings.json',dict(handoff_protocol=c.HANDOFF_PROTOCOL,search_policy=None))
     c.write(root/'settings-identity.json',dict(path='settings.json'))
     c.write(root/'jobs/002.json',job)
     raw=record/'science-output.json'

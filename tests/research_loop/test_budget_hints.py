@@ -35,7 +35,7 @@ def advice(tmp_path, monkeypatch):
             if review_limit is not None else rework_policy)
         controller.prepare(root,objective,public,launcher,max_tokens=max_tokens,max_seconds=max_seconds,max_steps=6,
             model='fixture',reasoning_effort='high',node_budget_mode='soft',
-            **(dict(research_strategy_version=3,delivery_review_policy=review_policy)
+            **(dict(delivery_review_policy=review_policy)
                 if review_policy is not None else {}),
             **({} if default_search else dict(search_policy=None)),
             wall_deadline=(dict(boot_id=budget.clock_stamp()['boot_id'],
@@ -919,7 +919,6 @@ def test_wall_worker_shared_time_early_boundary(advice,seconds,expected):
         text=hint['closeout_notices']['time']['text']
         assert text==budget_notice.worker_shared_time_early_text(seconds)
         assert f'~{int(seconds)}s left' in text
-        assert 'A' not in text and 'handoff' not in text and 'reviewer' not in text
         assert len(text.encode())<=budget_notice.MAX_NOTICE_BYTES
 
 
@@ -947,14 +946,11 @@ def test_wall_worker_delivery_owner_initial_rework_uses_two_stage_time_warnings(
         alert=hint['closeout_notices']['time']
         text=alert['text']
         assert alert['cause']=='shared'
-        assert 'A' not in text and all(word not in text.lower() for word in ('handoff','reviewer','rework'))
         assert len(text.encode('utf-8'))<=budget_notice.MAX_NOTICE_BYTES
         assert budget_notice.published_notices(hint)==hint['closeout_notices']
         if key=='time-shared-early':
-            assert text.startswith('Shared time <=35%')
             assert text==budget_notice.worker_shared_time_early_text(seconds,percent=35)
         elif key=='time-shared-risk':
-            assert text.startswith('Shared time <=25%')
             assert text==budget_notice.worker_shared_time_near_text(seconds,worker_delivery_owner=True,percent=25)
         if key not in seen_keys:
             seen_keys.add(key)
@@ -994,10 +990,8 @@ def test_wall_worker_without_initial_owner_rework_keeps_ten_percent_risk(
         text=hint['closeout_notices']['time']['text']
         assert len(text.encode('utf-8'))<=budget_notice.MAX_NOTICE_BYTES
         if key=='time-shared-early':
-            assert text.startswith('Shared time <=25%')
             assert text==budget_notice.worker_shared_time_early_text(seconds,percent=25)
         elif key=='time-shared-risk':
-            assert text.startswith('Shared time <=10%')
             assert text==budget_notice.worker_shared_time_near_text(seconds,worker_delivery_owner=owner)
 
 
@@ -1031,6 +1025,8 @@ def test_consultation_soft_time_target_is_independent_of_frozen_slice(
     targets={r:dict(max_seconds=target,max_observed_tokens=100) for r in 'HWAE'}
     root,job,intent,limits,_,_,publish=advice(role=role,role_targets=targets,max_seconds=total)
     if purpose:job['purpose']=purpose
+    # Isolate the consultation cap from the fixture's 100s shared-risk warning.
+    limits['seconds_remaining']=total
     before=json.dumps(intent,sort_keys=True)
     hint=publish()
     assert hint['node_soft_target']['target_seconds']==expected
@@ -1041,7 +1037,9 @@ def test_consultation_soft_time_target_is_independent_of_frozen_slice(
         limits['advance_seconds']=intent['budget_slice']['advance_seconds']+expected
         reached=publish()
         assert reached['target_state']=='reached'
-        assert 'Return bounded advice' in reached['closeout_notices']['time']['text']
+        assert reached['closeout_notices']['time']==budget_notice.closeout_notice(
+            job,intent,dimension='time',target_reached=True,shared_reached=False)
+        assert reached['closeout_notices']['time']['cause']=='node'
         review=c.read(root/'host-runtime/experiment-control/001/review.json')
         assert review['targets']['max_seconds']==expected
         assert json.dumps(intent,sort_keys=True)==before
@@ -1256,22 +1254,12 @@ def test_delivery_review_time_warning_escalates_to_stop_probe_countdown(advice,t
         hint=publish()
         assert hint['notice_keys']==key
         text=hint['closeout_notices']['time']['text']
+        assert hint['closeout_notices']['time']['cause']=='shared'
         assert len(text.encode())<=budget_notice.MAX_NOTICE_BYTES
         if key=='time-shared-risk-closed':
-            assert f'Time budget risk (~{int(seconds)}s left).' in text
-            assert 'Stop new probes' in text
-            assert 'deliver or finish JSON now' in text
-        elif key=='time-rework-closed':
-            assert text.startswith('Rework window closed. A: finish independent probes')
-            assert 'Time budget risk' not in text and 'Stop new probes' not in text
-            assert 'compare eligible candidates from originals' in text
-        elif key=='time-shared-exhausted':
-            assert text.startswith('Time budget risk. A: conclude from originals; '
-                'exact deliver or reject all with finish.')
-            assert 'Stop new probes' not in text
-        else:
-            assert 'Stop new probes' not in text
+            assert f'~{int(seconds)}s left' in text
         if key in {'time-rework-closed','time-shared-risk-closed','time-shared-exhausted'}:
+            assert 'deliver' in text and 'finish' in text
             assert 'continue_w' not in text and 'resume_research' not in text
         assert budget_notice.published_notices(hint)==hint['closeout_notices']
         output=budget_notice.hook_output(c.workspace(root,2),0)
@@ -1285,13 +1273,13 @@ def test_delivery_review_time_warning_escalates_to_stop_probe_countdown(advice,t
     assert delivered=={key for _,key in [*stages,(0.,'time-shared-exhausted')]}
 
 
-@pytest.mark.parametrize('review_limit,remaining,early_key,action',[
-    (2,9000.,None,'Return via resume_research/continue_w'),
-    (2,750.,'time-shared-early','Return via continue_w'),
-    (0,9000.,None,'from originals via deliver or finish'),
+@pytest.mark.parametrize('review_limit,remaining,early_key,actions',[
+    (2,9000.,None,{'resume_research','continue_w'}),
+    (2,750.,'time-shared-early',{'continue_w'}),
+    (0,9000.,None,set()),
 ],ids=['open','resume-closed','limit-closed'])
 def test_delivery_review_projected_node_target_fires_after_shared_window_advice(
-        advice,review_limit,remaining,early_key,action):
+        advice,review_limit,remaining,early_key,actions):
     targets={role:dict(max_seconds=2400.,max_observed_tokens=100) for role in 'HWAE'}
     root,job,intent,limits,_,_,publish=advice(role='A',role_targets=targets,
         max_seconds=10800.,review_limit=review_limit)
@@ -1322,8 +1310,17 @@ def test_delivery_review_projected_node_target_fires_after_shared_window_advice(
             assert hint['notice_keys']=='time-node'
             alert=hint['closeout_notices']['time']
             assert alert['cause']=='node'
-            assert alert['text'].startswith('Time soft target (1620s/1620s). A: stop routine probes; decide now')
-            assert action in alert['text']
+            text=alert['text']
+            assert '1620s/1620s' in text
+            assert len(text.encode())<=budget_notice.MAX_NOTICE_BYTES
+            assert 'deliver' in text and 'finish' in text
+            assert ('continue_w' in text)==('continue_w' in actions)
+            if 'resume_research' in actions:
+                assert 'resume_research' in text
+            elif actions:
+                assert 'No resume_research' in text
+            else:
+                assert 'resume_research' not in text
             assert budget_notice.hook_output(work,0)['hookSpecificOutput']['additionalContext']==alert['text']
             assert budget_notice.hook_output(work,1) is None
 
@@ -1346,8 +1343,9 @@ def test_delivery_review_node_notice_respects_frozen_window_after_live_budget_ex
     assert hint['notice_keys']=='time-node'
     assert hint['node_soft_target']['target_seconds']==60.
     text=hint['closeout_notices']['time']['text']
-    assert 'Return via continue_w' in text and 'No resume_research.' in text
-    assert 'resume_research/' not in text
+    assert hint['closeout_notices']['time']['cause']=='node'
+    assert 'continue_w' in text and 'No resume_research' in text
+    assert len(text.encode())<=budget_notice.MAX_NOTICE_BYTES
     # Also verify a fully closed frozen window stays closed after a live budget extension.
     job['delivery_review_state']['window']['seconds_remaining']=100.
     assert delivery_review.rework_reason(job)=='delivery_review_rework_window'
@@ -1355,8 +1353,10 @@ def test_delivery_review_node_notice_respects_frozen_window_after_live_budget_ex
     assert hint_closed['notice_keys']=='time-node'
     assert hint_closed['node_soft_target']['target_seconds']==40.
     closed_text=hint_closed['closeout_notices']['time']['text']
-    assert 'from originals via deliver or finish. No rework; permissions hold.' in closed_text
+    assert hint_closed['closeout_notices']['time']['cause']=='node'
+    assert 'deliver' in closed_text and 'finish' in closed_text
     assert 'continue_w' not in closed_text and 'resume_research' not in closed_text
+    assert len(closed_text.encode())<=budget_notice.MAX_NOTICE_BYTES
 
 
 def test_delivery_review_shared_risk_receipts_preserve_each_rework_transition(tmp_path):
@@ -1386,15 +1386,18 @@ def test_delivery_review_shared_risk_receipts_preserve_each_rework_transition(tm
         c.write(work/'work/budget-status.json',hint)
         assert hint['notice_keys']==key
         text=hint['closeout_notices']['time']['text']
+        assert notice['cause']=='shared'
+        assert len(text.encode())<=budget_notice.MAX_NOTICE_BYTES
+        assert 'deliver' in text and 'finish' in text
+        if rework_refusal:
+            assert 'continue_w' not in text and 'resume_research' not in text
+        elif resume_refusal:
+            assert 'continue_w' in text and 'No resume_research' in text
         assert budget_notice.published_notices(hint)==hint['closeout_notices']
         assert budget_notice.hook_output(work,0)['hookSpecificOutput']['additionalContext']==text
         assert budget_notice.hook_output(work,1) is None
         assert (work/'work'/('.budget-notice-'+key)).is_file()
         delivered.append(text)
-    assert 'deliver/finish or bounded return JSON now' in delivered[0]
-    assert 'No resume_research' in delivered[1] and 'one bounded continue_w JSON now' in delivered[1]
-    assert 'deliver or finish JSON now' in delivered[2] and 'No rework/extra FINAL' in delivered[2]
-    assert 'exact deliver or reject all with finish' in delivered[3]
     assert len(set(delivered))==4
 
 

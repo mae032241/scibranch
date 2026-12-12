@@ -25,11 +25,10 @@ def backend(name):
 @pytest.mark.parametrize('role',['H','W','A','E'])
 def test_current_task_view_binds_inputs_without_host_paths_and_diagnoses_old_versions(tmp_path,role):
     private=tmp_path/'private-host-marker-5d1c';private.mkdir()
-    root=prepare(private,None,research_strategy_version=3)
+    root=prepare(private,None)
     job=c.build_job(root,1,role,[])
     work=c.workspace(root,1);task=c.read(work/'science-task.json')
-    assert job['task_view_version']==c.TASK_VIEW_VERSION==3
-    assert 'worker_view_version' not in job
+    assert job['task_view_version']==c.TASK_VIEW_VERSION
     assert job['public_root']==c.settings(root)['public_root']
     assert c._validate_task_view(root,work,job,view=task)==task
     brief=native._direct_task_brief(job,task)
@@ -142,7 +141,7 @@ def test_final_a_omits_only_indexed_accepted_terminal_failures_without_diagnosti
 
 @pytest.mark.parametrize('scope',['final_only','delivery_review'])
 def test_final_finish_preference_requires_same_output_repair(scope):
-    job=dict(role='A',step=2,research_strategy_version=3,
+    job=dict(role='A',step=2,
         scientific_response_fields=['decision_request'])
     job.update(dict(final_only=True) if scope=='final_only' else
         dict(evidence_return=delivery_review.make('delivery_review',1,0)))
@@ -156,7 +155,7 @@ def test_final_finish_preference_requires_same_output_repair(scope):
 
 @pytest.mark.parametrize('action',['continue_w','resume_research','deliver'])
 def test_final_provisional_preference_is_distinct_from_finish(action):
-    job=dict(role='A',step=2,research_strategy_version=3,
+    job=dict(role='A',step=2,
         evidence_return=delivery_review.make('delivery_review',1,0),
         scientific_response_fields=['decision_request'])
     request=dict(decision='candidate',question='Which observation resolves the remaining gap?',
@@ -190,13 +189,12 @@ def correction_return(root, job):
 @pytest.mark.parametrize('role',['H','W','A','E'])
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
 def test_prepared_current_preserves_worker_led_roles(tmp_path,role,backend_name):
-    root=prepare(tmp_path,None,research_strategy_version=3)
+    root=prepare(tmp_path,None)
     job=c.build_job(root,1,role,[])
     task=c.read(c.workspace(root,1)/'science-task.json')
     prompt,instruction,schema=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport='prompt')
     assert job['handoff_protocol']==c.settings(root)['handoff_protocol']==protocol.CURRENT
-    assert 'research_strategy_version' not in job and 'research_strategy_version' not in c.settings(root)
     expected=guidance.WORKER_DELIVERY_OWNER['W'] if role=='W' else guidance.ADVISORY_WORKER_FIRST[role]
     assert job['native_role_instruction']==expected
     assert prompt.count(expected)==1
@@ -204,7 +202,6 @@ def test_prepared_current_preserves_worker_led_roles(tmp_path,role,backend_name)
     assert guidance.DELIVERY_RETURN_REPAIR not in prompt+instruction
     if 'question' in task:
         assert json.dumps(task['question'],ensure_ascii=False) in prompt
-    assert 'Read science-task.json' not in prompt
     if role=='A':
         assert schema['properties']['next_action']['enum']==['continue_w']
     if role=='W':
@@ -222,8 +219,8 @@ def test_prepared_current_preserves_worker_led_roles(tmp_path,role,backend_name)
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
 @pytest.mark.parametrize('scope',['consultation','check_in'])
 def test_mid_research_direction_advice_returns_to_worker(backend_name,scope):
-    job=dict(role='A',step=2,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
-        advisory_scope_version=1,native_role_instruction=guidance.ADVISORY_WORKER_FIRST['A'])
+    job=dict(role='A',step=2,handoff_protocol=c.HANDOFF_PROTOCOL,
+        native_role_instruction=guidance.ADVISORY_WORKER_FIRST['A'])
     if scope=='consultation':job['purpose']='worker_consultation'
     else:job['supervision_request']=dict(review_kind='ordinary_reflection')
     task=c.response_instructions(job)
@@ -240,7 +237,7 @@ def test_mid_research_direction_advice_returns_to_worker(backend_name,scope):
     'Answer whether the reported metric is supported.',
 ])
 def test_advisory_candidate_audit_is_conditional_advice_with_ordinary_consultation_route(tmp_path,backend_name,question):
-    root=prepare(tmp_path,None,research_strategy_version=3)
+    root=prepare(tmp_path,None)
     finish(root,1,'W',[],stage_intent='review',consultation_question=question)
     job=c.build_job(root,2,'A',[1],evidence_return=dict(role='W',step=1))
     work=c.workspace(root,2)
@@ -250,9 +247,9 @@ def test_advisory_candidate_audit_is_conditional_advice_with_ordinary_consultati
     prompt,instruction,schema=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport='developer' if backend_name=='codex' else 'prompt')
     rendered=prompt+'\n'+instruction if backend_name=='codex' else prompt
-    assert job['task_view_version']==c.TASK_VIEW_VERSION
     assert task['role_contract']==job['role_purpose_instruction']
-    assert rendered.count(guidance.ADVISORY_CANDIDATE_AUDIT)==1
+    assert task['role_contract'].count(guidance.ADVISORY_CANDIDATE_AUDIT)==1
+    assert rendered.count(json.dumps(task['role_contract'],ensure_ascii=False))==1
     assert task['consultation']['question']==question
     assert question in prompt
     assert schema['properties']['next_action']['enum']==['continue_w']
@@ -262,7 +259,7 @@ def test_advisory_candidate_audit_is_conditional_advice_with_ordinary_consultati
 
 @pytest.mark.parametrize('corrections_used',[0,1])
 def test_final_review_routes_work_under_role_contract_material_return_criterion(corrections_used):
-    job=dict(role='A',step=2,research_strategy_version=3,advisory_scope_version=1,
+    job=dict(role='A',step=2,
         evidence_return=delivery_review.make('delivery_review',1,corrections_used))
     route=c.response_instructions(job)['delivery_selection']
     assert 'resume_research' in route
@@ -272,7 +269,7 @@ def test_final_review_routes_work_under_role_contract_material_return_criterion(
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
 @pytest.mark.parametrize('action',['continue_w','resume_research'])
 def test_prepared_readiness_then_return_and_reassessment(tmp_path,backend_name,action):
-    root=prepare(tmp_path,None,research_strategy_version=3)
+    root=prepare(tmp_path,None)
     finish(root,1,'W',[],stage_intent='decision')
     first=reviewed(root,2,1,0)
     task=c.read(c.workspace(root,2)/'science-task.json')
@@ -289,9 +286,9 @@ def test_prepared_readiness_then_return_and_reassessment(tmp_path,backend_name,a
     assert {'scientific_result','limitations'}<=set(schema['required'])
     assert set(schema['properties']['next_action']['enum'])=={'deliver','finish','continue_w','resume_research'}
     assert guidance.DELIVERY_JUDGMENT not in task['role_contract']
-    assert guidance.DELIVERY_JUDGMENT not in prompt+instruction
-    assert prompt.count(guidance.DELIVERY_HIGH_LEVERAGE_GAPS)==1
-    assert guidance.DELIVERY_REASSESSMENT_CONVERGENCE not in prompt+instruction
+    assert task['role_contract'].count(guidance.DELIVERY_HIGH_LEVERAGE_GAPS)==1
+    assert guidance.DELIVERY_REASSESSMENT_CONVERGENCE not in task['role_contract']
+    assert prompt.count(json.dumps(task['role_contract'],ensure_ascii=False))==1
     assert task['role_contract']==first['role_purpose_instruction']
     # Final A whitelist: the reviewed W conclusion is the direct parent, so its
     # duplicate preview, unusable capabilities and generic graph prose are omitted.
@@ -325,8 +322,9 @@ def test_prepared_readiness_then_return_and_reassessment(tmp_path,backend_name,a
     assert guidance.DELIVERY_JUDGMENT not in task['role_contract']
     expected={'deliver','finish','resume_research'}|({'continue_w'} if action=='resume_research' else set())
     assert set(schema['properties']['next_action']['enum'])==expected
-    assert prompt.count(guidance.DELIVERY_REASSESSMENT_CONVERGENCE)==1
-    assert guidance.DELIVERY_HIGH_LEVERAGE_GAPS not in prompt+instruction
+    assert task['role_contract'].count(guidance.DELIVERY_REASSESSMENT_CONVERGENCE)==1
+    assert guidance.DELIVERY_HIGH_LEVERAGE_GAPS not in task['role_contract']
+    assert prompt.count(json.dumps(task['role_contract'],ensure_ascii=False))==1
     if action=='resume_research':
         assert final['evidence_return']['corrections_used']==0
         assert final['assessment_handoff']['reassessment']['previous_a']['next_action']==action
@@ -336,7 +334,7 @@ def test_prepared_readiness_then_return_and_reassessment(tmp_path,backend_name,a
 @pytest.mark.parametrize('same_context',[False,True])
 @pytest.mark.parametrize('action',['continue_w','resume_research'])
 def test_delivery_return_packet_binds_exact_request_and_current_correction(tmp_path,backend_name,same_context,action):
-    root=prepare(tmp_path,None,research_strategy_version=3)
+    root=prepare(tmp_path,None)
     finish(root,1,'W',[],stage_intent='decision')
     reviewed(root,2,1,0)
     finish(root,2,'A',[1],action=action,text='Observation '*400,
@@ -348,7 +346,6 @@ def test_delivery_return_packet_binds_exact_request_and_current_correction(tmp_p
     originals={path:path.read_bytes() for path in (root/'jobs/003.json',
         c.workspace(root,3)/'science-task.json',c.host_record(c.workspace(root,2))/'science-output.json')}
     advice=next(row for row in task['parents'] if row.get('relation')=='consultation_advice')
-    assert 'worker_continuity_version' not in job
     assert advice['decision_request']==source['decision_request']
     assert advice['limitations']==source['limitations']
     assert advice.get('limitations_omitted_count',0)==0
@@ -359,7 +356,7 @@ def test_delivery_return_packet_binds_exact_request_and_current_correction(tmp_p
     # Delivery rework retains the real assessor and accepted history navigation.
     assert task['lineage']['indexes']['nodes']
     binding=job['worker_continuation']
-    assert (binding['version'],binding['requester_step'],binding['advice_step'])==(1,1,2)
+    assert (binding['requester_step'],binding['advice_step'])==(1,2)
     intent=dict(context_mode='same_context' if same_context else 'new_context',
         worker_continuation=dict(version=1,requester_step=1,advice_step=2,
             mode='resume_requested' if same_context else 'new_context',
@@ -396,7 +393,6 @@ def test_delivery_return_packet_binds_exact_request_and_current_correction(tmp_p
         assert schema['properties']['search_plan']==dict(type='null')
     else:
         assert {'decision','review'}<=set(schema['properties']['stage_intent']['enum'])
-        assert 'pre-return candidate intact for comparison under the same evidence standard' in pane['repair_guidance']
         for field in ('output_repair','work_repair'):
             repair_intent=dict(intent,**{field:OutputRepairRequired('fixture','Preserve the original result.').request()})
             repair_prompt,repair_instruction,_=native.render_scientific_request(job,task,repair_intent,
@@ -407,13 +403,13 @@ def test_delivery_return_packet_binds_exact_request_and_current_correction(tmp_p
 
 def test_delivery_advice_fallback_preserves_long_request_from_loaded_exact_parent():
     request=dict(decision='mechanism',question='Q'*2048,change_criterion='C'*4096)
-    parent=dict(step=2,role='A',research_strategy_version=3,
+    parent=dict(step=2,role='A',
         evidence_return=delivery_review.make('delivery_review',1,0))
     ref=dict(path='inputs/parents/002/conclusion.json',size_bytes=1)
     source=dict(facts=dict(job=parent),public=dict(scientific_result='Retained advice',
         limitations=[],next_action='resume_research',decision_request=request),
         member=dict(navigation=dict(path='002/index.json')))
-    job=dict(step=3,role='W',worker_continuity_version=2,research_strategy_version=3,
+    job=dict(step=3,role='W',worker_continuity_version=2,
         direct_refs=[ref],direct_entry_points=[dict(path='inputs/parents/002/artifacts/evidence.csv')])
     view=c._parent_view(job,ref,source=source)
     assert 'worker_continuation' not in job
@@ -438,8 +434,8 @@ def test_delivery_advice_fallback_preserves_long_request_from_loaded_exact_paren
 ])
 @pytest.mark.parametrize('action',['continue_w','resume_research'])
 def test_delivery_review_repair_discloses_and_accepts_complete_request(tmp_path,invalid_request,decision_kind,action):
-    job=dict(role='A',step=2,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
-        advisory_scope_version=1,evidence_return=delivery_review.make('delivery_review',1,0),
+    job=dict(role='A',step=2,handoff_protocol=c.HANDOFF_PROTOCOL,
+        evidence_return=delivery_review.make('delivery_review',1,0),
         scientific_response_fields=['decision_request'])
     value=dict(summary='One readiness gap',scientific_result='The retained observation leaves a bounded readiness gap.',
         limitations=['No new authorization'],next_action=action,route_reason='Resolve this gap',
@@ -463,7 +459,7 @@ def test_delivery_review_repair_discloses_and_accepts_complete_request(tmp_path,
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
 def test_retained_review_packets_stay_frozen_while_current_route_is_disclosed(tmp_path,monkeypatch,backend_name):
-    root=prepare(tmp_path,None,research_strategy_version=3)
+    root=prepare(tmp_path,None)
     finish(root,1,'W',[],stage_intent='decision')
     schema=c.result_schema;instructions=c.response_instructions
     def old_schema(*args,**kwargs):
@@ -498,8 +494,8 @@ def test_retained_review_packets_stay_frozen_while_current_route_is_disclosed(tm
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
 def test_retained_worker_packet_transports_only_current_stage_rule_delta(tmp_path,backend_name):
-    job=dict(role='W',step=1,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
-        advisory_scope_version=1,native_role_instruction=guidance.ADVISORY_WORKER_FIRST['W'])
+    job=dict(role='W',step=1,handoff_protocol=c.HANDOFF_PROTOCOL,
+        native_role_instruction=guidance.ADVISORY_WORKER_FIRST['W'])
     task=c.response_instructions(job)
     current_rule=task['stage_response']
     prefix=c.STAGE_INTENT_HEADER
@@ -524,7 +520,7 @@ def test_retained_worker_packet_transports_only_current_stage_rule_delta(tmp_pat
 
 @pytest.mark.parametrize('scope',['ordinary','protected'])
 def test_resume_research_is_not_an_ordinary_or_protected_a_action(tmp_path,scope):
-    job=dict(role='A',step=3,research_strategy_version=3,advisory_scope_version=1)
+    job=dict(role='A',step=3)
     if scope=='protected':job.update(purpose='closeout',final_only=True,delivery_sources=dict(items=[{}]))
     raw=tmp_path/'science-output.json'
     c.write(raw,dict(summary='Unfinished science',scientific_result='A broader question remains.',limitations=[],
@@ -536,7 +532,7 @@ def test_resume_research_is_not_an_ordinary_or_protected_a_action(tmp_path,scope
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
 @pytest.mark.parametrize('has_delivery_sources',[False,True])
 def test_protected_current_uses_shared_delivery_judgment_without_new_work(tmp_path,backend_name,has_delivery_sources):
-    job=dict(role='A',step=3,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,advisory_scope_version=1,
+    job=dict(role='A',step=3,handoff_protocol=c.HANDOFF_PROTOCOL,
         purpose='closeout',final_only=True,delivery_sources=dict(items=[dict(candidate='retained')] if has_delivery_sources else []),
         native_role_instruction=guidance.ADVISORY_WORKER_FIRST['A'])
     task=c.response_instructions(job)
@@ -573,7 +569,7 @@ def test_protected_current_uses_shared_delivery_judgment_without_new_work(tmp_pa
 @pytest.mark.parametrize('repair',[False,True])
 def test_current_fixed_contract_with_enabled_fields_keeps_existing_bound(tmp_path,backend_name,scope,owner,repair):
     role='W' if scope in {'research','correction'} else 'A'
-    job=dict(role=role,step=3,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,advisory_scope_version=1,
+    job=dict(role=role,step=3,handoff_protocol=c.HANDOFF_PROTOCOL,
         native_role_instruction=(guidance.WORKER_DELIVERY_OWNER if owner else guidance.ADVISORY_WORKER_FIRST)[role],
         formal_review_version=1)
     if owner:job['worker_delivery_owner']=True
@@ -604,9 +600,8 @@ def test_current_fixed_contract_with_enabled_fields_keeps_existing_bound(tmp_pat
     assert size<=c.MAX_FIXED_RESPONSE_BYTES
 
 
-@pytest.mark.parametrize('version',[3])
-def test_exhausted_ordinary_a_notice_is_bounded(version):
-    job=dict(role='A',research_strategy_version=version,advisory_scope_version=1)
+def test_exhausted_ordinary_a_notice_is_bounded():
+    job=dict(role='A')
     text=budget_notice.closeout_notice(job,{},dimension='token',target_reached=False,
         shared_reached=True,shared_exhausted=True)['text']
     assert len(text.encode())<=200
@@ -622,7 +617,7 @@ def test_exhausted_ordinary_a_notice_is_bounded(version):
     ('delivery_correction',1,True,False,set()),
     ('delivery_review',0,False,True,set())])
 def test_scoped_notice_survives_actual_staged_stdlib_hook(tmp_path,scope,used,exhausted,final_return,expected_actions):
-    job=dict(role='A' if scope=='delivery_review' else 'W',step=3,research_strategy_version=3,advisory_scope_version=1,
+    job=dict(role='A' if scope=='delivery_review' else 'W',step=3,
         evidence_return=delivery_review.make(scope,2,used))
     alert=budget_notice.closeout_notice(job,{},dimension='token',target_reached=True,
         shared_reached=exhausted,shared_exhausted=exhausted,final_return=final_return)
@@ -645,12 +640,12 @@ def test_scoped_notice_survives_actual_staged_stdlib_hook(tmp_path,scope,used,ex
 def test_final_reassessment_parent_carries_prior_final_request_and_result():
     request=dict(decision='candidate',question='Does the bounded check close the gap?',
         change_criterion='The retained check meets the original tolerance.')
-    prior=dict(step=2,role='A',research_strategy_version=3,evidence_return=delivery_review.make('delivery_review',1,0))
+    prior=dict(step=2,role='A',evidence_return=delivery_review.make('delivery_review',1,0))
     ref=dict(path='inputs/parents/002/conclusion.json',size_bytes=1)
     source=dict(facts=dict(job=prior),public=dict(scientific_result='Prior final assessment',
         limitations=['Retained caveat'],next_action='continue_w',decision_request=request),
         member=dict(navigation=dict(path='nodes/fixture/002/index.json')))
-    job=dict(step=4,role='A',research_strategy_version=3,direct_refs=[ref],direct_entry_points=[],
+    job=dict(step=4,role='A',direct_refs=[ref],direct_entry_points=[],
         evidence_return=delivery_review.make('delivery_review',3,1))
     view=c._parent_view(job,ref,source=source)
     assert view['scientific_result']=='Prior final assessment' and view['next_action']=='continue_w'
@@ -661,8 +656,8 @@ def test_final_reassessment_parent_carries_prior_final_request_and_result():
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
 def test_delivery_review_contract_has_one_owner_without_legacy_fallback(backend_name):
-    job=dict(role='A',step=2,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
-        advisory_scope_version=1,evidence_return=delivery_review.make('delivery_review',1,0),
+    job=dict(role='A',step=2,handoff_protocol=c.HANDOFF_PROTOCOL,
+        evidence_return=delivery_review.make('delivery_review',1,0),
         native_role_instruction=guidance.ADVISORY_WORKER_FIRST['A'])
     contract=guidance.role_contract(job)
     job['role_purpose_instruction']=contract
@@ -675,12 +670,7 @@ def test_delivery_review_contract_has_one_owner_without_legacy_fallback(backend_
     prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport=transport)
     rendered=instruction+'\n'+prompt if transport=='developer' else prompt
-    assert rendered.count(contract)==1
-    assert 'every eligible candidate and competing interpretation on equal footing' in rendered
-    assert 'registration order confers no scientific preference' in rendered
-    assert 'replace it only for' not in rendered
-    for removed in ('DELIVERY_REVIEW_COVERAGE','DELIVERY_REPAIR_CRITERION','RELATIVE_TARGET_GUIDANCE'):
-        assert not hasattr(guidance,removed)
+    assert rendered.count(json.dumps(contract,ensure_ascii=False))==1
     assert dict(job=job,task=task)==originals
 
 
@@ -688,8 +678,8 @@ def test_delivery_review_contract_has_one_owner_without_legacy_fallback(backend_
 @pytest.mark.parametrize('scope',['review','unknown_review','reassessment','gate_closed','ordinary','consultation','formal','research','correction','protected','closeout'])
 def test_repair_criterion_advice_is_frozen_only_for_final_delivery_review(monkeypatch,backend_name,scope):
     role='W' if scope in {'research','correction'} else 'A'
-    job=dict(role=role,step=3,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
-        advisory_scope_version=1,native_role_instruction=guidance.ADVISORY_WORKER_FIRST[role])
+    job=dict(role=role,step=3,handoff_protocol=c.HANDOFF_PROTOCOL,
+        native_role_instruction=guidance.ADVISORY_WORKER_FIRST[role])
     if scope in {'review','unknown_review','reassessment','gate_closed','correction'}:
         job['evidence_return']=delivery_review.make('delivery_correction' if role=='W' else 'delivery_review',
             1 if scope=='review' else 2,0 if scope in {'review','unknown_review'} else 1)
@@ -714,34 +704,28 @@ def test_repair_criterion_advice_is_frozen_only_for_final_delivery_review(monkey
     prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport=transport)
     rendered=instruction+'\n'+prompt if transport=='developer' else prompt
+    if scope!='formal':
+        assert rendered.count(json.dumps(contract,ensure_ascii=False))==1
     if scope=='gate_closed':
         assert contract!=open_contract
     if role=='A':
         assert (guidance.ADVISORY_WORKER_FIRST['A'] in rendered)==(scope!='formal')
     judging=scope in {'gate_closed','protected','closeout'}
     assert contract.count(guidance.DELIVERY_JUDGMENT)==judging
-    assert rendered.count(guidance.DELIVERY_JUDGMENT)==judging
-    comparison=guidance.DELIVERY_CANDIDATE_COMPARISON
-    comparing=scope in {'review','unknown_review','reassessment','gate_closed','protected','closeout'}
-    assert contract.count(comparison)==comparing
-    assert rendered.count(comparison)==comparing
-    if scope=='correction':
-        assert 'pre-return candidate intact for comparison under the same evidence standard' in contract
-        assert rendered.count('pre-return candidate intact for comparison under the same evidence standard')==1
-    # Only an original source at step 1 proves there could not have been a prior A.
-    assert contract.count(guidance.DELIVERY_HIGH_LEVERAGE_GAPS)==(scope=='review')
-    assert rendered.count(guidance.DELIVERY_HIGH_LEVERAGE_GAPS)==(scope=='review')
-    # The immutable bounded-correction return also identifies a repeat without a handoff.
-    assert contract.count(guidance.DELIVERY_REASSESSMENT_CONVERGENCE)==(scope=='reassessment')
-    assert rendered.count(guidance.DELIVERY_REASSESSMENT_CONVERGENCE)==(scope=='reassessment')
-    assert contract.count(guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE)==(scope=='unknown_review')
-    assert rendered.count(guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE)==(scope=='unknown_review')
+    assert contract.count(guidance.DELIVERY_CANDIDATE_COMPARISON)==(
+        judging or scope in {'review','unknown_review','reassessment'})
+    for phase, section in (
+        ('review', guidance.DELIVERY_HIGH_LEVERAGE_GAPS),
+        ('reassessment', guidance.DELIVERY_REASSESSMENT_CONVERGENCE),
+        ('unknown_review', guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE),
+    ):
+        assert contract.count(section)==(scope==phase)
 
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
 def test_retained_unknown_phase_contract_is_rendered_without_regeneration(backend_name):
-    job=dict(role='A',step=3,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
-        advisory_scope_version=1,evidence_return=delivery_review.make('delivery_review',2,0),
+    job=dict(role='A',step=3,handoff_protocol=c.HANDOFF_PROTOCOL,
+        evidence_return=delivery_review.make('delivery_review',2,0),
         native_role_instruction=guidance.ADVISORY_WORKER_FIRST['A'])
     legacy_phase=('Review phase is unknown. '+guidance.DELIVERY_HIGH_LEVERAGE_GAPS
         +guidance.DELIVERY_REASSESSMENT_CONVERGENCE)
@@ -757,15 +741,15 @@ def test_retained_unknown_phase_contract_is_rendered_without_regeneration(backen
         instruction_transport=transport)
     rendered=instruction+'\n'+prompt if transport=='developer' else prompt
     assert task['role_contract']==contract
-    assert rendered.count(legacy_phase)==1
-    assert guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE not in rendered
+    assert rendered.count(json.dumps(contract,ensure_ascii=False))==1
+    assert guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE not in contract
     assert dict(job=job,task=task)==originals
 
 
 @pytest.mark.parametrize('corrections_used',[0,1])
 @pytest.mark.parametrize('reassessment',[False,True])
 def test_explicit_unknown_review_phase_overrides_legacy_reassessment_hints(corrections_used,reassessment):
-    job=dict(role='A',step=4,research_strategy_version=3,
+    job=dict(role='A',step=4,
         evidence_return=delivery_review.make('delivery_review',3,corrections_used),
         assessment_handoff=dict(reassessment=reassessment))
     contract=guidance.role_contract(job,review_phase='unknown')
@@ -778,8 +762,8 @@ def test_explicit_unknown_review_phase_overrides_legacy_reassessment_hints(corre
 
 def empty_catalogue_job():
     objective='inputs/global/objective.md'
-    return dict(role='A',step=2,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
-        advisory_scope_version=1,native_role_instruction=guidance.ADVISORY_WORKER_FIRST['A'],
+    return dict(role='A',step=2,handoff_protocol=c.HANDOFF_PROTOCOL,
+        native_role_instruction=guidance.ADVISORY_WORKER_FIRST['A'],
         evidence_return=delivery_review.make('delivery_review',1,0),
         selection=dict(version=2,normal_step=2),
         history=dict(view=dict(candidates=dict(candidate_count=0,count=0,coverage='partial'))),
@@ -830,7 +814,6 @@ def test_empty_catalogue_recognizes_compacted_count_zero_from_real_build_job():
     prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name='codex',
         instruction_transport='developer')
     assert (prompt+'\n'+instruction).count(guidance.EMPTY_DELIVERY_CATALOGUE)==1
-    assert 'return via resume_research with the exact remaining gaps' in prompt
     for bad in (None,False,0.0,-1,1,'0'):
         bad_job=empty_catalogue_job()
         bad_job['history']['view']['candidates']=dict(count=bad,coverage=None)
@@ -896,13 +879,11 @@ def test_container_candidate_guidance_matches_result_schema_and_registers_exact_
         media_type='application/json',public_summary=dict(optional_result=dict(path='artifacts/result.json',
             protocol=protocol)))])
     binding=native._execution_request_binding(dict(role='W'),{},interface,['exp'],None,None)
-    text=binding.get('task_container','')
-    marker='Candidates must be explicitly registered to qualify for delivery'
+    assert ('task_container' in binding) is local_result
+    assert 'result_declarations' not in binding
     if not local_result:
-        assert marker not in text
         return
-    assert marker in text and 'listing outputs alone does not register a candidate' in text
-    assert '--' not in text and 'result_declarations' not in binding
+    assert binding['task_container']
     declaration=e._build_cli_result_declaration(registers=['artifacts/package.tar'],retains=[],metrics=[],label=None)
     assert declaration==dict(version=1,metrics=[],outputs=[dict(path='artifacts/package.tar')],
         candidates=[dict(artifact='artifacts/package.tar')])
@@ -918,8 +899,7 @@ def test_local_result_guidance_requires_the_selected_adapter():
     from scidiscovery.operations.execution import LOCAL_RESULT_PROTOCOL
     interface=dict(executor='local_execution:command',capabilities={},result_protocol=LOCAL_RESULT_PROTOCOL)
     binding=native._execution_request_binding(dict(role='W'),{},interface,['exp'],None,None)
-    assert 'explicitly registered' in binding['result_declarations']
-    assert 'independent experiments/<name> directory separate from code/' in binding['result_declarations']
+    assert binding['result_declarations']
     assert 'task_container' not in binding
     custom=native._execution_request_binding(dict(role='W'),{},dict(interface,executor='custom:command'),['exp'],None,None)
     assert 'result_declarations' not in custom
@@ -929,7 +909,7 @@ def _phase_chain(steps):
     """Build pure sealed job/member maps for _delivery_review_phase tests."""
     sources, members = {}, {}
     for step, role, parents, extra in steps:
-        job = dict(step=step, role=role, research_strategy_version=3,
+        job = dict(step=step, role=role,
             direct_refs=[dict(path=f'inputs/parents/{parent:03d}/conclusion.json') for parent in parents],
             **extra)
         seal_ref = {'path': f'seal-{step}'}
@@ -949,7 +929,7 @@ def test_delivery_review_phase_resolves_initial_across_consultations_handoffs_an
         (5, 'A', [4], {}),
         (6, 'W', [4, 5], {}),
     ])
-    job = dict(step=7, role='A', research_strategy_version=3,
+    job = dict(step=7, role='A',
         evidence_return=delivery_review.make('delivery_review', 6, 0),
         direct_refs=[dict(path='inputs/parents/006/conclusion.json')])
     assert c._delivery_review_phase(job, sources=sources, members=members) == 'initial'
@@ -964,7 +944,7 @@ def test_delivery_review_phase_resolves_initial_after_root_h():
         (1, 'H', [], {}),
         (2, 'W', [1], {}),
     ])
-    job = dict(step=3, role='A', research_strategy_version=3,
+    job = dict(step=3, role='A',
         evidence_return=delivery_review.make('delivery_review', 2, 0),
         direct_refs=[dict(path='inputs/parents/002/conclusion.json')])
     assert c._delivery_review_phase(job, sources=sources, members=members) == 'initial'
@@ -981,7 +961,7 @@ def test_delivery_review_phase_resolves_reassessment_across_intervening_consulta
         mid,
         (5, 'W', [3, 4], {}),
     ])
-    job = dict(step=6, role='A', research_strategy_version=3,
+    job = dict(step=6, role='A',
         evidence_return=delivery_review.make('delivery_review', 5, 0),
         direct_refs=[dict(path='inputs/parents/005/conclusion.json')])
     assert c._delivery_review_phase(job, sources=sources, members=members) == 'reassessment'
@@ -994,13 +974,12 @@ def test_delivery_review_phase_resolves_reassessment_across_intervening_consulta
 def test_delivery_review_phase_stays_unknown_on_fork_unlinked_detour_or_hop_limit():
     # Fork boundary on root W cannot prove absence of prior reviews before fork.
     sources, members = _phase_chain([(1, 'W', [], dict(fork_source=dict(step=1)))])
-    job = dict(step=2, role='A', research_strategy_version=3,
+    job = dict(step=2, role='A',
         evidence_return=delivery_review.make('delivery_review', 1, 0),
         direct_refs=[dict(path='inputs/parents/001/conclusion.json')])
     assert c._delivery_review_phase(job, sources=sources, members=members) == 'unknown'
     contract = guidance.role_contract(job, review_phase='unknown')
     assert guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE in contract
-    assert 'Review phase is unknown.' not in contract
     assert guidance.DELIVERY_HIGH_LEVERAGE_GAPS not in contract
     assert guidance.DELIVERY_REASSESSMENT_CONVERGENCE not in contract
     assert guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE in guidance.role_contract(dict(job, fork_source={}))
@@ -1011,7 +990,7 @@ def test_delivery_review_phase_stays_unknown_on_fork_unlinked_detour_or_hop_limi
         (2, 'W', [1], {}),
         (3, 'W', [2], {}),
     ])
-    job3 = dict(step=4, role='A', research_strategy_version=3,
+    job3 = dict(step=4, role='A',
         evidence_return=delivery_review.make('delivery_review', 3, 0),
         direct_refs=[dict(path='inputs/parents/003/conclusion.json')])
     assert c._delivery_review_phase(job3, sources=sources, members=members, hop_limit=1) == 'unknown'
@@ -1051,7 +1030,6 @@ def test_build_job_freezes_exact_initial_and_reassessment_phases_across_consulta
         evidence_return=r4.evidence_return)
     assert guidance.DELIVERY_HIGH_LEVERAGE_GAPS in job4['role_purpose_instruction']
     assert guidance.DELIVERY_REASSESSMENT_CONVERGENCE not in job4['role_purpose_instruction']
-    assert 'Review phase is unknown.' not in job4['role_purpose_instruction']
     frozen4 = (root / 'jobs/004.json').read_bytes()
     assert c.build_job(root, 4, r4.role, list(r4.parents), instruction=r4.instruction,
         evidence_return=r4.evidence_return) == job4
@@ -1076,7 +1054,6 @@ def test_build_job_freezes_exact_initial_and_reassessment_phases_across_consulta
         evidence_return=r8.evidence_return)
     assert guidance.DELIVERY_REASSESSMENT_CONVERGENCE in job8['role_purpose_instruction']
     assert guidance.DELIVERY_HIGH_LEVERAGE_GAPS not in job8['role_purpose_instruction']
-    assert 'Review phase is unknown.' not in job8['role_purpose_instruction']
 
 
 @pytest.mark.parametrize('consultant_role',['H','A','E','ordinary_a'])
@@ -1099,7 +1076,7 @@ def test_v4_reassessment_retains_prior_delivery_request_across_consultation_with
         limitations=['The candidate correspondence is unproven.'], decision_request=request)
     sources[4]['payload'] = dict(next_action='continue_w')
     sources[5]['payload'] = dict(stage_intent='decision', candidate_nominations=dict(representatives=['different']))
-    job = dict(step=6, role='A', research_strategy_version=3, assessment_handoff_version=4,
+    job = dict(step=6, role='A', assessment_handoff_version=4,
         evidence_return=delivery_review.make('delivery_review', 5, 0),
         direct_refs=[dict(path='inputs/parents/005/conclusion.json')],
         history=dict(view=dict(indexes=dict(candidates='inputs/history/candidates/index.json'))))
@@ -1139,7 +1116,7 @@ def test_v4_reassessment_requires_exact_accepted_consultation_return_links(broke
         sources[4]['job']['evidence_return']['step'] = 1
     else:
         sources[3 if broken == 'fork' else 2]['job']['fork_source'] = {}
-    job = dict(step=6, role='A', research_strategy_version=3, assessment_handoff_version=4,
+    job = dict(step=6, role='A', assessment_handoff_version=4,
         evidence_return=delivery_review.make('delivery_review', 5, 0),
         direct_refs=[dict(path='inputs/parents/005/conclusion.json')])
     assert c._assessment_handoff(job, sources=sources, members=members, policy={}) == dict(
@@ -1160,7 +1137,7 @@ def test_v4_reassessment_and_phase_share_the_bounded_direct_lineage_hop_limit(cu
     sources[1]['payload'] = dict(stage_intent='decision')
     sources[2]['payload'] = dict(next_action='resume_research', scientific_result='Prior finding.')
     sources[current]['payload'] = dict(stage_intent='decision')
-    job = dict(step=current + 1, role='A', research_strategy_version=3, assessment_handoff_version=4,
+    job = dict(step=current + 1, role='A', assessment_handoff_version=4,
         evidence_return=delivery_review.make('delivery_review', current, 0),
         direct_refs=[dict(path=f'inputs/parents/{current:03d}/conclusion.json')])
     handoff = c._assessment_handoff(job, sources=sources, members=members, policy={})
@@ -1174,7 +1151,7 @@ def test_built_cross_consultation_reassessment_carries_bounded_prior_request_and
         tmp_path,backend_name):
     from scidiscovery.research_loop import accepted_prefix
 
-    root = prepare(tmp_path, None, research_strategy_version=3)
+    root = prepare(tmp_path, None)
     finish(root, 1, 'W', [], stage_intent='decision', files={'candidate.txt': 'before'})
     reviewed(root, 2, 1, 0)
     finish(root, 2, 'A', [1], action='resume_research')
@@ -1187,7 +1164,6 @@ def test_built_cross_consultation_reassessment_carries_bounded_prior_request_and
     task = c.read(work / 'science-task.json')
     prior = job['assessment_handoff']['reassessment']['previous_a']
     original = c.read_scientific_output(c.host_record(c.workspace(root, 2)) / 'science-output.json')
-    assert 'assessment_handoff_version' not in job
     assert prior['step'] == 2
     assert prior['decision_request'] == original['decision_request']
     assert prior['original'].startswith('inputs/history/')

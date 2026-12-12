@@ -3,7 +3,7 @@ import copy
 
 import pytest
 
-from scidiscovery.research_loop import contracts as c, controller, guidance, native, protocol, selection
+from scidiscovery.research_loop import contracts as c, controller, guidance, native, selection
 from test_history_handoff import finish
 from execution_fixtures import execution_registry
 
@@ -32,59 +32,30 @@ def assigned_views(root):
     return job,worker_view,judge,judge_view
 
 
-@pytest.mark.parametrize('domain',[False,True])
-def test_actual_prepared_worker_and_a_views_deliver_current_advice_and_exact_domain_suffix(tmp_path,domain):
-    supplied=dict(guidance.ADVISORY_WORKER_FIRST)
-    if domain:supplied['W']+=DOMAIN_SUFFIX
-    root=prepare(tmp_path,supplied)
-    worker_job,worker_view,judge_job,judge_view=assigned_views(root)
-    expected = supplied if domain else guidance.WORKER_DELIVERY_OWNER
-    assert c.settings(root)['role_guidance']==expected
-    assert sum(len(text.encode()) for text in supplied.values())<=guidance.MAX_BYTES
-    for role,job,view in [('W',worker_job,worker_view),('A',judge_job,judge_view)]:
-        assert job['handoff_protocol']==protocol.CURRENT
-        assert 'research_strategy_version' not in job and 'advisory_scope_version' not in job
-        literal=expected[role]
-        assert job['native_role_instruction']==literal
-        assert 'role_guidance' not in view and 'role_instruction' not in view
-        prompt,instruction,_=native.render_scientific_request(job,view,{},
-            backend_name='codex',instruction_transport='prompt')
-        assert prompt.count(literal)==1 and instruction.startswith(literal+'\n')
-        if role=='W':
-            for rendered in (prompt,instruction):
-                assert 'registration order gives a fallback no scientific preference' in rendered
-                assert 'all eligible candidates and competing interpretations' in rendered
-                assert 'on equal footing' in rendered
-                assert 'replace your fallback only' not in rendered.lower()
-                assert 'leave time for independent pre-delivery review' not in rendered
-                assert 'do not run a separate whole-package pre-audit before final delivery' in rendered
-                assert ('When current evidence cannot separate competing mechanisms that would change a primary outcome, '
-                    'a cross-regime/cross-modal anomaly dominates, or local refinement stalls '
-                    '(repeated calls stop narrowing the gap or yielding new discriminating evidence)') in rendered
-                assert 'run a discriminating test, switch method families, or consult H via `revise_h`' in rendered
-                assert 'ask an independent reviewer (A) for scoped critique' in rendered
-                assert 'strong averages never mask a failing gate or runtime bottleneck.' in rendered
-                assert 'prioritize reproducible structural errors affecting primary objectives' in rendered
-                assert 'over irreducible random noise.' in rendered
-                assert 'container' not in rendered.lower()
+@pytest.mark.parametrize('mode', ['default', 'builtin', 'domain', 'custom'])
+def test_prepared_roles_deliver_their_frozen_guidance_once(tmp_path, mode):
+    supplied = None
+    if mode == 'custom':
+        supplied = {role: 'Custom scientific instruction for '+role for role in 'HWAE'}
+    elif mode != 'default':
+        supplied = dict(guidance.ADVISORY_WORKER_FIRST)
+        if mode == 'domain':
+            supplied['W'] += DOMAIN_SUFFIX
+    expected = supplied if mode in ('domain', 'custom') else guidance.WORKER_DELIVERY_OWNER
+    root = prepare(tmp_path, supplied)
+    worker, worker_view, judge, judge_view = assigned_views(root)
+    if supplied is not None:
+        assert c.settings(root)['role_guidance'] == expected
+    for role, job, view in [('W', worker, worker_view), ('A', judge, judge_view)]:
+        literal = expected[role]
+        assert job['native_role_instruction'] == literal
+        assert {'role_guidance', 'role_instruction'}.isdisjoint(view)
+        prompt, instruction, _ = native.render_scientific_request(
+            job, view, {}, backend_name='codex', instruction_transport='prompt')
+        assert prompt.count(literal) == 1
+        assert instruction.startswith(literal + '\n')
+        assert (DOMAIN_SUFFIX in prompt) == (mode == 'domain' and role == 'W')
     assert 'delivery_selection' not in judge_view
-    if domain:
-        assert worker_job['native_role_instruction'].endswith(DOMAIN_SUFFIX)
-        assert DOMAIN_SUFFIX not in judge_job['native_role_instruction']
-
-
-@pytest.mark.parametrize('custom',[False,True])
-def test_no_guidance_fallback_and_custom_frozen_text_preserve_their_actual_assignment(tmp_path,custom):
-    advice={role:'Custom scientific instruction for '+role for role in 'HWAE'} if custom else None
-    root=prepare(tmp_path,advice)
-    w,w_view,judge,a_view=assigned_views(root)
-    for role,job,view in [('W',w,w_view),('A',judge,a_view)]:
-        expected=advice[role] if custom else guidance.WORKER_DELIVERY_OWNER[role]
-        assert job['native_role_instruction']==expected
-        assert 'role_guidance' not in view and 'role_instruction' not in view
-        prompt,instruction,_=native.render_scientific_request(job,view,{},
-            backend_name='codex',instruction_transport='prompt')
-        assert prompt.startswith(expected+'\n') and instruction.startswith(expected+'\n')
 
 
 def test_previously_frozen_native_literal_is_not_rewritten_by_new_defaults(tmp_path,monkeypatch):

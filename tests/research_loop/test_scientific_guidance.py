@@ -16,7 +16,7 @@ from execution_fixtures import execution_registry
 from scidiscovery.research_loop.protocol import CURRENT
 
 
-def prepare(tmp_path, advice=guidance.ADVISORY_WORKER_FIRST, *, research_strategy_version=3):
+def prepare(tmp_path, advice=guidance.ADVISORY_WORKER_FIRST, *, research_strategy_version=None):
     public=tmp_path/'public';public.mkdir();objective=public/'objective';objective.write_text('Adapt experiments to observed results within the scientific objective.')
     root=tmp_path/'instance'
     controller.prepare(root,objective,public,['fake'],max_tokens=100000,max_seconds=3600,max_steps=8,
@@ -38,13 +38,12 @@ def test_only_current_role_literal_is_delivered_and_retained_bytes_are_stable(tm
             instruction_transport='prompt')
         assert prompt.count(stored[role]) == 1
         if role == 'H':
-            assert stored['H'] in prompt
             assert job['role_purpose_instruction']==guidance.role_contract(job)
         assert 'scientific_work_unit' not in schema['properties']
         originals={p:p.read_bytes() for p in (root/'jobs'/f'{step:03d}.json',work/'science-task.json',record/'result-identity.json')}
         monkeypatch.setitem(guidance.ADVISORY_WORKER_FIRST,role,'Changed future guidance; not this task')
         c.build_job(root,step,role,[step-1] if step>1 else [])
-        assert c.validate(work)['summary']=='A contribution'
+        assert c.validate(work)['role']==role
         assert all(p.read_bytes()==value for p,value in originals.items())
 
 
