@@ -51,6 +51,42 @@ def test_current_scientific_contract_requires_only_transport_fields(role, option
             c.result_schema(role, 3)
 
 
+def test_worker_new_deliverable_stays_open_science_and_cannot_select_itself_as_prior_input(tmp_path):
+    reference='W001-C001/artifacts/package.zip'
+    payload=dict(summary='Registered deliverable',scientific_result='Deliver '+reference,
+        limitations=[],stage_intent='decision')
+    raw=tmp_path/'science-output.json'
+    c.write(raw,payload)
+    assert c.science_payload(raw,'W')==payload
+    schema=c.result_schema('W')
+    assert schema['additionalProperties'] is True
+    assert 'implementation_selection' not in schema['properties']
+    # Extra scientific keys are retained by transport validation. The existing
+    # authoritative selector still rejects a reference outside its frozen inputs.
+    authored=dict(payload,implementation_selection=[reference])
+    c.write(raw,authored)
+    assert c.science_payload(raw,'W')==authored
+    job=dict(role='W',step=1,handoff_protocol=c.HANDOFF_PROTOCOL,
+        direct_materials=[],history=dict(view=dict(implementation_options=[])))
+    diagnostics=[]
+    assert c._accept_selected_inputs(c.workspace(tmp_path,1),authored,job,diagnostics)==[]
+    assert diagnostics==[dict(code='implementation_unresolved',subject=reference)]
+    assert c.read(raw)==authored
+
+
+@pytest.mark.parametrize('selection,keeps_inputs', [({},True),
+    (dict(implementation_selection=None),True),(dict(implementation_selection=[]),False),
+    (dict(implementation_selection=['W003-C001/artifacts/new.zip']),False)])
+def test_worker_input_selector_keeps_inheritance_null_clear_and_invalid_reference_semantics(tmp_path,selection,keeps_inputs):
+    retained=[dict(label='Frozen preceding input')]
+    job=dict(role='W',step=3,handoff_protocol=c.HANDOFF_PROTOCOL,
+        direct_materials=[],history={},selected_inputs=retained)
+    diagnostics=[]
+    result=c._accept_selected_inputs(c.workspace(tmp_path,3),selection,job,diagnostics)
+    assert result==(retained if keeps_inputs else [])
+    assert bool(diagnostics)==bool(selection.get('implementation_selection'))
+
+
 @pytest.mark.parametrize(('role','options'),[
     ('H',{}),('W',{}),('E',{}),('A',{}),('A',dict(review_enabled=True)),
     ('A',dict(advisory_assessment=True)),('A',dict(final_only=True)),

@@ -6,6 +6,10 @@ Standing Worker (W) contract rules referenced by task packet builders.
 
 implementation_selection: null keeps resolved inputs; [] clears; exact ID lists replace. Selection is atomic: any unresolved ID refuses the whole selection.
 
+## worker_implementation_reuse
+
+Optional implementation_selection selects only frozen prior input implementations. Omission keeps resolved inputs. {{> w_contracts#implementation_reuse}} Name newly registered deliverables in scientific_result, never in implementation_selection.
+
 ## research_memory_rule
 
 Use `exp memo` for durable cross-step findings, negatives, open questions or handoffs. Memos compile automatically when optional JSON `research_memory` is omitted or null. An empty question without rows or next_step clears memory. Full memory is at `/candidate_memory` in `lineage.indexes.research`. See exp help memo for CLI options.

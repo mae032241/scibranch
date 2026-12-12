@@ -587,6 +587,111 @@ def test_native_fetch_failure_is_not_inferred_from_scientific_text(tmp_path):
         progress=dict(phase='model', state='completed', thread_id='exact-session'))
 
 
+def test_exact_native_websocket_1012_projection_preserves_failure_vetoes_and_no_rejection():
+    source = dict(message(reason='error'), errorMessage='WebSocket closed 1012')
+    original = copy.deepcopy(source)
+    failure = pi.failure_projection(source, event_type='error')
+    assert failure['category'] == 'temporary' and failure['codes'] == ['connection_error']
+    assert failure['message_patterns'] == ['pi_native_websocket_closed_1012_v1']
+    assert failure['message'] == 'WebSocket closed 1012'
+    assert failure['statuses'] == [] and failure['not_accepted'] is False and source == original
+    for change in (dict(code='invalid_api_key'), dict(status=401)):
+        assert pi.failure_projection(dict(source, **change), event_type='error')['category'] == 'permanent'
+    malformed = dict(source, finalError='503: {broken}')
+    assert pi.failure_projection(malformed, event_type='error')['category'] == 'unknown'
+    for change in (dict(code='unrecognized_provider_failure'), dict(status=418), dict(status='418'),
+            dict(error=dict(code='unrecognized_provider_failure')),
+            dict(finalError='{"type":"error","error":{"code":"unrecognized_provider_failure"}}')):
+        retained = pi.failure_projection(dict(source, **change), event_type='error')
+        assert retained['category'] == 'unknown' and 'connection_error' not in retained['codes']
+
+
+@pytest.mark.parametrize('change', [dict(errorMessage='WebSocket closed 1011'),
+    dict(errorMessage='WebSocket closed 1012\n'), dict(errorMessage='Reported: WebSocket closed 1012'),
+    dict(errorMessage='WebSocket error'), dict(role='toolResult'), dict(stopReason='failed'),
+    dict(errorMessage=None, finalError='WebSocket closed 1012'),
+    dict(errorMessage=None, message='WebSocket closed 1012')])
+def test_websocket_1012_projection_requires_exact_native_assistant_error(change):
+    source = dict(message(reason='error'), errorMessage='WebSocket closed 1012')
+    assert pi.failure_projection(dict(source, **change), event_type='error')['category'] == 'unknown'
+    assert pi.failure_projection(dict(errorMessage='WebSocket closed 1012'))['category'] == 'unknown'
+
+
+@pytest.mark.parametrize('retry_end_before_final', [False, True])
+def test_native_websocket_1012_same_attempt_retry_settles_after_tools_without_losing_usage(
+        tmp_path, retry_end_before_final):
+    backend = bind_engine(tmp_path)
+    meter = pi_sessions.SessionUsage(tmp_path/'home', tmp_path/'workspace')
+    meter.use_events(backend.engine.usage)
+    failure = backend.event(dict(type='message_end', message=dict(message(reason='error'),
+        errorMessage='WebSocket closed 1012')))['failure']
+    backend.event(dict(type='auto_retry_start'))
+    if retry_end_before_final: backend.event(dict(type='auto_retry_end', success=True))
+    tool = dict(message(stamp=2, reason='toolUse'), content=[dict(type='toolCall', id='retry-tool',
+        name='read', arguments={})])
+    backend.event(dict(type='message_end', message=tool))
+    backend.event(dict(type='tool_execution_start', toolCallId='retry-tool'))
+    backend.event(dict(type='tool_execution_end', toolCallId='retry-tool', isError=False))
+    backend.event(dict(type='message_end', message=dict(role='toolResult', toolCallId='retry-tool',
+        toolName='read', timestamp=3, isError=False,
+        content=[dict(type='text', text='WebSocket closed 1012')], usage=AUX)))
+    backend.event(dict(type='message_end', message=message(stamp=4)))
+    if not retry_end_before_final: backend.event(dict(type='auto_retry_end', success=True))
+    assert backend.event(dict(type='agent_settled', aborted=False))['completed']
+    assert backend.combine_failures([failure], completed_before=1) is None
+    assert backend.combine_failures([failure], completed_before=None) is not None
+    assert backend.engine.session == 'exact-session' and backend.engine.failed is False
+    assert backend.engine.failures == [failure]  # Original accounting/evidence stays retained.
+    assert meter.snapshot()['tokens'] == {key: 3 * value + pi_sessions.usage_tokens(AUX)[key]
+        for key, value in pi_sessions.usage_tokens(USAGE).items()}
+
+
+@pytest.mark.parametrize('retry', ['absent', 'unproven', 'failed'])
+def test_native_websocket_1012_without_successful_retry_keeps_failure(tmp_path, retry):
+    backend = bind_engine(tmp_path)
+    failure = backend.event(dict(type='message_end', message=dict(message(reason='error'),
+        errorMessage='WebSocket closed 1012')))['failure']
+    if retry != 'absent': backend.event(dict(type='auto_retry_start'))
+    if retry == 'failed': backend.event(dict(type='auto_retry_end', success=False))
+    backend.event(dict(type='message_end', message=message(stamp=2)))
+    settled = backend.event(dict(type='agent_settled', aborted=False))
+    assert backend.combine_failures(backend.engine.failures,
+        completed_before=len(backend.engine.failures)) is not None
+    if retry == 'failed': assert not settled.get('completed')
+    assert failure['not_accepted'] is False
+
+
+@pytest.mark.parametrize('other,before', [('unknown', True), ('permanent', True),
+    ('unknown', False), ('permanent', False), ('later_websocket', False)])
+def test_websocket_retry_does_not_clear_separate_unrecovered_failure(tmp_path, other, before):
+    backend = bind_engine(tmp_path)
+    unrelated = dict(type='error', code='invalid_api_key' if other == 'permanent'
+        else 'unrecognized_provider_failure')
+    if before: failure = backend.event(unrelated)['failure']
+    backend.event(dict(type='message_end', message=dict(message(reason='error'),
+        errorMessage='WebSocket closed 1012')))
+    backend.event(dict(type='auto_retry_start'))
+    backend.event(dict(type='message_end', message=message(stamp=2)))
+    backend.event(dict(type='auto_retry_end', success=True))
+    if other == 'later_websocket':
+        failure = backend.event(dict(type='message_end', message=dict(message(stamp=3, reason='error'),
+            errorMessage='WebSocket closed 1012')))['failure']
+    elif not before:
+        failure = backend.event(unrelated)['failure']
+    backend.event(dict(type='message_end', message=message(stamp=4)))
+    settled = backend.event(dict(type='agent_settled', aborted=False))
+    retained = backend.combine_failures(backend.engine.failures, completed_before=2)
+    assert retained['category'] == failure['category']
+    assert backend.engine.recovered == ({1} if before else {0})
+    if other != 'later_websocket': assert not settled.get('completed')
+
+
+def test_native_websocket_diagnostic_is_not_inferred_from_normal_assistant_text(tmp_path):
+    backend = bind_engine(tmp_path)
+    assert 'failure' not in backend.event(dict(type='message_end', message=message('WebSocket closed 1012')))
+    assert backend.event(dict(type='agent_settled', aborted=False))['result_text'] == 'WebSocket closed 1012'
+
+
 def test_temporary_failure_needs_same_native_retry_proof(tmp_path):
     backend = bind_engine(tmp_path)
     failure = backend.event(dict(type='error', code='rate_limit_exceeded'))['failure']
@@ -700,6 +805,26 @@ append(dict(type='usage',id='shutdown',parentId='msg',timestamp=stamp,kind='cach
 (auth/'session-original.bin').write_bytes(path.read_bytes())
 '''
 
+RECOVERED_RETRY_RPC = FAKE_RPC.replace(
+    "  append(dict(type='message',id='msg',parentId='user',timestamp=stamp,message=msg))",
+    """  failed=dict(msg,content=[],stopReason='error',errorMessage='WebSocket closed 1012')
+  tool=dict(msg,timestamp=2,stopReason='toolUse',content=[dict(type='toolCall',
+   id='retry-tool',name='read',arguments={})])
+  tool_result=dict(role='toolResult',toolCallId='retry-tool',toolName='read',timestamp=3,
+   isError=False,content=[dict(type='text',text='Synthetic native tool result')])
+  parent='user'
+  for identity,value in (('failed',failed),('tool-use',tool),('tool-result',tool_result)):
+   append(dict(type='message',id=identity,parentId=parent,timestamp=stamp,message=value));parent=identity
+  msg['timestamp']=4
+  append(dict(type='message',id='msg',parentId=parent,timestamp=stamp,message=msg))""").replace(
+    "  emit(dict(type='message_end',message=msg));emit(dict(type='agent_end'))",
+    """  emit(dict(type='message_end',message=failed));emit(dict(type='auto_retry_start'))
+  emit(dict(type='auto_retry_end',success=True));emit(dict(type='message_end',message=tool))
+  emit(dict(type='tool_execution_start',toolCallId='retry-tool',toolName='read'))
+  emit(dict(type='tool_execution_end',toolCallId='retry-tool',toolName='read',isError=False))
+  emit(dict(type='message_end',message=tool_result))
+  emit(dict(type='message_end',message=msg));emit(dict(type='agent_end'))""")
+
 COLLECTOR = '''import json,sys
 from pathlib import Path
 from scidiscovery.research_loop import native
@@ -812,15 +937,16 @@ def collect_separately(root, *, timeout=40):
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('text,valid', [(FINAL, True), (' \n```json\n{broken}\n```\n\t', False)])
-def test_real_rpc_process_accepted_runner_exact_bytes_postexit_usage(tmp_path, monkeypatch, text, valid):
+@pytest.mark.parametrize('text,valid,fault', [(FINAL, True, ''), (' \n```json\n{broken}\n```\n\t', False, ''),
+    (FINAL, True, 'websocket_1012_recovered')])
+def test_real_rpc_process_accepted_runner_exact_bytes_postexit_usage(tmp_path, monkeypatch, text, valid, fault):
     require_namespace()
-    monkeypatch.delenv('PI_FIXTURE_FAULT', raising=False)
+    monkeypatch.setenv('PI_FIXTURE_FAULT', fault)
     agent = tmp_path/'fixture-agent'; agent.mkdir()
     monkeypatch.setenv('PI_CODING_AGENT_DIR', str(agent))
     monkeypatch.setenv('PI_FIXTURE_FINAL', text)
     monkeypatch.setenv('PI_FIXTURE_ORIGINAL_HOME', os.environ['HOME'])
-    launcher = tmp_path/'fake-pi'; launcher.write_text(FAKE_RPC); launcher.chmod(0o700)
+    launcher = tmp_path/'fake-pi'; launcher.write_text(RECOVERED_RETRY_RPC if fault else FAKE_RPC); launcher.chmod(0o700)
     root, job = prepare_instance(tmp_path, launcher)
     original_job = (root/'jobs/001.json').read_bytes()
     result = collect_separately(root)
@@ -829,13 +955,20 @@ def test_real_rpc_process_accepted_runner_exact_bytes_postexit_usage(tmp_path, m
     assert outcome['cleanup'] == 'observed_group_cleaned' and outcome['terminal_observed']
     assert outcome['native_backend'] == 'pi' and outcome['metering']['coverage'] == 'terminal'
     assert outcome['metering']['reporting_delay_unmeasured'] is False
-    assert c.read(record/'usage.json') == TOKENS
+    expected_tokens = TOKENS if not fault else {key: value + 2 * pi_sessions.usage_tokens(USAGE)[key]
+        for key, value in TOKENS.items()}
+    assert c.read(record/'usage.json') == expected_tokens
     assert (record/'science-output.json').read_bytes() == text.encode('utf-8')
     assert (root/'jobs/001.json').read_bytes() == original_job
     assert outcome['native_identity']['participant_scope'] == 'unsupported'
     stream = [json.loads(line) for line in (record/'native.jsonl').read_bytes().split(b'\n') if line]
     assert stream[0]['type'] == 'session' and stream[-1]['type'] == 'agent_settled'
     assert sum(row['type'] == 'agent_settled' for row in stream) == 1
+    if fault:
+        assert outcome['native_failure'] is None and outcome['thread_id'] == 'exact-session'
+        assert c.read(agent/'commands.json').count('prompt') == 1
+        assert sum(row['type'] == 'auto_retry_end' and row.get('success') is True for row in stream) == 1
+        assert not (record/'output-repair.json').exists()
     assert (agent/'runtime-marker').read_text() == 'ok'
     for name in ('auth.json', 'settings.json', 'models.json'):
         assert not (root/'native-homes/001'/name).exists()

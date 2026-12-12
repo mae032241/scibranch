@@ -575,14 +575,26 @@ def failure_projection(source, *, reason=None, event_type=None):
     failure = recovery.classify(event)
     # Exact native SDK diagnostics only: an assistant/tool's ordinary text is
     # never inspected, and a connection failure proves no request rejection.
-    if (not rejected and kind in {'error', 'turn.failed'}
-            and any(isinstance(text, str)
+    connection_pattern = None
+    if any(isinstance(text, str)
                 and re.fullmatch(r'fetch failed(?:: [^\r\n]+ \((?:ECONNRESET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET)\))?', text)
-                for text in (source.get('errorMessage'), source.get('finalError')))):
+                for text in (source.get('errorMessage'), source.get('finalError'))):
+        connection_pattern = 'pi_native_fetch_failed_v1'
+    elif (kind == 'error' and source.get('role') == 'assistant' and source.get('stopReason') == 'error'
+            and source.get('errorMessage') == 'WebSocket closed 1012'
+            and not failure['codes'] and not failure['statuses'] and not bodies
+            and not any(key in layer for layer in layers
+                for key in ('code', 'error_type', 'status', 'status_code', 'http_status_code'))):
+        # Pi's assistant error snapshot can precede its own successful retry.
+        # Existing same-attempt retry/final proof still owns supersession.
+        connection_pattern = 'pi_native_websocket_closed_1012_v1'
+    if not rejected and kind in {'error', 'turn.failed'} and connection_pattern is not None:
         connection = recovery.classify(dict(type=kind, code='connection_error'))
         failure = dict(failure, category=recovery.combine([failure, connection])['category'],
             codes=sorted(set(failure['codes']) | {'connection_error'}),
-            message_patterns=sorted(set(failure['message_patterns']) | {'pi_native_fetch_failed_v1'}))
+            message_patterns=sorted(set(failure['message_patterns']) | {connection_pattern}))
+        if connection_pattern == 'pi_native_websocket_closed_1012_v1':
+            failure['message'] = 'WebSocket closed 1012'
     if rejected and kind in {'error', 'turn.failed'} and failure['category'] != 'permanent': failure['category'] = 'unknown'
     return failure
 

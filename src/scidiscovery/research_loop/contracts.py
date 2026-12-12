@@ -45,6 +45,7 @@ PORTFOLIO_RESPONSE = (
 FINAL_COVERAGE_RESPONSE = (
     'finish/deliver: final_coverage[{mechanism_ref,status:deep|screened_pending|ruled_out|unexplored,reason}] for all refs.')
 IMPLEMENTATION_REUSE = prompts.load('w_contracts', 'implementation_reuse')
+W_IMPLEMENTATION_REUSE = prompts.load('w_contracts', 'worker_implementation_reuse')
 STAGE_INTENT_HEADER = 'stage_intent says what happens after this response:\n'
 # The same text for every ordinary W task. A Codex developer instruction carries
 # it once per thread; the per-task stage_response remains the binding copy.
@@ -90,6 +91,24 @@ def implementation_navigation(job):
 
 def implementation_guidance(job):
     return ' '.join(filter(None,(implementation_navigation(job),IMPLEMENTATION_REUSE)))
+
+
+def worker_implementation_guidance(job):
+    """Offer input selection only when the frozen task can have prior inputs.
+
+    An empty direct preview does not exclude older choices in a nonempty
+    historical prefix. This is presentation only; selection acceptance is separate.
+    """
+    history=job.get('history',{});view=history.get('view',{})
+    for source in (job,view):
+        omitted=source.get('implementation_options_omitted_count',0)
+        if source.get('implementation_options') or type(omitted) is int and omitted>0:
+            return W_IMPLEMENTATION_REUSE
+    count=history.get('prefix',{}).get('count',view.get('node_count',0))
+    if (job.get('selected_inputs') or job.get('material_refs') or history.get('nodes')
+            or type(count) is int and count>0):
+        return W_IMPLEMENTATION_REUSE
+    return ''
 
 
 def read(path: Path):
@@ -553,6 +572,7 @@ def response_instructions(job):
         fields.pop('implementation_reuse')
         navigation=implementation_navigation(job)
         if navigation:fields['implementation_navigation']=navigation
+        implementation_reuse=worker_implementation_guidance(job)
         context=(job.get('worker_fragment_policy') or {}).get('context')
         options=response_options(job)
         ordinary_research=options['worker_evidence_consultation']
@@ -566,16 +586,17 @@ def response_instructions(job):
                 else 'decision=final A before delivery. ')
             +consult_intents
             +' require a nonblank consultation_question. Replies return as advice.\n'
-            +IMPLEMENTATION_REUSE+'\n'+RESEARCH_MEMORY_RULE+'\n'
+            +(implementation_reuse+'\n' if implementation_reuse else '')
+            +RESEARCH_MEMORY_RULE+'\n'
             'Continuation context: '+(context if isinstance(context,str) else json.dumps(context,ensure_ascii=False,separators=(',',':'))
                 if job.get('worker_fragment_policy') else 'unavailable')
             +'.'
-            +(' For decision, name the registered, self-contained candidate and intended use; cite exact originals, '
+            +(' For decision, name the registered, self-contained candidate and intended use in scientific_result; cite exact originals, '
                 'comparisons, conditions and metric computation to reproduce key claims. State gaps and limits; '
                 'if none is deliverable, report why. Put scoped advice questions in consultation_question.'
                 if ordinary_research and job.get('worker_delivery_owner') is True else
                 ' For whole-package delivery readiness, use decision even with unresolved concerns. Nominate the '
-                'preferred candidate and intended use; give decisive comparisons with conditions and metrics. In '
+                'preferred candidate and intended use in scientific_result; give decisive comparisons with conditions and metrics. In '
                 'scientific_result and limitations, cite open concerns with exact evidence and what would change your next step. '
                 'For scoped advice, put the concrete gap in consultation_question.' if ordinary_research else ''))
         from . import worker_research

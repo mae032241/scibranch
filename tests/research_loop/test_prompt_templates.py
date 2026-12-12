@@ -592,3 +592,65 @@ def test_pyproject_packages_markdown_prompt_data():
     data = tomllib.loads((REPO_ROOT / 'pyproject.toml').read_text(encoding='utf-8'))
     package_data = data['tool']['setuptools']['package-data']
     assert '*.md' in package_data['scidiscovery.research_loop.prompts']
+
+
+@pytest.mark.parametrize('delivery_owner', [False, True])
+@pytest.mark.parametrize('empty_history', [False, True])
+def test_first_worker_omits_input_selector_and_names_deliverable_in_scientific_result(delivery_owner, empty_history):
+    job=dict(role='W',step=1,worker_delivery_owner=delivery_owner,
+        implementation_options=[],implementation_options_omitted_count=0,
+        selected_inputs=[],material_refs=[])
+    if empty_history:
+        job['history']=dict(prefix=dict(count=0),view=dict(node_count=0,
+            implementation_options=[],implementation_options_omitted_count=0))
+    response=contracts.response_instructions(job)
+    stage=response['stage_response']
+    assert 'implementation_selection' not in stage
+    assert 'implementation_reuse' not in response
+    assert 'implementation_navigation' not in response
+    assert 'candidate and intended use in scientific_result' in stage
+    assert contracts.RESEARCH_MEMORY_RULE in stage
+    assert 'consultation_question' in stage
+
+
+@pytest.mark.parametrize('frozen_inputs', [
+    dict(implementation_options=[dict(id='W001-I001')]),
+    dict(implementation_options_omitted_count=3),
+    dict(history=dict(view=dict(implementation_options=[dict(id='W001-I001')]))),
+    dict(history=dict(view=dict(implementation_options=[],implementation_options_omitted_count=3,
+        indexes=dict(nodes='inputs/history/nodes/001/index.json')))),
+    dict(selected_inputs=[dict(label='Retained input')]),
+    dict(material_refs=[dict(list_ref=dict(path='retained-materials.json'),ids=['material-1'])]),
+    # Direct options can be empty while an older exact implementation remains
+    # addressable through the frozen prefix, outside the compact preview.
+    dict(history=dict(prefix=dict(count=3),view=dict(node_count=3,implementation_options=[]))),
+    dict(history=dict(view=dict(node_count=3,implementation_options=[]))),
+    dict(history=dict(nodes=[dict(step=1)],view=dict(implementation_options=[]))),
+])
+def test_worker_with_frozen_history_distinguishes_input_selection_from_new_deliverable(frozen_inputs):
+    import copy
+    job=dict(role='W',step=4,**frozen_inputs)
+    original=copy.deepcopy(job)
+    response=contracts.response_instructions(job)
+    stage=response['stage_response']
+    assert contracts.W_IMPLEMENTATION_REUSE in stage
+    assert 'selects only frozen prior input implementations' in stage
+    assert 'Omission keeps resolved inputs' in stage
+    assert contracts.IMPLEMENTATION_REUSE in stage
+    assert 'Name newly registered deliverables in scientific_result, never in implementation_selection' in stage
+    assert job==original
+
+
+def test_worker_input_selection_prompt_change_preserves_correction_and_consultation_contracts():
+    correction=dict(role='W',step=3,evidence_return=delivery_review.make('delivery_correction',2,1))
+    stage=contracts.response_instructions(correction)['stage_response']
+    assert stage.endswith(contracts.IMPLEMENTATION_REUSE)
+    assert 'leave search_plan null or omitted' in stage
+    assert contracts.W_IMPLEMENTATION_REUSE not in stage
+    for role in ('H','A','E'):
+        response=contracts.response_instructions(dict(role=role,purpose='worker_consultation'))
+        assert 'carry forward unchanged' in response['implementation_reuse']
+        assert 'cannot clear or replace those inputs' in response['implementation_reuse']
+    for role in ('H','E'):
+        response=contracts.response_instructions(dict(role=role))
+        assert response['implementation_reuse']==contracts.IMPLEMENTATION_REUSE
