@@ -65,6 +65,17 @@ def test_publication_fault_exposes_only_complete_generations(tmp_path, monkeypat
     assert not list(tmp_path.glob('.*.partial'))
 
 
+def test_ephemeral_replacement_is_complete_private_and_unsynced(tmp_path, monkeypatch):
+    path = tmp_path / 'projection.json'
+    path.write_bytes(b'old generation')
+    monkeypatch.setattr(files.os, 'fsync', lambda *args: pytest.fail('Ephemeral replacement must not fsync'))
+    with path.open('rb') as previous:
+        files.replace_ephemeral_bytes(path, b'complete new generation', mode=0o400)
+        assert previous.read() == b'old generation'
+        assert path.read_bytes() == b'complete new generation'
+    assert stat.S_IMODE(path.stat().st_mode) == 0o400
+
+
 @pytest.mark.parametrize('same_bytes', [False, True])
 def test_concurrent_original_publication_is_exclusive_and_explicitly_idempotent(tmp_path, monkeypatch, same_bytes):
     path = tmp_path / 'receipt.json'

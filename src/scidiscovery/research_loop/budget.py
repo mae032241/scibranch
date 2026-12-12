@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import time
 
-from . import accepted_budget, budget_limits, contracts, history, originals, delivery_review
+from . import accepted_budget, atomic_files, budget_limits, contracts, history, originals, delivery_review
 
 CONSULTATION_SOFT_MAX_SECONDS = 300.0
 CONSULTATION_SOFT_MIN_SECONDS = 60.0
@@ -3372,7 +3372,7 @@ def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observa
             old=contracts.read(contracts.regular(path))
             if old.get('stage_anchor')!=task or old.get('scope')!=value['scope']:
                 raise ValueError('Host review projection binding changed')
-        contracts.write(path,value);path.chmod(0o400)
+        atomic_files.replace_ephemeral_bytes(path,contracts.json_bytes(value),mode=0o400)
         return dict(mode=mode,targets=projected_targets,advice_targets=targets,duration=duration,direction_review=direction_review,
             research_investment=investment,investment_notice=investment_notice)
     finally:os.close(fd)

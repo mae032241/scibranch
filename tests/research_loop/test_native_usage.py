@@ -13,14 +13,20 @@ THREAD = '01a13eb3-81b8-74e2-97f7-84e8f170ab5d'
 def test_live_usage_publication_skips_repeats_and_retries_after_failed_replace(tmp_path, monkeypatch):
     from scidiscovery.research_loop import atomic_files, native
     replace = atomic_files.replace_bytes
+    ephemeral_replace = atomic_files.replace_ephemeral_bytes
     writes = dict.fromkeys(('usage.json', 'usage-observation.json'), 0)
+    durable_observations = 0
     fail = False
-    def persist(path, payload, **kwargs):
+    def persist(path, payload, *, ephemeral=False, **kwargs):
+        nonlocal durable_observations
         writes[path.name] += 1
-        replace(path, payload, **kwargs)
+        durable_observations += path.name == 'usage-observation.json' and not ephemeral
+        (ephemeral_replace if ephemeral else replace)(path, payload, **kwargs)
         if fail:
             raise OSError('directory fsync failed after replacement')
     monkeypatch.setattr(atomic_files, 'replace_bytes', persist)
+    monkeypatch.setattr(atomic_files, 'replace_ephemeral_bytes',
+        lambda path, payload, **kwargs: persist(path, payload, ephemeral=True, **kwargs))
     meter = dict(input_tokens=0, cached_input_tokens=0, output_tokens=0)
     observation, published = dict(coverage='live'), {}
     def publish(*, observed=True):
@@ -40,6 +46,12 @@ def test_live_usage_publication_skips_repeats_and_retries_after_failed_replace(t
     publish(); publish()
     assert writes == {'usage.json': 3, 'usage-observation.json': 2}
     assert json.loads((tmp_path / 'usage.json').read_bytes()) == meter
+    assert durable_observations == 0
+    for binding in (dict(thread_id=THREAD), None):
+        observation['session_binding'] = binding
+        publish(); publish()
+    assert durable_observations == 2
+    assert json.loads((tmp_path / 'usage-observation.json').read_bytes()) == observation
 
 
 def metadata(tmp_path, *, attempt=0, session=None, context_state=None):

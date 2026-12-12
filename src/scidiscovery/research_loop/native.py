@@ -1328,18 +1328,27 @@ def _output_repair_tool(job, session, tool, outcome, *, legacy_argv=None):
 
 
 def _publish_live_usage(record, meter, observation, *, observed, published):
-    """Skip only identical bytes already persisted by this native attempt."""
+    """Deduplicate live projections while retaining interrupted-resume facts."""
+    # Interrupted continuation reads session_binding from this same slot.
+    # Once seen, retain durability even if a later fault removes the binding;
+    # otherwise a power loss could resurrect a stale resumable generation.
+    # Keep this sticky before attempting a write, including failed replacements.
+    if observation.get('session_binding') is not None:
+        published['session_binding_seen'] = True
     for name, value in (('usage.json', meter), ('usage-observation.json', observation)):
         if name == 'usage.json' and not observed:
             continue
-        # Retain all fields and the same bytes and durable publisher as write.
+        # Retain all fields and the same bytes as the durable final publisher.
         payload = json_bytes(value)
         if published.get(name) == payload:
             continue
         # Replacement can succeed before directory fsync fails. Do not retain
         # an old generation that might no longer describe the durable slot.
         published.pop(name, None)
-        atomic_files.replace_bytes(record / name, payload)
+        replace = (atomic_files.replace_bytes
+            if name == 'usage.json' or published.get('session_binding_seen')
+            else atomic_files.replace_ephemeral_bytes)
+        replace(record / name, payload)
         published[name] = payload
 
 

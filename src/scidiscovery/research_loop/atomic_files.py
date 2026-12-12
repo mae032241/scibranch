@@ -35,10 +35,11 @@ def _temporary(path):
         temporary.unlink(missing_ok=True)
 
 
-def _finish(output, mode):
+def _finish(output, mode, *, durable=True):
     output.flush()
     os.fchmod(output.fileno(), mode)
-    os.fsync(output.fileno())
+    if durable:
+        os.fsync(output.fileno())
 
 
 @contextmanager
@@ -75,12 +76,22 @@ def publish_bytes(path, payload, *, mode=0o400, existing_ok=False):
 
 def replace_bytes(path, payload, *, mode=0o600):
     """Replace a mutable state slot with one complete durable generation."""
+    _replace_bytes(path, payload, mode=mode, durable=True)
+
+
+def replace_ephemeral_bytes(path, payload, *, mode=0o600):
+    """Atomically replace a rebuildable live projection without syncing it."""
+    _replace_bytes(path, payload, mode=mode, durable=False)
+
+
+def _replace_bytes(path, payload, *, mode, durable):
     path = Path(path)
     with _temporary(path) as (temporary, output):
         output.write(payload)
-        _finish(output, mode)
+        _finish(output, mode, durable=durable)
         os.replace(temporary, path)
-        _sync_directory(path.parent)
+        if durable:
+            _sync_directory(path.parent)
 
 
 def _generation(info):
