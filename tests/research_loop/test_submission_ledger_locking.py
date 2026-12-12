@@ -12,6 +12,34 @@ from scidiscovery.research_loop import submission_ledger
 pytestmark = pytest.mark.process_e2e
 
 
+def test_retained_writer_is_lazy_reuses_transactions_and_closes_sidecars(tmp_path, monkeypatch):
+    path = tmp_path / 'host-runtime/submission-ledger.sqlite'
+    opens = []
+    connect = submission_ledger._connect_write
+
+    def observe_open(candidate):
+        opens.append(candidate)
+        return connect(candidate)
+
+    monkeypatch.setattr(submission_ledger, '_connect_write', observe_open)
+    book = submission_ledger.SubmissionLedger(path, retain_writer=True)
+    assert book.get(1, 'S001') is None
+    assert not path.parent.exists() and opens == []
+    try:
+        book.reserve(1, 'S001', attempt=0, command='run', request_bytes=b'{}', config_sha256='a' * 64)
+        book.bind_call(1, 'S001', 'original')
+        book.record_response(1, 'S001', state='unknown', response_code=2,
+            response_json=dict(status='unknown', call_id='original'))
+        independent = submission_ledger.SubmissionLedger(path)
+        assert independent.get(1, 'S001')['response']['call_id'] == 'original'
+        assert opens == [path]
+        assert Path(str(path) + '-wal').exists() and Path(str(path) + '-shm').exists()
+    finally:
+        book.close()
+    assert not Path(str(path) + '-wal').exists() and not Path(str(path) + '-shm').exists()
+    assert submission_ledger.SubmissionLedger(path).get(1, 'S001')['state'] == 'unknown'
+
+
 def test_private_file_mode_normalizes_unsupported_chmod_after_symlink_replacement(tmp_path, monkeypatch):
     path = tmp_path / 'submission-ledger.sqlite'
     path.write_bytes(b'Original ledger inode.\n')

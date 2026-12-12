@@ -2,8 +2,9 @@
 
 The ledger owns per-instance submission reservation, host-assigned monotonic
 sequence numbers, call/staging bindings, and response state transitions.
-Connections are strictly short-lived per operation and are never held across
-process forks or external I/O.
+Connections normally live for one operation. The bridge can retain one lazy
+writer for its service lifetime; its transactions remain individually bounded
+and the connection cannot be used across a process fork.
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ from pathlib import Path
 import posixpath
 import sqlite3
 import stat
+import threading
 import time
 from typing import Any
 import urllib.parse
@@ -384,8 +386,8 @@ def _run_read(path: Path, *, read_only: bool, query, strict_zero_write=False):
 
 
 @contextmanager
-def _write_transaction(path: Path):
-    conn = _connect_write(path)
+def _write_transaction(path: Path, *, connection: sqlite3.Connection | None = None):
+    conn = _connect_write(path) if connection is None else connection
     try:
         with _transaction(conn):
             yield conn
@@ -397,7 +399,8 @@ def _write_transaction(path: Path):
         try:
             _ensure_private_ledger_modes(path)
         finally:
-            conn.close()
+            if connection is None:
+                conn.close()
 
 
 @contextmanager
@@ -572,10 +575,77 @@ def _serialize_result_ref(result_ref: Any) -> tuple[str | None, dict[str, Any] |
 
 
 class SubmissionLedger:
-    """Short-lived SQLite accessor for one instance's host-private submission ledger."""
+    """SQLite accessor with an optional bridge-owned, lazily opened writer.
 
-    def __init__(self, path: Path) -> None:
+    Retention does not change read-only access or transaction durability. The
+    owner must close a retained writer before its service lifetime ends.
+    """
+
+    def __init__(self, path: Path, *, retain_writer: bool = False) -> None:
         self.path = Path(path)
+        self._retain_writer = retain_writer
+        self._writer_pid = os.getpid()
+        self._writer_thread = threading.get_ident()
+        self._writer: sqlite3.Connection | None = None
+        self._writer_identity: tuple[int, int] | None = None
+        self._closed = False
+
+    def _check_writer_owner(self) -> None:
+        # Inherited SQLite connections must never be used or closed after fork.
+        if os.getpid() != self._writer_pid:
+            raise IntegrityError('Retained submission ledger cannot be used across a process fork')
+        if threading.get_ident() != self._writer_thread:
+            raise IntegrityError('Retained submission ledger requires its owning thread')
+
+    def _check_writer_identity(self) -> None:
+        if not _check_ledger_files(self.path, must_exist=True):
+            raise IntegrityError('Retained submission ledger disappeared')
+        try:
+            info = self.path.lstat()
+        except OSError as error:
+            raise IntegrityError('Retained submission ledger is unreadable') from error
+        identity = (info.st_dev, info.st_ino)
+        if self._writer_identity is None:
+            self._writer_identity = identity
+        elif identity != self._writer_identity:
+            raise IntegrityError('Retained submission ledger file identity changed')
+
+    def close(self) -> None:
+        """Release this service's writer, including its final WAL checkpoint."""
+        self._check_writer_owner()
+        self._closed = True
+        if self._writer is not None:
+            writer, self._writer = self._writer, None
+            writer.close()
+
+    @contextmanager
+    def _write_transaction(self):
+        if not self._retain_writer:
+            with _write_transaction(self.path) as conn:
+                yield conn
+            return
+        self._check_writer_owner()
+        if self._closed:
+            raise IntegrityError('Retained submission ledger is closed')
+        try:
+            if self._writer is None and self._writer_identity is not None:
+                self._check_writer_identity()
+            if self._writer is None:
+                self._writer = _connect_write(self.path)
+            self._check_writer_identity()
+            _ensure_private_ledger_modes(self.path)
+            _verify_schema(self._writer)
+            with _write_transaction(self.path, connection=self._writer) as conn:
+                yield conn
+        except BaseException as error:
+            # In particular, a failed COMMIT must not leave a transaction
+            # alive for a later operation. Keep the inode binding on retry.
+            if self._writer is not None:
+                writer, self._writer = self._writer, None
+                writer.close()
+            if isinstance(error, sqlite3.DatabaseError):
+                raise IntegrityError('Submission ledger database is malformed or unreadable') from error
+            raise
 
     def reserve(
         self,
@@ -607,7 +677,7 @@ class SubmissionLedger:
         source_path = _validate_str(source_path, label='source_path', optional=True)
         destination_path = _validate_str(destination_path, label='destination_path', optional=True)
 
-        with _write_transaction(self.path) as conn:
+        with self._write_transaction() as conn:
             existing = conn.execute(
                 'SELECT * FROM submissions WHERE step = ? AND submission_ref = ?', (step, submission_ref),
             ).fetchone()
@@ -646,7 +716,7 @@ class SubmissionLedger:
         call_id = _validate_str(call_id, label='call_id')
         if not isinstance(state, str) or state not in _DISPATCH_STATES:
             raise IntegrityError('Submission bind_call requires a non-terminal active state')
-        with _write_transaction(self.path) as conn:
+        with self._write_transaction() as conn:
             _, parsed = _load_mutable_row(conn, step, submission_ref, call_id=call_id, allowed_states=_BINDABLE_STATES)
             now = time.time()
             conn.execute(
@@ -681,7 +751,7 @@ class SubmissionLedger:
         source_path = _validate_str(source_path, label='source_path', optional=True)
         staged_identity_json = _dumps_json(validated_identity) if validated_identity is not None else None
 
-        with _write_transaction(self.path) as conn:
+        with self._write_transaction() as conn:
             row, parsed = _load_mutable_row(conn, step, submission_ref, call_id=call_id, allowed_states=_BINDABLE_STATES)
             if parsed['staged_file_identity'] is not None and parsed['staged_file_identity'] != validated_identity:
                 raise IntegrityError('Submission record is already bound to a different staged_file_identity')
@@ -745,7 +815,7 @@ class SubmissionLedger:
         if type(allow_recovery_transition) is not bool:
             raise ValueError('allow_recovery_transition must be a boolean')
 
-        with _write_transaction(self.path) as conn:
+        with self._write_transaction() as conn:
             row, parsed = _load_mutable_row(
                 conn, step, submission_ref, call_id=call_id,
                 terminal_message='Terminal submission record cannot be overwritten',

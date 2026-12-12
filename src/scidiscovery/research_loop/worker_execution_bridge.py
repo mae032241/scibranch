@@ -236,6 +236,12 @@ def _publish(path, data):
     if len(data)>MAX_BYTES:raise ValueError('Execution message exceeds its declared bound')
     path=Path(path)
     if path.resolve()!=path:raise ValueError('Exact ordinary response path required')
+    if path.name == 'response.json':
+        # Replies project the durable ledger; a missing reply is recovered by
+        # its original submission. This slot is not an execution acknowledgement.
+        from .atomic_files import replace_ephemeral_bytes
+        replace_ephemeral_bytes(path, data)
+        return
     temporary=None
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent,prefix='.submission-',delete=False) as stream:
@@ -557,13 +563,16 @@ def _execute(server, arguments, *, submission_ref=None, ledger_context=None, not
     from . import experiments as e
     config = _configuration(server)
     arguments = _arguments(arguments, server.work, config)
-    from . import contracts as c, experiment_client, budget, budget_limits
+    from . import contracts as c, experiment_client, budget, budget_limits, atomic_files
     shared_deadline = _bridge_deadline(experiment_client.root_for_configuration(config), config)
     operation_seconds = (e.collection_operation_seconds(config)
         if arguments[:1] in (['collect'], ['reconcile']) else config['max_seconds'])
     deadline = budget_limits.minimum(shared_deadline,
         time.clock_gettime(time.CLOCK_BOOTTIME) + operation_seconds + 8)
-    c.write(server.record / 'bridge-operation.json', dict(boot_id=budget.clock_stamp()['boot_id'], deadline_boottime=deadline))
+    # This atomic deadline marker is consumed only while the bridge is alive;
+    # it is not an execution acknowledgement that needs crash durability.
+    atomic_files.replace_ephemeral_bytes(server.record / 'bridge-operation.json', c.json_bytes(dict(
+        boot_id=budget.clock_stamp()['boot_id'], deadline_boottime=deadline)))
     if server.stop.is_set():
         return _unknown(note='The original task submission lifetime ended before command dispatch. '
             'No command response was acquired; inspect the original submission and reconcile any original call without replay.')
@@ -582,9 +591,9 @@ def _execute(server, arguments, *, submission_ref=None, ledger_context=None, not
         if not accepted.get('execution_authority'):
             # Retain the local call's finite max_seconds and existing wait(5)
             # plus group-cleanup(3) grace within the frozen shared permission.
-            c.write(server.record / 'bridge-operation.json', dict(boot_id=budget.clock_stamp()['boot_id'],
+            atomic_files.replace_ephemeral_bytes(server.record / 'bridge-operation.json', c.json_bytes(dict(boot_id=budget.clock_stamp()['boot_id'],
                 deadline_boottime=budget_limits.minimum(shared_deadline,
-                    time.clock_gettime(time.CLOCK_BOOTTIME) + config['max_seconds'] + 8)))
+                    time.clock_gettime(time.CLOCK_BOOTTIME) + config['max_seconds'] + 8))))
         return server.launch(config, accepted, command, cwd)
     trusted_launch.check_available = getattr(server.launch, 'check_available', lambda: None)
     token = _LOCAL_LAUNCH.set(trusted_launch)
@@ -2115,7 +2124,8 @@ def _bridge_process(server,initial,parent_pid,ready):
             if descriptor>=3 and descriptor!=ready:
                 try:os.close(descriptor)
                 except OSError:pass
-        server.ledger=submission_ledger.SubmissionLedger(server.ledger_path)
+        # Construct after fork, but do not open/create a ledger for idle tasks.
+        server.ledger=submission_ledger.SubmissionLedger(server.ledger_path, retain_writer=True)
         identity=runtime.process_identity(os.getpid(),server.identity)
         c.write(server.record/'bridge-process.json',identity)
         (server.record/'bridge-outcome.json').unlink(missing_ok=True)
@@ -2139,6 +2149,8 @@ def _bridge_process(server,initial,parent_pid,ready):
         try:
             identity=runtime.process_identity(os.getpid(),server.identity)
             cleanup=_cleanup_bridge_children(identity)
+            ledger=getattr(server,'ledger',None)
+            if ledger is not None:ledger.close()
             c.write(server.record/'bridge-outcome.json',dict(process=identity,cleanup=cleanup))
         finally:os._exit(0)
 
