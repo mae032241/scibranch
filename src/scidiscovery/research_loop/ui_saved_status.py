@@ -312,7 +312,7 @@ def _usage(root, numbers, memo=None):
             metadata = outcome.get('metering')
             if metadata is not None and not isinstance(metadata, dict):
                 raise ValueError('Saved native outcome metering must be an object')
-            if not metadata:
+            if metadata is None:
                 metadata = _saved_read(record / 'usage-observation.json', cache,
                     reader=native_usage.read_observation_or_unknown) or {}
             if numbers and step == numbers[-1]:
