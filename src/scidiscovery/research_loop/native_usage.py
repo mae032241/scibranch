@@ -78,11 +78,17 @@ class MetadataUnavailable(ValueError):
 
 
 def read_observation(path):
-    """Read a replaceable projection without weakening original path checks."""
+    """Distinguish an absent projection from an invalid present path or value."""
     from . import contracts
-    original = contracts.regular(Path(path))
+    path = Path(path)
     try:
-        value = contracts.read(original)
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise MetadataUnavailable('usage_observation_unavailable')
+    try:
+        value = contracts.read(path)
     except (json.JSONDecodeError, UnicodeError, RecursionError) as error:
         raise MetadataUnavailable('usage_observation_unavailable') from error
     if not isinstance(value, dict):

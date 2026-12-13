@@ -16,18 +16,19 @@ def _read(path, default=None):
     return c.read(path) if path.exists() else default
 
 
-def _saved_read(path, memo, default=None):
+def _saved_read(path, memo, default=None, *, reader=None):
     """UI-only immutable record memo; never used by control admission."""
     if memo is None:
-        return _read(path, default)
+        return _read(path, default) if reader is None else reader(path)
     with memo_lock(memo):
-        return _memo_read(path, memo, default)
+        return _memo_read(path, memo, default, reader=reader)
 
 
-def _memo_read(path, memo, default=None):
+def _memo_read(path, memo, default=None, *, reader=None):
     key = str(path)
+    inspect = path.stat if reader is None else path.lstat
     try:
-        info = path.stat()
+        info = inspect()
     except FileNotFoundError:
         memo.pop(key, None)
         return default
@@ -36,9 +37,9 @@ def _memo_read(path, memo, default=None):
     if saved is not None and saved[0] == identity:
         return copy.deepcopy(saved[1])
     memo.pop(key, None)
-    value = c.read(path)
+    value = c.read(path) if reader is None else reader(path)
     try:
-        after = path.stat()
+        after = inspect()
     except FileNotFoundError:
         return value
     if identity != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
@@ -308,11 +309,14 @@ def _usage(root, numbers, memo=None):
             cache = memo if terminal else None
             value = _saved_read(record / 'usage.json', cache)
             outcome = _native_outcome(record, memo)
-            observation = ((_saved_read(record / 'usage-observation.json', cache) or {})
-                if not outcome.get('metering') or step == numbers[-1] else {})
-            metadata = outcome.get('metering') or observation
+            metadata = outcome.get('metering')
+            if metadata is not None and not isinstance(metadata, dict):
+                raise ValueError('Saved native outcome metering must be an object')
+            if not metadata:
+                metadata = _saved_read(record / 'usage-observation.json', cache,
+                    reader=native_usage.read_observation_or_unknown) or {}
             if numbers and step == numbers[-1]:
-                latest = (step, record, observation)
+                latest = (step, record, metadata)
             if value is None or metadata.get('coverage') == 'unknown':
                 if step not in unknown:
                     unknown.append(step)

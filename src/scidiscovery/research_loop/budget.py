@@ -3256,7 +3256,7 @@ def review_configuration(root,job):
     meter=contracts.read(record/'usage.json') if observed else dict(input_tokens=0,cached_input_tokens=0,output_tokens=0)
     outcome_present=(record/'native-outcome.json').exists()
     context_observation=contracts.native_outcome(record).get('metering') if outcome_present else None
-    if context_observation is None and (record/'usage-observation.json').exists():
+    if context_observation is None:
         from .native_usage import read_observation_or_unknown
         context_observation=read_observation_or_unknown(record/'usage-observation.json')
     head=accepted_budget.read(root);stamp=clock_stamp()

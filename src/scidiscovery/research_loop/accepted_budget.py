@@ -1241,7 +1241,7 @@ def usage(root, *, head=None):
         outcome_present=outcome.exists()
         metadata=c.native_outcome(record).get('metering') if outcome_present else None
         observation=record/'usage-observation.json'
-        if metadata is None and observation.exists():
+        if metadata is None:
             from .native_usage import read_observation_or_unknown
             metadata=read_observation_or_unknown(observation)
         observed=dict(record=current['record'],meter=c.read(meter) if meter.exists() else None,

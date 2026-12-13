@@ -2808,7 +2808,8 @@ def client(directory, arguments, *, wait_seconds=None, same_turn_wait=False,
         if unpublished:
             blocking=next_response['result'].get('blocking_submission_ref')
             if isinstance(blocking,str):
-                response=dict(response,result=dict(response['result'],blocking_submission_ref=blocking))
+                response=dict(response,result=dict(response['result'],blocking_submission_ref=blocking,
+                    polling_blocked=dict(reason='submission_slot_pending')))
         wall_remaining=_research_wall_remaining(wall_deadline)
         if (wall_remaining is not None and wall_remaining<=CLIENT_RECEIPT_SECONDS
                 and (unpublished or next_response['result'].get('handoff',{}).get('reason')=='original_submission_response_pending')):

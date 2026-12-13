@@ -971,7 +971,7 @@ def _complete_reported_tokens(root,step):
         value=c.read(c.regular(record/'usage.json'))
         if _usage_event(dict(type='turn.completed',usage=value))!=value:return None,'meter_unavailable'
         metadata=outcome.get('metering')
-        if metadata is None and (record/'usage-observation.json').exists():
+        if metadata is None:
             try:metadata=read_observation(record/'usage-observation.json')
             except MetadataUnavailable:return None,'terminal_coverage_unavailable'
         if not isinstance(metadata,dict) or metadata.get('coverage')!='terminal':return None,'terminal_coverage_unavailable'
@@ -1778,11 +1778,14 @@ def run_native(root: Path, step: int, attempt=0):
                 # rechecked by the new invocation's actual preflight.
                 context_state=None
                 empty_predecessor_context=True
-        elif (prior_record / 'usage-observation.json').exists():
-            try:context_state = read_observation(prior_record / 'usage-observation.json').get('context_windows')
+        else:
+            try:
+                prior_observation = read_observation(prior_record / 'usage-observation.json')
+                if prior_observation is not None:
+                    context_state = prior_observation.get('context_windows')
+                    if isinstance(context_state, dict):
+                        context_state = dict(context_state, coverage='unknown', reason='context_history_unavailable')
             except MetadataUnavailable:context_state = None
-            if isinstance(context_state, dict):
-                context_state = dict(context_state, coverage='unknown', reason='context_history_unavailable')
         if intent.get('worker_continuation') and origin_intent.get('worker_context_state') is not None:
             context_state=origin_intent['worker_context_state']
         if context_state is None and not empty_predecessor_context:
