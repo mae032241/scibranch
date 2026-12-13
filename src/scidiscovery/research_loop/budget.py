@@ -3009,7 +3009,8 @@ def _advice_duration(intent, limits):
 
 
 def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author_limits=None,
-        author_start_seconds=None, author_start_tokens=None, notice_channel=None, context_observation=None):
+        author_start_seconds=None, author_start_tokens=None, notice_channel=None, context_observation=None,
+        published_hint=None):
     """Optional replaceable advice; never read as a grant, meter or evidence."""
     from . import author_closeout, budget_notice, checkpoint
     review=publish_review(root,job,intent,limits,meter,facts=facts,observed=observed,
@@ -3186,7 +3187,23 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
             if isinstance(hint.get(key),dict):
                 hint[key]={field:hint[key][field] for field in fields if field in hint[key]}
         data=(json.dumps(hint,ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n').encode()
-    if len(data)>4096:return  # Optional advice must not interrupt accepted native work.
+    if len(data)>4096:
+        if published_hint is not None:published_hint.clear()
+        return  # Optional advice must not interrupt accepted native work.
+    if published_hint is not None:
+        # This native attempt owns the last successful projection. Keep unknown
+        # time values and every notice/context fact; only numeric clocks may lag.
+        projection=dict(hint)
+        for key in ('updated_at_unix','shared_active_seconds_remaining','current_work_active_seconds_available'):
+            if type(projection.get(key)) in (int,float):projection.pop(key)
+        node=projection.get('node_soft_target')
+        if isinstance(node,dict) and type(node.get('active_seconds')) in (int,float):
+            node=dict(node);node.pop('active_seconds');projection['node_soft_target']=node
+        projection=json.dumps(projection,ensure_ascii=False,separators=(',',':'),allow_nan=False).encode()
+        published_at=published_hint.get('published_at')
+        if (published_at is not None and 0<=time.monotonic()-published_at<5
+                and published_hint.get('facts')==projection):return
+        published_hint.clear()  # A refused/failed replacement must not extend the successful generation.
     directory=contracts.workspace(root,job['step'])/'work'
     fd=None;temporary=None
     try:
@@ -3205,6 +3222,8 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
         current=os.stat(directory,follow_symlinks=False)
         if (current.st_dev,current.st_ino)!=(identity.st_dev,identity.st_ino):return
         os.replace(temporary,'budget-status.json',src_dir_fd=fd,dst_dir_fd=fd);temporary=None
+        if published_hint is not None:
+            published_hint.update(facts=projection,published_at=time.monotonic())
     except OSError:
         pass  # Advice unavailable cannot weaken or replace the independent guards.
     finally:

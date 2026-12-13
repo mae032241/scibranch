@@ -1784,6 +1784,16 @@ class Records:
                     [*self._research_prior_calls,accepted],research_state=self._research_state)
             elif previous.get('research_investment') is not None:
                 value['research_investment']=previous['research_investment']
+        if accepted is not None and accepted.get('_display_same_submit') is True:
+            prior_call=(previous.get('calls') or {}).get(call_id)
+            if (isinstance(prior_call,dict) and call_id in calls
+                    and all(type(stamp) in (int,float) and 0<=stamp<=2**53-1
+                        for stamp in (previous.get('updated_at'),prior_call.get('updated_at')))):
+                # The adapter already displayed this submission. Ignore only
+                # this binding's timestamps; preserve every other projected fact.
+                comparison_calls=dict(calls)
+                comparison_calls[call_id]=dict(calls[call_id],updated_at=prior_call['updated_at'])
+                if dict(value,calls=comparison_calls,updated_at=previous['updated_at'])==previous:return
         data=encoded(value)
         # Preserve execution counts when optional descriptions exceed the slot.
         # Only this compact display is bounded; originals remain unchanged.
@@ -2109,6 +2119,9 @@ class Records:
 
     @_configuration_effect
     def publish(self, call_id, filename, value):
+        return self._publish_receipt(call_id,filename,value)
+
+    def _publish_receipt(self,call_id,filename,value,*,submission_state='submitted'):
         from .protocol import require_scope
         require_scope(self.config['scope'])
         if filename not in {'process.json', 'terminal.json', 'completed.json','submission.json','collected.json','submission-retirement.json'}:
@@ -2127,7 +2140,7 @@ class Records:
         # recovery information after a real side effect. Admission and retained
         # payloads/logs remain quota-bound; receipt bytes count in the next scan.
         write(directory / filename, value)
-        state=({'submission.json':'submitted',
+        state=({'submission.json':submission_state,
             'submission-retirement.json':'not_submitted'}.get(filename))
         if filename=='process.json':
             # The launch owner acquired this identity after starting the child.
@@ -2210,7 +2223,7 @@ class Records:
         return value
 
     @_configuration_effect
-    def bind_external(self,call_id,external_id,state):
+    def bind_external(self,call_id,external_id,state,*,_after_submit=False):
         if not isinstance(external_id,str) or not ID.fullmatch(external_id):
             raise IntegrityError('Submitted external execution identity is invalid')
         accepted=self.accepted(call_id)
@@ -2219,8 +2232,12 @@ class Records:
         path=self.directory(call_id)/'submission.json'
         if path.exists():
             if json.loads(read(path))!=value:raise IntegrityError('Original external execution identity changed')
-        else:self.publish(call_id,'submission.json',value)
-        self.live_status(call_id,state,accepted=accepted)
+            if _after_submit:accepted=dict(accepted,_display_same_submit=True)
+            self.live_status(call_id,state,accepted=accepted)
+        else:
+            # Bind the durable original first, then display this observation once.
+            self._publish_receipt(call_id,'submission.json',value,
+                submission_state=state if state is not None else 'unknown')
         return external_id,state
 
     def external(self,call_id):
@@ -3291,7 +3308,7 @@ def _submit_descriptor(config, adapter, capabilities, prepared, accepted):
         operation='submission'
         adapter.dispatch_lease(accepted)
         external_id,state=adapter.submit(prepared)
-        records.bind_external(call_id,external_id,state)
+        records.bind_external(call_id,external_id,state,_after_submit=True)
         from . import experiment_client
         if experiment_client.supports_same_turn_wait(config['execution_interface']):
             # Publish the recoverable original handle before querying terminal

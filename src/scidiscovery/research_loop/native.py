@@ -1340,7 +1340,34 @@ def _publish_live_usage(record, meter, observation, *, observed, published):
             continue
         # Retain all fields and the same bytes as the durable final publisher.
         payload = json_bytes(value)
+        pi_live = previous_pi_live = None
+        if name == 'usage-observation.json':
+            previous_pi_live = published.get('pi_live_ack')
+            if previous_pi_live is not None and previous_pi_live[2] == payload:
+                continue
+            previous_pi_live = published.pop('pi_live_ack', None)
+            delivery = observation.get('metadata_delivery') or {}
+            windows = observation.get('context_windows') or {}
+            if (observation.get('source') == 'pi_session_usage'
+                    and observation.get('coverage') == 'live' and observation.get('reason') is None
+                    and not published.get('session_binding_seen')
+                    and isinstance(windows, dict) and isinstance(delivery, dict)
+                    and windows.get('coverage') == 'live' and windows.get('reason') is None
+                    and delivery.get('pending') is False and delivery.get('fault') is None
+                    and type(delivery.get('acknowledged')) is int and delivery['acknowledged'] >= 0):
+                projection = dict(delivery)
+                acknowledged = projection.pop('acknowledged')
+                pi_live = (acknowledged, json_bytes(dict(observation, metadata_delivery=projection)), payload)
         if published.get(name) == payload:
+            if pi_live is not None:
+                published['pi_live_ack'] = pi_live
+            continue
+        if (pi_live is not None and previous_pi_live is not None
+                and pi_live[0] >= previous_pi_live[0] and pi_live[1] == previous_pi_live[1]):
+            # The callback publishes before the real ACK. Keep its disk bytes
+            # as the successful publication proof; only the in-memory ACK moves.
+            # Comparing the latest ACK also makes a later rollback observable.
+            published['pi_live_ack'] = pi_live
             continue
         # Replacement can succeed before directory fsync fails. Do not retain
         # an old generation that might no longer describe the durable slot.
@@ -1350,6 +1377,8 @@ def _publish_live_usage(record, meter, observation, *, observed, published):
             else atomic_files.replace_ephemeral_bytes)
         replace(record / name, payload)
         published[name] = payload
+        if pi_live is not None:
+            published['pi_live_ack'] = pi_live
 
 
 def run_native(root: Path, step: int, attempt=0):
@@ -1794,6 +1823,7 @@ def run_native(root: Path, step: int, attempt=0):
     # This attempt's callback and poll share one last-successful value per file;
     # final settlement below still publishes its terminal generations directly.
     published_usage = {}
+    published_hint = {} if backend.name == 'pi' else None
     def metadata_publication(observation):
         # Native->CONTROL delivery is separate from model-advice delivery. A
         # synchronous source waits for this existing review/admission publisher,
@@ -1806,8 +1836,8 @@ def run_native(root: Path, step: int, attempt=0):
         current_limits, current_facts = advice_cut()
         control_budget.write_node_hint(root,job,intent,current_limits,meter,facts=current_facts,observed=observed,
             author_limits=author_limits,author_start_seconds=author_start_seconds,author_start_tokens=author_start_tokens,
-            notice_channel=notice_channel,context_observation=observation)
-        next_hint = time.monotonic() + 5
+            notice_channel=notice_channel,context_observation=observation,published_hint=published_hint)
+        next_hint = (published_hint or {}).get('published_at', time.monotonic()) + 5
         hint_dirty = False
     backend.bind_metadata_callback(live_meter, metadata_publication)
     cleanup = None
@@ -1868,8 +1898,8 @@ def run_native(root: Path, step: int, attempt=0):
                 continuation.validate_task(root, step)
             control_budget.write_node_hint(root,job,intent,limits,meter,facts=advice_facts,observed=observed,
                 author_limits=author_limits,author_start_seconds=author_start_seconds,author_start_tokens=author_start_tokens,
-                notice_channel=notice_channel,context_observation=context_observation)
-            next_hint=time.monotonic()+5
+                notice_channel=notice_channel,context_observation=context_observation,published_hint=published_hint)
+            next_hint=(published_hint or {}).get('published_at', time.monotonic())+5
             hint_dirty=False
             from . import shared_input_views
             if notice_channel['reason']=='not_preflighted':
@@ -1914,7 +1944,7 @@ def run_native(root: Path, step: int, attempt=0):
                 limits,advice_facts=advice_cut()
                 control_budget.write_node_hint(root,job,intent,limits,meter,facts=advice_facts,observed=observed,
                     author_limits=author_limits,author_start_seconds=author_start_seconds,author_start_tokens=author_start_tokens,
-                    notice_channel=notice_channel,context_observation=context_observation)
+                    notice_channel=notice_channel,context_observation=context_observation,published_hint=published_hint)
             required_context=context_policy is not None and not is_author and checkpoint.ordinary_worker(job)
             if required_context and backend.observation_capability('compactions').get('status')!='supported':
                 from .native_usage import MetadataUnavailable
@@ -2105,8 +2135,8 @@ def run_native(root: Path, step: int, attempt=0):
                     if stop or hint_dirty or time.monotonic()>=next_hint:
                         control_budget.write_node_hint(root,job,intent,limits,meter,facts=advice_facts,observed=observed,
                             author_limits=author_limits,author_start_seconds=author_start_seconds,author_start_tokens=author_start_tokens,
-                            notice_channel=notice_channel,context_observation=context_observation)
-                        next_hint=time.monotonic()+5
+                            notice_channel=notice_channel,context_observation=context_observation,published_hint=published_hint)
+                        next_hint=(published_hint or {}).get('published_at', time.monotonic())+5
                         hint_dirty=False
                     if stop:
                         break

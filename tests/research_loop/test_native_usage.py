@@ -52,6 +52,25 @@ def test_live_usage_publication_skips_repeats_and_retries_after_failed_replace(t
         publish(); publish()
     assert durable_observations == 2
     assert json.loads((tmp_path / 'usage-observation.json').read_bytes()) == observation
+    published.clear(); observation.clear()
+    observation.update(source='pi_session_usage', coverage='live', reason=None,
+        context_windows=dict(coverage='live', windows_started=1, reason=None),
+        metadata_delivery=dict(acknowledged=0, pending=False, fault=None))
+    publish()
+    before_ack = published['usage-observation.json']
+    count = writes['usage-observation.json']
+    for acknowledged in (1, 1, 2, 2):
+        observation['metadata_delivery']['acknowledged'] = acknowledged
+        publish()
+    assert writes['usage-observation.json'] == count
+    assert published['usage-observation.json'] == before_ack
+    assert (tmp_path / 'usage-observation.json').read_bytes() == before_ack
+    observation['context_windows']['windows_started'] = 2
+    publish()
+    observation['metadata_delivery']['fault'] = 'delivery_failed'
+    publish()
+    assert writes['usage-observation.json'] == count + 2
+    assert json.loads((tmp_path / 'usage-observation.json').read_bytes()) == observation
 
 
 def metadata(tmp_path, *, attempt=0, session=None, context_state=None):
