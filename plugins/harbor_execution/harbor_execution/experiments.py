@@ -14,6 +14,7 @@ from .docker_backend import BackendError, DockerBackend, FileMissing, FileInvali
 
 
 class HarborExecution(DockerExecution):
+    observational_status = True
     supports_execution_timeout = True
     _record_prefix = "harbor"
     _validate_config = staticmethod(validate)

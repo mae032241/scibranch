@@ -391,6 +391,7 @@ def test_real_bridge_ready_fd_follows_retained_settlement(server, monkeypatch, c
 @pytest.mark.parametrize('interruption', ['before_reply', 'after_reply'])
 def test_lost_helper_recovers_exact_run_before_and_after_another_slot(server, monkeypatch, interruption):
     """Keep the real slot, claim, accepted-record and recovery verification path."""
+    server.observational_status = True
     capability = experiment_client.same_turn_wait_capability()
     public = e._public_capabilities(SimpleNamespace(capabilities=lambda: (capability,)))
     body = dict(record_dir=str(server.root / 'private/records'),
@@ -483,10 +484,15 @@ def test_lost_helper_recovers_exact_run_before_and_after_another_slot(server, mo
         assert original_row['call_id'] == descriptor.name
         assert not (server.root / 'private/worker-submissions').exists()
         assert not (server.root / 'host-runtime/worker-submissions').exists()
+        prior_slot = (server.directory / 'submit.json').read_bytes()
+        prior_rows = ledger.list_for_attempt(1, 1, read_only=True)
         queried = bridge.client(server.directory, ['query', '--call-id', descriptor.name], allow_early_receipt=True, wait_seconds=0)
         assert queried['result']['state'] == 'running'
-        assert queried['result']['submission_ref'] != 'S001'
-        # Another completed slot request cannot erase the exact run receipt.
+        assert queried['result']['call_id'] == descriptor.name
+        assert 'submission_ref' not in queried['result']
+        assert (server.directory / 'submit.json').read_bytes() == prior_slot
+        assert ledger.list_for_attempt(1, 1, read_only=True) == prior_rows
+        # Observing the original call cannot erase its exact run receipt.
         recovered_again = bridge.client(server.directory, ['resume', '--submission-ref', 'S001'], allow_early_receipt=True, wait_seconds=0)
         assert recovered_again['result']['call_id'] == descriptor.name
         assert recovered_again['result']['recovery']['current_attempt_match'] is True
@@ -584,7 +590,7 @@ def test_first_rpc_silent_transport_returns_exact_unknown_after_existing_bound(s
     monkeypatch.setattr(bridge,'_publish',tracked)
     monkeypatch.setattr(bridge.time,'monotonic',lambda:clock['now'])
     monkeypatch.setattr(bridge.time,'sleep',lambda seconds:clock.update(now=clock['now']+1000.))
-    response=bridge.client(server.directory,['capabilities'])
+    response=bridge.client(server.directory,['run','--script','inert.py'])
     assert clock['now']>100.+bridge.WAIT_SECONDS
     assert response['result']['status']=='unknown'
     assert response['result']['submission_ref']=='S001'

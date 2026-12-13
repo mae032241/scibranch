@@ -44,6 +44,7 @@ RESULT_SCHEMA = dict(type='object',
 
 
 class LocalExecution:
+    observational_status = True
     terminal_evidence_kind = 'local_process'
     result_protocol = e.LOCAL_RESULT_PROTOCOL
     supports_execution_timeout = True

@@ -1566,6 +1566,8 @@ stdout/stderr。探测省略机制和产物登记，使用同一套准入、预�
 `action=return_control` 表示原调用可查且已冻结唤醒能力，W 正常交回当前科学 JSON。
 `poll_original` 表示可以用 `exp query --call-id` 等待同一原调用的下一段。若回执只有提交编号，
 使用 `exp resume --submission-ref` 恢复原回执。宿主停止与原预算、时间限制继续适用。
+`exp capabilities` 不分配新的提交编号。对于支持直接查询的执行器，若所查原调用均已发布、
+属于当前尝试且冻结接口一致，`exp query` 和 `exp lineage-status` 也保留原提交编号，不另行编号。
 `consume_terminal` 仅在原终态已核验时要求消费原结果；
 `reconcile_or_stop` 要求核对同一原调用或报告障碍，禁止盲轮询和重提交。
 终态字符串本身不会得到消费指示；尚未核验时先用原 ID reconcile。

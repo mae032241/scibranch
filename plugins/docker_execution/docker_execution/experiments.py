@@ -44,6 +44,7 @@ class _CallFacts:
 
 
 class DockerExecution:
+    observational_status = True
     _record_prefix = "docker"
     _validate_config = staticmethod(validate)
     _acceptance_options_error = "Docker experiments use the frozen code directory and a container scratch working directory. Use --script code/<entry> and optional arguments after --; omit --experiment-dir."

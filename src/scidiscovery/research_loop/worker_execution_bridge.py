@@ -236,9 +236,9 @@ def _publish(path, data):
     if len(data)>MAX_BYTES:raise ValueError('Execution message exceeds its declared bound')
     path=Path(path)
     if path.resolve()!=path:raise ValueError('Exact ordinary response path required')
-    if path.name == 'response.json':
-        # Replies project the durable ledger; a missing reply is recovered by
-        # its original submission. This slot is not an execution acknowledgement.
+    if path.name in {'response.json','observation-request.json','observation-response.json'}:
+        # A durable submission can rebuild its reply. Observation messages
+        # carry no execution acknowledgement and are never replayed.
         from .atomic_files import replace_ephemeral_bytes
         replace_ephemeral_bytes(path, data)
         return
@@ -1564,6 +1564,88 @@ def _response_calls(server, request, response, before, *, bound_rows=None):
     return calls
 
 
+def _observation_arguments(arguments):
+    """Recognize only complete, ordinary observation commands."""
+    from . import experiments as e
+    if (not isinstance(arguments,list) or not arguments
+            or any(not isinstance(argument,str) or '\x00' in argument for argument in arguments)):
+        return False
+    if arguments==['lineage-status'] or arguments==['capabilities']:
+        return True
+    if arguments[0]=='capabilities':
+        options=_option_arguments(arguments)
+        return (len(options)==3 and options[:2]==['capabilities','--start']
+            and re.fullmatch(r'[0-9]+',options[2]) is not None)
+    if arguments[0]=='query':
+        options=_option_arguments(arguments)
+        return (len(options)==3 and options[:2]==['query','--call-id']
+            and e.ID.fullmatch(options[2]) is not None and options[2] not in {'.','..'})
+    return False
+
+
+def _observe(server, arguments):
+    """Observe an existing original without claiming another submission.
+
+    None is a predispatch transport fallback, never permission to replay an
+    operation whose response or evidence could not be verified.
+    """
+    from . import experiments as e, managed_wait
+    if not _observation_arguments(arguments):
+        return None
+    command=arguments[0]
+    if command in {'query','lineage-status'} and getattr(server,'observational_status',False) is not True:
+        return None
+    config=None;call_id=None
+    try:
+        config=server.configuration
+        before=set()
+        if command!='capabilities':
+            records=e.Records(config)
+            scientific,probes=e.partition_calls(records)
+            before={path.name for path in [*scientific,*probes]}
+            if command=='query':
+                requested=_control_options(arguments)['--call-id']
+                try:
+                    call_id=e.resolve_call_reference(requested,before)
+                except e.CallerError:
+                    return None
+                if call_id not in before:
+                    return None
+                subjects=[call_id]
+                # Freeze this inventory's ordinal before the CLI resolves it.
+                arguments=['query','--call-id',call_id]
+            else:
+                subjects=[path.name for path in scientific]
+            for subject in subjects:
+                if not (records.root/'calls'/subject/'accepted.json').is_file():
+                    return None
+                accepted=records.accepted(subject)
+                # Status runs on the original adapter, which may differ after recovery.
+                if (accepted.get('interface')!=config['execution_interface']
+                        or accepted.get('native_attempt')!=config.get('native_attempt')):
+                    return None
+        response=_execute(server,arguments)
+        if (not isinstance(response,dict) or type(response.get('code')) is not int
+                or not isinstance(response.get('result'),dict)):
+            raise e.IntegrityError('Observation response is malformed')
+        if command=='query' and response['result'].get('call_id') not in {None,call_id}:
+            raise e.IntegrityError('Observation response changed its original call')
+        if command!='capabilities':
+            calls=_response_calls(server,dict(arguments=arguments),response,before,bound_rows={})
+            _verify_calls(config,calls,arguments=arguments,response=response,bound_rows={})
+        if command=='query':
+            response=dict(response,result=dict(response['result'],handoff=managed_wait.handoff(
+                config,response['result'],command,call_id)))
+        return response
+    except Exception:
+        result=dict(status='integrity_error',
+            note='The original observation could not be verified; preserve original calls and reconcile without replay.')
+        if call_id is not None:
+            result['call_id']=call_id
+        result['handoff']=managed_wait.handoff(config,result,command,call_id)
+        return dict(code=3,result=result)
+
+
 def _handle(server, raw, *, retained=False):
     from . import experiments as e, submission_ledger
     request = _submission(raw); reference = request['submission_ref']
@@ -2048,7 +2130,62 @@ def terminal_caller_error(root, job, record):
     return dict(diagnostic=note, arguments=request['arguments'])
 
 
+def _observation_slot_pending(directory):
+    """An observation must not pass an unacknowledged durable request."""
+    try:request=_submission(_read_file(directory/'submit.json'))
+    except FileNotFoundError:return None
+    try:response=json.loads(_read_response(directory/'response.json'))
+    except FileNotFoundError:return request['submission_ref']
+    if (not isinstance(response,dict)
+            or set(response)!={'submission_ref','request','code','result'}
+            or response.get('submission_ref')!=request['submission_ref']
+            or response.get('request')!=request
+            or type(response.get('code')) is not int or response['code'] not in {0,1,2,3}
+            or not isinstance(response.get('result'),dict)):
+        return request['submission_ref']
+    return None
+
+
+def _handle_observation(server, raw):
+    if len(raw)>MAX_REQUEST_BYTES:
+        raise ValueError('Observation request exceeds its declared bound')
+    request=json.loads(raw)
+    if (not isinstance(request,dict) or set(request)!={'nonce','arguments'}
+            or not isinstance(request['nonce'],str)
+            or re.fullmatch(r'[0-9a-f]{32}',request['nonce']) is None
+            or _observation_arguments(request['arguments']) is not True):
+        raise ValueError('Exact non-submitting observation request required')
+    blocking=_observation_slot_pending(server.directory)
+    if blocking is not None:
+        response=_unknown(reason='submission_not_published',note='An original durable submission still owns its request slot. '
+            'Preserve the original receipt and recover that submission before requesting another observation.')
+        response['result']['blocking_submission_ref']=blocking
+    else:
+        response=_observe(server,request['arguments'])
+    if response is None:
+        reply=dict(nonce=request['nonce'],request=request,fallback=True)
+    else:
+        if (not isinstance(response,dict) or set(response)!={'code','result'}
+                or type(response['code']) is not int or response['code'] not in {0,1,2,3}
+                or not isinstance(response['result'],dict)):
+            raise ValueError('Ordinary observation response required')
+        reply=dict(response,nonce=request['nonce'],request=request)
+    encoded=_encoded(reply)
+    if len(encoded)>MAX_BYTES:
+        result=dict(status='integrity_error',note='Observation response exceeds its declared bound',
+            handoff=dict(action='reconcile_or_stop',reason='original_response_unavailable',
+                instruction='Preserve the original calls and reconcile without replay.'))
+        call_id=reply.get('result',{}).get('call_id')
+        if isinstance(call_id,str):
+            result['call_id']=call_id
+        encoded=_encoded(dict(code=3,result=result,nonce=request['nonce'],request=request))
+    _publish(server.directory/'observation-response.json',encoded)
+
+
 def _watch(server, stop, initial, *, on_ready=None):
+    # A prior process's observation has no durable claim and must never replay.
+    try:previous_observation=_read_file(server.directory/'observation-request.json')
+    except (OSError,ValueError):previous_observation=None
     previous=None
     if initial is not None:
         try:_handle(server,initial,retained=True)
@@ -2061,12 +2198,22 @@ def _watch(server, stop, initial, *, on_ready=None):
     while not stop.wait(.1):
         try:
             raw=_read_file(server.directory/'submit.json')
-            if raw==previous:continue
-            _handle(server,raw)
-            previous=raw
+            if raw!=previous:
+                _handle(server,raw)
+                previous=raw
         except (OSError,ValueError):
             # An unfinished manual edit is not a submission and has no effect.
-            continue
+            pass
+        if stop.is_set():break
+        try:
+            raw=_read_file(server.directory/'observation-request.json')
+            if raw==previous_observation:continue
+            # Consume once before dispatch: an exception or failed reply cannot
+            # turn the same transient request into another adapter invocation.
+            previous_observation=raw
+            _handle_observation(server,raw)
+        except (OSError,ValueError,RecursionError):
+            pass
 
 
 class _BridgeStopped(BaseException):
@@ -2181,7 +2328,7 @@ def serve(directory, config_path, work, *, launch, environment=None, diagnostic_
     root=experiment_client.root_for_configuration(configuration)
     if c.workspace(root,client['step'])!=work:
         raise ValueError('Submission workspace differs from its accepted task')
-    e.load(configuration,path=config_path)
+    adapter=e.load(configuration,path=config_path)
     private=Path(configuration['record_dir']).parent
     diagnostic=private/'bridge-diagnostics';diagnostic.mkdir(mode=0o700,parents=True,exist_ok=True)
     ledger_file=submission_ledger.for_configuration(configuration,root=root)
@@ -2191,6 +2338,7 @@ def serve(directory, config_path, work, *, launch, environment=None, diagnostic_
     server=SimpleNamespace(directory=directory,work=work,config_path=config_path,client=client,
         configuration=configuration,root=root,ledger_path=ledger_file,config_sha256=config_sha256,
         launch=launch,environment=dict(environment or {}),
+        observational_status=vars(type(adapter)).get('observational_status') is True,
         diagnostic_clean=diagnostic_clean,
         diagnostic=diagnostic/'latest-error.json',record=record,identity=identity,stop=threading.Event())
     try:initial=_read_file(directory/'submit.json')
@@ -2284,6 +2432,36 @@ def _await_response(directory,request,original,deadline):
     return response
 
 
+def _client_observation(directory, arguments, deadline):
+    """Await this nonce only; timeout never falls through to durable dispatch."""
+    path=directory/'observation-request.json';reply=directory/'observation-response.json'
+    request=dict(nonce=uuid.uuid4().hex,arguments=arguments)
+    original=_encoded(request)
+    if len(original)>MAX_REQUEST_BYTES or time.monotonic()>=deadline:return None
+    _publish(path,original)
+    while time.monotonic()<deadline:
+        try:
+            response=json.loads(_read_response(reply))
+            if not isinstance(response,dict):raise ValueError('Ordinary observation response required')
+            if response.get('nonce')!=request['nonce']:
+                time.sleep(.05);continue
+            if response.get('request')!=request or _read_file(path)!=original:
+                raise ValueError('Scientific observation request was replaced')
+            if set(response)=={'nonce','request','fallback'} and response['fallback'] is True:
+                return None
+            if (set(response)!={'nonce','request','code','result'}
+                    or type(response['code']) is not int or response['code'] not in {0,1,2,3}
+                    or not isinstance(response['result'],dict)):
+                raise ValueError('Scientific observation response is unavailable')
+            return dict(code=response['code'],result=response['result'])
+        except FileNotFoundError:time.sleep(.05)
+    response=_unknown(reason='submission_not_published',note='This helper segment ended before its exact non-submitting observation reply was available. '
+        'Preserve the prior original-call receipt; this observation created no recoverable submission reference.')
+    call_id=_control_options(arguments).get('--call-id')
+    if isinstance(call_id,str):response['result']['call_id']=call_id
+    return response
+
+
 def _client(directory, arguments, *, deadline=None):
     """Issue one slot RPC. Its caller owns only the short request/reply lock."""
     directory=Path(directory).absolute()
@@ -2328,6 +2506,9 @@ def _client(directory, arguments, *, deadline=None):
                 blocking_submission_ref=previous['submission_ref'])
         request=previous
     else:
+        if _observation_arguments(arguments) is True:
+            response=_client_observation(directory,arguments,deadline)
+            if response is not None:return response
         if time.monotonic()>=deadline:
             response=_unknown(reason='submission_not_published',note='The helper segment ended before a new slot request was published. '
                 'Preserve existing original calls; continue by query or exact submission recovery, never by repeating a run.')

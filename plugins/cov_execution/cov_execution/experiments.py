@@ -14,6 +14,8 @@ from . import lineage as cov, receipt as cov_receipt
 
 
 class CovExecution(LocalExecution):
+    observational_status = True
+
     def __init__(self, config, *, frozen_interface=None):
         super().__init__(config, frozen_interface=frozen_interface)
         from scidiscovery.research_loop import replay_check

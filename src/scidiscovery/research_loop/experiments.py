@@ -1806,7 +1806,7 @@ class Records:
             raise IntegrityError('Execution display is not an ordinary mutable slot')
         from . import atomic_files,storage_policy as storage
         with storage.mutation(None,0 if path.exists() else len(data),context=storage.Deadline(65)):
-            atomic_files.replace_bytes(path,data)
+            atomic_files.replace_ephemeral_bytes(path,data)
 
     def calls(self):
         root = self.root / 'calls'

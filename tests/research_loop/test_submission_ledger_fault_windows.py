@@ -3657,6 +3657,15 @@ def test_process_e2e_cli_run_register_collect_and_cross_attempt_resume(tmp_path,
         assert rc2 == 0 and run_out['status'] == 'known_success'
         call_id = run_out['call_id']
 
+        prior_slot = (submission_dir / 'submit.json').read_bytes()
+        rc_caps, _ = _run_exp_cli(submission_dir, ['capabilities'])
+        assert rc_caps == 0
+        rc_query, queried = _run_exp_cli(submission_dir, ['query', '--call-id', 'C001'])
+        assert rc_query == 0 and queried['call_id'] == call_id
+        rc_lineage, _ = _run_exp_cli(submission_dir, ['lineage-status'])
+        assert rc_lineage == 0
+        assert (submission_dir / 'submit.json').read_bytes() == prior_slot
+
         rc3, reg_out = _run_exp_cli(
             submission_dir,
             [
