@@ -1741,7 +1741,9 @@ def _interrupted_session_facts(root, step, record):
     """Acquire exact retained hook facts; absence of an outcome stays absent."""
     intent=c.read(c.regular(record/'native-intent.json'))
     snapshot=record/'usage-observation.json'
-    observation=c.read(c.regular(snapshot)) if snapshot.exists() else {}
+    try:observation=native_usage.read_observation(snapshot) if snapshot.exists() else {}
+    except native_usage.MetadataUnavailable as error:
+        raise ResumeUnavailable('worker_resume_metadata_unavailable') from error
     value=observation.get('session_binding') or intent.get('session')
     if not isinstance(value,dict):
         raise ResumeUnavailable('worker_resume_metadata_unavailable')

@@ -10,6 +10,7 @@ from pathlib import Path
 import select
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -206,6 +207,31 @@ def test_watch_settles_atomic_cached_publish_before_ready_and_deduplicates(serve
     assert bridge._server_ledger(server).get(1, 'S001') == seeded_row
     assert not (server.root / 'private/worker-submissions').exists()
     assert not (server.root / 'host-runtime/worker-submissions').exists()
+
+
+def test_submission_survives_directory_sync_failure_with_exact_reference(tmp_path, monkeypatch):
+    sync = os.fsync
+    def fail_directory(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError('directory sync failed')
+        sync(fd)
+    monkeypatch.setattr(os, 'fsync', fail_directory)
+    result = bridge._client(tmp_path, ['run', '--script', 'one.py'], deadline=time.monotonic()+1)['result']
+    original = c.read(tmp_path / 'submit.json')
+    assert result['status'] == 'unknown' and result['submission_ref'] == original['submission_ref']
+    assert result['handoff']['action'] == 'reconcile_or_stop'
+
+
+def test_missing_observation_request_cannot_authorize_fallback(tmp_path, monkeypatch):
+    def lose_request(path, data):
+        request = json.loads(data)
+        publish(path.with_name('observation-response.json'), bridge._encoded(
+            dict(nonce=request['nonce'], request=request, fallback=True)))
+    publish = bridge._publish
+    monkeypatch.setattr(bridge, '_publish', lose_request)
+    monkeypatch.setattr(time, 'sleep', lambda *_: pytest.fail('Lost request cannot become verifiable by waiting'))
+    result = bridge._client(tmp_path, ['capabilities'], deadline=time.monotonic()+1)['result']
+    assert result['status'] == 'unknown' and not (tmp_path / 'submit.json').exists()
 
 
 def test_damaged_response_blocks_new_work_until_original_is_republished(server):

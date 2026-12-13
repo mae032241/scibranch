@@ -77,6 +77,27 @@ class MetadataUnavailable(ValueError):
     """The declared native launcher cannot provide required compact facts."""
 
 
+def read_observation(path):
+    """Read a replaceable projection without weakening original path checks."""
+    from . import contracts
+    original = contracts.regular(Path(path))
+    try:
+        value = contracts.read(original)
+    except (json.JSONDecodeError, UnicodeError, RecursionError) as error:
+        raise MetadataUnavailable('usage_observation_unavailable') from error
+    if not isinstance(value, dict):
+        raise MetadataUnavailable('usage_observation_unavailable')
+    return value
+
+
+def read_observation_or_unknown(path):
+    """Retain an explicit metering gap when a present projection is corrupt."""
+    try:
+        return read_observation(path)
+    except MetadataUnavailable:
+        return dict(coverage='unknown')
+
+
 def stream_binding(path):
     path = Path(path)
     info = path.stat()

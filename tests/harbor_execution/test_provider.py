@@ -642,6 +642,29 @@ def test_transfer_receives_remaining_collection_and_original_trial_budget(tmp_pa
     assert all(0 < seconds <= bound for seconds in backend.timeouts)
 
 
+def test_failed_query_cannot_preserve_a_changed_terminal_claim(tmp_path, registered, monkeypatch):
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import worker_execution_bridge as bridge
+
+    config, adapter, backend, prepared, accepted = case(tmp_path, registered, dict(max_seconds=30))
+    dispatch(adapter, prepared, accepted)
+    scientific_files(backend)
+    backend.terminal(prepared.name)
+    e.record_observation(config, adapter, prepared.name)
+    failure = e._accepted_failure(config, prepared.name, OSError('query failed'), 'query')
+    assert failure['state'] == 'known_success'
+    monkeypatch.setattr(bridge, '_execute', lambda *_: dict(code=3, result=failure))
+    server = SimpleNamespace(configuration=config, observational_status=True)
+    args = ['query', '--call-id=' + prepared.name]
+    assert bridge._observe(server, args)['result']['state'] == failure['state']
+    # Simulate a receipt changing between the provider failure and host verification.
+    receipt = adapter.records.directory(prepared.name) / 'execution-observation.json'
+    receipt.unlink()
+    receipt.write_bytes(b'{')
+    rejected = bridge._observe(server, args)['result']
+    assert rejected['status'] == 'integrity_error' and 'state' not in rejected
+
+
 @pytest.mark.parametrize('operation', ['record', 'reconcile'])
 def test_common_observation_preserves_separate_original_collection_window(
         tmp_path, registered, monkeypatch, operation):

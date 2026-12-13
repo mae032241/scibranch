@@ -87,6 +87,10 @@ class SubmissionConflictError(IntegrityError):
 class ReadOnlyUnavailable(IntegrityError):
     """The source ledger cannot be observed without writing to its directory."""
 
+    guidance = ('The source submission ledger could not be verified without writing to it. '
+        'Retry after the source writer stops. If SQLite sidecars remain, use normal writable '
+        'reconciliation on the source before retrying. Never delete the sidecars.')
+
 
 def is_excluded_path(relative_path: str) -> bool:
     """Return True iff normalized POSIX relative_path targets the host-private ledger or staging dir."""

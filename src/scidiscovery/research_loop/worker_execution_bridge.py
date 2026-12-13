@@ -232,6 +232,10 @@ def _read_response(path):
             time.sleep(.01)
 
 
+class _SubmissionPublishedError(OSError):
+    """The exact submission was replaced before publication cleanup failed."""
+
+
 def _publish(path, data):
     if len(data)>MAX_BYTES:raise ValueError('Execution message exceeds its declared bound')
     path=Path(path)
@@ -247,11 +251,16 @@ def _publish(path, data):
         with tempfile.NamedTemporaryFile(dir=path.parent,prefix='.submission-',delete=False) as stream:
             temporary=Path(stream.name);stream.write(data);stream.flush();os.fsync(stream.fileno())
         os.replace(temporary,path)
+        temporary=None
+    finally:
+        if temporary is not None:temporary.unlink(missing_ok=True)
+    try:
         parent=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
         try:os.fsync(parent)
         finally:os.close(parent)
-    finally:
-        if temporary is not None:temporary.unlink(missing_ok=True)
+    except OSError as error:
+        if path.name=='submit.json':raise _SubmissionPublishedError from error
+        raise
 
 
 def _encoded(value):
@@ -1638,7 +1647,7 @@ def _observe(server, arguments):
             failure=(response['code']==3 or result.get('status') in {'integrity_error','unknown'})
             # Damaged terminal bytes may be this failure's cause. A retained
             # terminal claim still requires their full original verification.
-            retained_terminal=e.execution_status(result.get('state')) in {'known_success','known_failed'}
+            retained_terminal=managed_wait._handoff_state(result.get('state')) in {'known_success','known_failed'}
             _verify_calls(config,calls,arguments=arguments,response=response,bound_rows={},
                 failure_proofs_only=failure and not retained_terminal)
         if command=='query':
@@ -1648,8 +1657,7 @@ def _observe(server, arguments):
     except Exception as error:
         result=dict(status='integrity_error',
             note='The original observation could not be verified; preserve original calls and reconcile without replay.')
-        try:e._diagnostic(error,result['note'],config=config,detail=False)
-        except Exception:pass  # Troubleshooting cannot change observation facts.
+        _observation_diagnostic(server,error)
         result['public_error']=dict(code=type(error).__name__,diagnostic=result['note'])
         if call_id is not None:
             result['call_id']=call_id
@@ -2180,14 +2188,32 @@ def _handle_observation(server, raw):
             or re.fullmatch(r'[0-9a-f]{32}',request['nonce']) is None):
         raise ValueError('Exact observation nonce required')
     path=server.directory/'observation-response.json'
+    validated=None
     try:
         if set(request)!={'nonce','arguments'} or not _observation_arguments(request['arguments']):
             raise ValueError('Exact non-submitting observation request required')
+        # Only the validated ordinary command can be echoed. Malformed JSON
+        # values (including nonfinite numbers or unencodable strings) must not
+        # be reserialized by the failure path.
+        validated=request
         _publish(path,_observation_reply(server,request))
-    except (OSError,ValueError,RecursionError):
+    except Exception as error:
         # The request was consumed. Only the reply may be retried.
-        reply=dict(_observation_failure(request.get('arguments')),nonce=request['nonce'],request=request)
-        _publish(path,_encoded(reply))
+        _observation_diagnostic(server,error)
+        reply=dict(_observation_failure(validated['arguments'] if validated is not None else None),
+            nonce=request['nonce'],request=validated)
+        try:_publish(path,_encoded(reply))
+        except Exception as publication_error:
+            _observation_diagnostic(server,publication_error)
+
+
+def _observation_diagnostic(server, error):
+    """Keep observation failures private without disrupting the watcher."""
+    try:
+        from . import experiments as e
+        e._diagnostic(error,'Scientific observation response unavailable',
+            config=getattr(server,'configuration',None),detail=False)
+    except Exception:pass
 
 
 def _observation_reply(server, request):
@@ -2255,15 +2281,15 @@ def _watch(server, stop, initial, *, on_ready=None):
             # An unfinished manual edit is not a submission and has no effect.
             pass
         if stop.is_set():break
-        try:
-            raw=_read_file(server.directory/'observation-request.json')
-            if raw==previous_observation:continue
-            # Consume once before dispatch: an exception or failed reply cannot
-            # turn the same transient request into another adapter invocation.
-            previous_observation=raw
-            _handle_observation(server,raw)
-        except (OSError,ValueError,RecursionError):
-            pass
+        try:raw=_read_file(server.directory/'observation-request.json')
+        except (OSError,ValueError,RuntimeError):
+            # An unreadable slot has no consumable identity. Logging it on
+            # every poll would turn a single bad file into unbounded writes.
+            continue
+        if raw==previous_observation:continue
+        previous_observation=raw
+        try:_handle_observation(server,raw)
+        except Exception as error:_observation_diagnostic(server,error)
 
 
 class _BridgeStopped(BaseException):
@@ -2486,7 +2512,7 @@ def _client_observation(directory, arguments, deadline):
     if len(original)>MAX_REQUEST_BYTES or time.monotonic()>=deadline:return None
     _publish(path,original)
     while time.monotonic()<deadline:
-        raw=None
+        raw=None;matched=False
         try:
             raw=_read_response(reply)
             response=json.loads(raw)
@@ -2496,6 +2522,7 @@ def _client_observation(directory, arguments, deadline):
                 raise ValueError('Ordinary observation response nonce required')
             if response.get('nonce')!=request['nonce']:
                 time.sleep(.05);continue
+            matched=True
             if response.get('request')!=request or _read_file(path)!=original:
                 raise ValueError('Scientific observation request was replaced')
             if set(response)=={'nonce','request','fallback'} and response['fallback'] is True:
@@ -2505,7 +2532,9 @@ def _client_observation(directory, arguments, deadline):
                     or not isinstance(response['result'],dict)):
                 raise ValueError('Scientific observation response is unavailable')
             return dict(code=response['code'],result=response['result'])
-        except FileNotFoundError:time.sleep(.05)
+        except FileNotFoundError:
+            if matched:return _observation_failure(arguments)
+            time.sleep(.05)
         except (OSError,ValueError,RecursionError):
             if raw is not None:
                 # Only a proven ordinary transient reply is discarded, and
@@ -2580,13 +2609,24 @@ def _client(directory, arguments, *, deadline=None):
         number=1 if previous is None else int(previous['submission_ref'][1:])+1
         if number>999999:raise ValueError('Submission reference bound exhausted')
         request=_client_request(f'S{number:03d}',arguments)
-        _submission(_encoded(request))
+        original=_encoded(request)
+        _submission(original)
         # The recoverable reference is public before any accepted effect, even
         # if this helper dies before the host publishes its first response.
-        _publish(path,_encoded(request))
-    original=_read_file(path)
-    if _submission(original)!=request:raise ValueError('Scientific submission slot was replaced')
-    try:return _await_response(directory,request,original,deadline)
+        try:_publish(path,original)
+        except (OSError,ValueError,RecursionError) as error:
+            published=isinstance(error,_SubmissionPublishedError)
+            if not published:
+                # A wrapper can fail after the publisher returned. Confirm
+                # this exact request only on that error path, never replay it.
+                try:published=_read_file(path)==original
+                except (OSError,ValueError,RecursionError):pass
+            if not published:raise
+            return _submission_response_unavailable(request['submission_ref'])
+    try:
+        original=_read_file(path)
+        if _submission(original)!=request:raise ValueError('Scientific submission slot was replaced')
+        return _await_response(directory,request,original,deadline)
     except (OSError,ValueError,RecursionError):return _submission_response_unavailable(request['submission_ref'])
 
 
@@ -2765,6 +2805,10 @@ def client(directory, arguments, *, wait_seconds=None, same_turn_wait=False,
                 if wall_remaining is not None and wall_remaining<=CLIENT_RECEIPT_SECONDS else response)
         unpublished=(next_response['result'].get('handoff',{}).get('reason')=='submission_not_published'
             and 'submission_ref' not in next_response['result'])
+        if unpublished:
+            blocking=next_response['result'].get('blocking_submission_ref')
+            if isinstance(blocking,str):
+                response=dict(response,result=dict(response['result'],blocking_submission_ref=blocking))
         wall_remaining=_research_wall_remaining(wall_deadline)
         if (wall_remaining is not None and wall_remaining<=CLIENT_RECEIPT_SECONDS
                 and (unpublished or next_response['result'].get('handoff',{}).get('reason')=='original_submission_response_pending')):

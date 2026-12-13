@@ -13,6 +13,7 @@ import time
 
 from . import accepted_budget, atomic_files, budget_limits, contracts, history, originals, delivery_review
 
+REVIEW_MAX_BYTES = 16_000
 CONSULTATION_SOFT_MAX_SECONDS = 300.0
 CONSULTATION_SOFT_MIN_SECONDS = 60.0
 CONSULTATION_SOFT_FRACTION = 0.06
@@ -3253,15 +3254,17 @@ def review_configuration(root,job):
     intent=contracts.read(contracts.regular(record/'native-intent.json'))
     observed=(record/'usage.json').exists()
     meter=contracts.read(record/'usage.json') if observed else dict(input_tokens=0,cached_input_tokens=0,output_tokens=0)
-    context_observation=(contracts.read(contracts.regular(record/'usage-observation.json'))
-        if (record/'usage-observation.json').exists() else None)
+    outcome_present=(record/'native-outcome.json').exists()
+    context_observation=contracts.native_outcome(record).get('metering') if outcome_present else None
+    if context_observation is None and (record/'usage-observation.json').exists():
+        from .native_usage import read_observation_or_unknown
+        context_observation=read_observation_or_unknown(record/'usage-observation.json')
     head=accepted_budget.read(root);stamp=clock_stamp()
     current=head['current_native'];live=None
     if current is not None:
-        outcome_present=(record/'native-outcome.json').exists()
-        metadata=contracts.native_outcome(record).get('metering') if outcome_present else context_observation
         live=dict(record=record.relative_to(root).as_posix(),meter=meter if observed else None,
-            metering=metadata,outcome_present=outcome_present,interrupted=(record/'interruption.json').exists())
+            metering=context_observation,
+            outcome_present=outcome_present,interrupted=(record/'interruption.json').exists())
     shared=accepted_budget.usage_from_facts(head,job_rows=accepted_budget.load_usage_rows(head),current_native=live)
     facts=dict(settings=settings,head=head,shared=shared,stamp=stamp,
         task=contracts.record_ref(Path(root)/'jobs'/f'{job["step"]:03d}.json'),scope=stage_scope(root,job),
@@ -3387,17 +3390,18 @@ def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observa
             value['research_wall_deadline']=research_deadline
         if direction_review is not None:value['direction_review']=direction_review
         path=directory/'review.json'
-        try:path.lstat()
+        try:size=path.lstat().st_size
         except FileNotFoundError:pass
         else:
             contracts.regular(path)
-            try:old=contracts.read(path)
-            except (json.JSONDecodeError,UnicodeError):
-                pass  # Rebuild unreadable advice from the trusted facts under this lock.
-            else:
-                if (not isinstance(old,dict) or old.get('stage_anchor')!=task
-                        or old.get('scope')!=value['scope']):
-                    raise ValueError('Host review projection binding changed')
+            # Rebuild oversized or unreadable advice from the locked facts.
+            if size<=REVIEW_MAX_BYTES:
+                try:old=contracts.read(path)
+                except (json.JSONDecodeError,UnicodeError,RecursionError):pass
+                else:
+                    if (not isinstance(old,dict) or old.get('stage_anchor')!=task
+                            or old.get('scope')!=value['scope']):
+                        raise ValueError('Host review projection binding changed')
         atomic_files.replace_ephemeral_bytes(path,contracts.json_bytes(value),mode=0o400)
         return dict(mode=mode,targets=projected_targets,advice_targets=targets,duration=duration,direction_review=direction_review,
             research_investment=investment,investment_notice=investment_notice)

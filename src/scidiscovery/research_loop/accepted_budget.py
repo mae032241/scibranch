@@ -1241,7 +1241,9 @@ def usage(root, *, head=None):
         outcome_present=outcome.exists()
         metadata=c.native_outcome(record).get('metering') if outcome_present else None
         observation=record/'usage-observation.json'
-        if metadata is None and observation.exists():metadata=c.read(observation)
+        if metadata is None and observation.exists():
+            from .native_usage import read_observation_or_unknown
+            metadata=read_observation_or_unknown(observation)
         observed=dict(record=current['record'],meter=c.read(meter) if meter.exists() else None,
             metering=metadata,outcome_present=outcome_present,interrupted=(record/'interruption.json').exists())
     return usage_from_facts(state,job_rows=rows,current_native=observed)

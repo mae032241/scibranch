@@ -485,7 +485,7 @@ def review_status(config):
         path=Path(admission['directory'])/'review.json'
         if path.resolve()!=path:raise IntegrityError('Host review path changed')
         path.lstat()  # Missing advice is distinct from a damaged existing original.
-        value=json.loads(read(path,16_000))
+        value=json.loads(read(path,budget.REVIEW_MAX_BYTES))
         if (value['scope']!=config['scope'] or value['stage_anchor']!=admission['stage_anchor']
                 or value['native_attempt']!=config['native_attempt'] or value['boot_id']!=stamp['boot_id']):
             raise IntegrityError('Host review facts differ from the frozen stage or native attempt')

@@ -23,7 +23,7 @@ from . import atomic_files, budget_limits, configuration_updates
 from . import budget as control_budget, execution, runtime, search, checkpoint, profiles, backends, native_recovery
 from .output_repair import OutputRepairRequired
 from .experiment_client import child_path as _experiment_child_path
-from .native_usage import terminal_attempt_tokens, metadata_stop, transport_diagnostic
+from .native_usage import terminal_attempt_tokens, metadata_stop, transport_diagnostic, read_observation, MetadataUnavailable
 from . import prompts
 from .guidance import role_contract, purpose, REQUEST_CONVENTIONS
 from .contracts import (ACTIONS, actions, ROLE_INSTRUCTIONS, record_ref, file_ref, host_record, read,
@@ -971,7 +971,9 @@ def _complete_reported_tokens(root,step):
         value=c.read(c.regular(record/'usage.json'))
         if _usage_event(dict(type='turn.completed',usage=value))!=value:return None,'meter_unavailable'
         metadata=outcome.get('metering')
-        if metadata is None and (record/'usage-observation.json').exists():metadata=c.read(c.regular(record/'usage-observation.json'))
+        if metadata is None and (record/'usage-observation.json').exists():
+            try:metadata=read_observation(record/'usage-observation.json')
+            except MetadataUnavailable:return None,'terminal_coverage_unavailable'
         if not isinstance(metadata,dict) or metadata.get('coverage')!='terminal':return None,'terminal_coverage_unavailable'
         if metadata.get('subagent_usage_coverage') == 'unknown':return None,'subagent_usage_unreported'
         # Present native session counters explicitly leave delay unmeasured.
@@ -1777,7 +1779,8 @@ def run_native(root: Path, step: int, attempt=0):
                 context_state=None
                 empty_predecessor_context=True
         elif (prior_record / 'usage-observation.json').exists():
-            context_state = read(prior_record / 'usage-observation.json').get('context_windows')
+            try:context_state = read_observation(prior_record / 'usage-observation.json').get('context_windows')
+            except MetadataUnavailable:context_state = None
             if isinstance(context_state, dict):
                 context_state = dict(context_state, coverage='unknown', reason='context_history_unavailable')
         if intent.get('worker_continuation') and origin_intent.get('worker_context_state') is not None:
@@ -1947,7 +1950,6 @@ def run_native(root: Path, step: int, attempt=0):
                     notice_channel=notice_channel,context_observation=context_observation,published_hint=published_hint)
             required_context=context_policy is not None and not is_author and checkpoint.ordinary_worker(job)
             if required_context and backend.observation_capability('compactions').get('status')!='supported':
-                from .native_usage import MetadataUnavailable
                 raise MetadataUnavailable('Frozen context window policy requires native compaction observation')
             backend.configure_observation(live_meter,work,attempt,thread_id,notice_channel,required=required_context)
             context_observation=backend.snapshot_observation(live_meter)
@@ -2145,7 +2147,6 @@ def run_native(root: Path, step: int, attempt=0):
         from .experiments import UnsupportedExecution
         if launch_failed and isinstance(exc,OSError) and exc.errno==errno.E2BIG:
             error=UnsupportedExecution('Shared input readonly mount plan exceeds the operating system launch capability')
-        from .native_usage import MetadataUnavailable
         stop = ('provider_quota_exhausted' if quota_source is not None and process is None
                 and isinstance(error,continuation.ResumeUnavailable) and str(error)=='provider_quota_exhausted' else
             error.reason if isinstance(error,control_budget.NodeBudgetUnavailable) and process is None and not launch_started else

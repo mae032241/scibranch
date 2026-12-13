@@ -338,7 +338,7 @@ def _quiescent(root, *, head):
     try:
         pending = ledger.unresolved_fork_runs()
     except submission_ledger.ReadOnlyUnavailable as error:
-        raise files.ArchiveError('Submission ledger could not be verified without writing to it') from error
+        raise files.ArchiveError(submission_ledger.ReadOnlyUnavailable.guidance) from error
     for step, call_id in pending:
         if not e.ID.fullmatch(call_id) or call_id in {'.', '..'}:
             raise files.ArchiveError('Invalid original submission binding')

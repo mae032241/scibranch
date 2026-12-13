@@ -179,9 +179,7 @@ def _unresolved_source_submissions(root, steps):
             return blocked
     except submission_ledger.ReadOnlyUnavailable:
         return [dict(code='source_guard_unavailable', path=submission_ledger.LEDGER_RELATIVE_PATH,
-            reason='The source submission ledger could not be verified without writing to it. '
-            'Retry after the source writer stops. If SQLite sidecars remain, use normal writable '
-            'reconciliation on the source before retrying. Never delete the sidecars.')]
+            reason=submission_ledger.ReadOnlyUnavailable.guidance)]
     except (OSError, RuntimeError, ValueError):
         return [dict(code='source_guard_unavailable', path=submission_ledger.LEDGER_RELATIVE_PATH,
             reason='The source submission ledger could not be verified without writing to it.')]

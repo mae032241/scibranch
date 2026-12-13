@@ -2,7 +2,7 @@
 import pytest
 
 from scidiscovery.research_loop import accepted_budget as accepted, budget
-from scidiscovery.research_loop import contracts as c, controller, execution, native
+from scidiscovery.research_loop import contracts as c, continuation, controller, execution, native
 from test_accepted_budget_head import prepare
 
 
@@ -28,3 +28,17 @@ def test_current_unknown_original_blocks_execution_without_a_metering_block(tmp_
     assert not (root/'jobs/002.json').exists()
     assert all(path.read_bytes() == data for path,data in originals.items())
     assert native.usage(root) == usage
+
+
+def test_unreadable_observation_preserves_charges_and_blocks_stale_session(tmp_path):
+    root = prepare(tmp_path)
+    c.build_job(root, 1, 'H', [])
+    record = execution.origin(root, 1)
+    accepted.accept_native(root, 1, record, dict(step=1, task_ref=c.record_ref(root/'jobs/001.json'),
+        session=dict(thread_id='older-session')))
+    c.write(record/'usage.json', dict(input_tokens=17, cached_input_tokens=2, output_tokens=3))
+    (record/'usage-observation.json').write_bytes(b'')
+    usage = native.usage(root)
+    assert usage['accounted_tokens'] == 20 and usage['unknown_steps'] == [1]
+    with pytest.raises(continuation.ResumeUnavailable):
+        continuation._interrupted_session_facts(root, 1, record)
