@@ -642,7 +642,11 @@ class SubmissionLedger:
             # alive for a later operation. Keep the inode binding on retry.
             if self._writer is not None:
                 writer, self._writer = self._writer, None
-                writer.close()
+                try:
+                    writer.close()
+                except Exception as cleanup:
+                    if hasattr(error, 'add_note'):
+                        error.add_note(f'Closing the failed ledger writer also raised {type(cleanup).__name__}')
             if isinstance(error, sqlite3.DatabaseError):
                 raise IntegrityError('Submission ledger database is malformed or unreadable') from error
             raise

@@ -1703,7 +1703,7 @@ class Records:
         path=self.root/'live-status.json'
         try:
             previous=json.loads(read(path,65536))
-            if (previous.get('version')!=1 or previous.get('scope')!=self.config['scope']
+            if (not isinstance(previous,dict) or previous.get('version')!=1 or previous.get('scope')!=self.config['scope']
                     or not isinstance(previous.get('calls'),dict) or len(previous['calls'])>128):
                 previous={}
         except (OSError,ValueError,TypeError,RecursionError):previous={}

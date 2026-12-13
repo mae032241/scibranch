@@ -3729,6 +3729,9 @@ def test_process_e2e_cli_run_register_collect_and_cross_attempt_resume(tmp_path,
         assert res_memo_a1['memo_id'] == 'M001'
         assert res_memo_a1['recovery']['attempt'] == 0
 
+        rc_bad, bad = _run_exp_cli(submission_dir, ['query', '--call-id', '--'])
+        assert rc_bad == 2 and bad['status'] == 'caller_error'
+
     assert len(e.Records(config1).calls()) == 1
     assert native.usage(root) == usage_before
 

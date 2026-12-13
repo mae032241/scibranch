@@ -487,7 +487,9 @@ def load_investment(config):
     path=Path(config['record_dir'])/'live-status.json'
     try:path.lstat()
     except FileNotFoundError:return None
-    value=c.read(c.regular(path,limit=65536))
+    c.regular(path,limit=65536)
+    try:value=c.read(path)
+    except (json.JSONDecodeError,UnicodeError):return None
     if not isinstance(value,dict) or value.get('scope')!=config['scope']:
         raise ValueError('Live investment view escaped its exact task')
     result=value.get('research_investment')

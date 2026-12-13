@@ -208,6 +208,41 @@ def test_watch_settles_atomic_cached_publish_before_ready_and_deduplicates(serve
     assert not (server.root / 'host-runtime/worker-submissions').exists()
 
 
+def test_damaged_response_blocks_new_work_until_original_is_republished(server):
+    original, row = seed(server)
+    directory = server.directory
+    bridge._publish(directory / 'response.json', b'')
+    blocked = bridge._client(directory, ['resume', '--submission-ref', 'S010'], deadline=time.monotonic() + 1)['result']
+    assert blocked['status'] == 'unknown' and blocked['submission_ref'] == 'S010'
+    assert blocked['blocking_submission_ref'] == 'S001'
+    assert (directory / 'submit.json').read_bytes() == original
+    bridge._watch(server, FiniteStop(), original)
+    assert c.read(directory / 'response.json')['result'] == row['response']
+    assert bridge._server_ledger(server).get(1, 'S001') == row
+
+
+def test_failed_observation_publication_answers_same_nonce_without_replay(server, monkeypatch):
+    request = dict(nonce='a' * 32, arguments=['capabilities'])
+    calls = []
+    def observe(selected, arguments):
+        calls.append(arguments)
+        return dict(code=0, result={})
+    publish = bridge._publish
+    failures = [OSError('interrupted reply')]
+    def publish_reply(path, data):
+        if failures:
+            raise failures.pop()
+        publish(path, data)
+    monkeypatch.setattr(bridge, '_observe', observe)
+    monkeypatch.setattr(bridge, '_publish', publish_reply)
+    bridge._watch(server, FiniteStop(polls=3), None, on_ready=lambda:
+        publish(server.directory / 'observation-request.json', bridge._encoded(request)))
+    reply = c.read(server.directory / 'observation-response.json')
+    assert reply['request'] == request and reply['nonce'] == request['nonce']
+    assert reply['result']['status'] == 'unknown' and calls == [request['arguments']]
+    assert not (server.directory / 'submit.json').exists()
+
+
 def test_watch_without_initial_signals_ready_once(server):
     ready = []
     bridge._watch(server, FiniteStop(polls=3), None, on_ready=lambda: ready.append(True))

@@ -1579,6 +1579,7 @@ def _observation_arguments(arguments):
     if arguments[0]=='query':
         options=_option_arguments(arguments)
         return (len(options)==3 and options[:2]==['query','--call-id']
+            and '--call-id' in _control_options(arguments)
             and e.ID.fullmatch(options[2]) is not None and options[2] not in {'.','..'})
     return False
 
@@ -1613,7 +1614,8 @@ def _observe(server, arguments):
                     return None
                 subjects=[call_id]
                 # Freeze this inventory's ordinal before the CLI resolves it.
-                arguments=['query','--call-id',call_id]
+                arguments=(['query',f'--call-id={call_id}'] if arguments[1].startswith('--call-id=')
+                    else ['query','--call-id',call_id])
             else:
                 subjects=[path.name for path in scientific]
             for subject in subjects:
@@ -1632,14 +1634,23 @@ def _observe(server, arguments):
             raise e.IntegrityError('Observation response changed its original call')
         if command!='capabilities':
             calls=_response_calls(server,dict(arguments=arguments),response,before,bound_rows={})
-            _verify_calls(config,calls,arguments=arguments,response=response,bound_rows={})
+            result=response['result']
+            failure=(response['code']==3 or result.get('status') in {'integrity_error','unknown'})
+            # Damaged terminal bytes may be this failure's cause. A retained
+            # terminal claim still requires their full original verification.
+            retained_terminal=e.execution_status(result.get('state')) in {'known_success','known_failed'}
+            _verify_calls(config,calls,arguments=arguments,response=response,bound_rows={},
+                failure_proofs_only=failure and not retained_terminal)
         if command=='query':
             response=dict(response,result=dict(response['result'],handoff=managed_wait.handoff(
                 config,response['result'],command,call_id)))
         return response
-    except Exception:
+    except Exception as error:
         result=dict(status='integrity_error',
             note='The original observation could not be verified; preserve original calls and reconcile without replay.')
+        try:e._diagnostic(error,result['note'],config=config,detail=False)
+        except Exception:pass  # Troubleshooting cannot change observation facts.
+        result['public_error']=dict(code=type(error).__name__,diagnostic=result['note'])
         if call_id is not None:
             result['call_id']=call_id
         result['handoff']=managed_wait.handoff(config,result,command,call_id)
@@ -2130,31 +2141,56 @@ def terminal_caller_error(root, job, record):
     return dict(diagnostic=note, arguments=request['arguments'])
 
 
+def _read_slot_response(path):
+    response=json.loads(_read_response(path))
+    if (not isinstance(response,dict) or set(response)!={'submission_ref','request','code','result'}
+            or not isinstance(response['request'],dict)
+            or not isinstance(response['submission_ref'],str)
+            or not SUBMISSION_REF.fullmatch(response['submission_ref'])
+            or response['submission_ref']!=response['request'].get('submission_ref')
+            or type(response['code']) is not int or response['code'] not in {0,1,2,3}
+            or not isinstance(response['result'],dict)):
+        raise ValueError('Ordinary scientific response required')
+    return response
+
+
+def _submission_response_unavailable(reference=None, *, blocking=None):
+    response=_unknown(reason='original_submission_response_unavailable',
+        note='The original submission slot or response is damaged. Preserve the slot and receipt. '
+            'Recover the same submission or reconcile its exact original call without replay.')
+    if reference is not None:response['result']['submission_ref']=reference
+    if blocking is not None and blocking!=reference:response['result']['blocking_submission_ref']=blocking
+    return response
+
+
 def _observation_slot_pending(directory):
     """An observation must not pass an unacknowledged durable request."""
     try:request=_submission(_read_file(directory/'submit.json'))
     except FileNotFoundError:return None
-    try:response=json.loads(_read_response(directory/'response.json'))
-    except FileNotFoundError:return request['submission_ref']
-    if (not isinstance(response,dict)
-            or set(response)!={'submission_ref','request','code','result'}
-            or response.get('submission_ref')!=request['submission_ref']
-            or response.get('request')!=request
-            or type(response.get('code')) is not int or response['code'] not in {0,1,2,3}
-            or not isinstance(response.get('result'),dict)):
-        return request['submission_ref']
-    return None
+    try:response=_read_slot_response(directory/'response.json')
+    except (OSError,ValueError,RecursionError):return request['submission_ref']
+    return None if response['request']==request else request['submission_ref']
 
 
 def _handle_observation(server, raw):
     if len(raw)>MAX_REQUEST_BYTES:
         raise ValueError('Observation request exceeds its declared bound')
     request=json.loads(raw)
-    if (not isinstance(request,dict) or set(request)!={'nonce','arguments'}
-            or not isinstance(request['nonce'],str)
-            or re.fullmatch(r'[0-9a-f]{32}',request['nonce']) is None
-            or _observation_arguments(request['arguments']) is not True):
-        raise ValueError('Exact non-submitting observation request required')
+    if (not isinstance(request,dict) or not isinstance(request.get('nonce'),str)
+            or re.fullmatch(r'[0-9a-f]{32}',request['nonce']) is None):
+        raise ValueError('Exact observation nonce required')
+    path=server.directory/'observation-response.json'
+    try:
+        if set(request)!={'nonce','arguments'} or not _observation_arguments(request['arguments']):
+            raise ValueError('Exact non-submitting observation request required')
+        _publish(path,_observation_reply(server,request))
+    except (OSError,ValueError,RecursionError):
+        # The request was consumed. Only the reply may be retried.
+        reply=dict(_observation_failure(request.get('arguments')),nonce=request['nonce'],request=request)
+        _publish(path,_encoded(reply))
+
+
+def _observation_reply(server, request):
     blocking=_observation_slot_pending(server.directory)
     if blocking is not None:
         response=_unknown(reason='submission_not_published',note='An original durable submission still owns its request slot. '
@@ -2179,13 +2215,27 @@ def _handle_observation(server, raw):
         if isinstance(call_id,str):
             result['call_id']=call_id
         encoded=_encoded(dict(code=3,result=result,nonce=request['nonce'],request=request))
-    _publish(server.directory/'observation-response.json',encoded)
+    return encoded
+
+
+def _observation_failure(arguments):
+    response=_unknown(reason='original_observation_response_unavailable',
+        note='The observation reply is damaged or unavailable. Preserve the exact original calls '
+            'and reconcile without replay.')
+    if _observation_arguments(arguments):
+        call_id=_control_options(arguments).get('--call-id')
+        if isinstance(call_id,str):response['result']['call_id']=call_id
+    return response
 
 
 def _watch(server, stop, initial, *, on_ready=None):
     # A prior process's observation has no durable claim and must never replay.
     try:previous_observation=_read_file(server.directory/'observation-request.json')
     except (OSError,ValueError):previous_observation=None
+    # No prior process's transient reply can answer a new nonce. Startup is
+    # exclusive, so discard it once rather than touching every normal request.
+    try:(server.directory/'observation-response.json').unlink(missing_ok=True)
+    except OSError:pass
     previous=None
     if initial is not None:
         try:_handle(server,initial,retained=True)
@@ -2414,14 +2464,10 @@ def _await_response(directory,request,original,deadline):
     path=directory/'submit.json';reply=directory/'response.json'
     while time.monotonic()<deadline:
         try:
-            response=json.loads(_read_response(reply))
-            if not isinstance(response,dict):raise ValueError('Ordinary scientific response required')
-            if response.get('submission_ref')!=request['submission_ref']:
+            response=_read_slot_response(reply)
+            if response['submission_ref']!=request['submission_ref']:
                 time.sleep(.05);continue
-            if (set(response)!={'submission_ref','request','code','result'}
-                    or response['request']!=request or _read_file(path)!=original
-                    or type(response['code']) is not int or response['code'] not in {0,1,2,3}
-                    or not isinstance(response['result'],dict)):
+            if response['request']!=request or _read_file(path)!=original:
                 raise ValueError('Scientific submission response is unavailable')
             return dict(code=response['code'],result=dict(response['result'],
                 submission_ref=request['submission_ref']))
@@ -2440,9 +2486,14 @@ def _client_observation(directory, arguments, deadline):
     if len(original)>MAX_REQUEST_BYTES or time.monotonic()>=deadline:return None
     _publish(path,original)
     while time.monotonic()<deadline:
+        raw=None
         try:
-            response=json.loads(_read_response(reply))
+            raw=_read_response(reply)
+            response=json.loads(raw)
             if not isinstance(response,dict):raise ValueError('Ordinary observation response required')
+            if (not isinstance(response.get('nonce'),str)
+                    or re.fullmatch(r'[0-9a-f]{32}',response['nonce']) is None):
+                raise ValueError('Ordinary observation response nonce required')
             if response.get('nonce')!=request['nonce']:
                 time.sleep(.05);continue
             if response.get('request')!=request or _read_file(path)!=original:
@@ -2455,6 +2506,14 @@ def _client_observation(directory, arguments, deadline):
                 raise ValueError('Scientific observation response is unavailable')
             return dict(code=response['code'],result=response['result'])
         except FileNotFoundError:time.sleep(.05)
+        except (OSError,ValueError,RecursionError):
+            if raw is not None:
+                # Only a proven ordinary transient reply is discarded, and
+                # only on damage. A racing replacement belongs to this same
+                # abandoned nonce; the next query supplies a fresh request.
+                try:reply.unlink(missing_ok=True)
+                except OSError:pass
+            return _observation_failure(arguments)
     response=_unknown(reason='submission_not_published',note='This helper segment ended before its exact non-submitting observation reply was available. '
         'Preserve the prior original-call receipt; this observation created no recoverable submission reference.')
     call_id=_control_options(arguments).get('--call-id')
@@ -2469,29 +2528,31 @@ def _client(directory, arguments, *, deadline=None):
         raise ValueError('Ordinary scientific submission directory unavailable')
     if deadline is None:deadline=time.monotonic()+WAIT_SECONDS
     path=directory/'submit.json';reply=directory/'response.json'
-    try:previous=_submission(_read_file(path))
-    except FileNotFoundError:previous=None
-    prior_response=None
-    if reply.exists():prior_response=json.loads(_read_response(reply))
-    pending=(previous is not None and (not isinstance(prior_response,dict)
-        or prior_response.get('submission_ref')!=previous['submission_ref']
-        or prior_response.get('request')!=previous))
     recovery_ref=None
-    if arguments[:1]==['resume']:
-        if len(arguments)==1:
-            if previous is None:
-                from .experiments import CallerError
-                raise CallerError('There is no exact submission slot to resume',error='submission_claim_missing')
-            arguments=['resume','--submission-ref',previous['submission_ref']]
+    if arguments[:1]==['resume'] and len(arguments)>1:
         if len(arguments)!=3 or arguments[1]!='--submission-ref' or not SUBMISSION_REF.fullmatch(arguments[2]):
             from .experiments import CallerError
             raise CallerError('Use exp resume --submission-ref Snnn to recover that exact original submission')
         recovery_ref=arguments[2]
-        if pending:
-            # A dead helper cannot make the bridge process another request
-            # before its original operation has supplied its exact response.
-            original=_read_file(path)
-            response=_await_response(directory,previous,original,deadline)
+    try:previous=_submission(_read_file(path))
+    except FileNotFoundError:previous=None
+    except (OSError,ValueError,RecursionError):return _submission_response_unavailable(recovery_ref)
+    if arguments==['resume']:
+        if previous is None:
+            from .experiments import CallerError
+            raise CallerError('There is no exact submission slot to resume',error='submission_claim_missing')
+        recovery_ref=previous['submission_ref']
+        arguments=['resume','--submission-ref',recovery_ref]
+    try:
+        try:prior_response=_read_slot_response(reply)
+        except FileNotFoundError:prior_response=None
+        if prior_response is not None and (previous is None or
+                prior_response['submission_ref']==previous['submission_ref'] and prior_response['request']!=previous):
+            raise ValueError('Scientific submission slot has no matching original')
+        pending=previous is not None and (prior_response is None or prior_response['request']!=previous)
+        if recovery_ref is not None and pending:
+            # A recovery cannot advance past another unacknowledged original.
+            response=_await_response(directory,previous,_read_file(path),deadline)
             if recovery_ref==previous['submission_ref']:return response
             if time.monotonic()>=deadline:
                 response=_unknown(reason='original_submission_slot_blocked',note='The current slot still blocks recovery of this requested original submission. '
@@ -2500,6 +2561,8 @@ def _client(directory, arguments, *, deadline=None):
                     blocking_submission_ref=previous['submission_ref'])
                 return response
             pending=False
+    except (OSError,ValueError,RecursionError):
+        return _submission_response_unavailable(recovery_ref,blocking=previous and previous['submission_ref'])
     if pending:
         if previous!=_client_request(previous['submission_ref'],arguments):
             raise _SubmissionSlotBusy('An original submission still awaits its result; use exp resume --submission-ref '+previous['submission_ref'],
@@ -2523,7 +2586,8 @@ def _client(directory, arguments, *, deadline=None):
         _publish(path,_encoded(request))
     original=_read_file(path)
     if _submission(original)!=request:raise ValueError('Scientific submission slot was replaced')
-    return _await_response(directory,request,original,deadline)
+    try:return _await_response(directory,request,original,deadline)
+    except (OSError,ValueError,RecursionError):return _submission_response_unavailable(request['submission_ref'])
 
 
 def _client_rpc(directory,arguments,*,deadline=None):

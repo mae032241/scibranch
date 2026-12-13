@@ -3387,10 +3387,17 @@ def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observa
             value['research_wall_deadline']=research_deadline
         if direction_review is not None:value['direction_review']=direction_review
         path=directory/'review.json'
-        if path.exists():
-            old=contracts.read(contracts.regular(path))
-            if old.get('stage_anchor')!=task or old.get('scope')!=value['scope']:
-                raise ValueError('Host review projection binding changed')
+        try:path.lstat()
+        except FileNotFoundError:pass
+        else:
+            contracts.regular(path)
+            try:old=contracts.read(path)
+            except (json.JSONDecodeError,UnicodeError):
+                pass  # Rebuild unreadable advice from the trusted facts under this lock.
+            else:
+                if (not isinstance(old,dict) or old.get('stage_anchor')!=task
+                        or old.get('scope')!=value['scope']):
+                    raise ValueError('Host review projection binding changed')
         atomic_files.replace_ephemeral_bytes(path,contracts.json_bytes(value),mode=0o400)
         return dict(mode=mode,targets=projected_targets,advice_targets=targets,duration=duration,direction_review=direction_review,
             research_investment=investment,investment_notice=investment_notice)
