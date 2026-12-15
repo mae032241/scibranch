@@ -1182,25 +1182,48 @@ def test_delivery_review_node_notice_respects_frozen_window_after_live_budget_ex
     assert len(closed_text.encode())<=budget_notice.MAX_NOTICE_BYTES
 
 
-def test_delivery_review_node_time_transitions_reach_feedback_and_hook_once(advice):
+@pytest.mark.parametrize('corrections_used',[0,1])
+def test_delivery_review_node_time_transitions_reach_feedback_and_hook_once(advice,corrections_used):
     targets={role:dict(max_seconds=2400.,max_observed_tokens=100) for role in 'HWAE'}
     root,job,intent,limits,_,_,publish=advice(role='A',role_targets=targets,
         max_seconds=10800.,review_limit=2)
     work=c.workspace(root,2)
+    job['evidence_return']['corrections_used']=corrections_used
     window=job['delivery_review_state']['window']
     resume=window['rework_seconds']
     correction=delivery_review.correction_window_seconds(window)
-    for index,seconds in enumerate((resume+1.,resume-.1,correction-.1)):
+    delivered=set()
+    stages=((resume+1.,'time-node'),
+        (resume-.1,'time-node-resume-closed' if corrections_used==0 else 'time-node-rework-closed'),
+        (correction-.1,'time-node-rework-closed'),
+        (120.,'time-shared-risk-closed'),(0.,'time-shared-exhausted'))
+    for index,(seconds,key) in enumerate(stages):
         limits['seconds_remaining']=seconds
         limits['advance_seconds']=intent['budget_slice']['advance_seconds']+1800.+index
         hint=publish()
         alert=hint['closeout_notices']['time']
-        assert feedback.budget_hint(work)['closeout_notices']['time']==alert
-        assert budget_notice.hook_output(work,0)['hookSpecificOutput']['additionalContext']==alert['text']
-        limits['seconds_remaining']-=.01
+        assert hint['notice_keys']==key
+        assert budget_notice.notice_key('time',alert,shared_exhausted=seconds==0)==key
+        text=alert['text']
+        if key not in delivered:
+            assert feedback.budget_hint(work)['closeout_notices']['time']==alert
+            assert budget_notice.hook_output(work,0)['hookSpecificOutput']['additionalContext']==text
+            assert (work/'work'/('.budget-notice-'+key)).is_file()
+            delivered.add(key)
+        else:
+            assert budget_notice.hook_output(work,0) is None
+        consumed=feedback.budget_hint(work)
+        if key.startswith('time-node'):
+            assert consumed['soft_target_notice_consumed'] is True
+        else:
+            assert consumed['closeout_notices']['time']==dict(cause='shared',text_consumed=True)
+        limits['seconds_remaining']=max(0.,seconds-.01)
         limits['advance_seconds']+=1.
-        publish()
+        assert publish()['notice_keys']==key
         assert budget_notice.hook_output(work,1) is None
+        repeated=feedback.budget_hint(work)
+        assert repeated.get('soft_target_notice_consumed')==consumed.get('soft_target_notice_consumed')
+        assert repeated.get('closeout_notices')==consumed.get('closeout_notices')
 
 
 def test_delivery_review_shared_risk_receipts_preserve_each_rework_transition(tmp_path):

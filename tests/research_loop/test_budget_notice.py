@@ -1047,8 +1047,35 @@ def test_delivery_review_node_time_target_prompts_neutral_decision(
     assert len(text.encode('utf-8'))<=notice.MAX_NOTICE_BYTES
     assert re.findall(r'\d+s/\d+s',text)==['600s/600s']
     assert_delivery_actions(text,actions)
+    assert notice.notice_key('time',alert)==('time-node' if 'resume_research' in actions
+        else 'time-node-resume-closed' if 'continue_w' in actions else 'time-node-rework-closed')
     assert 'stop routine probes' in text and 'now' in text
     assert job==original
+
+
+def test_delivery_review_closed_node_keys_require_matching_advice_and_reached_state():
+    job=dict(role='A',evidence_return=dict(kind='delivery_review',corrections_used=0))
+    value=dict(scope=notice.SCOPE,updated_at_unix=123.,inflight_usage_unknown=True,target_state='reached')
+    closed_keys=('time-node-resume-closed','time-node-rework-closed')
+    for closed,key in zip((False,True),closed_keys):
+        alert=notice.closeout_notice(job,{},dimension='time',target_reached=True,
+            shared_reached=False,delivery_resume_closed=True,delivery_rework_closed=closed)
+        assert notice.notice_key('time',alert)==key
+        current=dict(value,notice_keys=key,closeout_notices=dict(time=alert))
+        assert notice.published_notices(current)==current['closeout_notices']
+        for wrong in set(closed_keys+('time-node',))-{key}:
+            invalid=dict(current,notice_keys=wrong)
+            assert notice.typed_notice_keys(invalid,invalid['closeout_notices']) is None
+            assert notice.published_notices(invalid) is None
+        for state in ('near','within'):
+            assert notice.published_notices(dict(current,target_state=state)) is None
+    for ordinary,intent in [*((dict(role=role),{}) for role in 'HWAE'),
+            (job,{}),(job,dict(output_repair=True)),(job,dict(work_repair=True))]:
+        alert=notice.closeout_notice(ordinary,intent,dimension='time',target_reached=True,shared_reached=False)
+        for key in closed_keys:
+            invalid=dict(value,notice_keys=key,closeout_notices=dict(time=alert))
+            assert notice.typed_notice_keys(invalid,invalid['closeout_notices']) is None
+            assert notice.published_notices(invalid) is None
 
 
 @pytest.mark.parametrize('used,target,usage',[

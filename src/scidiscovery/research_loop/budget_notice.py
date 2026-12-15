@@ -58,6 +58,11 @@ _WORKER_NODE_TOKEN_REACHED_SUFFIX = (
 _WORKER_NODE_TOKEN_OVERRUN_SUFFIX = (
     ' >=2x advisory token target (includes cached input); check shared remaining time and context window. '
     'No forced stop; permissions hold; unknown usage != 0.')
+_DELIVERY_REVIEW_NODE_REWORK_CLOSED_SUFFIX = (
+    ' A: stop routine probes; decide now from originals via deliver or finish. No rework; permissions hold.')
+_DELIVERY_REVIEW_NODE_RESUME_CLOSED_SUFFIX = (
+    ' A: stop routine probes; decide now. Return via continue_w for a material gap; else deliver/finish. '
+    'No resume_research.')
 # Retained current hints can outlive the producer's wording. Keep their typed
 # receipt levels and state validation when this newer helper consumes them.
 _LEGACY_WORKER_NODE_NEAR_SUFFIX = (
@@ -109,15 +114,6 @@ def _format_node_usage(dimension, used, target):
             return str(int(value))
         text = f'{_compact(used)}/{_compact(target)}'
     return text if len(text) <= 24 else None
-
-
-def delivery_review_node_level(*, rework_closed, resume_closed, corrections_used):
-    """Classify the producer's accepted rework facts without loading state."""
-    if rework_closed or resume_closed and corrections_used != 0:
-        return 'rework-closed'
-    if resume_closed:
-        return 'resume-closed'
-    return 'reached'
 
 
 def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, target_near=False,
@@ -201,18 +197,15 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
             cause = 'node'
             usage = _format_node_usage('time', used, target)
             prefix = f'Time soft target ({usage}).' if usage else 'Time soft target.'
-            lead = prefix + ' A: stop routine probes; decide now'
             corrections_used = binding.get('corrections_used')
-            level = delivery_review_node_level(rework_closed=delivery_rework_closed or time_rework_closed,
-                resume_closed=delivery_resume_closed, corrections_used=corrections_used)
-            if level == 'rework-closed':
-                text = lead + ' from originals via deliver or finish. No rework; permissions hold.'
-            elif level == 'resume-closed':
-                text = (lead + '. Return via continue_w for a material gap; else deliver/finish. '
-                    'No resume_research.')
+            if delivery_rework_closed or time_rework_closed or (delivery_resume_closed and corrections_used != 0):
+                text = prefix + _DELIVERY_REVIEW_NODE_REWORK_CLOSED_SUFFIX
+            elif delivery_resume_closed:
+                text = prefix + _DELIVERY_REVIEW_NODE_RESUME_CLOSED_SUFFIX
             else:
                 actions = 'resume_research' if corrections_used == 1 else 'resume_research/continue_w'
-                text = lead + '. Return via ' + actions + ' for a material gap; else deliver/finish. Permissions hold.'
+                text = (prefix + ' A: stop routine probes; decide now. Return via ' + actions
+                    + ' for a material gap; else deliver/finish. Permissions hold.')
         elif delivery_rework_closed or delivery_rework_time_closed:
             cause='shared'
             text=('Rework window closed. A: finish independent probes and compare eligible candidates '
@@ -447,6 +440,10 @@ def worker_investment_notice(*, worker_review_consultation=True):
 def _node_notice_level(notice):
     text = notice.get('text') if isinstance(notice, dict) else None
     if isinstance(text, str):
+        if text.endswith(_DELIVERY_REVIEW_NODE_REWORK_CLOSED_SUFFIX):
+            return 'rework-closed'
+        if text.endswith(_DELIVERY_REVIEW_NODE_RESUME_CLOSED_SUFFIX):
+            return 'resume-closed'
         if text.endswith((_WORKER_NODE_TOKEN_OVERRUN_SUFFIX, _WORKER_NODE_OVERRUN_SUFFIX, _LEGACY_WORKER_NODE_OVERRUN_SUFFIX)):
             return 'overrun'
         if text.endswith((_WORKER_NODE_TOKEN_NEAR_SUFFIX, _WORKER_NODE_NEAR_SUFFIX, _LEGACY_WORKER_NODE_NEAR_SUFFIX)):
@@ -454,11 +451,17 @@ def _node_notice_level(notice):
     return 'reached'
 
 
-def notice_key(dimension, notice, *, shared_exhausted=False, node_level=None):
+def _valid_closed_node_notice(dimension, notice, target_state):
+    """Keep A close-state wording bound to its reached time-node notice."""
+    return (_node_notice_level(notice) not in {'resume-closed', 'rework-closed'}
+        or dimension == 'time' and notice['cause'] == 'node' and target_state == 'reached')
+
+
+def notice_key(dimension, notice, *, shared_exhausted=False):
     """One bounded receipt identity, retaining escalation within a dimension."""
     if dimension in {'time', 'token'}:
         if notice['cause'] == 'node':
-            level = _node_notice_level(notice) if node_level is None else node_level
+            level = _node_notice_level(notice)
             if dimension == 'time' and level in {'resume-closed', 'rework-closed'}:
                 return 'time-node-' + level
             if level == 'near':
@@ -504,12 +507,10 @@ def typed_notice_keys(value, notices):
     result = {}
     for dimension, key in zip(dimensions, parts):
         notice = notices[dimension]
+        if not _valid_closed_node_notice(dimension, notice, value.get('target_state')):
+            return None
         allowed = {notice_key(dimension, notice),
             notice_key(dimension, notice, shared_exhausted=True)}
-        if (dimension == 'time' and notice['cause'] == 'node'
-                and value.get('target_state') == 'reached' and _node_notice_level(notice) == 'reached'):
-            allowed.update(notice_key(dimension, notice, node_level=level)
-                for level in ('resume-closed', 'rework-closed'))
         if key not in allowed:
             return None
         result[dimension] = key
@@ -534,6 +535,8 @@ def published_notices(value):
         if notice.get('cause') not in {'node', 'shared'} or not isinstance(notice.get('text'), str):
             return None
         if len(notice['text'].encode('utf-8')) > MAX_NOTICE_BYTES:
+            return None
+        if not _valid_closed_node_notice(dimension, notice, value.get('target_state')):
             return None
         if notice['cause'] == 'node' and dimension!='investment' and value.get('target_state') not in {'near', 'reached'}:
             return None

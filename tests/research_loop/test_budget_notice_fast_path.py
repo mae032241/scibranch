@@ -132,19 +132,22 @@ def test_delivery_rework_transitions_deliver_then_skip_python(
         assert (tmp_path / 'work' / ('.budget-notice-' + key)).is_file()
 
 
-def test_delivery_node_rework_transitions_deliver_then_skip_python(tmp_path):
+@pytest.mark.parametrize('indent', [None, 2])
+def test_delivery_node_rework_transitions_deliver_then_skip_python(tmp_path, indent):
     declared, marker = prepare(tmp_path)
     job = dict(role='A', evidence_return=dict(kind='delivery_review', corrections_used=0))
     for index, level in enumerate(('reached', 'resume-closed', 'rework-closed'), 1):
         alert = notice.closeout_notice(job, {}, dimension='time', target_reached=True,
             shared_reached=False, delivery_resume_closed=level!='reached',
             delivery_rework_closed=level=='rework-closed')
-        key = notice.notice_key('time', alert, node_level=level)
-        publish(tmp_path, indent=2, alert=alert, keys=key, dimension='time')
+        key = notice.notice_key('time', alert)
+        assert key == 'time-node' + ('' if level == 'reached' else '-' + level)
+        publish(tmp_path, indent=indent, alert=alert, keys=key, dimension='time')
         assert json.loads(run_hook(declared).stdout)['hookSpecificOutput']['additionalContext'] == alert['text']
         assert len(marker.read_text().splitlines()) == index
         assert run_hook(declared).stdout == ''
         assert len(marker.read_text().splitlines()) == index
+        assert (tmp_path / 'work' / ('.budget-notice-' + key)).is_file()
 
 
 def test_checkpoint_receipt_does_not_consume_later_context_handoff(tmp_path):
