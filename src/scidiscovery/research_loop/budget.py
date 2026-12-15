@@ -3109,6 +3109,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
             current_work_observed_tokens_remaining_upper_bound=None,
             current_work_active_seconds_available=budget_limits.minimum(node_seconds,limits.get('final_wall_seconds_remaining')))
     notices={}
+    time_node_level=None
     for dimension,used,target,shared_reached,shared_risk in (
             ('time',duration,targets['max_seconds'] if targets else None,budget_limits.reached(shared_seconds),
                 shared_seconds is not None and limits['max_seconds'] is not None
@@ -3130,6 +3131,11 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
                 or delivery_review.rework_reason(job,seconds_remaining=shared_seconds))
             resume_refusal=(delivery_review.rework_reason(job,action='resume_research')
                 or delivery_review.rework_reason(job,seconds_remaining=shared_seconds,action='resume_research'))
+            if (dimension=='time' and not author and final_return is None
+                    and not intent.get('output_repair') and not intent.get('work_repair')):
+                time_node_level=budget_notice.delivery_review_node_level(
+                    rework_closed=rework_refusal is not None, resume_closed=resume_refusal is not None,
+                    corrections_used=job['evidence_return']['corrections_used'])
         else:
             rework_refusal=resume_refusal=None
         notice=budget_notice.closeout_notice(job,intent,dimension=dimension,
@@ -3176,7 +3182,8 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
         # The current hint owns receipt identity; receipts remain the only
         # delivery record. Soft advice must not consume a later shared warning.
         exhausted=dict(time=budget_limits.reached(shared_seconds),token=budget_limits.reached(remaining))
-        keys=' '.join(budget_notice.notice_key(dimension,notices[dimension],shared_exhausted=exhausted.get(dimension,False))
+        keys=' '.join(budget_notice.notice_key(dimension,notices[dimension],shared_exhausted=exhausted.get(dimension,False),
+                node_level=time_node_level if dimension=='time' else None)
             for dimension in ('time','token','review','progress','investment') if dimension in notices)
         hint=dict(notice_keys=keys,**hint)
     data=(json.dumps(hint,ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n').encode()

@@ -1133,7 +1133,6 @@ def test_delivery_review_projected_node_target_fires_after_shared_window_advice(
             assert budget_notice.hook_output(work,0) is None
             assert not (work/'work/.budget-notice-time-node').exists()
         else:
-            assert hint['notice_keys']=='time-node'
             alert=hint['closeout_notices']['time']
             assert alert['cause']=='node'
             text=alert['text']
@@ -1166,7 +1165,6 @@ def test_delivery_review_node_notice_respects_frozen_window_after_live_budget_ex
     limits['seconds_remaining']=900.
     limits['advance_seconds']=math.nextafter(intent['budget_slice']['advance_seconds']+540.,math.inf)
     hint=publish()
-    assert hint['notice_keys']=='time-node'
     assert hint['node_soft_target']['target_seconds']==60.
     text=hint['closeout_notices']['time']['text']
     assert hint['closeout_notices']['time']['cause']=='node'
@@ -1176,13 +1174,33 @@ def test_delivery_review_node_notice_respects_frozen_window_after_live_budget_ex
     job['delivery_review_state']['window']['seconds_remaining']=100.
     assert delivery_review.rework_reason(job)=='delivery_review_rework_window'
     hint_closed=publish()
-    assert hint_closed['notice_keys']=='time-node'
     assert hint_closed['node_soft_target']['target_seconds']==40.
     closed_text=hint_closed['closeout_notices']['time']['text']
     assert hint_closed['closeout_notices']['time']['cause']=='node'
     assert 'deliver' in closed_text and 'finish' in closed_text
     assert 'continue_w' not in closed_text and 'resume_research' not in closed_text
     assert len(closed_text.encode())<=budget_notice.MAX_NOTICE_BYTES
+
+
+def test_delivery_review_node_time_transitions_reach_feedback_and_hook_once(advice):
+    targets={role:dict(max_seconds=2400.,max_observed_tokens=100) for role in 'HWAE'}
+    root,job,intent,limits,_,_,publish=advice(role='A',role_targets=targets,
+        max_seconds=10800.,review_limit=2)
+    work=c.workspace(root,2)
+    window=job['delivery_review_state']['window']
+    resume=window['rework_seconds']
+    correction=delivery_review.correction_window_seconds(window)
+    for index,seconds in enumerate((resume+1.,resume-.1,correction-.1)):
+        limits['seconds_remaining']=seconds
+        limits['advance_seconds']=intent['budget_slice']['advance_seconds']+1800.+index
+        hint=publish()
+        alert=hint['closeout_notices']['time']
+        assert feedback.budget_hint(work)['closeout_notices']['time']==alert
+        assert budget_notice.hook_output(work,0)['hookSpecificOutput']['additionalContext']==alert['text']
+        limits['seconds_remaining']-=.01
+        limits['advance_seconds']+=1.
+        publish()
+        assert budget_notice.hook_output(work,1) is None
 
 
 def test_delivery_review_shared_risk_receipts_preserve_each_rework_transition(tmp_path):

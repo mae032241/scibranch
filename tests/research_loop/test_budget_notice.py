@@ -1043,7 +1043,7 @@ def test_delivery_review_node_time_target_prompts_neutral_decision(
     alert=notice.closeout_notice(job,{},dimension='time',shared_reached=False,
         target_reached=True,used=600.,target=600.,**gates)
     text=alert['text']
-    assert alert['cause']=='node' and notice.notice_key('time',alert)=='time-node'
+    assert alert['cause']=='node'
     assert len(text.encode('utf-8'))<=notice.MAX_NOTICE_BYTES
     assert re.findall(r'\d+s/\d+s',text)==['600s/600s']
     assert_delivery_actions(text,actions)

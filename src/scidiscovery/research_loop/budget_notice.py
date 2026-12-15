@@ -111,6 +111,15 @@ def _format_node_usage(dimension, used, target):
     return text if len(text) <= 24 else None
 
 
+def delivery_review_node_level(*, rework_closed, resume_closed, corrections_used):
+    """Classify the producer's accepted rework facts without loading state."""
+    if rework_closed or resume_closed and corrections_used != 0:
+        return 'rework-closed'
+    if resume_closed:
+        return 'resume-closed'
+    return 'reached'
+
+
 def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, target_near=False,
         target_overrun=False, shared_risk=False, shared_early=False, shared_expired=False, shared_exhausted=False, followup_tokens=None,
         author=False, final_return=False, wall_deadline=False, used=None, target=None, shared_remaining=None,
@@ -194,9 +203,11 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
             prefix = f'Time soft target ({usage}).' if usage else 'Time soft target.'
             lead = prefix + ' A: stop routine probes; decide now'
             corrections_used = binding.get('corrections_used')
-            if delivery_rework_closed or time_rework_closed or (delivery_resume_closed and corrections_used != 0):
+            level = delivery_review_node_level(rework_closed=delivery_rework_closed or time_rework_closed,
+                resume_closed=delivery_resume_closed, corrections_used=corrections_used)
+            if level == 'rework-closed':
                 text = lead + ' from originals via deliver or finish. No rework; permissions hold.'
-            elif delivery_resume_closed:
+            elif level == 'resume-closed':
                 text = (lead + '. Return via continue_w for a material gap; else deliver/finish. '
                     'No resume_research.')
             else:
@@ -448,6 +459,8 @@ def notice_key(dimension, notice, *, shared_exhausted=False, node_level=None):
     if dimension in {'time', 'token'}:
         if notice['cause'] == 'node':
             level = _node_notice_level(notice) if node_level is None else node_level
+            if dimension == 'time' and level in {'resume-closed', 'rework-closed'}:
+                return 'time-node-' + level
             if level == 'near':
                 return dimension + '-node-near'
             if level == 'overrun':
@@ -490,8 +503,14 @@ def typed_notice_keys(value, notices):
         return None
     result = {}
     for dimension, key in zip(dimensions, parts):
-        if key not in {notice_key(dimension, notices[dimension]),
-                notice_key(dimension, notices[dimension], shared_exhausted=True)}:
+        notice = notices[dimension]
+        allowed = {notice_key(dimension, notice),
+            notice_key(dimension, notice, shared_exhausted=True)}
+        if (dimension == 'time' and notice['cause'] == 'node'
+                and value.get('target_state') == 'reached' and _node_notice_level(notice) == 'reached'):
+            allowed.update(notice_key(dimension, notice, node_level=level)
+                for level in ('resume-closed', 'rework-closed'))
+        if key not in allowed:
             return None
         result[dimension] = key
     return result
@@ -798,7 +817,8 @@ def definition(work, attempt, *, python=None):
     prefixes = ('{"notice_keys":"', '{\n  "notice_keys": "')
     key_prefixes = ' '.join(shlex.quote(prefix) + '*) scid_budget_tail=${scid_budget_payload#'
         + shlex.quote(prefix) + "}; scid_budget_keys=${scid_budget_tail%%'\"'*};;" for prefix in prefixes)
-    known_keys = ('time-node|time-node-near|time-node-overrun|time-shared-early|time-shared-risk|'
+    known_keys = ('time-node|time-node-near|time-node-overrun|time-node-resume-closed|time-node-rework-closed|'
+        'time-shared-early|time-shared-risk|'
         'time-rework-closed|time-shared-risk-closed|time-shared-risk-resume-closed|time-shared-exhausted|'
         'token-node|token-node-near|token-node-overrun|token-shared-risk|token-shared-exhausted|'
         'review-reflection|review-direction|progress-time|progress-context|'
