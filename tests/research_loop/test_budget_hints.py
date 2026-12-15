@@ -1099,13 +1099,13 @@ def test_delivery_review_time_warning_escalates_to_stop_probe_countdown(advice,t
     assert delivered=={key for _,key in [*stages,(0.,'time-shared-exhausted')]}
 
 
-@pytest.mark.parametrize('review_limit,remaining,early_key,actions',[
-    (2,9000.,None,{'resume_research','continue_w'}),
-    (2,750.,'time-shared-early',{'continue_w'}),
-    (0,9000.,None,set()),
+@pytest.mark.parametrize('review_limit,remaining,early_key,node_key,actions',[
+    (2,9000.,None,'time-node',{'resume_research','continue_w'}),
+    (2,750.,'time-shared-early','time-node-resume-closed',{'continue_w'}),
+    (0,9000.,None,'time-node-rework-closed',set()),
 ],ids=['open','resume-closed','limit-closed'])
 def test_delivery_review_projected_node_target_fires_after_shared_window_advice(
-        advice,review_limit,remaining,early_key,actions):
+        advice,review_limit,remaining,early_key,node_key,actions):
     targets={role:dict(max_seconds=2400.,max_observed_tokens=100) for role in 'HWAE'}
     root,job,intent,limits,_,_,publish=advice(role='A',role_targets=targets,
         max_seconds=10800.,review_limit=review_limit)
@@ -1133,6 +1133,7 @@ def test_delivery_review_projected_node_target_fires_after_shared_window_advice(
             assert budget_notice.hook_output(work,0) is None
             assert not (work/'work/.budget-notice-time-node').exists()
         else:
+            assert hint['notice_keys']==node_key
             alert=hint['closeout_notices']['time']
             assert alert['cause']=='node'
             text=alert['text']
@@ -1166,6 +1167,7 @@ def test_delivery_review_node_notice_respects_frozen_window_after_live_budget_ex
     limits['advance_seconds']=math.nextafter(intent['budget_slice']['advance_seconds']+540.,math.inf)
     hint=publish()
     assert hint['node_soft_target']['target_seconds']==60.
+    assert hint['notice_keys']=='time-node-resume-closed'
     text=hint['closeout_notices']['time']['text']
     assert hint['closeout_notices']['time']['cause']=='node'
     assert 'continue_w' in text and 'No resume_research' in text
@@ -1175,6 +1177,7 @@ def test_delivery_review_node_notice_respects_frozen_window_after_live_budget_ex
     assert delivery_review.rework_reason(job)=='delivery_review_rework_window'
     hint_closed=publish()
     assert hint_closed['node_soft_target']['target_seconds']==40.
+    assert hint_closed['notice_keys']=='time-node-rework-closed'
     closed_text=hint_closed['closeout_notices']['time']['text']
     assert hint_closed['closeout_notices']['time']['cause']=='node'
     assert 'deliver' in closed_text and 'finish' in closed_text

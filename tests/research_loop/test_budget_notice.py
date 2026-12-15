@@ -1069,6 +1069,11 @@ def test_delivery_review_closed_node_keys_require_matching_advice_and_reached_st
             assert notice.published_notices(invalid) is None
         for state in ('near','within'):
             assert notice.published_notices(dict(current,target_state=state)) is None
+        for dimension,cause,state in (('time','node','near'),('token','node','reached'),
+                ('time','shared','reached')):
+            invalid=dict(value,target_state=state,
+                closeout_notices={dimension:dict(alert,cause=cause)})
+            assert notice.published_notices(invalid) is None
     for ordinary,intent in [*((dict(role=role),{}) for role in 'HWAE'),
             (job,{}),(job,dict(output_repair=True)),(job,dict(work_repair=True))]:
         alert=notice.closeout_notice(ordinary,intent,dimension='time',target_reached=True,shared_reached=False)
