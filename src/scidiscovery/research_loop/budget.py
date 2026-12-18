@@ -2198,7 +2198,12 @@ def _accept_final_a(root, job, anchor, limits, *, final_report=None):
             limits = _snapshot(root, contracts.settings(root), events, sample_stamp=stamp)
             anchor = dict(anchor, boot_id=stamp['boot_id'], advance_seconds=limits['advance_seconds'],
                           shared_limits={key: limits[key] for key in ('max_tokens', 'max_seconds')})
-            from . import native
+            from . import native, budget_notice
+            if _owner_rework_worker(job, settings, ordinary_w=budget_notice.ordinary_worker(job, {})):
+                state = delivery_review.validate_state(job)
+                if _direct_rework_return(state):
+                    # Freeze the same locked shared clock as the first node slice.
+                    anchor['rework_entry_seconds'] = limits['seconds_remaining']
             meter = native.usage(root, budget_events=events)
             selection = dict(max_steps=limits['max_steps'], used_steps=used_steps(root, events=events),
                 accounted_tokens=meter.get('accounted_tokens', meter['observed_tokens']),
@@ -2575,6 +2580,18 @@ def node_admission(root, job, *, ignore_step=None, intent=None, final_report=Non
         return None
     return exploration_admission(root, job, ignore_step=ignore_step, intent=intent,
         settings=settings, limits=limits, meter=meter, events=events)
+
+
+def _owner_rework_worker(job, settings, *, ordinary_w):
+    """Identify an ordinary delivery owner under the wall-time rework policy."""
+    return (ordinary_w and settings.get('wall_deadline') is not None
+        and (settings.get('delivery_review_policy') or {}).get('rework_enabled') is True
+        and job.get('worker_delivery_owner') is True)
+
+
+def _direct_rework_return(state):
+    return (state is not None and 'rework_window_seconds' in state
+        and state['resume_research_used'] > 0)
 
 
 def accept_node(root, job, *, final_report=None):
@@ -3051,14 +3068,22 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
         or job.get('final_report') or job.get('final_only') or intent.get('output_repair') or intent.get('work_repair'))
     wall_worker=ordinary_w and settings.get('wall_deadline') is not None
     rework_policy=settings.get('delivery_review_policy') or {}
+    rework_state=None
     owner_initial_rework_open=False
-    if wall_worker and job.get('worker_delivery_owner') is True and rework_policy.get('rework_enabled') is True:
+    if _owner_rework_worker(job,settings,ordinary_w=ordinary_w):
         rework_state=delivery_review.validate_state(job)
         owner_initial_rework_open=(
             rework_state['resume_research_used']==0 and rework_state['max_resume_research']>0
             if rework_state is not None else rework_policy.get('max_resume_research',0)>0)
     worker_time_risk_percent=25 if owner_initial_rework_open else 10
     worker_time_early_percent=35 if owner_initial_rework_open else 25
+    worker_time_risk_seconds=(worker_time_risk_percent/100.0)*limits['max_seconds'] if limits['max_seconds'] is not None else None
+    entry_seconds=facts.get('rework_entry_seconds')
+    if (_direct_rework_return(rework_state)
+            and type(entry_seconds) in (int,float) and math.isfinite(entry_seconds)
+            and entry_seconds>budget_notice.DELIVERY_REVIEW_LOW_TIME_SECONDS
+            and worker_time_risk_seconds is not None):
+        worker_time_risk_seconds=min(worker_time_risk_seconds,.5*entry_seconds)
     followup_tokens={}
     if ordinary:
         for role in ('W','A') if job['role']=='H' else ():
@@ -3112,7 +3137,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
     for dimension,used,target,shared_reached,shared_risk in (
             ('time',duration,targets['max_seconds'] if targets else None,budget_limits.reached(shared_seconds),
                 shared_seconds is not None and limits['max_seconds'] is not None
-                    and (shared_seconds<=(worker_time_risk_percent/100.0)*limits['max_seconds'] if wall_worker
+                    and (shared_seconds<=worker_time_risk_seconds if wall_worker
                          else shared_seconds<.1*limits['max_seconds'])),
             ('token',consumed,targets['max_observed_tokens'] if targets else None,budget_limits.reached(remaining),
                 (remaining is not None and limits['max_tokens'] is not None

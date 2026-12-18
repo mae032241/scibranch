@@ -2303,6 +2303,8 @@ def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native
             accepted_budget.accept_terminal(root,step,prior,meter=settled_meter,unknown=True)
             accepted_source=dict(accepted_source,status='closed')
         anchor=budget.accept_continuation(root,job,paths,interruption_ref=dict(path=str(marker)),inventory=inventory)
+        if 'rework_entry_seconds' in original['budget_slice']:
+            anchor['rework_entry_seconds']=original['budget_slice']['rework_entry_seconds']
     number = len(paths); record = execution.origin(root, step) / 'continuations' / f'{number:03d}'
     stopped = None if author_closeout.author_intent(original) else (stopped_checkpoint(prior) if mode == 'new_context' else None)
     record.mkdir(parents=True, exist_ok=True)

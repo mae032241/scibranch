@@ -1576,6 +1576,11 @@ def run_native(root: Path, step: int, attempt=0):
     (work / 'work').mkdir(exist_ok=True)
     budget = usage(root)
     limits = control_budget.snapshot(root, settings)
+    rework_entry_seconds=(origin_intent.get('budget_slice') or {}).get('rework_entry_seconds')
+    if (job['role']=='W' and attempt==0 and settings.get('node_budget_policy') is None
+            and origin_intent.get('budget_slice') is None):
+        # Without node slices there is no continuation; keep this invocation's entry sample.
+        rework_entry_seconds=limits['seconds_remaining']
     from . import shared_input_views
     shared_input_views.validate_task_from_facts(job,task)
     if job.get('formal_review'):
@@ -1824,6 +1829,7 @@ def run_native(root: Path, step: int, attempt=0):
                 record_dir=str(experiment_client._record_directory_from_facts(root,step,job)),scope=hint_scope))
         return cut,dict(settings=settings,head=head,shared=shared,stamp=stamp,
             task=intent['task_ref'],scope=hint_scope,native_attempt=hint_attempt,
+            rework_entry_seconds=rework_entry_seconds,
             research_investment=research_investment,
             final_return=final_return,closeout_preparation_seconds=closeout_preparation_seconds)
     # This attempt's callback and poll share one last-successful value per file;

@@ -15,7 +15,8 @@ from execution_fixtures import execution_registry  # noqa: F401  (autouse local_
 def advice(tmp_path, monkeypatch):
     def make(*, node=True, delivery=False, node_tokens=100, role='H',
             role_targets=None, thinking_target=None, max_tokens=1000, max_seconds=120,
-            fragment_policy=None, wall=False, default_search=False, review_limit=None, rework_policy=None):
+            fragment_policy=None, wall=False, default_search=False, review_limit=None, rework_policy=None,
+            rework_entry_seconds=None):
         public=tmp_path/'public';public.mkdir();objective=public/'objective.md';objective.write_text('Bounded scientific question.')
         root=tmp_path/'instance'
         reserve=(dict(closeout_a=dict(max_observed_tokens=10,max_seconds=1),inflight_tokens=5,
@@ -69,6 +70,7 @@ def advice(tmp_path, monkeypatch):
             task=intent['task_ref'],scope=protocol.stage_scope(root,job),
             final_return=None,closeout_preparation_seconds=None,
             native_attempt=dict(number=0,execution_key=intent['task_ref']))
+        if rework_entry_seconds is not None:facts['rework_entry_seconds']=rework_entry_seconds
         publications=[]
         original_publish=budget.publish_review
         def publish_review(*args,**kwargs):
@@ -808,6 +810,42 @@ def test_wall_worker_shared_time_early_boundary(advice,seconds,expected):
         assert text==budget_notice.worker_shared_time_early_text(seconds)
         assert f'~{int(seconds)}s left' in text
         assert len(text.encode())<=budget_notice.MAX_NOTICE_BYTES
+
+
+def test_wall_worker_direct_research_time_notices_escalate_once(advice):
+    root,job,_,limits,_,_,publish=advice(role='W',wall=True,max_seconds=8400.,
+        rework_policy=dict(rework_enabled=True),rework_entry_seconds=844.)
+    job['worker_delivery_owner']=True
+    job['delivery_review_state'].update(resume_research_used=1,rework_window_seconds=840.)
+    work=c.workspace(root,1)
+    # Supplied advice observations model a budget extension after the first
+    # receipt; this fixture does not exercise wall-clock admission or recovery.
+    for seconds,total,key,new in ((844.,8400.,'time-shared-early',True),
+            (832.,16800.,'time-shared-early',False),(422.01,16800.,'time-shared-early',False),
+            (422.,16800.,'time-shared-risk',True),(421.,16800.,'time-shared-risk',False),
+            (0.,16800.,'time-shared-exhausted',True)):
+        limits.update(seconds_remaining=seconds,max_seconds=total)
+        hint=publish()
+        assert hint['notice_keys']==key
+        notice=hint['closeout_notices']['time']
+        assert notice['cause']=='shared'
+        assert len(notice['text'].encode())<=budget_notice.MAX_NOTICE_BYTES
+        output=budget_notice.hook_output(work,0)
+        if new:
+            assert output['hookSpecificOutput']['additionalContext']==notice['text']
+        else:
+            assert output is None
+        assert budget_notice.hook_output(work,1) is None
+
+
+@pytest.mark.parametrize('entry,remaining',[(120.,100.),(None,800.)],ids=['low-entry','legacy'])
+def test_wall_worker_direct_research_without_entry_headroom_keeps_ordinary_risk(advice,entry,remaining):
+    _,job,_,limits,_,_,publish=advice(role='W',wall=True,max_seconds=8400.,
+        rework_policy=dict(rework_enabled=True),rework_entry_seconds=entry)
+    job['worker_delivery_owner']=True
+    job['delivery_review_state'].update(resume_research_used=1,rework_window_seconds=840.)
+    limits['seconds_remaining']=remaining
+    assert publish()['notice_keys']=='time-shared-risk'
 
 
 @pytest.mark.parametrize('resume_used',[None,0],ids=['unfrozen','initial'])
