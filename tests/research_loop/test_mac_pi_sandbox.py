@@ -37,6 +37,9 @@ def test_parameterized_paths_and_reserved_controls(policy):
     assert has('allow file-read*', agent/'auth.json')
     assert not has('allow file-read* file-write*', agent/'auth.json')
     assert has('allow file-read* file-write*', agent/'auth.json.lock')
+    assert has('allow file-read*', agent/'models-store.json')
+    assert has('allow file-read* file-write*', agent/'models-store.json.lock')
+    assert not has('allow file-read* file-write*', agent/'models-store.json')
     assert has('deny file-write*', policy['protected'][0])
     assert has('deny file-write-unlink', policy['write'][0])
     assert '(allow network*)' in seatbelt.prefix(**dict(policy, network=True))[-1]
@@ -125,3 +128,74 @@ def test_openssl_read_dependencies_are_exact_and_versioned(tmp_path):
     alias.symlink_to(config)
     with pytest.raises(ValueError, match='certificate bundle'):
         seatbelt._tls_files([lib], etc)
+
+
+@pytest.mark.parametrize('failure', [None, 'startup', 'observer'])
+def test_worker_launch_owns_sandbox_session_and_registered_view(policy, tmp_path, monkeypatch, failure):
+    import json
+    import sys
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import backends, contracts as c, controller, mac_input_view
+    from scidiscovery.research_loop import pi_backend, pi_transport, shared_input_views as views, turn_input
+    from scidiscovery.research_loop.storage_policy import Deadline
+    from test_history_handoff import finish
+    if sys.platform != 'darwin':
+        pytest.skip('macOS launch path')
+    profile = dict(model='openai/gpt-5.4', reasoning_effort='low', service_tier=None)
+    public = tmp_path/'public'
+    public.mkdir()
+    objective = public/'objective.md'
+    objective.write_text('Check a calibration.')
+    root = tmp_path/'instance'
+    monkeypatch.setenv('PI_CODING_AGENT_DIR', str(policy['agent']))
+    controller.prepare(root, objective, public, ['pi'], max_tokens=30000, max_seconds=180,
+        max_steps=6, **profile, native_options=dict(workspace='workspace-write',
+            network=True, web='disabled', subagents=False), native_backend='pi',
+        experiment_mode='external', search_policy=None)
+    finish(root, 1, 'H', [], action='experiment')
+    job = c.build_job(root, 2, 'W', [1])
+    work = c.workspace(root, 2)
+    settings = c.settings(root)
+    facts = views.load_source_facts(root, job, work, policy=settings)
+    home = root/'native-homes/002'
+    backend = backends.selected(settings).for_job(job)
+    backend.bind_attempt(home, work)
+    args = backend.launch(profile, work, None, None, 'test')
+    backend.stage_notice(work)
+    context = Deadline(20)
+    monkeypatch.setattr(seatbelt, 'installed', lambda *a, **kw: policy['runtime'])
+    calls = []
+
+    def probe(argv, **kwargs):
+        assert argv[0] == '/usr/bin/sandbox-exec' and argv[-1] == '--version'
+        assert kwargs['env']['PI_CODING_AGENT_DIR'] == str(policy['agent'])
+        calls.append(argv)
+        return SimpleNamespace(returncode=71 if failure == 'startup' else 0)
+
+    monkeypatch.setattr(seatbelt.subprocess, 'run', probe)
+    def acquire():
+        return backend.load_launch_facts(root, job, work, home=home, args=args, context=context,
+            selected_code=[], source_facts=facts, policy=settings)
+    if failure:
+        if failure == 'observer':
+            Path(backend._observation_proof['extension']).unlink()
+        with pytest.raises((OSError, ValueError)):
+            acquire()
+        assert len(calls) == (1 if failure == 'startup' else 0)
+        assert not mac_input_view.registered(root, work)
+        return
+    launch = acquire()
+    backend._turn_input = dict(inbox=root/'host-control/inbox')
+    env = {}
+    command, _ = backend.prepare_launch(args, work, 0, env, launch, context)
+    assert env[turn_input.ENV] not in json.dumps(command)
+    assert command[1:5] == ['-I', '-m', 'scidiscovery.research_loop.pi_transport', '--mac-seatbelt']
+    assert backend.permissions(settings)['enforcement']['workspace'] == 'mac_pi_seatbelt'
+    assert launch['sandbox']['prefix'] == calls[0][:-2]
+    assert '(allow network*)' in launch['sandbox']['prefix'][-1]
+    child, *_ = pi_transport._arguments(command[command.index('--'):], observation=backend._observation_proof)
+    assert child[child.index('--tools')+1] == pi_backend.PATCH_TOOLS
+    assert child.count('--extension') == 2
+    assert (work/'inputs/global/objective.md').samefile(objective)
+    launch['release_view'](root, work)
+    assert not mac_input_view.registered(root, work)
