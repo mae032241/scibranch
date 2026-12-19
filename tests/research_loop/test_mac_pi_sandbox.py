@@ -42,7 +42,10 @@ def test_parameterized_paths_and_reserved_controls(policy):
     assert not has('allow file-read* file-write*', agent/'models-store.json')
     assert has('deny file-write*', policy['protected'][0])
     assert has('deny file-write-unlink', policy['write'][0])
-    assert '(allow network*)' in seatbelt.prefix(**dict(policy, network=True))[-1]
+    online = seatbelt.prefix(**dict(policy, network=True))[-1]
+    for grant in ('(allow network*)', 'com.apple.dnssd.service', 'com.apple.networkd',
+                  'com.apple.SystemConfiguration.DNSConfiguration', '/private/var/run/resolv.conf'):
+        assert grant in online and grant not in source
 
 
 def test_login_and_inbox_are_not_copied_to_environment(policy, monkeypatch):

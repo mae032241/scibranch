@@ -145,6 +145,42 @@ def check_login(runtime, work, scratch, provider, *, sandboxed):
     print('PASS', 'sandbox' if sandboxed else 'host', 'installed Pi auth check (no refresh)', flush=True)
 
 
+def check_network(root, host):
+    """No Pi account, HTTP payload or model request. Verify the Node resolver and TLS."""
+    runtime = mac_pi_sandbox.installed()
+    agent, scratch = root/'agent', root/'scratch'
+    agent.mkdir()
+    scratch.mkdir()
+    env = runtime.environment(agent=agent, scratch=scratch)
+    sandbox = mac_pi_sandbox.prefix(runtime, agent=agent, scratch=scratch, read=[],
+        write=[], protected=[], network=True)
+    probe = """
+const host = process.argv[1];
+const mode = process.argv[2];
+let stage = 'DNS';
+function fail(error) {
+  console.error('FAIL', mode, stage, error.code || 'unknown');
+  process.exit(1);
+}
+require('node:dns').lookup(host, (err, address) => {
+  if (err) return fail(err);
+  console.log('PASS', mode, stage);
+  stage = 'TLS';
+  const socket = require('node:tls').connect({host: address, port: 443, servername: host});
+  socket.on('error', fail);
+  socket.once('secureConnect', () => {
+    console.log('PASS', mode, stage);
+    socket.destroy();
+  });
+});
+"""
+    for label, prefix in [('host', []), ('sandbox', sandbox)]:
+        result = subprocess.run([*prefix, runtime.node, '-e', probe, '--', host, label],
+            env=env, cwd=scratch, timeout=15)
+        if result.returncode:
+            raise RuntimeError(f'{label} network preflight failed')
+
+
 def audit(root, provider=None):
     runtime = mac_pi_sandbox.installed()
     pi, node = runtime.launcher, runtime.node
@@ -200,10 +236,16 @@ def audit(root, provider=None):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--local-provider', help='Also check local login without sending a prompt')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--tls-host', help='Only check DNS and TLS for this host without credentials')
+    modes.add_argument('--local-provider', help='Also check local login without sending a prompt')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='scid-pi-') as directory:
         try:
-            audit(Path(directory).resolve(), args.local_provider)
+            root = Path(directory).resolve()
+            if args.tls_host:
+                check_network(root, args.tls_host)
+            else:
+                audit(root, args.local_provider)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             sys.exit(f'INCOMPLETE: {str(error)[:240]}')

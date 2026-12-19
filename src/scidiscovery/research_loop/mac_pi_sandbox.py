@@ -98,7 +98,7 @@ _BASE = """(version 1)
 (allow signal (target self))
 (allow file-read* (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share")
     (subpath "/usr/bin") (subpath "/bin") (subpath "/usr/sbin") (subpath "/sbin")
-    (subpath "/private/etc/ssl") (literal "/private/etc/hosts") (literal "/private/etc/resolv.conf")
+    (subpath "/private/etc/ssl") (literal "/private/etc/hosts")
     (literal "/private/etc/localtime") (literal "/dev/random") (literal "/dev/urandom"))
 (allow file-read* file-write* (literal "/dev/null") (literal "/dev/zero"))
 (allow mach-lookup (global-name "com.apple.system.logger")
@@ -139,7 +139,12 @@ def prefix(runtime, *, agent, scratch, read, write, protected, network, hidden=(
     names = {path: f'P{i}' for i, path in enumerate(sorted(paths | parents))}
     rules = [_BASE]
     if network:
-        rules.append('(allow network*)')
+        # getaddrinfo uses the system resolver over Mach IPC as well as sockets.
+        rules.append("""(allow network*)
+(allow mach-lookup (global-name "com.apple.dnssd.service")
+    (global-name "com.apple.SystemConfiguration.DNSConfiguration")
+    (global-name "com.apple.networkd"))
+(allow file-read* (literal "/private/etc/resolv.conf") (literal "/private/var/run/resolv.conf"))""")
 
     def rule(operation, paths, kind='literal'):
         if paths:
