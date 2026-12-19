@@ -374,8 +374,11 @@ def task_view(sources, *, code_mounts, options, context=None):
     job, work = sources['job'], sources['work']
     managed = managed_docker(job, sources.get('policy'))
     worker = job.get('role') == 'W'
-    if (job.get('formal_review')
-            or (not worker and (job.get('purpose') or job.get('final_only') or job.get('final_report')))
+    review = bool(job.get('formal_review'))
+    if review and (job.get('role') != 'A' or job.get('purpose') != 'formal_review'):
+        raise UnsupportedExecution('Formal review requires a dedicated assessment task')
+    if ((not worker and not review and job.get('purpose'))
+            or (not worker and (job.get('final_only') or job.get('final_report')))
             or (sources['native'].get('experiment_launcher') is not None and not (worker and managed))
             or (job.get('experiment_mode') != 'external' and not managed)
             or (job.get('skill_binding') or {}).get('items') or sources['wake'] or sources['author'] is not None
@@ -383,6 +386,13 @@ def task_view(sources, *, code_mounts, options, context=None):
             or options.get('sandbox_workspace_write', {}).get('writable_roots')):
         raise UnsupportedExecution('Unsupported native macOS task or permissions')
     plan = access_plan.preview(sources, code_mounts=code_mounts, workspace=options['workspace'])
+    if review:
+        # The controller already validated the frozen subject. Keep the
+        # platform projection within its exact materials and compiler export.
+        allowed = {work / row['path'] for row in (*job['global_materials'], *job['direct_materials'])}
+        allowed.update(destination for _, _, _, destination, _ in sources['review_code'])
+        if plan.history is not None or {entry.destination for entry in plan.inputs} != allowed:
+            raise UnsupportedExecution('Formal review view differs from its selected inputs')
     attempt = sources['native']['intent'].get('attempt', 0)
     protected = (*plan.protected, work / 'work/.turn-input',
                  *(budget_notice.metadata_path(work, number) for number in range(attempt + 1)))

@@ -540,3 +540,83 @@ def test_codex_exp_reads_import_root_without_repo_or_instance(worker):
                 assert str(Path(sys.prefix).resolve()) not in rules
     finally:
         mac_input_view.retire(facts['root'], work)
+
+
+@pytest.fixture
+def review_inputs(tmp_path):
+    from test_formal_review import prepare, exact_request, formal_job
+    root = prepare(tmp_path, ['codex'])
+    finish(root, 1, 'H', [], action='experiment')
+    finish(root, 2, 'W', [1], files={'model.txt': 'selected claim', 'other.txt': 'unselected'})
+    finish(root, 3, 'A', [1, 2], text='requester opinion')
+    job = formal_job(root, exact_request(root, 3, 2, 'model.txt', 'requester rationale'), 2)
+    work = c.workspace(root, 4)
+    c._validate_inputs(root, work, job)
+    return views.load_source_facts(root, job, work)
+
+
+def test_review_only_publishes_selected_inputs(review_inputs):
+    from scidiscovery.research_loop.experiments import UnsupportedExecution
+    facts = review_inputs
+    root, work, job = facts['root'], facts['work'], facts['job']
+    options = dict(workspace='workspace-write', web='disabled')
+    altered = dict(facts, job=dict(job, delivery_sources={'catalogue': True}))
+    (work/'inputs').mkdir(exist_ok=True)
+    (work/'inputs/delivery-candidates.json').write_text('[]')
+    with pytest.raises(UnsupportedExecution, match='selected inputs'):
+        with mac_input_view.task_view(altered, code_mounts=[], options=options):
+            pytest.fail('Unexpected delivery catalogue')
+    assert not mac_input_view.registered(root, work)
+    (work/'inputs/delivery-candidates.json').unlink()
+    for _ in range(2):
+        with mac_input_view.task_view(facts, code_mounts=[], options=options) as (plan, targets):
+            assert plan.history is None
+            assert len(targets) == 2
+            assert (work/job['direct_materials'][0]['path']).read_text() == 'selected claim'
+            assert not (work/'inputs/history').exists()
+            assert not (work/'inputs/parents/003').exists()
+            assert not list((work/'inputs').rglob('other.txt'))
+        mac_input_view.retire(root, work)
+        c._validate_inputs(root, work, job)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Requires native macOS Seatbelt')
+def test_installed_codex_review_sandbox(review_inputs, tmp_path):
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from scidiscovery.research_loop import mac_codex
+
+    program = shutil.which('codex')
+    if not program:
+        pytest.skip('Local Codex CLI unavailable')
+    binary = Path(program).resolve(strict=True)
+    facts = review_inputs
+    root, work = facts['root'], facts['work']
+    subject = facts['job']['direct_materials'][0]['path']
+    sibling = facts['material_paths'][subject].with_name('other.txt')
+    requester = c.host_record(c.workspace(root, 3))/'science-output.json'
+    assert sibling.read_text() == 'unselected' and 'requester opinion' in requester.read_text()
+    home = tmp_path/'home'
+    home.mkdir()
+    flags = mac_codex.prepare(facts, code_mounts=[], executable=binary,
+                              options=dict(workspace='workspace-write', web='disabled', network=False))
+    script = r'''
+set -eu
+grep -q 'selected claim' "$1"
+grep -q 'Review one exact' inputs/global/objective.md
+for path in "$2" "$3"; do
+    if msg=$(cat "$path" 2>&1); then exit 1; fi
+    echo "$msg" | grep -Eq 'Operation not permitted|Permission denied'
+done
+echo reviewed > artifacts/report
+'''
+    try:
+        subprocess.run([binary, *flags, 'sandbox', '-P', mac_codex.PROFILE, '-C', work, '--',
+                        '/bin/sh', '-c', script, 'probe', subject, sibling, requester],
+                       cwd=work, env=dict(HOME=str(home), CODEX_HOME=str(home), PATH='/usr/bin:/bin',
+                                          LC_ALL='C'), check=True, timeout=20)
+        assert (work/'artifacts/report').read_text() == 'reviewed\n'
+    finally:
+        mac_input_view.retire(root, work)
