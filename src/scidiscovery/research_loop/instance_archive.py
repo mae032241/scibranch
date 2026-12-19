@@ -1,17 +1,15 @@
 """Shared lifecycle owner and original-file helpers for recovery, fork and deletion."""
 from __future__ import annotations
 
-import ctypes
-import errno
 import fcntl
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
-import sys
 
 from scidiscovery import archive_io as files
+from . import atomic_files
 
 ROOT_FILES = {'settings.json', 'settings-identity.json', 'host-started.json', 'pause.request', 'instance-owner.json'}
 
@@ -386,26 +384,12 @@ def _quiescent(root, *, head):
 
 
 def _publish(stage, output):
-    # Keep no-replacement atomic even when another writer races publication.
-    libc = ctypes.CDLL(None, use_errno=True)
-    src, dst = os.fsencode(stage), os.fsencode(output)
-    if sys.platform == 'darwin':
-        function = getattr(libc, 'renamex_np', None)
-        args = (src, dst, 0x00000004)  # RENAME_EXCL
-        types = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
-    else:
-        function = getattr(libc, 'renameat2', None)
-        args = (-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
-        types = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    if function is None:
-        raise files.ArchiveError('Atomic no-replacement directory publication is unavailable')
-    function.argtypes = types
-    function.restype = ctypes.c_int
-    if function(*args):
-        error = ctypes.get_errno()
-        if error == errno.EEXIST:
-            raise files.ArchiveError('Archive destination already exists')
-        raise OSError(error, os.strerror(error))
+    try:
+        atomic_files.rename_exclusive(stage, output)
+    except NotImplementedError as error:
+        raise files.ArchiveError('Atomic no-replacement directory publication is unavailable') from error
+    except FileExistsError as error:
+        raise files.ArchiveError('Archive destination already exists') from error
     files.fsync_directory(output.parent)
     if stage.parent != output.parent:
         files.fsync_directory(stage.parent)

@@ -381,3 +381,18 @@ def test_seal_namespace_contention_precedes_history_and_conclusion_materializati
     seal=c.read(record/'result-identity.json')
     assert seal['raw_ref']==e.proof(record/'science-output.json')
     assert not (work/'conclusion.json').exists()
+
+
+def test_exclusive_rename_preserves_competing_entry(tmp_path):
+    staged = tmp_path / 'staged'
+    destination = tmp_path / 'destination'
+    staged.symlink_to('original')
+    destination.symlink_to('competitor')
+    with pytest.raises(FileExistsError):
+        files.rename_exclusive(staged, destination)
+    assert destination.readlink() == Path('competitor')
+    identity = staged.lstat()
+    destination.unlink()
+    files.rename_exclusive(staged, destination)
+    assert os.path.samestat(identity, destination.lstat())
+    assert not os.path.lexists(staged)

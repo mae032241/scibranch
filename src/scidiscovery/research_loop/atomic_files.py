@@ -4,9 +4,11 @@ The hard link publishes an independent temporary inode, never a writable source.
 Callers retain ownership of path, identity and operation-context policy.
 """
 from contextlib import contextmanager
+import ctypes
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
 
 
@@ -165,3 +167,25 @@ def publish_stream(path, blocks, *, size_bytes=None, context=None, inventory=Non
         _sync_directory(path.parent)
         _check(context)
     return size
+
+
+def rename_exclusive(stage, output):
+    """Move a staged entry without replacing a competitor. Caller syncs parents."""
+    # Keep no-replacement atomic even when another writer races publication.
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dst = os.fsencode(stage), os.fsencode(output)
+    if sys.platform == 'darwin':
+        function = getattr(libc, 'renamex_np', None)
+        args = (src, dst, 0x00000004)  # RENAME_EXCL
+        types = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+    else:
+        function = getattr(libc, 'renameat2', None)
+        args = (-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
+        types = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    if function is None:
+        raise NotImplementedError('Exclusive rename unavailable')
+    function.argtypes = types
+    function.restype = ctypes.c_int
+    if function(*args):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
