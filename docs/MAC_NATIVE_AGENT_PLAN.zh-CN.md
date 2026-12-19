@@ -178,7 +178,7 @@ M3 验收覆盖明确声明权限的 external W 子集。保留原 CODEX_HOME，
 
 #### M5 本机 Worker 与 Colima
 
-在 macOS 上保留本机 Agent 和主控，用现有 `docker_execution:experiment` 插件运行科学代码。仅支持明确配置的普通 Worker，保留原生 Linux 路径。默认的 `local_execution:command` 依赖 Linux 的进程回收和挂载能力，在 Mac 上仍不可用。
+在 macOS 上保留本机 Agent 和主控，用现有 `docker_execution:experiment` 插件运行科学代码。M5 首先覆盖明确配置的普通 Worker，保留原生 Linux 路径。后续本机 Python 执行范围见 M7。
 
 1. 操作者指定运行中的容器完整 ID、解释器和独立临时根。容器的生命周期、资源限制、只读输入和网络策略由操作者管理。配置示例见 [Docker 执行器](../plugins/docker_execution/README.md)。跨系统使用默认剩余时间预算，不把 Mac 的启动 UUID 当作 Linux 容器的启动 UUID。
 2. 主控校验任务、配置和执行尝试，启动独立 Python 实验桥。桥只接收同一冻结配置，不提供宿主科学子进程启动能力。Worker 使用任务目录的 `exp`，不需要将 Docker socket 挂给实验容器。宿主 Pi 仍有本机账号的访问权限。
@@ -282,3 +282,12 @@ sidecar=$(docker image inspect --format '{{.Id}}' scid-local/harbor-sidecar:0.25
 - 构建检查通过才写入角色 JSON。Harbor SDK 另行检查工作镜像上的框架与原生绑定、评分镜像的禁网策略启动与入口脚本语法，以及 Compose 资源清理。验收不运行模型、求解器或实际评分，不能据此断言分数与 Linux 历史结果一致。
 
 2026-12-19 本机验收完成。基准提交为 `f81afac4f11048e77a15dfc8fb1dbfb897fea0ce`。18 份 task.toml 与交接清单的 SHA256 一致，18 个工作镜像和 18 个独立评分镜像都按最终 ID 通过断网检查与 Harbor SDK 验收。已核对 Harbor 0.25.0 的 sidecar 和内核探针。完整本机清单位于 `../arm-audit/inventory.arm64.json`，各角色回执位于 `../arm-audit/verified/`。早期日志包含已被替换的构建尝试，复测使用 verified 中的 ID。未进行真实批量求解和评分。
+
+<a id="m7"></a>
+#### M7 基础运行链对齐
+
+- 主控按已冻结的任务选择执行器。Harbor 仍使用 Colima 中的 Docker。桥进程启动时核对配置摘要，Docker 回调拒绝启动本地科学进程。
+- 本地 `local_execution:command` 仅接收当前宿主解释器、冻结的代码版本和节点内约定的工作目录。启动前复核输入登记，将代码导出、逻辑输入和产物目录连接到临时运行目录，清空继承环境后通过 Seatbelt 运行。仅产物和临时目录可写。进程清理确认后移除临时视图。代码版本与产物绑定已有源码测试，独立进程验收见 `test_mac_python_bridge_executes_without_inheriting_host_access`。
+- Pi 继续在当前用户权限下运行，保留本机登录和网络。实验进程的限制不适用于 Pi 自身。Codex 沿用按任务生成的权限。离线自定义命令有单独的受限启动路径。
+- 咨询、终报告、作者恢复和唤醒结果共用任务视图。框架实际启动前检查目录交付能力，纯元数据检查无法保证发布成功。
+- 暂不支持依赖 Linux 挂载的工程底图、重映射工作目录、任意解释器和旧代码快照。不能用裸进程代替无法落实的权限。验收需分别记录候选发布、上传、评分和容器回收。
