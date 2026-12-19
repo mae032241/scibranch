@@ -105,8 +105,8 @@ def test_declared_candidate_replay_uses_only_available_launch_facts(tmp_path, la
     assert data.read_bytes() == b'public fixture input\n'
 
 
-@pytest.mark.process_e2e
-def test_registered_provider_candidate_prepares_generic_delivery_without_local_command(tmp_path, monkeypatch, registered):
+@pytest.fixture
+def staged_candidate(tmp_path, monkeypatch, registered):
     root, owner, fact, accepted, code, data, artifact = archived_candidate(tmp_path, capture_code=True)
     assert 'command' not in accepted and 'script_index' not in accepted
     directory = root / fact['managed_calls'][0]['accepted']['snapshot']
@@ -142,7 +142,14 @@ def test_registered_provider_candidate_prepares_generic_delivery_without_local_c
     assert request['object_refs']['inputs/data.txt'] == source['objects']['inputs/data.txt']
     exported = Path(request['object_refs']['inputs/experiment.py']['path'])
     assert exported.read_bytes() == code.read_bytes()
+    return root, spec, request, artifact, data, exported
+
+
+@pytest.mark.process_e2e
+def test_registered_provider_candidate_prepares_generic_delivery_without_local_command(staged_candidate, monkeypatch):
+    root, spec, request, artifact, data, exported = staged_candidate
     captured = []
+    monkeypatch.setattr(generic_delivery.sys, 'platform', 'linux')
     monkeypatch.setattr(generic_delivery.shutil, 'which', lambda name: '/qualified/bwrap')
     monkeypatch.setattr(generic_delivery.os, 'execv', lambda binary, argv: captured.extend(argv))
     generic_delivery.isolate(dict(request, phase='promote', target=spec['target']), spec['adapter'])
@@ -151,3 +158,20 @@ def test_registered_provider_candidate_prepares_generic_delivery_without_local_c
             for index in range(len(captured) - 2))
     assert artifact.read_bytes() == b'def predict(x): return x\n'
     assert data.read_bytes() == b'public fixture input\n'
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != 'darwin', reason='real macOS directory delivery')
+def test_mac_directory_delivery(staged_candidate):
+    root, spec, request, artifact, data, exported = staged_candidate
+    request['inputs'].append(dict(label='scid-current-protocol', **e.proof(Path(protocol.__file__).resolve())))
+    expected = {key: Path(item['path']).read_bytes() for key, item in request['object_refs'].items()}
+    destination = Path(spec['target']['directory']) / request['operation_id']
+    for phase in ('promote', 'confirm', 'confirm'):
+        diagnostics = []
+        result = delivery._call(spec, dict(request, phase=phase, target=spec['target']), 10,
+                                root=root, on_diagnostic=diagnostics.append)
+        assert result and result['status'] == 'confirmed', diagnostics
+        for name, content in expected.items():
+            if name == 'artifact' or name.startswith(('inputs/', 'outputs/')):
+                assert (destination / name).read_bytes() == content

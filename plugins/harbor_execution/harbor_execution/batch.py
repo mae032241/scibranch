@@ -342,6 +342,12 @@ async def preflight(document, jobs, *, check_native_home=True):
         for req_backend in required_backends:
             if req_backend != 'protocol':
                 blockers.extend(native_home_blockers(req_backend))
+    if not blockers and check_native_home and sys.platform == 'darwin' and any(job.get('framework_contract') for job in jobs):
+        from scidiscovery.research_loop import generic_delivery
+        try:
+            await command([sys.executable, '-I', '-B', '-S', generic_delivery.__file__, '--probe'], timeout=10)
+        except (OSError, RuntimeError, TimeoutError) as error:
+            blockers.append(f'Cannot isolate local framework delivery: {error}')
     if blockers:
         return dict(**scope, ready=False, launch_ready=False, blockers=blockers)
     if not supported_host(version('harbor')) or list(DockerEnvironment.runtime().engine) != ['docker']:

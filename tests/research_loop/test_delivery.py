@@ -218,6 +218,7 @@ def test_delivery_namespace_uses_exact_interpreter_reference(tmp_path,monkeypatc
     def capture(program,arguments):
         commands.append((program,arguments))
         raise NamespaceReady
+    monkeypatch.setattr(generic_delivery.sys, 'platform', 'linux')
     monkeypatch.setattr(generic_delivery.shutil,'which',lambda name:'/qualified/bwrap')
     monkeypatch.setattr(generic_delivery.os,'execv',capture)
     with pytest.raises(NamespaceReady):generic_delivery.isolate(request,str(Path(generic_delivery.__file__).resolve()))
@@ -561,7 +562,7 @@ def test_directory_confirmation_retains_concrete_failure_without_promoting(tmp_p
     if damage != 'manifest_missing':c.write(destination / 'manifest.json', {} if damage == 'manifest_changed' else manifest)
     (destination / 'artifact').write_bytes(b'changed bytes')
     monkeypatch.setattr(generic_delivery, '_guard', lambda request: None)
-    monkeypatch.setattr(generic_delivery, '_manifest', lambda request: manifest)
+    monkeypatch.setattr(generic_delivery, '_manifest', lambda request, paths: manifest)
     monkeypatch.setattr(generic_delivery, 'Path', lambda value: tmp_path if value == '/target' else Path(value))
     result = generic_delivery.leaf(dict(phase='confirm', operation_id=operation, candidate_id='original', artifact_ref={}))
     assert result['status'] == 'unknown' and result['operation_id'] == operation

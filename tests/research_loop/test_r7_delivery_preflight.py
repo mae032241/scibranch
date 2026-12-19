@@ -150,6 +150,7 @@ def test_valid_local_setup_keeps_frozen_target_and_selected_exact_references(tmp
     request = dict(stage=str(stage), phase='promote', target=adapter['target'],
         config=adapter['config'], inputs=adapter['inputs'], object_refs=dict(artifact=reference))
     commands = []
+    monkeypatch.setattr(generic_delivery.sys, "platform", "linux")
     monkeypatch.setattr(generic_delivery.shutil, 'which', lambda name: '/qualified/bwrap')
     monkeypatch.setattr(generic_delivery.os, 'execv', lambda binary, args: commands.append(args))
     generic_delivery.isolate(request, adapter['adapter'])

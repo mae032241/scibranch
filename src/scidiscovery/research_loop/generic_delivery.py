@@ -78,15 +78,18 @@ def _file_size(path):
     return path.stat().st_size
 
 
-def _guard(request):
-    source = Path('/inputs/scid-current-protocol')
+def _guard(request, source=Path('/inputs/scid-current-protocol')):
     proof = next(item for item in request['inputs'] if item['label'] == 'scid-current-protocol')
     if _file_size(source) != proof['size_bytes']:
         raise ValueError('Frozen delivery protocol changed')
     runpy.run_path(str(source))['require_scope'](request['scope'])
 
 
-def _manifest(request):
+def _input(name, paths):
+    return paths[name] if paths is not None else Path('/inputs') / name
+
+
+def _manifest(request, paths=None):
     if (not re.fullmatch('[0-9a-f]{64}', request['operation_id'])
             or request['context'].get('kind') != 'managed_local_result'):
         raise ValueError('Exact managed local delivery required')
@@ -95,7 +98,7 @@ def _manifest(request):
     if objects.get('artifact') != request['artifact_ref']:raise ValueError('Declared artifact identity changed')
     for name, digest in objects.items():
         if (Path(name).is_absolute() or '..' in Path(name).parts or '\\' in name
-                or Path(name).as_posix() != name or _file_size(Path('/inputs') / name) != digest['size_bytes']):
+                or Path(name).as_posix() != name or _file_size(_input(name, paths)) != digest['size_bytes']):
             raise ValueError('Managed delivery object changed')
     return dict(version=1, operation_id=request['operation_id'], candidate_id=request['candidate_id'],
         artifact_ref=request['artifact_ref'], objects=objects, result=request['context'],
@@ -107,27 +110,29 @@ def _write(path, data):
         stream.write(data);stream.flush();os.fsync(stream.fileno())
 
 
-def leaf(request):
-    _guard(request)
-    manifest = _manifest(request)
-    destination = Path('/target') / request['operation_id']
+def leaf(request, *, paths=None, target=None):
+    if paths is None:
+        _guard(request)
+        target = Path('/target')
+    manifest = _manifest(request, paths)
+    destination = target / request['operation_id']
     reply = dict(operation_id=request['operation_id'], candidate_id=request['candidate_id'],
         artifact_ref=request['artifact_ref'])
     if request['phase'] == 'promote':
         if destination.exists() or destination.is_symlink():
             raise ValueError('Existing delivery requires confirmation, never another promotion')
-        pending = Path('/target') / ('.pending-' + request['operation_id'])
+        pending = target / ('.pending-' + request['operation_id'])
         pending.mkdir()  # An uncertain previous attempt must not be overwritten.
         for name in manifest['objects']:
             path = pending / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            with (Path('/inputs')/name).open('rb') as source,path.open('xb') as sink:
+            with _input(name, paths).open('rb') as source,path.open('xb') as sink:
                 shutil.copyfileobj(source,sink,1024*1024);sink.flush();os.fsync(sink.fileno())
             if _file_size(path) != manifest['objects'][name]['size_bytes']:raise ValueError('Delivered object changed')
         with (pending/'manifest.json').open('x',encoding='utf-8') as stream:
             json.dump(manifest,stream,sort_keys=True,allow_nan=False);stream.write('\n');stream.flush();os.fsync(stream.fileno())
         os.rename(pending, destination)
-        descriptor = os.open('/target', os.O_RDONLY | os.O_DIRECTORY)
+        descriptor = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
         try:os.fsync(descriptor)
         finally:os.close(descriptor)
     elif request['phase'] != 'confirm':
@@ -147,6 +152,39 @@ def leaf(request):
     return dict(reply, status='unknown', note='exact_local_directory_delivery_not_confirmed', diagnostic=diagnostic)
 
 
+def _restrict_darwin(read_files, target, *, promote):
+    """Enter Seatbelt once, inside the dedicated, already loaded Python leaf."""
+    import ctypes
+    def literal(path):
+        return json.dumps(str(path), ensure_ascii=False)
+
+    rules = ['(version 1)', '(deny default)', '(allow file-read-metadata)',
+             f'(allow file-read* (subpath {literal(target)}))']
+    rules.extend(f'(allow file-read* (literal {literal(path)}))' for path in read_files)
+    if promote:
+        rules.append(f'(allow file-write* (subpath {literal(target)}))')
+    lib = ctypes.CDLL('/usr/lib/libsandbox.dylib', use_errno=True)
+    error = ctypes.c_char_p()
+    if lib.sandbox_init('\n'.join(rules).encode(), 0, ctypes.byref(error)):
+        raise OSError(ctypes.get_errno(), (error.value or b'Seatbelt unavailable').decode(errors='replace'))
+
+
+def _darwin_leaf(request):
+    # Load the trusted protocol before restricting module lookup. Candidate
+    # files are always data and are never added to the Python search path.
+    proof = next(row for row in request['inputs'] if row['label'] == 'scid-current-protocol')
+    protocol = Path(proof['path'])
+    if protocol != Path(__file__).resolve().with_name('protocol.py'):
+        raise ValueError('Unexpected delivery protocol')
+    target = directory_target(request['target'])
+    paths = {name: Path(row['path']) for name, row in request['object_refs'].items()}
+    if any(path.is_relative_to(target) for path in (*paths.values(), protocol)):
+        raise ValueError('Delivery target overlaps a selected original')
+    _guard(request, protocol)
+    _restrict_darwin(paths.values(), target, promote=request['phase'] == 'promote')
+    return leaf(request, paths=paths, target=target)
+
+
 def isolate(request, adapter):
     stage = Path(request['stage'])
     if stage.resolve() != stage or not stage.is_dir() or request['phase'] not in {'promote', 'confirm'}:
@@ -158,10 +196,6 @@ def isolate(request, adapter):
     proof = next(item for item in request['inputs'] if item['label'] == 'runtime-python')
     if str(python.absolute()) != proof['invoked_path'] or str(python.resolve()) != proof['path']:
         raise ValueError('Frozen delivery runtime changed')
-    bwrap = shutil.which('bwrap')
-    if bwrap is None:raise ValueError('Directory delivery requires the qualified namespace launcher')
-    args = [bwrap, '--unshare-user', '--unshare-pid', '--unshare-net', '--unshare-ipc', '--unshare-uts',
-        '--die-with-parent', '--new-session', '--clearenv', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp']
     roots = request['config']['runtime_roots']
     if not isinstance(roots, list) or not roots:
         raise ValueError('Delivery requires explicit Python runtime roots')
@@ -170,13 +204,6 @@ def isolate(request, adapter):
                 or Path(path).resolve() in {Path('/'), Path.home().resolve()}
                 or stage.is_relative_to(Path(path).resolve()) or target.is_relative_to(Path(path).resolve())):
             raise ValueError('Python runtime overlaps private delivery paths')
-    for path in dict.fromkeys(['/usr', '/bin', '/lib', '/lib64', *roots]):
-        if Path(path).exists():args += ['--ro-bind', path, path]
-    for path in dict.fromkeys([str(python), str(python.resolve())]):
-        if not any(Path(path).is_relative_to(root) for root in ['/usr', '/bin', '/lib', '/lib64', *roots]):
-            args += ['--ro-bind', path, path]
-    args += ['--ro-bind',str(stage/'inputs'),'/inputs','--ro-bind',adapter,'/delivery.py',
-        '--bind' if request['phase']=='promote' else '--ro-bind',str(target),'/target']
     objects=request.get('object_refs')
     if not isinstance(objects,dict):raise ValueError('Selected delivery originals are unavailable')
     labels=[]
@@ -193,6 +220,21 @@ def isolate(request, adapter):
                 or _file_size(mountpoint)!=0):
             raise ValueError('Selected delivery original or mountpoint changed')
         labels.append(name)
+    if sys.platform == 'darwin':
+        return os.execv(str(python), [str(python), '-I', '-B', '-S', adapter, '--darwin-leaf'])
+    bwrap = shutil.which('bwrap')
+    if bwrap is None:raise ValueError('Directory delivery requires the qualified namespace launcher')
+    args = [bwrap, '--unshare-user', '--unshare-pid', '--unshare-net', '--unshare-ipc', '--unshare-uts',
+        '--die-with-parent', '--new-session', '--clearenv', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp']
+    for path in dict.fromkeys(['/usr', '/bin', '/lib', '/lib64', *roots]):
+        if Path(path).exists():args += ['--ro-bind', path, path]
+    for path in dict.fromkeys([str(python), str(python.resolve())]):
+        if not any(Path(path).is_relative_to(root) for root in ['/usr', '/bin', '/lib', '/lib64', *roots]):
+            args += ['--ro-bind', path, path]
+    args += ['--ro-bind',str(stage/'inputs'),'/inputs','--ro-bind',adapter,'/delivery.py',
+        '--bind' if request['phase']=='promote' else '--ro-bind',str(target),'/target']
+    for name in labels:
+        original = objects[str(name)]['path']
         args += ['--ro-bind',str(original),str(Path('/inputs')/name)]
     args += ['--setenv','PATH',os.defpath,'--chdir','/tmp','--',str(python),'-I','/delivery.py','--leaf']
     os.execv(bwrap, args)
@@ -216,9 +258,18 @@ def isolated_entry(request, adapter):
 
 
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--probe'] and sys.platform == 'darwin':
+        # This subprocess makes no delivery and has no writable filesystem.
+        module = Path(__file__).resolve()
+        _restrict_darwin([], module.parent, promote=False)
+        with module.open('rb') as stream:
+            stream.read(1)
+        sys.exit(0)
     request=json.load(sys.stdin)
     if sys.argv[1] == '--isolate':
         isolated_entry(request, str(Path(sys.argv[2]).resolve()))
+    elif sys.argv[1:] == ['--darwin-leaf'] and sys.platform == 'darwin':
+        print(json.dumps(_darwin_leaf(request), allow_nan=False))
     elif sys.argv[1:] == ['--leaf']:
         print(json.dumps(leaf(request), allow_nan=False))
     else:

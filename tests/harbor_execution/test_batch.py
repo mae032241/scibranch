@@ -193,6 +193,7 @@ def _cached_host(batch, monkeypatch, document):
     monkeypatch.setattr(batch.DockerEnvironment, '_EGRESS_CONTROL_KERNEL_PROBE_IMAGE',
         document['kernel_probe_image'], raising=False)
     async def inspect(argv, **kwargs):
+        if argv[-1] == "--probe": return b""
         assert argv[:3] == ['docker', 'image', 'inspect']
         identity = document['kernel_probe_id'] if argv[-1] == document['kernel_probe_image'] else argv[-1]
         return json.dumps([dict(Id=identity)]).encode()

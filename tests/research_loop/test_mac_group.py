@@ -2,11 +2,13 @@ import sys
 
 import pytest
 
-from scidiscovery.research_loop import budget, darwin_process, runtime
+from scidiscovery.research_loop import budget, runtime
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin group probe")
 @pytest.mark.parametrize('absent', [True, False, None])
 def test_darwin_delivery_recovery_requires_positive_absence(monkeypatch, absent):
+    from scidiscovery.research_loop import darwin_process
     identity = dict(pid=33, pgid=33, sid=33, ppid=2, boot_id='boot', start_ticks=1, task_ref='operation')
     def probe(group):
         assert group == 33
