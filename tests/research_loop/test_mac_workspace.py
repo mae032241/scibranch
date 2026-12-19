@@ -471,5 +471,13 @@ def test_codex_exp_reads_import_root_without_repo_or_instance(worker):
         source = Path(views.__file__).resolve().parents[2]
         assert rules[str(source)] == rules[str(launcher.parent)] == 'read'
         assert str(facts['root']) not in rules and str(source.parent) not in rules
+        if sys.platform == 'darwin':
+            import shlex
+            command = shlex.split(launcher.read_text().splitlines()[2])
+            assert command[1] == str(Path(sys.executable).resolve(strict=True))
+            assert '-I' in command and '-S' in command
+            assert all(rules[str(root)] == 'read' for root in views.experiment_import_roots())
+            if sys.prefix != sys.base_prefix:
+                assert str(Path(sys.prefix).resolve()) not in rules
     finally:
         mac_input_view.retire(facts['root'], work)

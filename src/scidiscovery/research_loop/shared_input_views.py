@@ -114,8 +114,22 @@ def experiment_python_environment():
     return dict(PYTHONPATH=os.pathsep.join(paths))
 
 
+def experiment_import_roots():
+    """Use the same package roots for the isolated macOS client and its read grants."""
+    import sysconfig
+    return tuple(dict.fromkeys((Path(__file__).resolve().parents[2],
+        *(Path(sysconfig.get_path(key)).resolve() for key in ('purelib', 'platlib')))))
+
+
 def experiment_python_command(module):
     """Use this installation ahead of caller cwd, including on Python 3.10."""
+    if sys.platform == 'darwin' and module == 'scidiscovery.research_loop.worker_execution_bridge':
+        # Resolve the whole uv link chain before exec. The canonical interpreter
+        # has no venv context, so bind its client imports explicitly.
+        roots = [str(path) for path in experiment_import_roots()]
+        bootstrap = (f'import sys,runpy;sys.path[:0]={roots!r};'
+                     f'runpy.run_module({module!r},run_name="__main__",alter_sys=True)')
+        return [str(Path(sys.executable).resolve(strict=True)), '-I', '-S', '-B', '-c', bootstrap]
     source = str(Path(__file__).resolve().parents[2])
     bootstrap = ('import sys;'
         f'sys.path[:]=[{source!r}]+[p for p in sys.path if p and p!={source!r}];'
