@@ -49,18 +49,19 @@ def render(source):
         bases[base] = digest
         return 'FROM ' + local
 
-    prepared = {}
-    for pin, filename in LOCK['prepared_bases'].items():
-        if pin not in source.split():
-            continue
+    prepared = {pin: filename for pin, filename in LOCK['prepared_bases'].items()
+                if pin in source.split()}
+    pattern = r'^FROM[ \t]+(\S+)'
+    if prepared:
+        filename, = prepared.values()
         recipe = Path(__file__).with_name(filename).read_text()
-        original, = re.findall(r'^FROM .+$', source, re.M)
-        if re.findall(r'^FROM .+$', recipe, re.M)[-1] != original:
+        base = re.findall(pattern, recipe, re.M)[-1]
+        if set(re.findall(pattern, source, re.M)) != {base}:
             raise ValueError('Wheel runtime must preserve the task base')
-        source = source.replace(original, recipe, 1)
-        prepared[pin] = filename
-
-    text = re.sub(r'^FROM[ \t]+(\S+)', resolve, source, flags=re.M)
+        runtime = re.sub(pattern, resolve, recipe, flags=re.M)
+        text = runtime + re.sub(pattern, 'FROM scid_runtime', source, flags=re.M)
+    else:
+        text = re.sub(pattern, resolve, source, flags=re.M)
     if not bases:
         raise ValueError('No base image')
     wheels = {}
@@ -72,6 +73,10 @@ def render(source):
 
 
 DEPENDENCY_CHECKS = {
+    'pymatgen==2024.8.9': (
+        'from importlib.metadata import version; from pymatgen.core import Lattice; '
+        'assert version("pymatgen") == "2024.8.9" and Lattice.cubic(2).volume == 8'
+    ),
     'h5py==3.11.0': (
         'import h5py, numpy; assert h5py.__version__ == "3.11.0"; '
         'f = h5py.File("/tmp/check.h5", "w"); f["values"] = numpy.arange(3); '
