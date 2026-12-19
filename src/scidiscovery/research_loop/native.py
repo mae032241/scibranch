@@ -1864,6 +1864,8 @@ def run_native(root: Path, step: int, attempt=0):
     public_clean = public_output.cleaner(root, settings)
     scientific_lifetime = ExitStack()
     code_exports = []
+    view_enforcement = None
+    release_view = None
     turn_input_context = None
     launch_started = False
     launch_failed = False
@@ -1941,6 +1943,8 @@ def run_native(root: Path, step: int, attempt=0):
             if namespace_launcher is None:
                 view_facts=backend.load_launch_facts(root,job,work,home=meter_home,args=args,context=view_context,
                     selected_code=selected_code,source_facts=view_sources,policy=role_settings)
+                view_enforcement = view_facts.get('enforcement')
+                release_view = view_facts.get('release_view')
                 if notice_helper is not None:
                     def notice_diagnostic(message):
                         err.write(message);err.flush()
@@ -2217,6 +2221,14 @@ def run_native(root: Path, step: int, attempt=0):
                 process.stdout.close()
             if process.stdin is not None and not process.stdin.closed:
                 process.stdin.close()
+        if (release_view is not None and bridge_stopped
+                and (not launch_started or (process is not None and cleanup == 'observed_group_cleaned'))):
+            try:
+                release_view(root, work)
+            except (OSError, ValueError, RuntimeError) as view_error:
+                error = error or view_error
+                cleanup = stop = 'cleanup_unknown'
+                code_exports = []  # Keep the originals while a binding is uncertain.
         _cleanup_code_exports(root, code_exports, launch_started=launch_started,
             process=process, cleanup=cleanup, bridge_stopped=bridge_stopped)
     if (isinstance(error,control_budget.NodeBudgetUnavailable) and process is None
@@ -2322,7 +2334,7 @@ def run_native(root: Path, step: int, attempt=0):
             thread=thread_id,activity=native_activity_observed,final=terminal_final_binding,
             ambiguous=terminal_fault not in (None,'native_failure_event'))
     outcome['shared_inputs']=dict(enforcement=('registered_final_namespace' if namespace_launcher is not None
-        else 'kernel_readonly_mounts') if process is not None else 'not_started',
+        else view_enforcement or 'kernel_readonly_mounts') if process is not None else 'not_started',
         limitation='Same-user host processes and pre-existing writable descriptors remain trusted.')
     if error is not None and process is None:
         outcome['limitation']=str(error)

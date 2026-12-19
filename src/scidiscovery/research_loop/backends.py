@@ -1086,11 +1086,20 @@ class Codex(Backend):
 
     def load_launch_facts(self, root, job, work, *, home, args, context, selected_code, source_facts, policy):
         from . import shared_input_views
+        if sys.platform == 'darwin' and self.app_server_transport:
+            from . import mac_codex
+            if not source_facts or (source_facts['root'], source_facts['job'], source_facts['work']) != (root, job, work):
+                raise ValueError('Codex input declaration belongs to another task')
+            return mac_codex.launch_facts(self, source_facts, home=home, args=args,
+                code_mounts=selected_code, context=context)
         return shared_input_views.load_wrap_facts(root,job,work,context=context,
             selected_code=selected_code,source_facts=source_facts,policy=policy)
 
     def wrap_launch(self, args, view_facts):
         from . import shared_input_views
+        if view_facts.get('enforcement') == 'mac_codex_profile':
+            from .experiments import UnsupportedExecution
+            raise UnsupportedExecution('Native Codex profile requires verified metadata hooks')
         return shared_input_views.wrap_from_facts(view_facts,args)
 
     def combine_failures(self, failures, *, completed_before=None):
@@ -1250,6 +1259,9 @@ class Codex(Backend):
         return budget_notice.stage_helper(work)
 
     def prepare_launch(self, args, work, attempt, env, view_facts, context, *, diagnostic=None):
+        if view_facts.get('enforcement') == 'mac_codex_profile':
+            from . import mac_codex
+            return mac_codex.launch(self, args, work, attempt, env, view_facts, context)
         queue = getattr(self, '_turn_input', None)
         if queue is not None:
             from . import turn_input
@@ -1893,6 +1905,21 @@ def participant_provider(binding):
     return matches[0]
 
 
+def _verify_budget_helper(work):
+    from . import budget_notice
+    helper=Path(work)/'work'/budget_notice.HELPER
+    helper_info=helper.lstat()
+    with Path(budget_notice.__file__).open('rb') as stream:
+        source=stream.read(131073)
+    if (len(source)>131072 or not stat.S_ISREG(helper_info.st_mode) or stat.S_IMODE(helper_info.st_mode)&0o222
+            or helper_info.st_size!=len(source)):
+        raise ValueError('Published budget helper is unavailable')
+    with helper.open('rb') as stream:
+        if stream.read(len(source)+1)!=source:
+            raise ValueError('Published budget helper was replaced')
+    return helper
+
+
 def _codex_notice_launch(backend, args, work, attempt, env, view_facts, context, *, diagnostic=None):
     """Qualify internal hooks with native controls, omitting scientific inputs."""
     from . import budget_notice, shared_input_views
@@ -1904,17 +1931,8 @@ def _codex_notice_launch(backend, args, work, attempt, env, view_facts, context,
     try:
         # The verified helper also owns request metering and session identity.
         # A missing hint only suppresses advisory output from PostToolUse.
-        helper=Path(work)/'work'/budget_notice.HELPER
         try:
-            helper_info=helper.lstat()
-            with Path(budget_notice.__file__).open('rb') as stream:
-                source=stream.read(131073)
-            if (len(source)>131072 or not stat.S_ISREG(helper_info.st_mode) or stat.S_IMODE(helper_info.st_mode)&0o222
-                    or helper_info.st_size!=len(source)):
-                raise ValueError('Published budget helper is unavailable')
-            with helper.open('rb') as stream:
-                if stream.read(len(source)+1)!=source:
-                    raise ValueError('Published budget helper was replaced')
+            helper = _verify_budget_helper(work)
         except (OSError,ValueError) as error:
             channel['reason']='helper_unavailable'
             report(error)

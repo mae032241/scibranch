@@ -135,3 +135,53 @@ def test_codex_rejects_writable_alias(worker):
     with pytest.raises(ValueError, match='hard link'):
         mac_codex.prepare(facts, code_mounts=[], executable=Path(sys.executable).resolve(),
             options=dict(workspace='workspace-write', web='disabled', network=False))
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin Codex launch')
+@pytest.mark.parametrize('resume', [False, True])
+def test_worker_launch_requires_scoped_rpc_and_trusted_hooks(worker, tmp_path, monkeypatch, resume):
+    from scidiscovery.research_loop import backends, budget_notice, native_app_server, turn_input
+    from scidiscovery.research_loop.storage_policy import Deadline
+    facts, _ = worker
+    root, work, job = facts['root'], facts['work'], facts['job']
+    home = tmp_path / 'home'
+    home.mkdir()
+    binary = tmp_path / 'codex'
+    binary.touch(mode=0o700)
+    backend = backends.Codex(dict(native_launcher_argv=[str(binary)],
+        native_options=backends._native_options({})), schema_transport='prompt')
+    backend.stage_notice(work)
+    profile = dict(model='fixture')
+    args = backend.launch(profile, work, tmp_path/'pending', None, 'test')
+    if resume:
+        args, _ = backend.resume(args, profile, work, tmp_path/'pending', None, dict(thread_id='previous'))
+    context = Deadline(10)
+    def acquire():
+        return backend.load_launch_facts(root, job, work, home=home, args=args, context=context,
+            selected_code=[], source_facts=facts, policy=facts['policy'])
+    config = home/'config.toml'
+    config.write_text('model="foreign"')
+    with pytest.raises(ValueError, match='config.toml'):
+        acquire()
+    assert not mac_input_view.registered(root, work)
+    config.unlink()
+    launch = acquire()
+    with pytest.raises(ValueError, match='hooks'):
+        backend.wrap_launch(args, launch)
+    env = {}
+    backend._turn_input = dict(inbox=root/'host-control/current')
+    monkeypatch.setattr(budget_notice, 'list_hooks', lambda *a, **kw: {})
+    with pytest.raises(ValueError, match='inventory'):
+        backend.prepare_launch(args, work, 0, env, launch, context)
+    checked = []
+    def trust(before, observed, hooks, directory, *, owned_config):
+        checked.append((directory, owned_config))
+    monkeypatch.setattr(budget_notice, 'validate_hook_trust', trust)
+    command, channel = backend.prepare_launch(args, work, 0, env, launch, context)
+    assert checked == [(work, True)] and channel['status'] == 'available'
+    assert env[turn_input.ENV] == str(backend._turn_input['inbox'])
+    assert command[1] == native_app_server.__file__
+    invocation = native_app_server.invocation(command[command.index('--')+1:])
+    assert invocation['resumed'] == ('previous' if resume else None)
+    assert invocation['config']['default_permissions'] == 'scid-native'
+    assert invocation['sandbox'] is None and invocation['trusted_hook_bypass']
