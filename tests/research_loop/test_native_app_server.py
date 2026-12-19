@@ -391,7 +391,9 @@ def test_native_terminal_status_uses_its_finite_recovery_allowance(
         def poll(self):return 0
         def wait(self,timeout):return 0
     process=Process();launches=[]
+    monkeypatch.setenv(rpc.INPUT_ENV, '/private/inbox')
     def launch(*args,**kwargs):
+        assert rpc.INPUT_ENV not in kwargs['env']
         launches.append(args[0]);return process
     monkeypatch.setattr(rpc,'invocation',lambda argv:d)
     monkeypatch.setattr(rpc.subprocess,'Popen',launch)

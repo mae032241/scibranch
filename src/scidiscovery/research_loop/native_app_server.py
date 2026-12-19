@@ -1279,7 +1279,12 @@ def run(argv, prompt, *, output=sys.stdout, input_path=None, stall_seconds=None,
         output.flush()
     # Inherit the outer native group. The existing controller owns group
     # termination; this helper must never create an untracked new session.
-    try:process = subprocess.Popen(d['command'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None)
+    # Only this transport consumes the controller's turn inbox.
+    child_env = os.environ.copy()
+    child_env.pop(INPUT_ENV, None)
+    try:
+        process = subprocess.Popen(d['command'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=None, env=child_env)
     except Exception as error:
         error._scid_never_submitted=True
         raise

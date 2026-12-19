@@ -143,9 +143,6 @@ def launch(backend, args, work, attempt, env, facts, context):
     env['PATH'] = str(binary.parent) + os.pathsep + env.get('PATH', os.defpath)
     env['CODEX_HOME'] = str(facts['home'])
     env.pop(turn_input.ENV, None)
-    queue = getattr(backend, '_turn_input', None)
-    if queue is not None:
-        env[turn_input.ENV] = str(queue['inbox'])
     _verify_budget_helper(work)
     scoped = profile_command(args, facts['flags'], binary)
     hooks = budget_notice.definition(work, attempt)
@@ -156,4 +153,7 @@ def launch(backend, args, work, attempt, env, facts, context):
     budget_notice.validate_hook_trust(None, observed, hooks, work, owned_config=True)
     context.remaining_seconds()
     command = backend.transport_args(backend.budget_hook_args(scoped, hooks, trusted=True))
+    queue = getattr(backend, '_turn_input', None)
+    if queue is not None:
+        env[turn_input.ENV] = str(queue['inbox'])
     return command, dict(status='available', mechanism='codex_post_tool_use')

@@ -170,7 +170,10 @@ def test_worker_launch_requires_scoped_rpc_and_trusted_hooks(worker, tmp_path, m
         backend.wrap_launch(args, launch)
     env = {}
     backend._turn_input = dict(inbox=root/'host-control/current')
-    monkeypatch.setattr(budget_notice, 'list_hooks', lambda *a, **kw: {})
+    def inventory(argv, directory, environment, **kwargs):
+        assert turn_input.ENV not in environment
+        return {}
+    monkeypatch.setattr(budget_notice, 'list_hooks', inventory)
     with pytest.raises(ValueError, match='inventory'):
         backend.prepare_launch(args, work, 0, env, launch, context)
     checked = []
