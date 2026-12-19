@@ -1,27 +1,14 @@
-"""Disposable Pi filesystem checks. This fixture policy is never a launcher policy."""
+"""Check the installed Pi with synthetic tool data and optional login readiness."""
 import argparse
 import json
 from pathlib import Path
 import selectors
-import shutil
 import subprocess
 import sys
 import tempfile
 
-from scidiscovery.research_loop import pi_backend, pi_namespace, pi_transport
+from scidiscovery.research_loop import mac_pi_sandbox, pi_backend, pi_namespace, pi_transport
 
-
-# Limit the experiment to synthetic paths. No actual user data is requested.
-PROFILE = """
-(version 1)
-(allow default)
-(deny network*)
-(deny file-read* file-write* (subpath (param "ROOT")))
-; Node resolves ancestors before creating a file. No directory listing is needed.
-(allow file-read-metadata (literal (param "ROOT")))
-(allow file-read* (subpath (param "WORK")) (subpath (param "PUBLIC")))
-(allow file-read* file-write* (subpath (param "OUTPUT")) (subpath (param "HOME")))
-"""
 
 TOOLS = r"""
 import assert from 'node:assert/strict';
@@ -87,12 +74,17 @@ if (mode === 'host') {
   await assert.rejects(read(secret), denied);
   await assert.rejects(write('inputs/trial'), denied);
   await assert.rejects(edit('inputs/data'), denied);
+  await assert.rejects(write('output/control'), denied);
+  await assert.rejects(write('output/reserved'), denied);
+  await assert.rejects(write('../home/agent/auth.json'), denied);
+  await assert.rejects(read('../home/agent/private'), denied);
+  await assert.rejects(bash('mv output renamed'), denied);
   await assert.rejects(bash('/bin/cat ../private/control'), denied);
   await assert.rejects(bash('echo 1 > inputs/trial'), denied);
   console.log('PASS sandbox sibling denied and input protected');
 }
 for (const result of [await read('../home/agent/auth.json'), await bash('/bin/cat ../home/agent/auth.json')])
-  assert.equal(JSON.parse(content(result)).fixture, 'synthetic');
+  assert.equal(JSON.parse(content(result)).openai.key, 'synthetic');
 console.log('BOUNDARY',mode,'Pi read and Bash can see the fake credential granted to Pi');
 """
 
@@ -121,55 +113,59 @@ def rpc(command, **options):
                 child.kill()
 
 
-def check_login(pi, work, env, provider):
-    """Run only the native readiness check against the original agent directory."""
+def check_login(runtime, work, scratch, provider, *, sandboxed):
+    """Only the CLI readiness check receives the real agent directory."""
     agent = pi_namespace.agent_directory()
     pi_transport.load_resource_settings(agent, work, mode='closed')
-    result = subprocess.run([pi, 'auth', 'check', '--provider', provider, '--no-refresh'],
-        cwd=work, env=dict(env, PI_CODING_AGENT_DIR=str(agent)), capture_output=True, timeout=10)
+    prefix = mac_pi_sandbox.prefix(runtime, agent=agent, scratch=scratch, read=[work],
+        write=[], protected=[], network=False) if sandboxed else []
+    result = subprocess.run([*prefix, runtime.launcher, 'auth', 'check', '--provider', provider,
+        '--no-refresh'], cwd=work, env=runtime.environment(agent=agent, scratch=scratch),
+        capture_output=True, timeout=10)
     if result.returncode:
         raise RuntimeError('Local Pi authentication is not ready without refresh')
-    print('PASS installed Pi auth check (no refresh)', flush=True)
+    print('PASS', 'sandbox' if sandboxed else 'host', 'installed Pi auth check (no refresh)', flush=True)
 
 
 def audit(root, provider=None):
-    pi = Path(shutil.which('pi')).resolve(strict=True)
-    # Probe the installed Homebrew CLI and its matching SDK, with no npm installs.
-    sdk = (pi.parent.parent / 'libexec/bin/pi').resolve(strict=True).parents[1] / 'core/tools'
-    node = Path(shutil.which('node')).resolve(strict=True)
-    paths = dict(ROOT=root, HOME=root/'home', PUBLIC=root/'public',
-                 WORK=root/'work', OUTPUT=root/'work/output')
-    home, work = paths['HOME'], paths['WORK']
-    for path in (home/'agent', paths['OUTPUT'], paths['PUBLIC'], root/'private'):
+    runtime = mac_pi_sandbox.installed()
+    pi, node = runtime.launcher, runtime.node
+    sdk = (runtime.installation / 'libexec/bin/pi').resolve(strict=True).parents[1] / 'core/tools'
+    work, public, scratch = root/'work', root/'public', root/'tmp'
+    agent, output = root/'home/agent', work/'output'
+    for path in (agent, output, public, scratch, root/'private'):
         path.mkdir(parents=True)
-    (home/'agent/auth.json').write_text('{"fixture":"synthetic"}')
+    (agent/'auth.json').write_text('{"openai":{"type":"api_key","key":"synthetic"}}')
+    (agent/'settings.json').write_text('{}')
+    (agent/'private').write_text('not granted')
+    (output/'control').write_text('protected')
     (root/'private/control').write_text('private')
     (root/'private/unreadable').touch(mode=0)
-    (paths['PUBLIC']/'data').write_text('42')
-    (work/'inputs').symlink_to(paths['PUBLIC'], target_is_directory=True)
-    agent = pi_namespace.agent_directory()
-    for name in ('fd', 'rg'):
-        if not (agent/'bin'/name).is_file():
-            raise RuntimeError(f'Missing installed Pi search helper {name}')
-    env = dict(PATH=f'{node.parent}:{agent}/bin:/usr/bin:/bin', HOME=str(home), TMPDIR=str(home),
-               PI_CODING_AGENT_DIR=str(home/'agent'), PI_OFFLINE='1')
+    (public/'data').write_text('42')
+    (work/'inputs').symlink_to(public, target_is_directory=True)
+    env = runtime.environment(agent=agent, scratch=scratch)
     if provider:
-        check_login(pi, work, env, provider)
+        check_login(runtime, work, scratch, provider, sandboxed=False)
     cli = [pi, '--mode', 'rpc', '--no-session', *pi_backend.RESOURCE_FLAGS,
            '--tools', pi_backend.BASE_TOOLS]
-    sandbox = ['/usr/bin/sandbox-exec', *(f'-D{k}={v}' for k,v in paths.items()), '-p', PROFILE]
+    sandbox = mac_pi_sandbox.prefix(runtime, agent=agent, scratch=scratch, read=[work, public],
+        write=[output], protected=[output/'control', output/'reserved'], network=False)
     for mode, prefix in [('host', []), ('sandbox', sandbox)]:
         rpc(prefix + cli, cwd=work, env=env)
         print('PASS', mode, 'Pi get_state', flush=True)
         subprocess.run([*prefix, node, '--input-type=module', '-e', TOOLS, sdk, mode],
                        cwd=work, env=env, timeout=15, check=True)
-        trial = paths['PUBLIC']/'trial'
+        trial = public/'trial'
         if mode == 'host':
             trial.unlink()
-        if (trial.exists() or (paths['OUTPUT']/'result').read_text() != '43'
-                or (paths['PUBLIC']/'data').read_text() != '42'):
+        if (trial.exists() or (output/'result').read_text() != '43'
+                or (public/'data').read_text() != '42'):
             raise RuntimeError('Host output/input verification failed')
-        (paths['OUTPUT']/'result').unlink()
+        (output/'result').unlink()
+    if (output/'control').read_text() != 'protected' or (output/'reserved').exists():
+        raise RuntimeError('Control write protections failed')
+    if provider:
+        check_login(runtime, work, scratch, provider, sandboxed=True)
 
 
 if __name__ == '__main__':
