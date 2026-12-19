@@ -197,6 +197,13 @@ docker --context colima tag public.ecr.aws/docker/library/python@sha256:d85015f0
 
 2026-12-19，`.trial/mac-colima-83luae8e` 通过计算、只读拒写、重复收集、取消、超时和进程清理。早期实验桥验收 `.trial/mac-colima-41uf5qr8` 已返回 known_success，记录显示进程组清理成功。首次验收误查独立调用目录，改用 artifact_directory 后复核已发布结果为 42。
 
+另有可选真实模型验收。以下每条命令都会提交一个使用 Codex 模型的 W002，可能消耗模型额度。仅对可信任务使用 Pi。Worker 会调用一次 exp，读取容器输出并写入 artifacts/answer.txt。验收同时核对执行模式、调用数量和保留原件。
+
+```sh
+.venv/bin/python scripts/acceptance/mac_colima.py --live --backend pi
+.venv/bin/python scripts/acceptance/mac_colima.py --live --backend codex
+```
+
 #### 跨后端回归与上线
 
 常规回归覆盖 test_shared_input_views、test_native_app_server、test_native_backend_parity、test_native_resume_transport_process、test_pi_backend_interfaces、test_pi_resources、test_pi_observation、test_pi_execution_projection 和 test_native_execution_inputs。按仓库分道规则执行。新增共享夹具与 Darwin 真机测试，分别记录 host、sandbox、RPC、真实轮次与科学执行结果。沙箱被外层环境拒绝时记录未完成，不能算通过。

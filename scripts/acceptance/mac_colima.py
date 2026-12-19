@@ -80,8 +80,8 @@ def exercise(base, container, name, source, seconds):
         raise RuntimeError('Timeout failed')
 
 
-def check_bridge(base, container, provider):
-    """Use an accepted Worker job and the real exp client without a model request."""
+def check_bridge(base, container, provider, *, live=False):
+    """Use an accepted Worker job. Only explicit live mode submits a model request."""
     import sys
     from scidiscovery.research_loop import backends, native_execution, experiment_client
     from scidiscovery.research_loop.storage_policy import Deadline
@@ -107,11 +107,24 @@ def check_bridge(base, container, provider):
         execution_config=dict(executor='docker_execution:experiment', configuration=dict(
             container_id=container, container_root='/tmp/scid-bridge', docker_argv=DOCKER, max_seconds=30)))
     finish(root, 1, 'H', [], action='experiment')
-    job = c.build_job(root, 2, 'W', [1])
+    instruction = """Run one synthetic calibration through the provided exp command.
+The code and research declaration have been staged. Use exactly this command once from the workspace:
+exp run --script code/run.py --new-plan --research work/research-1.json
+Do not change the code or run it directly. Read the retained answer in the returned output directory.
+Write the integer to artifacts/answer.txt and report it with the experiment reference and the
+limitation that this is a synthetic test. Use stage_intent decision. Do not retry, use Docker
+directly, access credentials, browse the network or consult another agent."""
+    job = c.build_job(root, 2, 'W', [1], instruction if live else '')
     record = execution.record(root, 2)
     work = c.workspace(root, 2)
     c.write(root/'host-started.json', budget.clock_stamp())
     budget.transition(root, 'advance', 'macOS Docker bridge acceptance')
+    (work/'code').mkdir(exist_ok=True)
+    (work/'code/run.py').write_text(CALCULATE)
+    research = research_path(root, '1')
+    if live:
+        check_live(root, work, provider)
+        return
     node = budget.accept_node(root, job)
     anchor = dict(budget_slice=node) if node is not None else dict(search_slice=search.accept(root, job))
     accepted_budget.accept_native(root, 2, record, dict(task_ref=c.record_ref(root/'jobs/002.json'), **anchor))
@@ -122,9 +135,6 @@ def check_bridge(base, container, provider):
     launcher = views.prepare_experiment_launcher(work, [sys.executable, '-m',
         'scidiscovery.research_loop.worker_execution_bridge', '--submission-directory', str(directory),
         '--same-turn-wait', '--'])
-    (work/'code').mkdir(exist_ok=True)
-    (work/'code/run.py').write_text(CALCULATE)
-    research = research_path(root, '1')
     settings = c.settings(root)
     policy = backends.role_settings(settings, job=job)
     backend = backends.selected(policy).for_job(job)
@@ -182,6 +192,30 @@ if (result.structuredContent.exit_code !== 0) {
     print('PASS', provider, 'exp dispatch, retained output, bridge restart and cleanup')
 
 
+def check_live(root, work, provider):
+    from scidiscovery.research_loop import contracts as c, execution, experiment_client, native
+    from scidiscovery.research_loop.local_experiments import artifact_directory
+    print('Submitting W002', provider, flush=True)
+    native.execute_native(root, 2)
+    record = execution.record(root, 2)
+    outcome = c.native_outcome(record)
+    enforcement = 'mac_pi_host' if provider == 'pi' else 'mac_codex_profile'
+    if (outcome.get('native_backend') != provider or outcome.get('returncode') != 0
+            or outcome.get('stop_reason') or not outcome.get('terminal_observed')
+            or outcome.get('shared_inputs', {}).get('enforcement') != enforcement):
+        raise RuntimeError('Missing terminal Worker receipt')
+    path = work/'work/experiment-config.json'
+    config = experiment_client.resolve(path, c.read(c.regular(path)))
+    calls = e.Records(config).calls()
+    if len(calls) != 1:
+        raise RuntimeError('Expected one managed experiment')
+    answer = artifact_directory(config, calls[0].name)/'answer'
+    if (c.regular(answer, limit=16).read_text() != '42'
+            or c.regular(work/'artifacts/answer.txt', limit=16).read_text().strip() != '42'):
+        raise RuntimeError('Worker handoff differs from the original experiment')
+    print('PASS', provider, 'W002 native turn, managed Docker call and retained answer')
+
+
 def verify_bridge(work, config):
     from scidiscovery.research_loop import contracts as c, worker_execution_bridge as bridge
     from scidiscovery.research_loop.local_experiments import artifact_directory
@@ -198,7 +232,9 @@ def verify_bridge(work, config):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--image', default='scid-local/python:3.12-arm64')
-    parser.add_argument('--bridge', action='store_true', help='Run the Worker exp client on macOS')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--live', action='store_true', help='Submit one real Worker with the Codex model')
+    modes.add_argument('--bridge', action='store_true', help='Run the Worker exp client on macOS')
     parser.add_argument('--backend', choices=['pi', 'codex'], default='pi')
     args = parser.parse_args()
     trial = Path(__file__).resolve().parents[2]/'.trial'
@@ -210,10 +246,10 @@ def main():
     (inputs/'number').write_text('21')
     container = subprocess.check_output([*DOCKER, 'run', '--pull=never', '--rm', '-d', '--network=none',
         '--cpus=1', '--memory=512m', '--pids-limit=64', '--mount', f'type=bind,src={inputs},dst=/inputs,readonly',
-        args.image, 'sleep', '180'], text=True, timeout=20).strip()
+        args.image, 'sleep', '600' if args.live else '180'], text=True, timeout=20).strip()
     try:
-        if args.bridge:
-            check_bridge(base, container, args.backend)
+        if args.bridge or args.live:
+            check_bridge(base, container, args.backend, live=args.live)
             return
         exercise(base, container, 'calculate', CALCULATE, 20)
         if (inputs/'number').read_text() != '21':
