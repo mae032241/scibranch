@@ -14,12 +14,16 @@ PROFILE = """
 (allow default)
 (deny network*)
 (deny file-read* file-write* (subpath (param "ROOT")))
+; Node resolves ancestors before creating a file. No directory listing is needed.
+(allow file-read-metadata (literal (param "ROOT")))
 (allow file-read* (subpath (param "WORK")) (subpath (param "PUBLIC")))
 (allow file-read* file-write* (subpath (param "OUTPUT")) (subpath (param "HOME")))
 """
 
 TOOLS = r"""
 import assert from 'node:assert/strict';
+import {lstat, readdir, realpath} from 'node:fs/promises';
+import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 const [base,mode] = process.argv.slice(1);
 const tool = name => import(pathToFileURL(base + '/' + name + '.js'));
@@ -31,9 +35,22 @@ const read = path => createReadTool(cwd).execute('read', {path});
 const write = path => createWriteTool(cwd).execute('write', {path, content:'42'});
 const bash = command => createBashTool(cwd).execute('bash', {command, timeout:3});
 const content = result => result.content[0].text.trim();
+assert.ok((await lstat(resolve('..'))).isDirectory());
+assert.equal(await realpath('output'), resolve('output'));
+await assert.rejects(realpath('output/result'), {code:'ENOENT'});
+if (mode === 'host') {
+  assert.ok((await readdir('..')).includes('private'));
+  assert.ok((await lstat('../private')).isDirectory());
+} else {
+  const denied = err => ['EPERM','EACCES'].includes(err.code);
+  await assert.rejects(readdir('..'), denied);
+  await assert.rejects(lstat('../private'), denied);
+}
+console.log('PASS', mode, 'ancestor metadata, output resolution and directory visibility');
 assert.equal(content(await read('inputs/data')), '42');
 assert.equal(content(await bash('/bin/cat inputs/data')), '42');
 await write('output/result');
+assert.equal(await realpath('output/result'), resolve('output/result'));
 assert.equal(content(await read('output/result')), '42');
 console.log('PASS', mode, 'Pi read, write and Bash via logical paths');
 const secret = '../private/control';
