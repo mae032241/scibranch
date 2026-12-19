@@ -1,0 +1,67 @@
+"""Host-only preview of scientific workspace requirements, before sandbox compilation."""
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import accepted_prefix, shared_input_views as views
+
+# These slots describe generated materials only. A writable parent does not
+# protect controls that will be published later. Keep exclusions explicit.
+SCIENTIFIC_SLOTS = ('work', 'artifacts', 'experiments')
+CONTROL_FILES = ('science-task.json', 'conclusion.json', 'science-result.schema.json',
+    'work/experiment-config.json', 'work/science-resume.json',
+    'work/author-closeout-science.json', 'work/author-closeout-facts.json',
+    'author-closeout-facts.json', 'work/.scid-budget-notice.py')
+
+
+def code_draft_writable(job, native, workspace_write):
+    return workspace_write and (job['role'] == 'W' or (
+        job.get('project') is None and job['role'] in {'A', 'E'}
+        and native.get('experiment_launcher') is not None))
+
+
+@dataclass(frozen=True)
+class HistoryScope:
+    """The public view may grow. Its root alone never authorizes a directory grant."""
+    root: Path
+    count: int
+    cutoff: int
+
+
+@dataclass(frozen=True)
+class AccessPlan:
+    """Requested slots and exclusions must be enforced together, including absent names."""
+    inputs: tuple[views.InputBinding, ...]
+    history: HistoryScope | None
+    write_slots: tuple[Path, ...]
+    protected: tuple[Path, ...]
+    live_readonly: tuple[Path, ...]
+
+
+def preview(sources, *, code_mounts, workspace):
+    """Plan a native workspace without expanding partial selections or editing the tree."""
+    from .experiments import UnsupportedExecution
+
+    job, work = sources['job'], sources['work']
+    if workspace not in ('workspace-write', 'read-only') or job.get('role') not in {'H', 'W', 'A', 'E'}:
+        raise UnsupportedExecution('Unknown workspace or role')
+    if job.get('project') is not None or work != sources['target']:
+        raise UnsupportedExecution('Project and remapped workspaces require their own layout')
+    writable = workspace == 'workspace-write'
+    slots = [work / name for name in SCIENTIFIC_SLOTS] if writable else []
+    if code_draft_writable(job, sources['native'], writable):
+        slots.append(work / 'code')
+    live = tuple(work / 'work' / name for name in views.DYNAMIC_ROOTS)
+    protected = tuple(work / name for name in (*CONTROL_FILES, 'work/budget-status.json', 'inputs'))
+    inputs = []
+    history = None
+    for entry in views.input_plan_from_facts(sources, code_mounts=code_mounts):
+        if entry.kind == 'history_prefix':
+            prefix = accepted_prefix.for_job(job)
+            history = HistoryScope(entry.source, prefix['count'], prefix['cutoff'])
+            continue
+        if not entry.source.is_absolute() or '..' in entry.source.parts:
+            raise UnsupportedExecution('Expected an absolute input source without traversal')
+        if any(entry.source.is_relative_to(slot) or slot.is_relative_to(entry.source) for slot in slots):
+            raise UnsupportedExecution('Input source overlaps a requested write slot')
+        inputs.append(entry)
+    return AccessPlan(tuple(inputs), history, tuple(slots), protected, live)

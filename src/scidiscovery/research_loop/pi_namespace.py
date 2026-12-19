@@ -12,17 +12,10 @@ import shutil
 import stat
 import sys
 
+from .access_plan import CONTROL_FILES, SCIENTIFIC_SLOTS, code_draft_writable
+
 TEMPORARY = (Path('/tmp'), Path('/var/tmp'))
 METADATA = ('.git', '.agents', '.codex', '.aws', '.pi')
-# These are the existing generated-material and collected-deliverable scopes,
-# not a grant to arbitrary parents of a requested file. Local/projects need their
-# own explicit slots. Controls already published inside work/ are overlaid RO;
-# bind mounts cannot reserve an absent child of that writable directory.
-SCIENTIFIC_SLOTS = ('work', 'artifacts', 'experiments')
-CONTROL_FILES = ('science-task.json', 'conclusion.json', 'science-result.schema.json',
-    'work/experiment-config.json', 'work/science-resume.json',
-    'work/author-closeout-science.json', 'work/author-closeout-facts.json',
-    'author-closeout-facts.json', 'work/.scid-budget-notice.py')
 
 
 def _unsupported(message):
@@ -246,14 +239,12 @@ def load_facts(root, job, work, *, policy, native_home, native_argv, context,
     code_writes=[];project_mounts=[];base_facts=None
     workspace_write=options['workspace']=='workspace-write'
     writable=workspace_write and job['role']=='W'
-    probe_writable=(workspace_write and project is None and job['role'] in {'A','E'}
-        and source_facts['native'].get('experiment_launcher') is not None)
     if project is not None:
         project_boundary(project,root=root,work=work,protected=[home,auth,*[p for p,_ in runtime]])
         base_facts=views.load_project_base_facts(project,writable=writable,context=context)
         project_mounts=views.project_arguments(project,work,artifacts=work/'artifacts',
             writable=writable,context=context,base_facts=base_facts)
-    if writable or probe_writable:
+    if code_draft_writable(job, source_facts['native'], workspace_write):
         from . import project_layout
         code=views._exact(project_layout.code_roots(project,work)['root'])
         code.mkdir(mode=0o700,exist_ok=True);_ordinary(code,directory=True)
