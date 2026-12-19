@@ -62,6 +62,8 @@ def launch_facts(backend, sources, args, *, code_mounts, context):
     options = backend.options or {}
     job, work = sources['job'], sources['work']
     if (backend.standard or job['experiment_mode'] != 'external' or options.get('network') is not False
+            or options.get('web') != 'disabled' or options.get('subagents')
+            or options.get('sandbox_workspace_write', {}).get('writable_roots')
             or (job.get('skill_binding') or {}).get('items') or args[:len(backend.launcher)] != backend.launcher):
         raise UnsupportedExecution('Custom commands require offline external mode and explicit workspace permissions')
     record = sources['native']['record']

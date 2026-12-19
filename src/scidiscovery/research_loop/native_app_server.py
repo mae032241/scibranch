@@ -499,13 +499,18 @@ def _verify_profile(expected, actual):
 def _verify_worker_config(declaration, actual):
     """Only an explicit named profile may supersede legacy workspace preferences."""
     _verify_profile(declaration['config'], actual)
+    expected = declaration['config']
+    multi_agent = expected.get('features', {}).get('multi_agent', False)
+    web = expected.get('web_search', 'disabled')
     servers = actual.get('mcp_servers')
     features = actual.get('features')
     if (not isinstance(servers, dict) or any(not isinstance(item, dict) or item.get('enabled') is not False
                                             for item in servers.values())
             or not isinstance(features, dict)
-            or any(features.get(key) is not False for key in ('apps', 'plugins', 'multi_agent'))
-            or actual.get('approval_policy') != 'never' or actual.get('web_search') != 'disabled'
+            or any(features.get(key) is not False for key in ('apps', 'plugins'))
+            or type(multi_agent) is not bool or features.get('multi_agent') is not multi_agent
+            or web not in ('disabled', 'cached', 'live') or actual.get('web_search') != web
+            or actual.get('approval_policy') != 'never'
             or actual.get('notify') != []
             or actual.get('sandbox_mode') not in (None, 'workspace-write', 'read-only')):
         raise ValueError('Native Worker configuration differs from declaration')

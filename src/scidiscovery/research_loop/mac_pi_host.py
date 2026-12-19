@@ -30,19 +30,18 @@ def load_facts(root, job, work, *, policy, native_home, native_argv, context, se
 
     options = pi_backend.validate_configuration(policy.get('native_options'))
     pi_backend.validate_launcher(native_argv)
-    if (options.get('resource_mode', 'closed') != 'closed'
-            or policy.get('project') is not None or source_facts is None or selected_code is None
+    if (policy.get('project') is not None or source_facts is None or selected_code is None
             or source_facts['root'] != root or source_facts['work'] != work or source_facts['job'] != job
             or policy.get('native_launcher_argv') != list(native_argv)
             or role_settings(source_facts['policy'], job=job) != policy or observation is None):
-        raise namespace._unsupported('requires the owner-bound closed task and observer')
+        raise namespace._unsupported('requires the owner-bound task and observer')
     home = namespace._ordinary(native_home, directory=True)
     agent = namespace._ordinary(namespace.agent_directory(), directory=True)
     namespace._ordinary(home/'sessions', directory=True)
     if (not home.is_relative_to(root/'native-homes') or namespace.overlaps(agent, root)
             or namespace.overlaps(work, home)):
         raise namespace._unsupported('Pi runtime, login or session roots overlap')
-    resource_policy = pi_transport.load_resource_settings(agent, work, mode='closed')
+    resource_policy = pi_transport.load_resource_settings(agent, work, mode=options.get('resource_mode', 'closed'))
     proof = pi_transport.observation_proof(observation)
     if proof['workspace'] != str(work) or proof['path'] != str(session_path(home, work)):
         raise namespace._unsupported('Pi observer belongs to another session')

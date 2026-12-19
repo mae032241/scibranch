@@ -814,3 +814,26 @@ def test_custom_launcher_pins_output_and_treats_paths_as_data(worker, tmp_path):
     assert not any(arg.endswith('=' + str(record)) and '(subpath (param "' + arg[2:].split('=')[0] + '"))' in prefix[-1]
                    for arg in prefix)
     result['release_view'](facts['root'], facts['work'])
+
+
+def test_explicit_additional_write_is_scoped(worker, tmp_path):
+    from pathlib import Path
+    from scidiscovery.research_loop import mac_codex, native_app_server
+    from scidiscovery.research_loop.experiments import UnsupportedExecution
+    facts, _ = worker
+    extra = tmp_path / 'extra'
+    extra.mkdir()
+    roots = [str(facts['root'])]
+    options = dict(workspace='workspace-write', network=False, web='cached', subagents=True,
+                   sandbox_workspace_write=dict(writable_roots=roots))
+    def prepare():
+        return mac_codex.prepare(facts, code_mounts=[], options=options, executable=Path(sys.executable).resolve())
+    with pytest.raises(UnsupportedExecution, match='protected'):
+        prepare()
+    roots[:] = [str(extra)]
+    flags = prepare()
+    config = native_app_server.tomllib.loads('\n'.join(flags[1::2]))
+    rules = config['permissions'][config['default_permissions']]['filesystem']
+    assert rules[str(extra)] == 'write'
+    assert str(extra.parent) not in rules
+    mac_input_view.retire(facts['root'], facts['work'])

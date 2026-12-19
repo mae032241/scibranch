@@ -411,9 +411,7 @@ def task_view(sources, *, code_mounts, options, context=None):
         raise UnsupportedExecution('Missing accepted closeout')
     if job.get('final_only') and not (job.get('closeout_begin') or job.get('final_report')):
         raise UnsupportedExecution('Missing final assessment source')
-    if (options.get('subagents') or options.get('web') != 'disabled'
-            or options.get('sandbox_workspace_write', {}).get('writable_roots')
-            or (job.get('experiment_mode') != 'external' and not managed)):
+    if job.get('experiment_mode') != 'external' and not managed:
         raise UnsupportedExecution('Unsupported native macOS task or permissions')
     intent = sources['native']['intent']
     launcher = sources['native'].get('experiment_launcher')

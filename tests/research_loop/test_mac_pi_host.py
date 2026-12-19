@@ -19,7 +19,8 @@ def test_host_pi_direct_launch_keeps_private_inbox_out_of_env(monkeypatch, tmp_p
 
 @pytest.mark.parametrize('role,failure', [('W', 'launcher'), ('W', 'observer'),
                                            *((role, None) for role in 'WHAE')])
-def test_launch_owns_session_and_registered_view(tmp_path, monkeypatch, role, failure):
+@pytest.mark.parametrize('mode', ['closed', 'configured'])
+def test_launch_owns_session_and_registered_view(tmp_path, monkeypatch, role, failure, mode):
     import json
     from scidiscovery.research_loop import backends, contracts as c, controller, mac_input_view
     from scidiscovery.research_loop import pi_backend, pi_transport, shared_input_views as views, turn_input
@@ -38,7 +39,7 @@ def test_launch_owns_session_and_registered_view(tmp_path, monkeypatch, role, fa
     monkeypatch.setenv('PI_CODING_AGENT_DIR', str(agent))
     controller.prepare(root, objective, public, ['pi'], max_tokens=30000, max_seconds=180,
         max_steps=6, **profile, native_options=dict(workspace='workspace-write',
-            network=True, web='disabled', subagents=False), native_backend='pi',
+            network=True, web='disabled' if mode == 'closed' else 'live', subagents=False, resource_mode=mode), native_backend='pi',
         experiment_mode='external', search_policy=None)
     finish(root, 1, 'H', [], action='experiment')
     job = c.build_job(root, 2, role, [1])
@@ -73,7 +74,7 @@ def test_launch_owns_session_and_registered_view(tmp_path, monkeypatch, role, fa
     permissions = backend.permissions(settings)
     assert permissions['enforcement']['workspace'] == 'mac_pi_host'
     assert permissions['effective']['workspace'] == 'host'
-    child, *_ = pi_transport._arguments(command[command.index('--'):], observation=backend._observation_proof)
+    child, *_ = pi_transport._arguments(command[command.index('--'):], observation=backend._observation_proof, resource_mode=mode)
     assert child[child.index('--tools')+1] == pi_backend.PATCH_TOOLS
     assert child.count('--extension') == 2
     assert (work/'inputs/global/objective.md').samefile(objective)

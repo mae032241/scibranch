@@ -1,4 +1,5 @@
 """Compile one native input view to a process-local Codex permission profile."""
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -38,6 +39,26 @@ def permission_flags(work, targets, plan, *, executable, network):
             '-c', 'default_permissions='+json.dumps(PROFILE)]
 
 
+def _additional_writes(plan, sources, targets, options, context):
+    roots = options.get('sandbox_workspace_write', {}).get('writable_roots', [])
+    if not roots:
+        return plan
+    job = sources['job']
+    if options['workspace'] != 'workspace-write' or job.get('formal_review') or sources.get('author'):
+        raise UnsupportedExecution('Additional writable roots conflict with restricted task scope')
+    protected = {sources['root'], Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(),
+                 Path(os.environ.get('CODEX_HOME', Path.home() / '.codex')).resolve(), *targets}
+    if job.get('public_root'):
+        protected.add(Path(job['public_root']))
+    extra = tuple(dict.fromkeys(views._exact(path) for path in roots))
+    for path in extra:
+        if (not path.is_dir() or any(p.is_relative_to(path) or path.is_relative_to(p)
+                for p in protected) or Path.home().is_relative_to(path)):
+            raise UnsupportedExecution('Additional writable directory overlaps a protected location')
+    mac_input_view._check_writes(replace(plan, write_slots=extra), context)
+    return replace(plan, write_slots=(*plan.write_slots, *extra))
+
+
 def prepare(sources, *, code_mounts, options, executable, context=None, skills=()):
     """Preflight the task scope before any native submission."""
     binding = sources['job'].get('skill_binding') or {}
@@ -57,6 +78,7 @@ def prepare(sources, *, code_mounts, options, executable, context=None, skills=(
                 raise UnsupportedExecution('The exp runtime overlaps the private instance')
             targets = (*targets, *sorted(runtime))
         targets = (*targets, *(Path(row['path']).parent for row in skills))
+        plan = _additional_writes(plan, sources, targets, options, context)
         return permission_flags(sources['work'], targets, plan, executable=executable,
                                 network=options['network'])
 

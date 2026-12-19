@@ -2078,3 +2078,17 @@ def test_worker_denies_inherited_capabilities_before_submission(tmp_path, change
     assert all(m['method'] != 'turn/start' for m in sent)
     if change not in ('roots', 'network'):
         assert all(not m['method'].startswith('thread/') for m in sent)
+
+
+@pytest.mark.parametrize('web,multi', [('disabled', True), ('cached', False), ('live', True)])
+def test_profile_checks_declared_agent_tools(tmp_path, web, multi):
+    d = rpc.invocation([*profile_argv(tmp_path), '-c', 'web_search="'+web+'"',
+                        '-c', 'features.multi_agent='+str(multi).lower()])
+    config = worker_config(d)
+    config['web_search'] = web
+    config['features']['multi_agent'] = multi
+    rpc._verify_worker_config(d, config)
+    for changed in (dict(web_search='live' if web != 'live' else 'disabled'),
+                    dict(features=dict(config['features'], multi_agent=not multi))):
+        with pytest.raises(ValueError):
+            rpc._verify_worker_config(d, dict(config, **changed))
