@@ -19,9 +19,10 @@ def handshake(command, work):
     proof = pi_transport.observation_proof(json.loads(argv[argv.index('--observation-proof') + 1]))
     child, provider, model, thinking, path, skills = pi_transport._arguments(
         argv[argv.index('--'):], observation=proof)
-    if skills or proof['workspace'] != str(work):
+    resources = pi_transport.resource_proof(json.loads(argv[argv.index('--resource-proof') + 1]))
+    if skills != tuple(row['path'] for row in resources) or proof['workspace'] != str(work):
         raise ValueError('Expected a closed Worker with a bound observer')
-    binding = pi_transport.Binding(provider, model, thinking, path, '', observation=proof)
+    binding = pi_transport.Binding(provider, model, thinking, path, '', observation=proof, resources=resources)
     with mac_pi_host.launch(child, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, text=True) as process:
         timer = threading.Timer(25, process.kill)
@@ -62,12 +63,7 @@ def handshake(command, work):
                 timer.cancel()
 
 
-def check(base, model):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tests/research_loop'))
-    try:
-        from test_history_handoff import finish
-    finally:
-        sys.path.pop(0)
+def check(base, model, skill=None):
     public = base / 'public'
     public.mkdir()
     objective = public / 'objective.md'
@@ -75,16 +71,17 @@ def check(base, model):
     root = base / 'instance'
     profile = dict(model=model, reasoning_effort='low', service_tier=None)
     options = dict(workspace='workspace-write', network=True, subagents=False, web='disabled')
+    selection = dict(skills=dict(sets=dict(selected=dict(items=[skill]))),
+                     role_profiles={'W': dict(skill_set='selected')}) if skill else {}
     controller.prepare(root, objective, public, ['pi'], max_tokens=30000, max_seconds=180,
         max_steps=6, **profile, native_options=options, native_backend='pi',
-        experiment_mode='external', search_policy=None)
-    finish(root, 1, 'H', [], action='experiment')
-    job = c.build_job(root, 2, 'W', [1])
-    work = c.workspace(root, 2)
+        experiment_mode='external', search_policy=None, **selection)
+    job = c.build_job(root, 1, 'W', [])
+    work = c.workspace(root, 1)
     settings = c.settings(root)
     facts = views.load_source_facts(root, job, work, policy=settings)
     policy = backends.role_settings(settings, job=job)
-    home = root / 'native-homes/002'
+    home = root / 'native-homes/001'
     backend = backends.selected(policy).for_job(job)
     backend.bind_attempt(home, work)
     args = backend.launch(profile, work, None, None, 'probe')
@@ -95,7 +92,11 @@ def check(base, model):
     try:
         print('PASS Worker host workspace', flush=True)
         command, _ = backend.prepare_launch(args, work, 0, {}, launch, context)
+        if skill and [Path(row['path']).parent.name for row in launch['resources']] != [skill]:
+            raise ValueError('Missing selected Worker skill')
         handshake(command, work)
+        if skill:
+            print('PASS installed Pi skill', skill)
     finally:
         launch['release_view'](root, work)
 
@@ -103,8 +104,9 @@ def check(base, model):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', required=True, help='Installed Pi provider/model')
+    parser.add_argument('--skill', help='One installed SciBranch skill bundle')
     options = parser.parse_args()
     if sys.platform != 'darwin':
         raise SystemExit('Requires macOS')
     with tempfile.TemporaryDirectory(prefix='scid-pi-worker-') as folder:
-        check(Path(folder).resolve(), options.model)
+        check(Path(folder).resolve(), options.model, options.skill)

@@ -38,6 +38,8 @@ def permission_flags(work, targets, plan, *, executable, network):
 
 def prepare(sources, *, code_mounts, options, executable, context=None):
     """Preflight the task scope before any native submission."""
+    if (sources['job'].get('skill_binding') or {}).get('items'):
+        raise UnsupportedExecution('Codex skill discovery is not qualified on macOS')
     if options['workspace'] == 'read-only' and options['network']:
         raise UnsupportedExecution('Unsupported read-only Codex network policy')
     with mac_input_view.task_view(sources, code_mounts=code_mounts, options=options,

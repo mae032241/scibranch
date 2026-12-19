@@ -62,9 +62,11 @@ def load_facts(root, job, work, *, policy, native_home, native_argv, context, se
     if entry is None:
         raise namespace._unsupported('selected launcher unavailable')
     launcher = namespace._ordinary(Path(entry).resolve(strict=True), directory=False)
+    resources, bundles = namespace.selected_resources(root, job, work, policy, agent, home)
+    sources = {str(path): path for path in (helper, *bundles)}
     with mac_input_view.task_view(source_facts, code_mounts=selected_code, options=options, context=context):
         return dict(enforcement='mac_pi_host', release_view=mac_input_view.retire,
             launcher=launcher, launcher_argument=native_argv[0], work=work,
             rpc_prefix=(sys.executable, '-m', 'scidiscovery.research_loop.pi_transport'),
-            readonly=options['workspace'] == 'read-only', resource_policy=resource_policy, resources=(),
-            observer_sources=(observer,), tools_sources=tools, readonly_sources={str(helper): helper})
+            readonly=options['workspace'] == 'read-only', resource_policy=resource_policy, resources=resources['resources'],
+            observer_sources=(observer,), tools_sources=tools, readonly_sources=sources)

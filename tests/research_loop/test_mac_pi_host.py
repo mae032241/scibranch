@@ -1,4 +1,5 @@
 """Trusted macOS Pi launch and managed workspace lifecycle."""
+import sys
 from pathlib import Path
 
 import pytest
@@ -20,7 +21,6 @@ def test_host_pi_direct_launch_keeps_private_inbox_out_of_env(monkeypatch, tmp_p
                                            *((role, None) for role in 'WHAE')])
 def test_launch_owns_session_and_registered_view(tmp_path, monkeypatch, role, failure):
     import json
-    import sys
     from scidiscovery.research_loop import backends, contracts as c, controller, mac_input_view
     from scidiscovery.research_loop import pi_backend, pi_transport, shared_input_views as views, turn_input
     from scidiscovery.research_loop.storage_policy import Deadline
@@ -79,3 +79,38 @@ def test_launch_owns_session_and_registered_view(tmp_path, monkeypatch, role, fa
     assert (work/'inputs/global/objective.md').samefile(objective)
     launch['release_view'](root, work)
     assert not mac_input_view.registered(root, work)
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='macOS Pi worker')
+@pytest.mark.parametrize('substitute', [False, True])
+def test_selected_pi_skill_uses_exact_installation(tmp_path, monkeypatch, substitute):
+    from scripts.acceptance import mac_pi_worker
+    from scidiscovery.research_loop import skill_supply
+    from test_pi_resources import selected_library
+
+    library = selected_library(tmp_path)
+    agent = tmp_path/'agent'
+    agent.mkdir()
+    monkeypatch.setenv('PI_CODING_AGENT_DIR', str(agent))
+    monkeypatch.setattr(skill_supply, 'source_root', lambda: library)
+    monkeypatch.setattr(mac_pi_host.shutil, 'which', lambda name: sys.executable)
+    original = mac_pi_host.load_facts
+    def load(*args, **kwargs):
+        manual = library/'alpha/SKILL.md'
+        manual.unlink()
+        manual.symlink_to(library/'beta/SKILL.md')
+        return original(*args, **kwargs)
+
+    seen = []
+    def handshake(command, work):
+        seen.extend(command[n+1] for n, arg in enumerate(command) if arg == '--skill')
+
+    monkeypatch.setattr(mac_pi_worker, 'handshake', handshake)
+    if substitute:
+        monkeypatch.setattr(mac_pi_host, 'load_facts', load)
+        with pytest.raises(ValueError, match='SKILL.md'):
+            mac_pi_worker.check(tmp_path, 'openai-codex/gpt-6.1-sol', 'alpha')
+        assert not seen
+    else:
+        mac_pi_worker.check(tmp_path, 'openai-codex/gpt-6.1-sol', 'alpha')
+        assert seen == [str(library/'alpha/SKILL.md')]

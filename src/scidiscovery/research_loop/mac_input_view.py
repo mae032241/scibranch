@@ -381,7 +381,7 @@ def task_view(sources, *, code_mounts, options, context=None):
             or (not worker and (job.get('final_only') or job.get('final_report')))
             or (sources['native'].get('experiment_launcher') is not None and not (worker and managed))
             or (job.get('experiment_mode') != 'external' and not managed)
-            or (job.get('skill_binding') or {}).get('items') or sources['wake'] or sources['author'] is not None
+            or sources['wake'] or sources['author'] is not None
             or options.get('subagents') or options.get('web') != 'disabled'
             or options.get('sandbox_workspace_write', {}).get('writable_roots')):
         raise UnsupportedExecution('Unsupported native macOS task or permissions')

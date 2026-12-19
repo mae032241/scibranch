@@ -216,9 +216,15 @@ M5 的普通 Worker 在 Pi 和 Codex 两个后端均已通过显式 `docker_exec
 
 M6 第一批覆盖普通 H、A、E。它们与 W 共用工作区准备和回收流程，支持 external 以及显式选择 Docker 的 local 运行。仅 W 可获得托管实验入口。其他角色收到实验入口时在登记输入前拒绝启动，Codex 也不会为它们额外授权实验客户端运行目录。
 
-在 workspace-write 下，普通 H、A、E 的 Codex 可写目录为 work、artifacts 和 experiments，控制文件及动态发布目录继续只读。code 只对 W 开放写入。Pi 沿用宿主账号权限，工作区约定不能阻止 Pi 访问其他目录。项目、技能、额外写入根和带实验探针的评审或提取任务仍未开放。
+在 workspace-write 下，普通 H、A、E 的 Codex 可写目录为 work、artifacts 和 experiments，控制文件及动态发布目录继续只读。code 只对 W 开放写入。Pi 沿用宿主账号权限，工作区约定不能阻止 Pi 访问其他目录。项目、Codex 技能、额外写入根和带实验探针的评审或提取任务仍未开放。
 
 正式评审沿用主控验证的 A 任务。只登记全局材料、指定评审材料和已绑定的编译器导出，不发布历史、请求人结论或其他候选。Pi 只约束默认输入，宿主账号仍可读取其他文件。Codex 的真机检查使用选中和未选中的同级文件以及请求人结论作对照。离线测试覆盖登记、回收及再次准备，未验证真实模型给出的评审结论。
+
+Pi closed 模式沿用 Linux 的技能选择和手册身份校验。只把当前角色选中的 SKILL.md 作为 --skill 传给 Pi，发送提示前核对 get_commands。实际安装的 Pi 已用合成模型配置通过 curve-analysis 握手，未调用模型。可在普通终端复测本机账号。
+
+```sh
+.venv/bin/python scripts/acceptance/mac_pi_worker.py --model openai-codex/gpt-6.1-sol --skill curve-analysis
+```
 
 使用 M3 的 process 命令可依次检查 W、H、A、E 的本机 Codex 沙箱。该检查不发送模型请求。
 

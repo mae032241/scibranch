@@ -156,6 +156,17 @@ def _load_execution_mounts(root,job,work,*,context,source_facts,selected_code,mo
     return facts
 
 
+def selected_resources(root, job, work, policy, auth, home):
+    """Bind the frozen Pi selection to installed manuals before starting RPC."""
+    from . import skill_supply
+    resources = (skill_supply.load_selected_resources(root, policy, job)
+        if 'step' in job else dict(resources=(), mounts=()))
+    resource_roots = [path for path, _ in resources['mounts'] if not path.is_relative_to(work)]
+    if any(overlaps(path, private) for path in resource_roots for private in (root, auth, home)):
+        raise _unsupported('selected installation resources overlap private control or authentication')
+    return resources, resource_roots
+
+
 def load_facts(root, job, work, *, policy, native_home, native_argv, context,
         selected_code, source_facts, observation=None, tools_extension=None):
     from . import shared_input_views as views
@@ -249,12 +260,7 @@ def load_facts(root, job, work, *, policy, native_home, native_argv, context,
         code=views._exact(project_layout.code_roots(project,work)['root'])
         code.mkdir(mode=0o700,exist_ok=True);_ordinary(code,directory=True)
         code_writes=['--bind',str(code),str(code)]
-    from . import skill_supply
-    resources = (skill_supply.load_selected_resources(root, policy, job)
-        if 'step' in job else dict(resources=(), mounts=()))
-    resource_roots = [path for path, _ in resources['mounts'] if not path.is_relative_to(work)]
-    if any(overlaps(path, private) for path in resource_roots for private in (root, auth, home)):
-        raise _unsupported('selected installation resources overlap private control or authentication')
+    resources, resource_roots = selected_resources(root, job, work, policy, auth, home)
     originals=views.load_execution_original_facts(root,job,work,native=source_facts['native'],
         base_facts=base_facts) if 'step' in job else {}
     observer_sources = ()
