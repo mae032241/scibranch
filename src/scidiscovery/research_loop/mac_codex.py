@@ -36,14 +36,16 @@ def permission_flags(work, targets, plan, *, executable, network):
             '-c', 'default_permissions='+json.dumps(PROFILE)]
 
 
-def prepare(sources, *, code_mounts, options, executable, context=None):
+def prepare(sources, *, code_mounts, options, executable, context=None, skills=()):
     """Preflight the task scope before any native submission."""
-    if (sources['job'].get('skill_binding') or {}).get('items'):
-        raise UnsupportedExecution('Codex skill discovery is not qualified on macOS')
+    binding = sources['job'].get('skill_binding') or {}
+    expected = [(name, Path(binding['root']) / name / 'SKILL.md') for name in binding.get('items', ())]
+    if [(row['name'], Path(row['path'])) for row in skills] != expected:
+        raise UnsupportedExecution('Codex skills differ from the assigned task')
     if options['workspace'] == 'read-only' and options['network']:
         raise UnsupportedExecution('Unsupported read-only Codex network policy')
     with mac_input_view.task_view(sources, code_mounts=code_mounts, options=options,
-                                    context=context) as (plan, targets):
+                                  context=context) as (plan, targets):
         if sources['native'].get('experiment_launcher') is not None:
             # The thin exp client needs the interpreter and installed package.
             # The Docker CLI and its socket remain with the host bridge.
@@ -52,6 +54,7 @@ def prepare(sources, *, code_mounts, options, executable, context=None):
                    or p.is_relative_to(sources['root']) for p in runtime):
                 raise UnsupportedExecution('The exp runtime overlaps the private instance')
             targets = (*targets, *sorted(runtime))
+        targets = (*targets, *(Path(row['path']).parent for row in skills))
         return permission_flags(sources['work'], targets, plan, executable=executable,
                                 network=options['network'])
 
@@ -116,6 +119,37 @@ def _disable_services(config):
     return flags
 
 
+def _selected_skills(sources, home, context):
+    from . import skill_supply
+    if not sources['job'].get('skill_binding'):
+        return ()
+    root = sources['root']
+    skills = skill_supply.load_selected_resources(root, sources['policy'], sources['job'])['resources']
+    inventory = views._Inventory(context)
+    inventory.reject_links = inventory.observe_links = True
+    for row in skills:
+        bundle = views._exact(Path(row['path']).parent)
+        if any(bundle.is_relative_to(p) or p.is_relative_to(bundle) for p in (root, home)):
+            raise UnsupportedExecution('Selected skill overlaps the instance or Codex home')
+        for path, _ in inventory.walk(bundle):
+            if inventory.link_facts[path] > 1:
+                raise UnsupportedExecution('Selected skill has an unqualified hard link')
+    return skills
+
+
+def _check_skills(command, work, env, skills, timeout):
+    from . import budget_notice
+    result = budget_notice._metadata_request(command, work, env, method='skills/list',
+        params=dict(cwds=[str(work)], forceReload=True), timeout=timeout)
+    row, = result['data']
+    expected = {item['name']: item['path'] for item in skills}
+    observed = [(item['name'], item['path']) for item in row['skills'] if item['enabled']
+                and (item['scope'] == 'repo' or item['name'] in expected)]
+    if (row['cwd'] != str(work) or row['errors'] or len(observed) != len(expected)
+            or dict(observed) != expected):
+        raise UnsupportedExecution('Codex did not discover the exact selected skills')
+
+
 def launch_facts(backend, sources, *, home, args, code_mounts, context):
     """Qualify inherited settings and resolve the actual executable."""
     from . import native_app_server
@@ -128,10 +162,11 @@ def launch_facts(backend, sources, *, home, args, code_mounts, context):
     if not program:
         raise UnsupportedExecution('The selected Codex executable is unavailable')
     binary = Path(program).resolve(strict=True)
-    flags = prepare(sources, code_mounts=code_mounts, options=backend.options,
+    skills = _selected_skills(sources, Path(home), context)
+    flags = prepare(sources, skills=skills, code_mounts=code_mounts, options=backend.options,
                     executable=binary, context=context)
     return dict(enforcement='mac_codex_profile', release_view=mac_input_view.retire,
-                binary=binary, flags=flags, home=Path(home))
+                binary=binary, flags=flags, home=Path(home), skills=skills)
 
 
 def launch(backend, args, work, attempt, env, facts, context):
@@ -154,6 +189,8 @@ def launch(backend, args, work, attempt, env, facts, context):
     candidate = backend.budget_hook_args(scoped, hooks)
     inventory = backend.hook_inventory_args(candidate, work)
     inventory[0] = str(binary)
+    if facts.get('skills'):
+        _check_skills(inventory, work, env, facts['skills'], min(15, context.remaining_seconds()))
     observed = budget_notice.list_hooks(inventory, work, env, timeout=min(15, context.remaining_seconds()))
     budget_notice.validate_hook_trust(None, observed, hooks, work, owned_config=True)
     context.remaining_seconds()

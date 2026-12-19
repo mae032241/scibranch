@@ -620,3 +620,70 @@ echo reviewed > artifacts/report
         assert (work/'artifacts/report').read_text() == 'reviewed\n'
     finally:
         mac_input_view.retire(root, work)
+
+
+@pytest.fixture
+def skill_inputs(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import controller, skill_supply
+    from test_pi_resources import selected_library
+    library = selected_library(tmp_path)
+    monkeypatch.setattr(skill_supply, 'source_root', lambda: library)
+    public = tmp_path/'public'
+    public.mkdir()
+    objective = public/'objective.md'
+    objective.write_text('Check one selected skill.')
+    root = tmp_path/'instance'
+    controller.prepare(root, objective, public, ['codex'], max_tokens=1000, max_seconds=60,
+        max_steps=3, model='fake', reasoning_effort='low', search_policy=None,
+        experiment_mode='external', skills=dict(sets=dict(selected=dict(items=['alpha']))),
+        role_profiles={'W': dict(skill_set='selected')})
+    job = c.build_job(root, 1, 'W', [])
+    return views.load_source_facts(root, job, c.workspace(root, 1), policy=c.settings(root)), library
+
+
+def test_codex_skill_scope(skill_inputs, tmp_path, monkeypatch):
+    from scidiscovery.research_loop import budget_notice, mac_codex
+    from scidiscovery.research_loop.experiments import UnsupportedExecution
+    facts, library = skill_inputs
+    home = tmp_path/'home'
+    skills = mac_codex._selected_skills(facts, home, None)
+    assert [row['path'] for row in skills] == [str(library/'alpha/SKILL.md')]
+    other = dict(name='alpha', enabled=True, scope='repo', path=str(library/'beta/SKILL.md'))
+    row = dict(cwd=str(facts['work']), errors=[], skills=[other])
+    monkeypatch.setattr(budget_notice, '_metadata_request', lambda *args, **kw: dict(data=[row]))
+    with pytest.raises(UnsupportedExecution, match='discover'):
+        mac_codex._check_skills([], facts['work'], {}, skills, 1)
+    (library/'alpha/redirect').symlink_to(library/'beta')
+    with pytest.raises(UnsupportedExecution, match='symlinks'):
+        mac_codex._selected_skills(facts, home, None)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Requires installed macOS Codex')
+def test_installed_codex_skill_inventory(skill_inputs, tmp_path):
+    import shutil
+    from scidiscovery.research_loop import backends, mac_codex
+    from scidiscovery.research_loop.storage_policy import Deadline
+    if not shutil.which('codex'):
+        pytest.skip('Local Codex CLI unavailable')
+    facts, library = skill_inputs
+    work = facts['work']
+    home = tmp_path/'home'
+    home.mkdir()
+    backend = backends.Codex(dict(native_launcher_argv=['codex'],
+        native_options=backends._native_options({})), schema_transport='prompt')
+    backend.stage_notice(work)
+    args = backend.launch(dict(model='fixture'), work, tmp_path/'pending', None, 'test')
+    context = Deadline(30)
+    launch = mac_codex.launch_facts(backend, facts, home=home, args=args, code_mounts=[], context=context)
+    try:
+        assert str(library/'alpha') in launch['flags'][1] and str(library/'beta') not in launch['flags'][1]
+        env = dict(HOME=str(home), CODEX_HOME=str(home), PATH='/usr/bin:/bin', LC_ALL='C')
+        # Codex recursively discovers nested manuals. This fixture includes
+        # one that would introduce an unselected instruction.
+        with pytest.raises(mac_codex.UnsupportedExecution, match='discover'):
+            backend.prepare_launch(args, work, 0, env, launch, context)
+        (library/'alpha/scripts/SKILL.md').unlink()
+        backend.prepare_launch(args, work, 0, env, launch, context)
+    finally:
+        launch['release_view'](facts['root'], work)
