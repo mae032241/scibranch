@@ -2092,3 +2092,30 @@ def test_profile_checks_declared_agent_tools(tmp_path, web, multi):
                     dict(features=dict(config['features'], multi_agent=not multi))):
         with pytest.raises(ValueError):
             rpc._verify_worker_config(d, dict(config, **changed))
+
+
+@pytest.mark.parametrize('request_id', ['profile', 'worker-hooks'])
+@pytest.mark.parametrize('trailing_id', [True, False])
+def test_inventory_uses_same_bound_before_and_during_launch(request_id, trailing_id):
+    import io
+    config = dict(approval_policy='never', opaque='x' * 83000)
+    row = dict(id=request_id, result=dict(config=config))
+    if trailing_id:
+        row = dict(reversed(list(row.items())))
+    wire = (json.dumps(row) + '\n').encode()
+    assert rpc.MAX_EVENT < len(wire) < rpc.MAX_INVENTORY
+    message, = rpc.native_lines(io.BytesIO(wire))
+    actual = message['result']['config']
+    assert actual['approval_policy'] == 'never'
+    assert ('opaque' in actual) is (request_id == 'worker-hooks')
+    ordinary = (json.dumps(dict(id=2, result=row['result'])) + '\n').encode()
+    assert not rpc.selected_line(ordinary)
+    assert list(rpc.native_lines(io.BytesIO(ordinary))) == []
+
+
+def test_oversized_inventory_reports_specific_pre_submission_failure():
+    import io
+    wire = (json.dumps(dict(id='profile', result={'opaque': 'x' * rpc.MAX_INVENTORY})) + '\n').encode()
+    with pytest.raises(ValueError) as error:
+        list(rpc.native_lines(io.BytesIO(wire)))
+    assert rpc.diagnostic_code(error.value) == 'native_inventory_too_large'

@@ -44,6 +44,8 @@ except ImportError:  # This owned shim is also launched by exact script path.
 
 NATIVE_PROFILE = 'scid-native'
 MAX_EVENT = 65536
+MAX_INVENTORY = 131072
+INVENTORY_IDS = ('profile', 'worker-hooks')
 MAX_HEADER = 2048
 IDENTITY = re.compile(r'[A-Za-z0-9_-]{1,256}\Z')
 SCOPE = 'codex_app_server_single_agent_v1'
@@ -381,7 +383,7 @@ def metadata_json(line, *, server_request=False):
         excludeSlashTmp=True, excludeTmpdirEnvVar=True)
     result = dict(thread=thread, turn=turn, turnId=True, cwd=True, model=True, approvalPolicy=True,
         sandbox=policy, reasoningEffort=True, serviceTier=True, activePermissionProfile=dict(id=True))
-    if _control_id(_top_level_controls(line, limit=MAX_EVENT)) == 'profile':
+    if _control_id(_top_level_controls(line, limit=MAX_INVENTORY)) == 'profile':
         profile = dict(filesystem='rules', network='rules', extends=True, credentials=True, workspace_roots=True)
         result['config'] = dict(default_permissions=True, sandbox_mode=True,
             mcp_servers='servers', notify='empty', approval_policy=True, web_search=True,
@@ -679,13 +681,15 @@ def _server_request_line(line):
 
 def selected_line(line):
     """Route bounded controls by top-level method regardless of field order."""
-    controls=_top_level_controls(line,limit=len(line) if len(line)<=MAX_EVENT else MAX_HEADER)
+    controls=_top_level_controls(line,limit=len(line) if len(line)<=MAX_INVENTORY else MAX_HEADER)
     name=_control_method(controls)
     if name in SERVER_APPROVAL_METHODS:return len(line)<=MAX_EVENT and _control_id(controls) is not None
     if b'"method"' not in controls:
         request_id=_control_id(controls)
+        if request_id in INVENTORY_IDS:
+            return len(line) <= MAX_INVENTORY
         return (len(line)<=MAX_EVENT and (type(request_id) is int and request_id in (1,2,3)
-            or isinstance(request_id,str) and (request_id in ('interrupt-stall', 'profile', 'worker-hooks')
+            or isinstance(request_id,str) and (request_id == 'interrupt-stall'
                 or re.fullmatch(r'input-[0-9a-f]{32}',request_id) is not None)))
     if name in {'turn/started','turn/completed'}:return True
     if name in {'thread/tokenUsage/updated','error','serverRequest/resolved'}:return len(line)<=MAX_EVENT
@@ -747,19 +751,22 @@ def native_lines(stream):
             yield terminal_message(stream,prefix)
             continue
         # A control may follow a bounded opaque params field. Retain at most
-        # MAX_EVENT bytes before routing the complete top-level controls.
+        # MAX_INVENTORY bytes to find a trailing RPC id. Only config and hook
+        # replies may exceed the regular event limit, including during preflight.
         selected=True
         line=prefix
         part=prefix
         while part and not part.endswith(b'\n'):
             part=stream.readline(65536)
             if selected:
-                if len(line)+len(part)>MAX_EVENT:selected=False;line=b''
+                if len(line)+len(part)>MAX_INVENTORY:selected=False;line=b''
                 else:line+=part
-        if not selected and _control_id(controls) in ('profile', 'worker-hooks'):
+        if not selected and _control_id(controls) in INVENTORY_IDS:
             raise ValueError('Native permission profile exceeds the metadata limit')
         if selected:
             controls=_top_level_controls(line,limit=len(line))
+            if len(line)>MAX_EVENT and (b'"method"' in controls or _control_id(controls) not in INVENTORY_IDS):
+                continue
             name=_control_method(controls)
             if name in SERVER_APPROVAL_METHODS:
                 yield dict(method='scidiscovery/approvalRequest',params=dict(requestId=_control_id(controls)))
@@ -1427,6 +1434,7 @@ def diagnostic_code(error):
         'Native thread launch did not match declaration':'launch_binding_mismatch',
         'Native RPC submission response unavailable':'rpc_response_unavailable',
         'Native metadata scalar invalid':'metadata_scalar_invalid',
+        'Native permission profile exceeds the metadata limit':'native_inventory_too_large',
         'Native assistant item incomplete':'assistant_item_incomplete',
         'Native opaque string framing invalid':'opaque_string_framing_invalid',
         'Native opaque string framing incomplete':'opaque_string_framing_incomplete',

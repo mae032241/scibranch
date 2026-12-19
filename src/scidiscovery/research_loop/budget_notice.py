@@ -966,6 +966,7 @@ def read_config(argv, work, env, *, timeout):
 
 def _metadata_request(argv, work, env, *, method, params, timeout, pass_fds=(), decode=json.loads, request_id=2):
     """Bounded metadata-only app-server session; never create a thread or turn."""
+    from .native_app_server import MAX_INVENTORY
     process = subprocess.Popen(argv, cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, start_new_session=True, pass_fds=pass_fds)
     pending = b''
@@ -995,7 +996,7 @@ def _metadata_request(argv, work, env, *, method, params, timeout, pass_fds=(), 
                         stderr_tail = (stderr_tail + chunk)[-1024:]
                         continue
                     total += len(chunk)
-                    if total > 131072:
+                    if total > MAX_INVENTORY:
                         raise ValueError('Native hook inventory exceeded its byte bound')
                     pending += chunk
                 while b'\n' in pending:
