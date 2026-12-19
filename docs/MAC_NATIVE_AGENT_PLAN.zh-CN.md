@@ -162,6 +162,30 @@ M3 的离线真机验收使用临时 HOME，不需要登录，不发送模型轮
 - 独立复算使用分数 6,734、旧系数 3、新系数 8 和偏移量 3,372，得到旧值 23,574、新值 57,244、差值 33,670。公式和结果文件均通过校验。公开历史中的结果与 W005 成果为同一原件，W006 沙箱通过直接和历史入口读取成功。
 - W005 的 usage.json 记录输入 74,740 tokens，其中缓存命中 67,703，输出 708。含四个夹具节点的实例共计入 75,488 tokens。共享 30,000 tokens 软预算耗尽后，提示已发布，当前轮次继续到完成。该计量不等于实际费用。
 
+#### M4 本机 Pi 验收
+
+2026-12-19 在 macOS arm64、Homebrew Pi 1.10.0、Node 26.15.0 的普通终端通过以下两步。均在 scibranch 根目录运行，不提交模型提示词。
+
+```sh
+.venv/bin/python scripts/acceptance/mac_pi_probe.py --local-provider google-ai-ultra
+.venv/bin/python scripts/acceptance/mac_pi_worker.py --model google-ai-ultra/gemini-4-hydrogen
+```
+
+- 工具探针使用合成账号。宿主与 Seatbelt 均通过 read、write、edit、ls、find、grep、Bash 和框架 apply_patch。沙箱拒绝读取私有同级目录、修改只读输入和写入受保护的控制文件。真实登录检查由本机 Pi 执行，禁用刷新。新增 apply_patch 后另行复测了无登录参数的工具探针。
+- Worker 握手走正式权限计划、会话目录、扩展和 Pi RPC 绑定流程。两次 get_state、模型设置、low 思考等级设置、get_commands 及观察器绑定通过。探针只发送这四类控制请求。该结果不证明模型服务能完成推理。
+- 仅支持 closed、external、普通 W。Python RPC 桥持有主控收件箱。Pi 使用独立 HOME、临时目录和任务会话，通过 PI_CODING_AGENT_DIR 读取本机登录、设置和模型目录。仅允许必要锁路径写入，认证过期需在宿主刷新。启动预检失败即停止。
+- **仅用于可信任务。** 合成凭据实验确认 Read 与 Bash 都可读 Pi 获准访问的凭据。正式 Worker 要求 network=true，web=disabled 只关闭专用扩展。要求工具禁网或对工具隐藏登录材料的任务不能使用这一模式。
+
+接受上述权限且允许使用模型额度后，可用同一个交接脚本运行一次 Pi 验收。
+
+```sh
+.venv/bin/python scripts/acceptance/mac_codex_handoff.py --live --pi-model google-ai-ultra/gemini-4-hydrogen
+```
+
+只向 W005 提交任务。额外核验 Pi 终止事件和输出用量。W006 使用空认证目录、禁网和只读 Seatbelt 执行 cat，核对两个入口的文件身份和内容。若中断，先检查本次 .trial/mac-live-*/instance 的执行记录，避免重复计费。完整轮次、真实会话恢复及运行中取消需要分别取得证据。
+
+#### 跨后端回归与上线
+
 常规回归覆盖 test_shared_input_views、test_native_app_server、test_native_backend_parity、test_native_resume_transport_process、test_pi_backend_interfaces、test_pi_resources、test_pi_observation、test_pi_execution_projection 和 test_native_execution_inputs。按仓库分道规则执行。新增共享夹具与 Darwin 真机测试，分别记录 host、sandbox、RPC、真实轮次与科学执行结果。沙箱被外层环境拒绝时记录未完成，不能算通过。
 
 每个后端至少跑以下负例。先用宿主正对照验证文件确实存在、服务确实可达，再确认拒绝由策略产生。两个并发节点互不可读，恢复旧任务不可见新历史，私有同级不可读，入口和父目录不可替换，动态发布可读不可写，控制文件不能预占，写槽中的源文件别名不可改，超限配置及不支持的策略在提交前失败。验证宿主原件内容未变和进程已回收。
