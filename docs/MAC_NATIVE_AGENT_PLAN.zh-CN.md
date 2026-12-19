@@ -172,6 +172,10 @@ M3 的离线真机验收使用临时 HOME，不需要登录，不发送模型轮
 
 工具探针用合成数据核验 read、write、edit、ls、find、grep、Bash 和 apply_patch，同时验证宿主可读取假认证、写入输入链接。真实登录只由 Pi 检查。W006 在宿主用 cat 核对直接和历史入口的文件身份与内容，不提交模型请求。若中断，先检查 .trial/mac-live-*/instance 的执行记录，避免重复计费。
 
+2026-12-19 在 dev-mac 的 95d4e80c 上，实例 `.trial/mac-live-6dh15qxp` 通过本机 Pi 真实交接验收。W005 通过 `openai-codex/gpt-6.1-sol` 执行，回执为 `mac_pi_host`，退出码 0，预算通知可用，进程组已清理，成果已封存。输入 27,724 tokens，其中缓存命中 22,667，输出 667。
+
+独立复算得到旧值 20,705、新值 52,530，差值 31,825。公开历史和 W005 的成果指向同一文件。W006 在宿主通过直接和历史入口读取成功。本次未覆盖运行中取消和会话恢复。
+
 #### 跨后端回归与上线
 
 常规回归覆盖 test_shared_input_views、test_native_app_server、test_native_backend_parity、test_native_resume_transport_process、test_pi_backend_interfaces、test_pi_resources、test_pi_observation、test_pi_execution_projection 和 test_native_execution_inputs。按仓库分道规则执行。新增共享夹具与 Darwin 真机测试，分别记录 host、sandbox、RPC、真实轮次与科学执行结果。沙箱被外层环境拒绝时记录未完成，不能算通过。
