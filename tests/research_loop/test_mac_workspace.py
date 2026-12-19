@@ -191,7 +191,7 @@ def test_worker_launch_requires_scoped_rpc_and_trusted_hooks(worker, tmp_path, m
 
 
 def _check_installed_profile(declaration, work, env):
-    """Run the production handshake, stopping before any thread is created."""
+    """Qualify a real thread, intercepting turn/start before it reaches Codex."""
     import json
     import subprocess
     import threading
@@ -200,29 +200,50 @@ def _check_installed_profile(declaration, work, env):
     with subprocess.Popen(declaration['command'], cwd=work, env=env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as server:
         methods = []
+        observed = []
+        operation = 'thread/resume' if declaration['resumed'] else 'thread/start'
 
         def send(request):
             method = request['method']
             methods.append(method)
-            if method == 'thread/start':
+            if method == 'turn/start':
                 return
-            assert method in ('initialize', 'initialized', 'config/read')
+            if method not in ('initialize', 'initialized', 'config/read', operation, 'thread/inject_items'):
+                pytest.fail(f'Unexpected offline RPC {method}')
             server.stdin.write((json.dumps(request) + '\n').encode())
             server.stdin.flush()
 
         timeout = threading.Timer(15, server.kill)
         timeout.start()
         try:
-            transport = native_app_server.Transport(declaration, emit=pytest.fail, send=send)
+            transport = native_app_server.Transport(declaration, emit=observed.append, send=send)
             transport.initialize()
-            for event in native_app_server.native_lines(server.stdout):
+            events = native_app_server.native_lines(server.stdout)
+            for event in events:
+                if 'error' in event:
+                    pytest.fail(f"{methods[-1]} failed: {event['error']}")
                 transport.receive(event, '')
-                if methods[-1] == 'thread/start':
+                if methods[-1] == 'turn/start':
                     break
-            assert methods == ['initialize', 'initialized', 'config/read', 'thread/start']
+            assert methods == ['initialize', 'initialized', 'config/read', operation, 'turn/start']
+            assert any(e['type'] == 'thread.started' and e['thread_id'] == transport.thread
+                       for e in observed)
+            if not declaration['resumed']:
+                # A thread with no history has no persisted rollout to resume.
+                item = dict(type='message', role='user',
+                            content=[dict(type='input_text', text='offline audit fixture')])
+                send(dict(id=4, method='thread/inject_items',
+                          params=dict(threadId=transport.thread, items=[item])))
+                reply = next(event for event in map(json.loads, server.stdout) if event.get('id') == 4)
+                assert 'result' in reply, reply
+            return transport.thread
         finally:
+            server.stdin.close()
+            try:
+                server.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                server.kill()
             timeout.cancel()
-            server.kill()
 
 
 @pytest.mark.process_e2e
@@ -261,7 +282,6 @@ def test_installed_codex_worker_sandbox(worker, tmp_path):
     assert declaration['config']['default_permissions'] == native_app_server.NATIVE_PROFILE
     assert declaration['trusted_hook_bypass']
     assert Path(declaration['command'][0]) == launch['binary']
-    _check_installed_profile(declaration, work, env)
     published = work/'work/execution-results/published'
     published.write_text('published')
     node = mac_input_view.history_nodes(facts, plan)[0]
@@ -315,5 +335,13 @@ exit "$failed"
     assert hint.read_text() == 'budget' and published.read_text() == 'published'
     assert not (work/'work/science-resume.json').exists()
     assert all((slot/'result').read_text() == 'written\n' for slot in plan.write_slots)
+    thread = _check_installed_profile(declaration, work, env)
+    resumed, _ = backend.resume(args, dict(model='fixture'), work, tmp_path/'pending', None,
+                                dict(thread_id=thread))
+    restart, _ = backend.prepare_launch(resumed, work, 0, env, launch, Deadline(30))
+    resume = native_app_server.invocation(restart[restart.index('--')+1:])
+    assert resume['resumed'] == thread
+    assert _check_installed_profile(resume, work, env) == thread
+    assert not (home/'config.toml').exists()
     launch['release_view'](root, work)
     assert not mac_input_view.registered(root, work)

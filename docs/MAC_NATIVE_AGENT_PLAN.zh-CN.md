@@ -111,6 +111,21 @@ M0 的 process 回归在 scibranch 根目录执行。
   tests/research_loop/test_delivery_review_strategy.py
 ```
 
+M3 的离线真机验收使用临时 HOME，不需要登录，不发送模型轮次。
+
+```sh
+.venv/bin/python scripts/run_tests.py --lane process \
+  --output ".trial/mac-codex-$(date +%s)" \
+  tests/research_loop/test_mac_workspace.py
+```
+
+2026-12-19 在 macOS arm64、Codex 0.179.0 上分两步验证。
+
+- 在普通终端运行 7a0aa661 的 process 测试，结果为 1 passed、9 deselected。单一符号链接可读，父节点结论和历史索引可读，四个写槽可写，私有文件、已发布结果、预算和未创建的恢复文件受到保护。保留额外硬链接的符号链接在此前对照测试中被拒绝。主控现在先登记链接身份，再以独占重命名发布。
+- 用合成启动 UUID 单独运行扩展后的线程检查。正式传输层核验权限并创建线程，用合成消息建立历史，重启 app-server 后恢复同一线程。测试拦截 turn/start，不验证真实登录、模型调用或下一节点接收成果。扩展后的组合测试尚待普通终端整体验收。
+
+当前仅支持明确声明权限的 external W 子集。非空用户 config.toml 仍会触发启动拒绝，避免继承额外的 MCP、插件和沙箱设置。不得为通过测试清空用户配置。
+
 常规回归覆盖 test_shared_input_views、test_native_app_server、test_native_backend_parity、test_native_resume_transport_process、test_pi_backend_interfaces、test_pi_resources、test_pi_observation、test_pi_execution_projection 和 test_native_execution_inputs。按仓库分道规则执行。新增共享夹具与 Darwin 真机测试，分别记录 host、sandbox、RPC、真实轮次与科学执行结果。沙箱被外层环境拒绝时记录未完成，不能算通过。
 
 每个后端至少跑以下负例。先用宿主正对照验证文件确实存在、服务确实可达，再确认拒绝由策略产生。两个并发节点互不可读，恢复旧任务不可见新历史，私有同级不可读，入口和父目录不可替换，动态发布可读不可写，控制文件不能预占，写槽中的源文件别名不可改，超限配置及不支持的策略在提交前失败。验证宿主原件内容未变和进程已回收。
