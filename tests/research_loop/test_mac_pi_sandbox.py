@@ -25,6 +25,7 @@ def test_parameterized_paths_and_reserved_controls(policy):
     assert args[-2] == '-p'
     source = args[-1]
     assert '(deny default)' in source and '(allow default)' not in source
+    assert '(import "dyld-support.sb")' in source
     assert '(allow network*)' not in source
     keys = {Path(arg.split('=', 1)[1]):arg[2:].split('=', 1)[0] for arg in args[1:-2]}
     def has(rule, path):

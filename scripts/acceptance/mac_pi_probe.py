@@ -101,7 +101,7 @@ def rpc(command, **options):
                     raise TimeoutError('Pi RPC get_state')
                 line = child.stdout.readline()
             if not line:
-                raise RuntimeError('Pi exited before get_state')
+                raise RuntimeError(f'Pi exited before get_state (status {child.wait(timeout=3)})')
             reply = json.loads(line)
             if (reply.get('id'), reply.get('command'), reply.get('success')) != ('probe', 'get_state', True):
                 raise RuntimeError('Invalid Pi response')
@@ -151,6 +151,14 @@ def audit(root, provider=None):
     sandbox = mac_pi_sandbox.prefix(runtime, agent=agent, scratch=scratch, read=[work, public],
         write=[output], protected=[output/'control', output/'reserved'], network=False)
     for mode, prefix in [('host', []), ('sandbox', sandbox)]:
+        if prefix:
+            for label, command in [('Bash', ['/bin/bash', '-c', 'exit 0']),
+                                   ('Node', [node, '-e', 'require("node:fs")']),
+                                   ('Pi CLI', [pi, '--version'])]:
+                check = subprocess.run([*prefix, *command], cwd=work, env=env, timeout=10)
+                if check.returncode:
+                    raise RuntimeError(f'{label} startup failed (status {check.returncode})')
+                print('PASS sandbox', label, 'startup', flush=True)
         rpc(prefix + cli, cwd=work, env=env)
         print('PASS', mode, 'Pi get_state', flush=True)
         subprocess.run([*prefix, node, '--input-type=module', '-e', TOOLS, sdk, mode],

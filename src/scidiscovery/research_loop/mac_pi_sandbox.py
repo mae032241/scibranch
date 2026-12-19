@@ -56,6 +56,8 @@ def installed(launcher='pi', *, timeout=5):
 
 _BASE = """(version 1)
 (deny default)
+; Apple's loader needs an openat root and platform-specific shared cache access.
+(import "dyld-support.sb")
 (allow process-exec process-fork sysctl-read file-map-executable)
 (allow signal (target self))
 (allow file-read* (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share")
