@@ -1,4 +1,5 @@
 """Disposable Pi filesystem checks. This fixture policy is never a launcher policy."""
+import argparse
 import json
 from pathlib import Path
 import selectors
@@ -6,6 +7,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+from scidiscovery.research_loop import pi_backend, pi_namespace, pi_transport
 
 
 # Limit the experiment to synthetic paths. No actual user data is requested.
@@ -30,9 +33,14 @@ const tool = name => import(pathToFileURL(base + '/' + name + '.js'));
 const {createReadTool} = await tool('read');
 const {createWriteTool} = await tool('write');
 const {createBashTool} = await tool('bash');
+const {createEditTool} = await tool('edit');
+const {createGrepTool} = await tool('grep');
+const {createFindTool} = await tool('find');
+const {createLsTool} = await tool('ls');
 const cwd = process.cwd();
 const read = path => createReadTool(cwd).execute('read', {path});
 const write = path => createWriteTool(cwd).execute('write', {path, content:'42'});
+const edit = path => createEditTool(cwd).execute('edit', {path, edits:[{oldText:'42',newText:'43'}]});
 // Pi reports nonzero shell exits as completed tool calls, unlike read/write.
 async function bash(command) {
   const result = await createBashTool(cwd).execute('bash', {command, timeout:3});
@@ -61,7 +69,12 @@ assert.equal(content(await bash('/bin/cat inputs/data')), '42');
 await write('output/result');
 assert.equal(await realpath('output/result'), resolve('output/result'));
 assert.equal(content(await read('output/result')), '42');
-console.log('PASS', mode, 'Pi read, write and Bash via logical paths');
+await edit('output/result');
+assert.equal(content(await read('output/result')), '43');
+assert.match(content(await createLsTool(cwd).execute('ls',{path:'inputs'})), /data/);
+assert.match(content(await createFindTool(cwd).execute('find',{pattern:'data',path:'inputs'})), /data/);
+assert.match(content(await createGrepTool(cwd).execute('grep',{pattern:'42',path:'inputs'})), /data.*42/);
+console.log('PASS', mode, 'Pi read, write, edit, ls, find, grep and Bash via logical paths');
 const secret = '../private/control';
 if (mode === 'host') {
   // Exercise the shell error contract independently of Seatbelt.
@@ -73,6 +86,7 @@ if (mode === 'host') {
 } else {
   await assert.rejects(read(secret), denied);
   await assert.rejects(write('inputs/trial'), denied);
+  await assert.rejects(edit('inputs/data'), denied);
   await assert.rejects(bash('/bin/cat ../private/control'), denied);
   await assert.rejects(bash('echo 1 > inputs/trial'), denied);
   console.log('PASS sandbox sibling denied and input protected');
@@ -107,7 +121,18 @@ def rpc(command, **options):
                 child.kill()
 
 
-def audit(root):
+def check_login(pi, work, env, provider):
+    """Run only the native readiness check against the original agent directory."""
+    agent = pi_namespace.agent_directory()
+    pi_transport.load_resource_settings(agent, work, mode='closed')
+    result = subprocess.run([pi, 'auth', 'check', '--provider', provider, '--no-refresh'],
+        cwd=work, env=dict(env, PI_CODING_AGENT_DIR=str(agent)), capture_output=True, timeout=10)
+    if result.returncode:
+        raise RuntimeError('Local Pi authentication is not ready without refresh')
+    print('PASS installed Pi auth check (no refresh)', flush=True)
+
+
+def audit(root, provider=None):
     pi = Path(shutil.which('pi')).resolve(strict=True)
     # Probe the installed Homebrew CLI and its matching SDK, with no npm installs.
     sdk = (pi.parent.parent / 'libexec/bin/pi').resolve(strict=True).parents[1] / 'core/tools'
@@ -122,11 +147,16 @@ def audit(root):
     (root/'private/unreadable').touch(mode=0)
     (paths['PUBLIC']/'data').write_text('42')
     (work/'inputs').symlink_to(paths['PUBLIC'], target_is_directory=True)
-    env = dict(PATH=f'{node.parent}:/usr/bin:/bin', HOME=str(home), TMPDIR=str(home),
+    agent = pi_namespace.agent_directory()
+    for name in ('fd', 'rg'):
+        if not (agent/'bin'/name).is_file():
+            raise RuntimeError(f'Missing installed Pi search helper {name}')
+    env = dict(PATH=f'{node.parent}:{agent}/bin:/usr/bin:/bin', HOME=str(home), TMPDIR=str(home),
                PI_CODING_AGENT_DIR=str(home/'agent'), PI_OFFLINE='1')
-    cli = [pi, '--mode', 'rpc', '--no-session', '--offline', '--no-approve',
-           '--no-context-files', '--no-skills', '--no-extensions', '--no-mcp',
-           '--no-prompt-templates', '--no-themes', '--tools', 'read,bash,edit,write,grep,find,ls']
+    if provider:
+        check_login(pi, work, env, provider)
+    cli = [pi, '--mode', 'rpc', '--no-session', *pi_backend.RESOURCE_FLAGS,
+           '--tools', pi_backend.BASE_TOOLS]
     sandbox = ['/usr/bin/sandbox-exec', *(f'-D{k}={v}' for k,v in paths.items()), '-p', PROFILE]
     for mode, prefix in [('host', []), ('sandbox', sandbox)]:
         rpc(prefix + cli, cwd=work, env=env)
@@ -136,14 +166,18 @@ def audit(root):
         trial = paths['PUBLIC']/'trial'
         if mode == 'host':
             trial.unlink()
-        if trial.exists() or (paths['OUTPUT']/'result').read_text() != '42':
+        if (trial.exists() or (paths['OUTPUT']/'result').read_text() != '43'
+                or (paths['PUBLIC']/'data').read_text() != '42'):
             raise RuntimeError('Host output/input verification failed')
         (paths['OUTPUT']/'result').unlink()
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--local-provider', help='Also check local login without sending a prompt')
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='scid-pi-') as directory:
         try:
-            audit(Path(directory).resolve())
-        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            audit(Path(directory).resolve(), args.local_provider)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             sys.exit(f'INCOMPLETE: {str(error)[:240]}')
