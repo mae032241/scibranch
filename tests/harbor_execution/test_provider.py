@@ -7,6 +7,8 @@ import time
 
 import pytest
 
+from scidiscovery.research_loop import host_clock
+
 
 from harbor_execution.config import configure
 from harbor_execution.docker_backend import BackendError, FileMissing, FileChanged, FileInvalid
@@ -224,15 +226,13 @@ def test_requested_timeout_rejects_nonpositive_or_noninteger_values(tmp_path, re
 
 def test_boot_bound_requested_timeout_starts_at_dispatch_and_survives_reconciliation(
         tmp_path, registered, monkeypatch):
-    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-    now = time.clock_gettime(time.CLOCK_BOOTTIME)
+    boot_id = host_clock.boot_id()
+    now = host_clock.boottime()
     _, adapter, backend, prepared, accepted = case(tmp_path, registered,
         dict(max_seconds=30, research_deadline=dict(boot_id=boot_id, at_boottime=now + 20),
             collection_deadline=dict(boot_id=boot_id, at_boottime=now + 40)),
         command_options=dict(timeout_seconds=2))
-    original_clock = time.clock_gettime
-    monkeypatch.setattr("harbor_execution.experiments.time.clock_gettime",
-        lambda selected: now if selected == time.CLOCK_BOOTTIME else original_clock(selected))
+    monkeypatch.setattr(host_clock, "boottime", lambda: now)
     dispatch(adapter, prepared, accepted)
     assert backend.execution_deadlines == [dict(boot_id=boot_id, at_boottime=now + 2)]
     intent = json.loads((adapter.records.directory(prepared.name) / "harbor-dispatch.json").read_text())
@@ -306,8 +306,8 @@ def test_real_cli_run_accepts_harbor_timeout_without_local_directory_option(
 @pytest.mark.parametrize("use_default", [False, True], ids=["explicit", "default"])
 def test_explicit_timeout_uses_earliest_accepted_host_research_cutoff(
         tmp_path, registered, monkeypatch, same_boot, use_default):
-    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-    native_now = time.clock_gettime(time.CLOCK_BOOTTIME)
+    boot_id = host_clock.boot_id()
+    native_now = host_clock.boottime()
     configured_cutoffs = (dict(research_deadline=dict(boot_id=boot_id, at_boottime=native_now + 15),
         collection_deadline=dict(boot_id=boot_id, at_boottime=native_now + 60)) if same_boot else {})
     config, adapter, backend, prepared, accepted = case(tmp_path, registered,
@@ -323,9 +323,7 @@ def test_explicit_timeout_uses_earliest_accepted_host_research_cutoff(
     monkeypatch.setattr(e, "review_status", lambda config: dict(requested=False, reason=None,
         enforced=False, inflight_usage_unknown=False, research_wall_deadline=cutoff))
     monkeypatch.setattr("harbor_execution.experiments.DockerBackend", lambda config: backend)
-    original_clock = time.clock_gettime
-    monkeypatch.setattr("harbor_execution.experiments.time.clock_gettime",
-        lambda selected: native_now if selected == time.CLOCK_BOOTTIME else original_clock(selected))
+    monkeypatch.setattr(host_clock, "boottime", lambda: native_now)
     epoch = time.time()
     monkeypatch.setattr("harbor_execution.experiments.time.time", lambda: epoch)
     source = tmp_path / "remote-experiment.py"
@@ -695,8 +693,8 @@ def test_collection_operation_window_preserves_generic_execution_fallback():
 
 
 def test_terminal_collection_uses_total_window_after_research_cutoff(tmp_path, registered):
-    research = dict(boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
-        at_boottime=time.clock_gettime(time.CLOCK_BOOTTIME) - 1)
+    research = dict(boot_id=host_clock.boot_id(),
+        at_boottime=host_clock.boottime() - 1)
     _, adapter, backend, prepared, accepted = case(tmp_path, registered,
         dict(research_deadline=research, deadline_epoch=time.time() + 30))
     # Retained native terminal evidence may be collected after research ends;
@@ -745,8 +743,8 @@ def test_total_deadline_prevents_publication_after_already_sealed_transfers(tmp_
 def test_boot_total_collection_ignores_epoch_slew_and_stops_publication_at_original_cutoff(
         tmp_path, registered, monkeypatch, epoch_slew, expire_at_publication):
     epoch = time.time()
-    native = time.clock_gettime(time.CLOCK_BOOTTIME)
-    boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    native = host_clock.boottime()
+    boot_id = host_clock.boot_id()
     total = dict(boot_id=boot_id, at_boottime=native + 20)
     _, adapter, backend, prepared, accepted = case(tmp_path, registered,
         dict(deadline_epoch=epoch + 30, collection_deadline=total,
@@ -755,10 +753,8 @@ def test_boot_total_collection_ignores_epoch_slew_and_stops_publication_at_origi
     scientific_files(backend)
     backend.terminal(prepared.name)
     clock = [native]
-    original_clock = time.clock_gettime
     monkeypatch.setattr('harbor_execution.experiments.time.time', lambda: epoch + epoch_slew)
-    monkeypatch.setattr('harbor_execution.experiments.time.clock_gettime',
-        lambda selected: clock[0] if selected == time.CLOCK_BOOTTIME else original_clock(selected))
+    monkeypatch.setattr(host_clock, "boottime", lambda: clock[0])
     if expire_at_publication:
         parse = __import__('scidiscovery.research_loop.local_experiments', fromlist=['LocalExecution']).LocalExecution.parse_result
         def parse_at_cutoff(value, outputs):

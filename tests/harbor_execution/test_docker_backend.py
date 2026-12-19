@@ -15,6 +15,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from scidiscovery.research_loop import host_clock
+
 from harbor_execution import docker_backend as module
 
 
@@ -102,12 +104,10 @@ def test_launch_scoped_code_selection_propagates_json_and_shell_exclusive_flags(
 @pytest.mark.parametrize("requested,research_seconds,expected", [(2, 20, 2), (20, 2, 2), (20, 20, 10)])
 def test_launch_keeps_earliest_original_dispatch_host_and_research_cutoffs(
         tmp_path, monkeypatch, runner_mode, requested, research_seconds, expected):
-    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    boot_id = host_clock.boot_id()
     native_now = [100.]
     monkeypatch.setattr(module.time, "time", lambda: 1000.)
-    original_clock = time.clock_gettime
-    monkeypatch.setattr(module.time, "clock_gettime",
-        lambda selected: native_now[0] if selected == time.CLOCK_BOOTTIME else original_clock(selected))
+    monkeypatch.setattr(host_clock, "boottime", lambda: native_now[0])
     transport = FakeTransport([{"Id": CONTAINER, "State": {"Running": True}}, {"created": True},
         (0, b"", b""), (0, b"", b""), _state()])
     monkeypatch.setattr(module, "run_bounded", transport)

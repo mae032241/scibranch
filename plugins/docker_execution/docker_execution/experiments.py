@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 import time
 import tempfile
 
+from scidiscovery.research_loop import host_clock
 from scidiscovery.operations.execution import (AdapterCapability, ExecutionInterfaceRegistration,
     LifecycleCapabilities, LocalFileDescriptor, execution_status)
 from scidiscovery.operations.runtime_plugins import RuntimePluginContribution, RuntimePluginFactory
@@ -402,12 +403,12 @@ class DockerExecution:
             seconds = min(self.config["max_seconds"], accepted.get("timeout_seconds", float("inf")))
             host_cutoff = accepted.get("execution_research_deadline") if "timeout_seconds" in accepted else None
             if host_cutoff is not None:
-                if Path("/proc/sys/kernel/random/boot_id").read_text().strip() != host_cutoff["boot_id"]:
+                if host_clock.boot_id() != host_cutoff["boot_id"]:
                     raise e.UnsupportedExecution("Original research cutoff belongs to another host boot")
                 # This is the host's already accepted budget fact, even when
                 # Docker uses another boot. Send only its remaining duration
                 # through the epoch fallback, never that foreign BOOTTIME.
-                seconds = min(seconds, max(0., host_cutoff["at_boottime"] - time.clock_gettime(time.CLOCK_BOOTTIME)))
+                seconds = min(seconds, max(0., host_cutoff["at_boottime"] - host_clock.boottime()))
             deadline = min(time.time() + seconds, self.config.get("deadline_epoch") or float("inf"))
             # This durable original precedes the first possibly uncertain Docker
             # effect. Neither lookup nor a repeated submit can issue launch again.
@@ -415,9 +416,9 @@ class DockerExecution:
                 target=self._target, deadline_epoch=deadline)
             research = self.config.get("research_deadline")
             if "timeout_seconds" in accepted and research is not None:
-                if Path("/proc/sys/kernel/random/boot_id").read_text().strip() != research["boot_id"]:
+                if host_clock.boot_id() != research["boot_id"]:
                     raise e.UnsupportedExecution("Original research cutoff belongs to another host boot")
-                cutoff = min(time.clock_gettime(time.CLOCK_BOOTTIME) + seconds, research["at_boottime"])
+                cutoff = min(host_clock.boottime() + seconds, research["at_boottime"])
                 if host_cutoff is not None:
                     cutoff = min(cutoff, host_cutoff["at_boottime"])
                 total = self.config.get("collection_deadline")
@@ -426,7 +427,7 @@ class DockerExecution:
                         raise e.UnsupportedExecution("Original total cutoff belongs to another host boot")
                     cutoff = min(cutoff, total["at_boottime"])
                 else:
-                    cutoff = min(cutoff, time.clock_gettime(time.CLOCK_BOOTTIME) + max(0., deadline - time.time()))
+                    cutoff = min(cutoff, host_clock.boottime() + max(0., deadline - time.time()))
                 intent["execution_deadline"] = dict(boot_id=research["boot_id"], at_boottime=cutoff)
             e.write(self.records.directory(submission.name) / self._record_name("dispatch.json"), intent)
             facts = replace(facts, intent=intent)
@@ -506,9 +507,9 @@ class DockerExecution:
         deadline = self.config.get("collection_deadline")
         if deadline is None:
             return time.time, self.config.get("deadline_epoch")
-        if Path("/proc/sys/kernel/random/boot_id").read_text().strip() != deadline["boot_id"]:
+        if host_clock.boot_id() != deadline["boot_id"]:
             raise TimeoutError("Original trial collection clock belongs to another boot")
-        return (lambda: time.clock_gettime(time.CLOCK_BOOTTIME)), deadline["at_boottime"]
+        return host_clock.boottime, deadline["at_boottime"]
 
     @staticmethod
     def _collection_remaining(context, total_deadline):

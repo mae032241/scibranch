@@ -11,6 +11,7 @@ import stat
 import tempfile
 import time
 
+from scidiscovery.research_loop import host_clock
 from scidiscovery.plugin_runtime.collection import CollectionContext, run_bounded
 
 from .runner import (SHELL_RUNNER, validate_review_probe_candidate,
@@ -337,10 +338,10 @@ class DockerBackend:
                 for key in ("reference", "size_bytes", "sha256")}
         research = self.config.get("research_deadline")
         if research is not None:
-            if Path("/proc/sys/kernel/random/boot_id").read_text().strip() != research["boot_id"]:
+            if host_clock.boot_id() != research["boot_id"]:
                 raise BackendError("Original research cutoff belongs to another host boot; no execution was prepared")
             total = self.config.get("collection_deadline")
-            now_boot = time.clock_gettime(time.CLOCK_BOOTTIME)
+            now_boot = host_clock.boottime()
             cutoff = min(research["at_boottime"], now_boot + self.max_seconds)
             if execution_deadline is not None:
                 if execution_deadline["boot_id"] != research["boot_id"]:
