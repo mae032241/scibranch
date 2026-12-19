@@ -48,6 +48,18 @@ def command_prefix(*, read, write, protected, output=None, hidden=()):
             '-p', '\n'.join(rules)]
 
 
+def sandbox_command(prefix, args):
+    """Execute CPython directly while retaining its macOS virtual environment."""
+    if args[0] == sys.executable:
+        binary = str(Path(sys.executable).resolve(strict=True))
+        if binary != sys.executable:
+            # Seatbelt grants the resolved runtime, not intermediate symlinks.
+            # CPython uses the launcher path to find the original pyvenv.cfg.
+            return [*prefix, '/usr/bin/env', f'__PYVENV_LAUNCHER__={sys.executable}',
+                    binary, *args[1:]]
+    return [*prefix, *args]
+
+
 def launch_facts(backend, sources, args, *, code_mounts, context):
     """Custom external commands receive one result file and no host login directory."""
     options = backend.options or {}
@@ -126,9 +138,9 @@ def local_python(config, accepted, command, cwd):
         scratch.mkdir()
         prefix = command_prefix(read={view, export, work / 'inputs', *inputs, *libraries},
                                 write={output, scratch}, protected=())
+        python = [sys.executable, '-B', '-E', '-s', str(code / version['entry']), *command[2:]]
         argv = ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', f'HOME={scratch}', f'TMPDIR={scratch}',
-                'LANG=en_US.UTF-8', *prefix, sys.executable, '-B', '-E', '-s',
-                str(code / version['entry']), *command[2:]]
+                'LANG=en_US.UTF-8', *sandbox_command(prefix, python)]
     except BaseException:
         shutil.rmtree(view)
         raise

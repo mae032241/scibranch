@@ -103,6 +103,7 @@ def test_mac_python_uses_frozen_code_and_call_output(local_scene, monkeypatch):
         command, cwd, finish_call = mac_command.local_python(body, accepted, accepted['command'], accepted['cwd'])
         try:
             assert command[:2] == ['/usr/bin/env', '-i'] and '/usr/bin/sandbox-exec' in command
+            assert command[command.index('-B') - 1] == str(Path(sys.executable).resolve())
             assert Path(command[-1]).read_bytes() == original
             assert (Path(cwd) / 'artifacts').samefile(output)
             assert (Path(cwd) / '../../inputs/global/objective.md').is_file()
@@ -125,6 +126,7 @@ def test_mac_python_bridge_executes_without_inheriting_host_access(local_scene, 
     script.write_text('''import json, os, sys
 from pathlib import Path
 assert "SCID_FIXTURE_PRIVATE" not in os.environ
+assert sys.prefix == sys.argv[2], (sys.prefix, sys.argv[2])
 objective = Path("../../inputs/global/objective.md")
 assert "supplied experiment" in objective.read_text()
 try:
@@ -153,7 +155,7 @@ Path("artifacts/result.json").write_text(json.dumps(dict(version=1, metrics=[],
         with bridge.serve(directory, path, work, launch=bridge.mac_launcher('local_execution:command')):
             result = subprocess.run([launcher, 'run', '--script', 'code/revision/run.py',
                 '--experiment-dir', 'experiments/revision', '--new-plan', '--research', research_path(root, '1'),
-                '--', str(root/'settings.json')], cwd=work, timeout=30, capture_output=True, text=True)
+                '--', str(root/'settings.json'), sys.prefix], cwd=work, timeout=30, capture_output=True, text=True)
             assert result.returncode == 0, (result.stdout, result.stderr)
             receipt = json.loads(result.stdout)
             assert receipt['status'] == 'known_success', receipt
