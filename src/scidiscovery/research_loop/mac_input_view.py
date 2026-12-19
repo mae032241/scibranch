@@ -173,3 +173,74 @@ def prepare_links(root, work, entries):
         _check_link(path, pin, source)
     if not published:
         atomic_files.publish_bytes(ready, b'')
+
+
+def _index_files(directory, context):
+    """Inventory only the two replace-on-publish index families."""
+    table = directory / 'breadth-table.json'
+    yield contracts.regular(views._exact(table))
+    entities = directory / 'entities'
+    if os.path.lexists(entities):
+        inventory = views._Inventory(context)
+        inventory.reject_links = True
+        views._identity(entities)
+        for path, _ in inventory.walk(entities):
+            if path.name != 'value.json' or path.relative_to(entities).parts[0] not in {'candidate', 'work'}:
+                raise ValueError('Unexpected history entity page')
+            yield path
+
+
+def _frozen_indexes(root, work, prefix, public, context):
+    """Pin index generations under the same ledger lock as the publisher."""
+    from . import accepted_budget, budget
+    store = views._exact(views._binding(root, work).parent / 'mac-history')
+    if not store.exists():
+        with budget._ledger_writer(root, context=context) as base:
+            if (os.path.lexists(root / accepted_prefix.PENDING)
+                    or accepted_budget.load(root, base=base)['prefix'] != prefix):
+                raise ValueError('Cannot freeze indexes from a different history prefix')
+            store.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=store.parent) as temporary:
+                stage = Path(temporary)
+                files = {}
+                for source in _index_files(public, context):
+                    relative = source.relative_to(public)
+                    target = stage / relative
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    os.link(source, target, follow_symlinks=False)
+                    files[str(relative)] = _source_id(target)
+                record = dict(prefix=prefix, files=files)
+                atomic_files.publish_bytes(stage / 'index.json', json.dumps(record, sort_keys=True).encode())
+                stage.rename(store)
+                fsync_directory(store.parent)
+    record = contracts.read(contracts.regular(views._exact(store / 'index.json')))
+    actual = {str(path.relative_to(store)): _source_id(path) for path in _index_files(store, context)}
+    if record != dict(prefix=prefix, files=actual):
+        raise ValueError('Frozen history indexes changed')
+    for name in ('breadth-table.json', 'entities'):
+        if (store / name).exists():
+            yield views.InputBinding(work / 'inputs/history' / name, store / name, 'history_index')
+
+
+def prepare(sources, plan, *, context=None):
+    """Materialize logical inputs under the node lease, outside the ledger lock."""
+    root, job, work = sources['root'], sources['job'], sources['work']
+    if work != contracts.workspace(root, job['step']) or work != sources['target']:
+        raise ValueError('Input view belongs to a different workspace')
+    nodes = history_nodes(sources, plan, context=context)
+    entries = list(nodes)
+    if plan.history is not None:
+        entries.extend(_frozen_indexes(root, work, accepted_prefix.for_job(job), plan.history.root, context))
+    # Only expose an already public parent original when its identity matches.
+    originals_by_step = {node.source.name: node.source / 'scientific-original.json' for node in nodes}
+    for entry in plan.inputs:
+        relative = entry.destination.relative_to(work / 'inputs')
+        if (len(relative.parts) == 3 and relative.parts[0] == 'parents'
+                and relative.name == 'conclusion.json' and relative.parts[1] in originals_by_step):
+            public = contracts.regular(views._exact(originals_by_step[relative.parts[1]]))
+            if not views._exact(entry.source).samefile(public):
+                raise ValueError('Public conclusion differs from its accepted original')
+            entry = views.InputBinding(entry.destination, public, entry.kind)
+        entries.append(entry)
+    prepare_links(root, work, entries)
+    return tuple(entries)
