@@ -393,13 +393,18 @@ exit "$failed"
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Native macOS Worker acceptance')
-def test_live_handoff_fixture_uses_nonparent_and_published_original(tmp_path, monkeypatch):
+@pytest.mark.parametrize('pi_model', [None, 'openai/gpt-5.4'])
+def test_live_handoff_fixture_uses_nonparent_and_published_original(tmp_path, monkeypatch, pi_model):
     """Exercise the ledger and both successor bindings without sending a model request."""
     from pathlib import Path
     from types import SimpleNamespace
     from scripts.acceptance import mac_codex_handoff as live
 
-    root, expected = live.prepare(tmp_path)
+    root, expected = live.prepare(tmp_path, pi_model=pi_model)
+    if pi_model:
+        runtime = live.mac_pi_sandbox.Runtime(tmp_path/'pi', tmp_path/'node', tmp_path/'install',
+            (), (tmp_path/'bin/fd', tmp_path/'bin/rg'))
+        monkeypatch.setattr(live.mac_pi_sandbox, 'installed', lambda: runtime)
     work = c.workspace(root, 5)
     (work/'code').mkdir(exist_ok=True)
     (work/'code/calibrate.py').write_text(
@@ -409,6 +414,10 @@ def test_live_handoff_fixture_uses_nonparent_and_published_original(tmp_path, mo
 
     def host_read(argv, **kwargs):
         assert argv[-3] == '/bin/cat'
+        if pi_model:
+            assert argv[0] == '/usr/bin/sandbox-exec'
+            assert '(allow network*)' not in argv[-4]
+            assert Path(kwargs['env']['PI_CODING_AGENT_DIR']).is_relative_to(tmp_path)
         seen.extend(path.relative_to(kwargs['cwd']) for path in argv[-2:])
         return SimpleNamespace(stdout=''.join(path.read_text() for path in argv[-2:]))
 
