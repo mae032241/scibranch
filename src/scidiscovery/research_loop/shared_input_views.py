@@ -6,6 +6,7 @@ Only the assigned workspace and explicit framework mappings are inventoried.
 import json
 from collections import Counter
 from contextlib import contextmanager
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import shutil
@@ -721,6 +722,18 @@ def parent_code_bundle(root, job, *, producers, max_commits=MAX_HISTORY_CODE_COM
     return dict(latest=latest, history_commits=commits, candidate_versions=candidate_versions)
 
 
+def _input_rows(job):
+    """A current input always requires its original, even if also listed in history."""
+    from . import accepted_prefix, experiment_client
+    history = {row['path']: row for row in accepted_prefix.input_rows(job)}
+    current = {row['path'] for row in [*job.get('global_materials', []),
+        *job.get('direct_refs', []), *job.get('direct_materials', []),
+        *job.get('history', {}).get('execution_recovery_materials', []),
+        *[item['material'] for item in job.get('selected_inputs', [])]]}
+    for row in experiment_client._input_rows(job):
+        yield row, row['path'] not in current and history.get(row['path']) == row
+
+
 def load_source_facts(root, job, work, *, target_work=None, native=None, input_policy=None,
                       policy=None, include_review=True, include_wake=True,
                       author_facts=_UNLOADED_AUTHOR, material_sources=None, context=None):
@@ -736,13 +749,9 @@ def load_source_facts(root, job, work, *, target_work=None, native=None, input_p
     material_paths = handoff_state.material_paths(root, job, sources=producers, observed=material_identities)
     # Bind exact current input originals at the source owner, not once per Local
     # mount. Navigation pages keep their existing non-original path semantics.
-    from . import accepted_prefix, experiment_client, originals
-    historical={row['path']:row for row in accepted_prefix.input_rows(job)}
-    actual={row['path'] for row in [*job.get('global_materials',[]),*job.get('direct_refs',[]),
-        *job.get('direct_materials',[]),*job.get('history',{}).get('execution_recovery_materials',[]),
-        *[row['material'] for row in job.get('selected_inputs',[])]]}
-    for row in experiment_client._input_rows(job):
-        if row['path'] in material_paths or row['path'] not in actual and historical.get(row['path'])==row:continue
+    from . import originals
+    for row, historical in _input_rows(job):
+        if row['path'] in material_paths or historical:continue
         material_paths[row['path']]=originals.material_path(root,
             dict(row,source=row.get('source',str(work/originals.relative(row['path'])))))
     native = _load_native_facts(root, job, native=native, input_policy=input_policy)
@@ -1008,6 +1017,70 @@ def _published_call_root(root, verified, inventory):
         return False
 
 
+@dataclass(frozen=True)
+class InputBinding:
+    """Logical input declaration, never a recursive host read grant."""
+    destination: Path
+    source: Path
+    kind: str
+
+    @property
+    def historical(self):
+        return self.kind in {'history_prefix', 'navigation'}
+
+
+def input_plan_from_facts(sources, *, code_mounts):
+    """Project accepted sources without creating exports, links or mountpoints.
+
+    Keep a history prefix distinct from an ordinary directory. Its physical
+    root can grow beyond the count and cutoff in the accepted job.
+    """
+    from . import accepted_prefix, contracts as c, originals
+    root, work, target = sources['root'], sources['work'], sources['target']
+    job = sources['job']
+    bindings = {}
+
+    def bind(destination, source, kind):
+        destination, source = Path(destination), Path(source)
+        if '..' in destination.parts or not destination.is_relative_to(target) or destination == target:
+            raise _unsupported('a selected scientific view escaped its task')
+        entry = InputBinding(destination, source, kind)
+        if bindings.setdefault(destination, entry) != entry:
+            raise _unsupported('a declared logical input has ambiguous sources')
+
+    if not job.get('formal_review'):
+        public = accepted_prefix.visibility(root, accepted_prefix.for_job(job))
+        bind(target / 'inputs/history', public, 'history_prefix')
+    for item, historical in _input_rows(job):
+        logical = originals.relative(item['path'])
+        source = sources['material_paths'].get(logical)
+        if source is None:
+            if not historical:
+                raise _unsupported('missing accepted material source')
+            source = item.get('source', work / logical)
+        bind(target / logical, source, 'navigation' if historical else 'material')
+    if job.get('delivery_sources', {}).get('catalogue'):
+        bind(target / 'inputs/delivery-candidates.json',
+             c.regular(work / 'inputs/delivery-candidates.json'), 'catalogue')
+    for source, destination in wake_mappings_from_facts(sources):
+        bind(destination, source, 'wake')
+    author = sources['author']
+    if author is not None:
+        for row in author['entries']:
+            item = row['item']
+            if 'code_version' in item:continue
+            display = root / item['display']['path']
+            source = row['display'] if item['kind'] in {'task', 'framework'} else row['source']
+            bind(target / display.relative_to(author['directory']), source, 'author')
+    selected = selected_code_from_facts(sources)
+    if [(dest, step, call) for _, dest, step, call in code_mounts] != [
+            (dest, step, call) for step, call, _, dest, _ in selected]:
+        raise _unsupported('selected code mounts belong to another task or namespace')
+    for source, destination, _, call in code_mounts:
+        bind(destination, source, 'code_history' if call == HISTORY_CODE_CALL_ID else 'code')
+    return tuple(bindings.values())
+
+
 def _load_mount_facts(root, job, work, *, target_work=None, mounts=(), private=False,
                      include_skills=True, context=None, selected_code=None, source_facts=None,
                      protect_metadata=False, protected_paths=(), protect_external_hardlinks=False,
@@ -1060,66 +1133,14 @@ def _load_mount_facts(root, job, work, *, target_work=None, mounts=(), private=F
         if Path(destination) != target / 'inputs':
             mappings[str(destination)] = Path(source)
         protected_sources.append(Path(source))
-    # Logical task paths need no host file. The frozen job selects their actual
-    # sources; these final overlays follow wider context and backend mappings.
-    from . import contracts as c, experiment_client, originals
-    declared = {}
-    historical_sources = set()
-    current_sources = set()
-    from . import accepted_prefix
-    history_files = {item['path']:item for item in accepted_prefix.input_rows(job)}
-    if not job.get('formal_review'):
-        public=accepted_prefix.visibility(root,accepted_prefix.for_job(job))
-        declared[str(target/'inputs/history')]=public
-        historical_sources.add(public)
-    actual_paths = {item['path'] for item in [*job.get('global_materials', []),
-        *job.get('direct_refs', []), *job.get('direct_materials', []),
-        *job.get('history', {}).get('execution_recovery_materials', []),
-        *[row['material'] for row in job.get('selected_inputs', [])]]}
-    for item in experiment_client._input_rows(job):
-        logical = originals.relative(item['path'])
-        destination = str(target / logical)
-        bound = dict(item, source=item.get('source', str(work / logical)))
-        # These are published navigation/control pages, already bound by the
-        # job. Actual direct/global/recovery inputs still use the exact resolver.
-        historical = item['path'] not in actual_paths and history_files.get(item['path']) == item
-        if item['path'] in sources['material_paths']:
-            source = sources['material_paths'][item['path']]
-        else:
-            source = (Path(bound['source']) if historical else originals.material_path(root, bound))
-        (historical_sources if historical else current_sources).add(source)
-        if destination in declared and declared[destination] != source:
-            raise _unsupported('a declared logical input has ambiguous sources')
-        declared[destination] = source
-    if job.get('delivery_sources', {}).get('catalogue'):
-        catalogue = c.regular(work / 'inputs/delivery-candidates.json')
-        declared[str(target / 'inputs/delivery-candidates.json')] = catalogue
-        current_sources.add(catalogue)
-    for source, destination in wake_mappings_from_facts(sources):
-        declared[str(destination)] = source
-        current_sources.add(source)
-    author = sources['author']
-    if author is not None:
-        for row in author['entries']:
-            item = row['item']
-            if 'code_version' in item:continue
-            display = root / item['display']['path']
-            source = row['display'] if item['kind'] in {'task', 'framework'} else row['source']
-            declared[str(target / display.relative_to(author['directory']))] = source
-            current_sources.add(source)
-    code_selection = selected_code_from_facts(sources)
-    code_mounts = (materialize_selected_code(root, code_selection, context=context)
+    from . import contracts as c
+    code_mounts = (materialize_selected_code(root, selected_code_from_facts(sources), context=context)
         if selected_code is None else selected_code)
-    if [(destination, step, call_id) for _, destination, step, call_id in code_mounts] != [
-            (destination, step, call_id) for step, call_id, _, destination, _ in code_selection]:
-        raise _unsupported('selected code mounts belong to another task or namespace')
-    for source, destination, _, _ in code_mounts:
-        declared[str(destination)] = source
-        current_sources.add(source)
-    for destination, source in declared.items():
-        mappings[destination] = source
-        if source not in historical_sources or source in current_sources:
-            protected_sources.append(source)
+    plan = input_plan_from_facts(sources, code_mounts=code_mounts)
+    declared = {str(entry.destination): entry.source for entry in plan}
+    mappings.update(declared)
+    historical_sources = {entry.source for entry in plan if entry.historical}
+    protected_sources.extend(entry.source for entry in plan if not entry.historical)
     if private:
         # The full-host view exposes canonical aliases too. Mount the saved
         # history paths readonly without reopening their old inode proofs.

@@ -271,10 +271,13 @@ def test_dynamic_publisher_refuses_replaced_root_and_parent(layout):
     assert not (work/'work/execution-results').exists()
 
 
-def test_missing_capability_never_returns_bare_argv(layout,monkeypatch):
+@pytest.mark.parametrize('platform, reason', [('linux', 'bwrap'), ('darwin', 'Linux readonly mounts')])
+def test_missing_capability_never_returns_bare_argv(layout,monkeypatch,platform,reason):
+    from types import SimpleNamespace
+    monkeypatch.setattr(views, 'sys', SimpleNamespace(platform=platform))
     root,work,*_=layout
     monkeypatch.setattr(views.shutil,'which',lambda _:None)
-    with pytest.raises(UnsupportedExecution,match='bwrap'):
+    with pytest.raises(UnsupportedExecution,match=reason):
         views.wrap(root,{},work,[sys.executable,'-c','raise SystemExit(99)'])
 
 
@@ -798,3 +801,37 @@ def test_run_version_gate_keeps_formal_review_exception(version, formal_review):
     else:
         with pytest.raises(ValueError,match='Unsupported frozen scientific task view version'):
             c.require_task_view_version(job)
+
+
+def test_input_plan_preserves_selection_without_mount_or_host_aliases(layout):
+    root, work, source, alias, canonical = layout
+    job = history_job(root)
+    job['direct_refs'] = [dict(path='inputs/parents/001/conclusion.json', source=str(source))]
+    facts = views.load_source_facts(root, job, work)
+    before = set(root.rglob('*'))
+    plan = views.input_plan_from_facts(facts, code_mounts=[])
+    assert set(root.rglob('*')) == before
+    assert [(row.destination.relative_to(work).as_posix(), row.kind) for row in plan] == [
+        ('inputs/history', 'history_prefix'), ('inputs/parents/001/conclusion.json', 'material')]
+    assert plan[1].source == source
+    assert not {alias, canonical, source.parent}.intersection(row.source for row in plan)
+    mounted = views.load_mount_facts(root, job, work, source_facts=facts, private=True)
+    for row in plan:
+        assert mounted['mappings'][str(row.destination)] == row.source
+
+
+def test_input_plan_refuses_conflicting_or_escaping_entries(layout):
+    root, work, source, *_ = layout
+    facts = views.load_source_facts(root, history_job(root), work)
+    for path in ('inputs/history', '../private'):
+        with pytest.raises(UnsupportedExecution):
+            views.input_plan_from_facts(dict(facts, wake=[(source, Path(path))]), code_mounts=[])
+    with pytest.raises(UnsupportedExecution, match='another task'):
+        views.input_plan_from_facts(facts, code_mounts=[(source, work/'inputs/code', 1, '0001')])
+
+
+def test_review_input_plan_excludes_branch_root(layout):
+    root, work, *_ = layout
+    job = dict(history_job(root), formal_review={'selected': True})
+    facts = views.load_source_facts(root, job, work, include_review=False)
+    assert views.input_plan_from_facts(facts, code_mounts=[]) == ()

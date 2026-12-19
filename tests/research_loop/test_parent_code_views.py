@@ -144,6 +144,10 @@ def test_source_facts_expand_one_latest_candidate_and_one_history_repo(parent_sc
         assert len(mounts) == 2 and all(len(row) == 4 for row in mounts)
         assert (mounts[0][0] / 'main.py').read_text() == 'VALUE = 4\n'
         assert not (mounts[0][0] / '.git').exists()
+        plan = views.input_plan_from_facts(facts, code_mounts=mounts)
+        assert [(row.source, row.destination, row.kind) for row in plan
+                if row.kind in {'code', 'code_history'}] == [
+            (*mounts[0][:2], 'code'), (*mounts[1][:2], 'code_history')]
         # This is the real mount-fact owner and its selection consistency check.
         mounted = views.load_mount_facts(scene.root, scene.job, scene.target,
             source_facts=facts, selected_code=mounts, include_skills=False)
