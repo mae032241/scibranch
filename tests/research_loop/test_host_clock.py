@@ -60,3 +60,59 @@ def test_publish_preserves_existing_empty_directory(tmp_path):
     output.rmdir()
     instance_archive._publish(stage, output)
     assert output.is_dir() and not stage.exists()
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin platform identity')
+def test_host_owner_is_stable_and_independent_of_boot(monkeypatch):
+    monkeypatch.setattr(host_clock, '_darwin_boot_id', lambda: 'boot-a')
+    first = instance_owner._host()
+    monkeypatch.setattr(host_clock, '_darwin_boot_id', lambda: 'boot-b')
+    assert len(bytes.fromhex(first)) == 32
+    assert instance_owner._host() == first
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin process API')
+def test_turn_input_checks_actual_owner_birth_time():
+    from scidiscovery.research_loop import turn_input
+    pid = os.getpid()
+    ticks = turn_input._owner_start(pid)
+    assert turn_input._owner_alive(dict(owner_pid=pid, owner_start_ticks=ticks))
+    assert not turn_input._owner_alive(dict(owner_pid=pid, owner_start_ticks='0'))
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin group observation')
+@pytest.mark.parametrize('error, expected', [(PermissionError, 'cleanup_unknown'),
+                                             (ProcessLookupError, 'observed_group_cleaned')])
+def test_darwin_cleanup_requires_confirmed_absence(monkeypatch, error, expected):
+    calls = []
+    def probe(pgid, sig):
+        calls.append((pgid, sig))
+        raise error()
+    monkeypatch.setattr(runtime.os, 'killpg', probe)
+    child = dict(pid=42, pgid=42, sid=42, ppid=5, start_ticks=17, boot_id='a', task_ref='probe')
+    assert runtime.cleanup_owned_group(dict(child, pgid=43)) == 'cleanup_unknown'
+    assert runtime.cleanup_owned_group(child) == expected
+    assert calls == [(42, 0)]
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin group observation')
+@pytest.mark.parametrize('error, expected', [(PermissionError, 'unknown'), (None, 'unknown'),
+                                              (ProcessLookupError, 'stopped')])
+def test_recovery_checks_group_after_leader_exit(monkeypatch, error, expected):
+    import errno
+    from scidiscovery.research_loop import darwin_process
+    def missing(pid):
+        raise darwin_process.psutil.NoSuchProcess(pid)
+    def probe(pgid, sig):
+        assert (pgid, sig) == (42, 0)
+        if error:
+            raise error()
+    monkeypatch.setattr(darwin_process.psutil, 'Process', missing)
+    monkeypatch.setattr(runtime.os, 'killpg', probe)
+    child = dict(pid=42, pgid=42, sid=42, ppid=5, start_ticks=17, boot_id='a', task_ref='probe')
+    with pytest.raises(ProcessLookupError) as exc:
+        darwin_process.snapshot(42)
+    assert exc.value.errno == errno.ESRCH
+    result = runtime.probe_owned_processes({'owner': child}, 'probe', current_boot='a')
+    assert result['status'] == expected
+    assert runtime.bound_group_stopped(child, 'probe') == (expected == 'stopped')

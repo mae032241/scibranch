@@ -29,6 +29,10 @@ def _stat(identity):
 
 @pytest.fixture
 def proc_scene(tmp_path, monkeypatch):
+    # This fixture models Linux stat records even when pytest runs on Darwin.
+    linux = SimpleNamespace(platform='linux')
+    monkeypatch.setattr(runtime, 'sys', linux)
+    monkeypatch.setattr(runtime.host_clock, 'boot_id', lambda: Path('/proc/sys/kernel/random/boot_id').read_text().strip())
     record = tmp_path / 'record'
     record.mkdir()
     binding = dict(step=1, attempt=0,

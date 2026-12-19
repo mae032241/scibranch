@@ -162,7 +162,26 @@ def _read(path):
         return json.load(stream)
 
 
+def _darwin_host():
+    """Bind ownership across reboots without storing the platform UUID itself."""
+    import ctypes
+    import hashlib
+    gethostuuid = ctypes.CDLL(None, use_errno=True).gethostuuid
+    gethostuuid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    gethostuuid.restype = ctypes.c_int
+    value = ctypes.create_string_buffer(16)
+    timeout = (ctypes.c_long * 2)(1, 0)  # struct timespec on 64-bit Darwin
+    if gethostuuid(value, ctypes.byref(timeout)) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    if not any(value.raw):
+        raise files.ArchiveError('Darwin host UUID unavailable')
+    return hashlib.sha256(b'scidiscovery-host-v1:' + value.raw).hexdigest()
+
+
 def _host():
+    if sys.platform == 'darwin':
+        return _darwin_host()
     return Path('/etc/machine-id').read_text().strip()
 
 

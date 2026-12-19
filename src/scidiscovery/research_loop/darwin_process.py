@@ -1,4 +1,5 @@
 """Darwin peer identity. This does not provide Linux subreaper ownership."""
+import errno
 import os
 
 import psutil
@@ -14,9 +15,9 @@ def snapshot(pid: int) -> dict:
         parent, status = process.ppid(), process.status()
         # A new object avoids psutil's cached birth time after PID reuse.
         if psutil.Process(pid).create_time() != start:
-            raise ProcessLookupError(pid)
+            raise ProcessLookupError(errno.ESRCH, "Process exited or PID reused", pid)
     except psutil.NoSuchProcess as error:
-        raise ProcessLookupError(pid) from error
+        raise ProcessLookupError(errno.ESRCH, "Process exited or PID reused", pid) from error
     except psutil.Error as error:
         raise OSError(f"Cannot establish process identity for {pid}") from error
     state = {psutil.STATUS_ZOMBIE: 'Z', psutil.STATUS_DEAD: 'X',
@@ -26,3 +27,14 @@ def snapshot(pid: int) -> dict:
         raise ValueError(f"Unknown Darwin process state: {status}")
     return dict(pid=pid, start_ticks=round(start * 1_000_000), pgid=pgid,
                 sid=sid, ppid=parent, state=state)
+
+
+def group_absent(pgid: int) -> bool:
+    """Only ESRCH proves absence. Signal zero has no effect on the group."""
+    if pgid <= 1:
+        raise ValueError("Expected a detached process group")
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    return False

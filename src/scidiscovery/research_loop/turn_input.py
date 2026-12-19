@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import sys
 import uuid
 
 ENV = 'SCID_TURN_INPUT'
@@ -41,10 +42,19 @@ def _active(root):
     return contracts.read(contracts.regular(path)) if path.exists() else dict(stack=[], calls={})
 
 
+def _owner_start(pid):
+    if type(pid) is not int or pid <= 0:
+        raise ValueError('Invalid turn owner PID')
+    if sys.platform == 'darwin':
+        from .darwin_process import snapshot
+        return str(snapshot(pid)['start_ticks'])
+    data = Path(f'/proc/{pid}/stat').read_text()
+    return data[data.rindex(')') + 2:].split()[19]
+
+
 def _owner_alive(binding):
     try:
-        data = Path('/proc/' + str(binding['owner_pid']) + '/stat').read_text()
-        return data[data.rindex(')') + 2:].split()[19] == binding['owner_start_ticks']
+        return _owner_start(binding['owner_pid']) == binding['owner_start_ticks']
     except (OSError, ValueError, KeyError, IndexError):
         return False
 
@@ -65,10 +75,9 @@ def _begin(root, job, work, attempt, *, task_ref, base):
         inbox, visible = _directory(root) / channel, work / 'work' / '.turn-input'
         inbox.mkdir(parents=True, exist_ok=False)
         visible.mkdir(parents=True, exist_ok=True)
-        process = Path('/proc/self/stat').read_text()
         binding = dict(channel_id=channel, step=job['step'], role=job['role'],
             attempt=attempt, task_ref_sha256=digest(task_ref), thread=None, turn=None)
-        owner = dict(owner_pid=os.getpid(), owner_start_ticks=process[process.rindex(')') + 2:].split()[19])
+        owner = dict(owner_pid=os.getpid(), owner_start_ticks=_owner_start(os.getpid()))
         context = dict(root=root, base=base, inbox=inbox, visible=visible, binding=binding,
             task_ref=task_ref, owner=owner, requests={}, accepting=True)
     with budget._ledger_writer_from_base(root, base=base), _artifacts():

@@ -77,6 +77,8 @@ def process_live(identity, task_ref):
 def _subreaper():
     # Linux-only runtime: orphaned ordinary descendants remain owned by this
     # runner, so their PIDs cannot be recycled before we signal and reap them.
+    if sys.platform == 'darwin':
+        raise OSError(errno.ENOTSUP, 'This execution mode requires Linux child subreaper ownership')
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
         raise OSError(ctypes.get_errno(), 'Cannot establish native descendant ownership')
@@ -85,6 +87,19 @@ def _subreaper():
 def cleanup_owned_group(child):
     """Clean surviving children by actual ownership, never a stale PGID."""
     deadline = time.monotonic() + 3
+    if sys.platform == 'darwin':
+        # Without orphan adoption, only observe after the leader is reaped.
+        if not isinstance(child, dict) or not child.get('task_ref') or not _bound_group_identity(child, child['task_ref']):
+            return 'cleanup_unknown'
+        from .darwin_process import group_absent
+        try:
+            while not group_absent(child['pgid']):
+                if time.monotonic() >= deadline:
+                    return 'cleanup_unknown'
+                time.sleep(.02)
+        except (OSError, ValueError):
+            return 'cleanup_unknown'
+        return 'observed_group_cleaned'
     while True:
         members = _observed_group_members(child)
         if not members:
@@ -105,10 +120,14 @@ def cleanup_owned_group(child):
 def _observed_group_members(child):
     """Observe the existing group contract without granting signal authority."""
     members=[]
-    for entry in Path('/proc').iterdir():
-        if not entry.name.isdecimal():continue
+    if sys.platform == 'darwin':
+        import psutil
+        pids = (pid for pid in psutil.pids() if pid > 0)
+    else:
+        pids = (int(entry.name) for entry in Path('/proc').iterdir() if entry.name.isdecimal())
+    for pid in pids:
         try:
-            member=process_identity(int(entry.name),child['task_ref'])
+            member=process_identity(pid,child['task_ref'])
             if (member['pgid']==child['pgid'] and member['sid']==child['sid']
                     and member['boot_id']==child['boot_id']
                     and member['start_ticks']>=child['start_ticks'] and member['state']!='Z'):
@@ -127,8 +146,15 @@ def _bound_group_identity(identity, task_ref):
 
 def bound_group_stopped(identity, task_ref):
     """Read-only positive absence of one exact owner and its original group."""
-    return (_bound_group_identity(identity,task_ref)
-        and not process_matches(identity,task_ref) and not _observed_group_members(identity))
+    if not _bound_group_identity(identity,task_ref) or process_matches(identity,task_ref):
+        return False
+    if sys.platform == 'darwin':
+        from .darwin_process import group_absent
+        try:
+            return group_absent(identity['pgid'])
+        except (OSError, ValueError):
+            return False
+    return not _observed_group_members(identity)
 
 
 def probe_interruption(record, binding, *, current_boot):
@@ -184,7 +210,15 @@ def probe_owned_processes(receipts, binding, *, current_boot):
         return dict(status='unknown',reason='original_process_boots_disagree')
     # A reboot positively excludes all processes from that boot. Same-boot
     # leader absence is insufficient while original descendants may survive.
-    if any(identity['boot_id']==current_boot for identity in receipts.values()):
+    same_boot = any(identity['boot_id']==current_boot for identity in receipts.values())
+    if same_boot and sys.platform == 'darwin':
+        from .darwin_process import group_absent
+        try:
+            if not all(group_absent(identity['pgid']) for identity in receipts.values()):
+                return dict(status='unknown',reason='original_group_members_remain')
+        except (OSError, ValueError):
+            return dict(status='unknown',reason='original_group_probe_unavailable')
+    elif same_boot:
         try:entries=list(Path('/proc').iterdir())
         except OSError:return dict(status='unknown',reason='original_group_probe_unavailable')
         for entry in entries:
@@ -217,9 +251,16 @@ def stop_bound_group(identity, task_ref):
     """
     if not _bound_group_identity(identity,task_ref):
         return 'cleanup_unknown'
-    members=_observed_group_members(identity)
+    try:
+        members=_observed_group_members(identity)
+    except OSError:
+        return 'cleanup_unknown'
     if not process_matches(identity,task_ref):
-        return 'observed_group_cleaned' if not members else 'cleanup_unknown'
+        if members:
+            return 'cleanup_unknown'
+        if sys.platform == 'darwin':
+            return cleanup_owned_group(identity)
+        return 'observed_group_cleaned'
     if not members or not process_matches(identity,task_ref):return 'cleanup_unknown'
     for member in members:
         if process_matches(member,task_ref):
@@ -239,15 +280,10 @@ def signal_observed_group(child):
     """Watchdog fallback: signal exact members while their original leader is live."""
     key=child['task_ref']
     if not process_matches(child,key):return 'cleanup_unknown'
-    members=[]
-    for entry in Path('/proc').iterdir():
-        if not entry.name.isdecimal():continue
-        try:
-            member=process_identity(int(entry.name),key)
-            if (member['pgid']==child['pgid'] and member['sid']==child['sid']
-                    and member['boot_id']==child['boot_id'] and member['start_ticks']>=child['start_ticks']):
-                members.append(member)
-        except (OSError,ValueError,IndexError):pass
+    try:
+        members = _observed_group_members(child)
+    except OSError:
+        return 'cleanup_unknown'
     if not process_matches(child,key):return 'cleanup_unknown'
     for member in members:
         if process_matches(member,key):
@@ -362,15 +398,7 @@ def _watch(root, step, attempt=0):
         if process_matches(child, binding) and child['pgid'] == child['pid']:
             # Capture exact current members before TERM. If the leader exits,
             # never send KILL to its now unverifiable/reusable numeric PGID.
-            members = []
-            for entry in Path('/proc').iterdir():
-                if entry.name.isdecimal():
-                    try:
-                        member = process_identity(int(entry.name), binding)
-                        if member['pgid'] == child['pgid']:
-                            members.append(member)
-                    except (OSError, ValueError, IndexError):
-                        pass
+            members = _observed_group_members(child)
             if process_matches(child, binding):
                 os.killpg(child['pgid'], signal.SIGTERM)
                 time.sleep(.5)
@@ -462,7 +490,11 @@ def _run(root, step, attempt=0):
         if any((record / name).exists() for name in
                ('runner-process.json', 'native-process.json', 'native-outcome.json')):
             raise RuntimeError('Original runner identity is retained; refusing duplicate execution')
-        _subreaper()
+        # Direct native calls own a fresh session. Darwin can verify group
+        # disappearance but cannot adopt orphans. Managed launchers retain
+        # their separate mandatory subreaper and namespace checks.
+        if sys.platform != 'darwin':
+            _subreaper()
         contracts.write(record / 'runner-process.json', process_identity(os.getpid(), binding))
         from .native import run_native
         from . import handoff_state
