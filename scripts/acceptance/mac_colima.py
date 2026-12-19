@@ -11,11 +11,20 @@ from scidiscovery.operations.execution import LocalFileDescriptor
 from scidiscovery.research_loop import experiments as e, protocol
 
 DOCKER = ['docker', '--context', 'colima']
+PROJECTION = dict(source='/inputs', copy=['starter/factor'], share=['data'])
 CALCULATE = """
 import errno, json, os, platform
 from pathlib import Path
-source = Path('/inputs/number')
-number = int(source.read_text())
+source = Path('project/data/number')
+assert source.samefile('/inputs/data/number')
+assert not Path('project/unselected').exists()
+factor = Path('project/starter/factor')
+original = Path('/inputs/starter/factor')
+assert not factor.is_symlink() and not factor.samefile(original)
+assert factor.read_text() == original.read_text() == '1'
+factor.write_text('2')
+assert original.read_text() == '1'
+answer = int(source.read_text()) * int(factor.read_text())
 try:
     source.write_text('0')
 except OSError as error:
@@ -27,9 +36,9 @@ assert not any(name in os.environ for name in ('PI_CODING_AGENT_DIR', 'CODEX_HOM
 assert not Path('/var/run/docker.sock').exists()
 output = Path('artifacts')
 output.mkdir(exist_ok=True)
-(output/'answer').write_text(str(2 * number))
+(output/'answer').write_text(str(answer))
 (output/'result.json').write_text(json.dumps(dict(version=1,
-    metrics=[dict(name='answer', value=2 * number, direction='maximize')],
+    metrics=[dict(name='answer', value=answer, direction='maximize')],
     outputs=[dict(path='artifacts/answer', label='answer')], candidates=[])))
 """
 
@@ -38,7 +47,7 @@ def exercise(base, container, name, source, seconds):
     scope = dict(step=1, role='W', job_ref=dict(path=str(base/'job.json')),
         execution_key=dict(path=str(base/'intent.json')), mechanism_ref=None, handoff_protocol=protocol.CURRENT)
     options = configure(dict(container_id=container, docker_argv=DOCKER,
-        container_root='/tmp/scid', max_seconds=30), None, binding='experiment')
+        container_root='/tmp/scid', workspace_projection=PROJECTION, max_seconds=30), None, binding='experiment')
     config = e.freeze(dict(options, record_dir=str(base/'records'), scope=scope,
         admission=dict(version=1, mode='hard')), 'docker_execution:experiment')
     interface = config.pop('execution_interface')
@@ -105,7 +114,8 @@ def check_bridge(base, container, provider, *, live=False):
         max_tokens=30000, max_seconds=180, max_steps=4, search_policy=None, experiment_mode='local',
         native_options=dict(workspace='workspace-write', network=pi, web='disabled', subagents=False),
         execution_config=dict(executor='docker_execution:experiment', configuration=dict(
-            container_id=container, container_root='/tmp/scid-bridge', docker_argv=DOCKER, max_seconds=30)))
+            container_id=container, container_root='/tmp/scid-bridge', docker_argv=DOCKER,
+            workspace_projection=PROJECTION, max_seconds=30)))
     finish(root, 1, 'H', [], action='experiment')
     instruction = """Run one synthetic calibration through the provided exp command.
 The code and research declaration have been staged. Use exactly this command once from the workspace:
@@ -249,23 +259,28 @@ def main():
     base = Path(tempfile.mkdtemp(prefix='mac-colima-', dir=trial))
     print('Trial', base, flush=True)
     inputs = base/'inputs'
-    inputs.mkdir()
-    (inputs/'number').write_text('21')
+    originals = {'data/number': '21', 'starter/factor': '1', 'unselected': 'omitted'}
+    for name, value in originals.items():
+        path = inputs/name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value)
     container = subprocess.check_output([*DOCKER, 'run', '--pull=never', '--rm', '-d', '--network=none',
         '--cpus=1', '--memory=512m', '--pids-limit=64', '--mount', f'type=bind,src={inputs},dst=/inputs,readonly',
         args.image, 'sleep', '600' if args.live else '180'], text=True, timeout=20).strip()
     try:
         if args.bridge or args.live:
             check_bridge(base, container, args.backend, live=args.live)
-            return
-        exercise(base, container, 'calculate', CALCULATE, 20)
-        if (inputs/'number').read_text() != '21':
-            raise RuntimeError('Input changed')
-        for action, seconds in [('cancel', 20), ('timeout', 3)]:
-            exercise(base, container, action, 'import time; time.sleep(60)', seconds)
+        else:
+            exercise(base, container, 'calculate', CALCULATE, 20)
+            for action, seconds in [('cancel', 20), ('timeout', 3)]:
+                exercise(base, container, action, 'import time; time.sleep(60)', seconds)
     finally:
         subprocess.run([*DOCKER, 'rm', '-f', container], check=True, timeout=20, stdout=subprocess.DEVNULL)
-    print('PASS Colima calculation, collection, cancellation, timeout and cleanup')
+    if any((inputs/name).read_text() != value for name, value in originals.items()):
+        raise RuntimeError('Host inputs changed')
+    print('PASS Colima workspace projection, unchanged originals and cleanup')
+    if not (args.bridge or args.live):
+        print('PASS Colima calculation, collection, cancellation, timeout and cleanup')
 
 
 if __name__ == '__main__':

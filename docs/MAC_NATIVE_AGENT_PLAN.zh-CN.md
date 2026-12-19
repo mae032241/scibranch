@@ -240,3 +240,13 @@ Codex 从工作区 .agents/skills 发现任务技能。启动前，主控按角�
 对声明强制隔离的后端至少跑以下负例。先用宿主正对照验证文件确实存在、服务确实可达，再确认拒绝由策略产生。两个并发节点互不可读，恢复旧任务不可见新历史，私有同级不可读，入口和父目录不可替换，动态发布可读不可写，控制文件不能预占，写槽中的源文件别名不可改，超限配置及不支持的策略在提交前失败。验证宿主原件内容未变和进程已回收。
 
 上线按平台、后端、角色和执行模式显式启用。回滚时停止新接单，保留已接受记录、登记和会话，按原执行器收敛在途任务。未确认的执行不跨后端续跑。Linux 路径不依赖 Mac 工具。首个实现批次限 M0 和 M1，先取得两种后端的真实权限差异与计划预览，再改正式启动链。
+
+#### M6 工程目录与 18 题容器工作区
+
+2026-12-19 对照交接清单的 18 个任务名，逐项读取 harbor_agent.task_shape，并调用 Docker 插件的 validate_workspace_projection。11 题同时使用 copy 和 share，6 题仅 share，1 题仅 copy。仅用测试替身满足 Harbor 模块导入，未加载真实 Harbor 环境。此检查只验证声明，不验证镜像内原件、模型作答或评分。
+
+在 macOS 上执行 `.venv/bin/python scripts/acceptance/mac_colima.py`，.trial/mac-colima-8tgwaavn 通过。计算从 ./project 读取共享目录并修改独立的 starter 文件副本，未选文件不出现在 ./project 中。共享目录的写入因 /inputs 只读挂载而被拒绝，不能把 share 本身当成隔离措施。结果 42、重复收集、取消、超时、宿主原件及容器回收均通过。新增投影后未重跑真实模型。test_docker_backend.py 的 source 测试在替换测试进程启动 UUID 后 40 项通过。
+
+上述容器内工作区不要求开启 SciBranch 的 [project]。后者在主控配置中冻结 Git 仓库和提交，W 的可编辑草稿已由 contracts 写入节点 project/。Linux 还在原 base_root 上遮蔽 .git，覆盖 editable、scratch 和 outputs，使用独立的成果目录。Mac 上直接开放 base_root 无法满足该契约。保持拒绝启动，后续若支持，应先统一任务说明、执行 cwd、草稿版本及成果路径，再验证原仓库保持不变。
+
+18 题的下一项依赖是 Harbor 批处理。batch.py 的预检要求 Linux、Harbor 0.25.0 和 Docker，当前 Mac 虚拟环境未安装 Harbor。需要区分 Linux 容器编排与本机 Agent 启动，保留清理和资源校验。
