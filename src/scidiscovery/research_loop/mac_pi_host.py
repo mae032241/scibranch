@@ -1,4 +1,4 @@
-"""Trusted macOS Pi Workers use managed workspace paths with host permissions."""
+"""Trusted macOS Pi tasks use managed workspace paths with host permissions."""
 import os
 from pathlib import Path
 import shutil
@@ -22,7 +22,7 @@ def launch(child, **options):
 
 def load_facts(root, job, work, *, policy, native_home, native_argv, context, selected_code,
                source_facts, observation=None, tools_extension=None):
-    """Qualify closed Pi resources before publishing registered Worker inputs."""
+    """Qualify closed Pi resources before publishing registered task inputs."""
     import sys
     from . import mac_input_view, pi_backend, pi_observation, pi_tools, pi_transport
     from .backends import _verify_budget_helper, role_settings
@@ -35,7 +35,7 @@ def load_facts(root, job, work, *, policy, native_home, native_argv, context, se
             or source_facts['root'] != root or source_facts['work'] != work or source_facts['job'] != job
             or policy.get('native_launcher_argv') != list(native_argv)
             or role_settings(source_facts['policy'], job=job) != policy or observation is None):
-        raise namespace._unsupported('requires the owner-bound closed Worker and observer')
+        raise namespace._unsupported('requires the owner-bound closed task and observer')
     home = namespace._ordinary(native_home, directory=True)
     agent = namespace._ordinary(namespace.agent_directory(), directory=True)
     namespace._ordinary(home/'sessions', directory=True)
@@ -62,7 +62,7 @@ def load_facts(root, job, work, *, policy, native_home, native_argv, context, se
     if entry is None:
         raise namespace._unsupported('selected launcher unavailable')
     launcher = namespace._ordinary(Path(entry).resolve(strict=True), directory=False)
-    with mac_input_view.worker_view(source_facts, code_mounts=selected_code, options=options, context=context):
+    with mac_input_view.task_view(source_facts, code_mounts=selected_code, options=options, context=context):
         return dict(enforcement='mac_pi_host', release_view=mac_input_view.retire,
             launcher=launcher, launcher_argument=native_argv[0], work=work,
             rpc_prefix=(sys.executable, '-m', 'scidiscovery.research_loop.pi_transport'),

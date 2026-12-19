@@ -37,12 +37,12 @@ def permission_flags(work, targets, plan, *, executable, network):
 
 
 def prepare(sources, *, code_mounts, options, executable, context=None):
-    """Preflight the Worker scope before any native submission."""
+    """Preflight the task scope before any native submission."""
     if options['workspace'] == 'read-only' and options['network']:
         raise UnsupportedExecution('Unsupported read-only Codex network policy')
-    with mac_input_view.worker_view(sources, code_mounts=code_mounts, options=options,
+    with mac_input_view.task_view(sources, code_mounts=code_mounts, options=options,
                                     context=context) as (plan, targets):
-        if mac_input_view.managed_docker(sources['job'], sources.get('policy')):
+        if sources['native'].get('experiment_launcher') is not None:
             # The thin exp client needs the interpreter and installed package.
             # The Docker CLI and its socket remain with the host bridge.
             runtime = {Path(sys.base_prefix).resolve(), *views.experiment_import_roots()}

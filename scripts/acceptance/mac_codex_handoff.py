@@ -74,7 +74,7 @@ def reader(facts, binary, home):
     options = c.settings(root)['native_options']
     try:
         if c.settings(root)['native_backend'] == 'pi':
-            with mac_input_view.worker_view(facts, code_mounts=[], options=options):
+            with mac_input_view.task_view(facts, code_mounts=[], options=options):
                 yield [], dict(HOME=str(home), PATH='/usr/bin:/bin')
         else:
             flags = mac_codex.prepare(facts, code_mounts=[], options=options, executable=binary)

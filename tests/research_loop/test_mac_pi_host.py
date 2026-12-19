@@ -16,8 +16,9 @@ def test_host_pi_direct_launch_keeps_private_inbox_out_of_env(monkeypatch, tmp_p
     assert kw['env']['PI_CODING_AGENT_DIR'] == str(tmp_path)
 
 
-@pytest.mark.parametrize('failure', [None, 'launcher', 'observer'])
-def test_worker_launch_owns_session_and_registered_view(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize('role,failure', [('W', 'launcher'), ('W', 'observer'),
+                                           *((role, None) for role in 'WHAE')])
+def test_launch_owns_session_and_registered_view(tmp_path, monkeypatch, role, failure):
     import json
     import sys
     from scidiscovery.research_loop import backends, contracts as c, controller, mac_input_view
@@ -40,7 +41,7 @@ def test_worker_launch_owns_session_and_registered_view(tmp_path, monkeypatch, f
             network=True, web='disabled', subagents=False), native_backend='pi',
         experiment_mode='external', search_policy=None)
     finish(root, 1, 'H', [], action='experiment')
-    job = c.build_job(root, 2, 'W', [1])
+    job = c.build_job(root, 2, role, [1])
     work = c.workspace(root, 2)
     settings = c.settings(root)
     facts = views.load_source_facts(root, job, work, policy=settings)

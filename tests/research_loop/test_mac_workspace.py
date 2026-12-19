@@ -10,11 +10,63 @@ from test_history_handoff import finish, scene
 
 @pytest.fixture
 def worker(scene):
+    return task_inputs(scene, 'W')
+
+
+def task_inputs(scene, role):
     finish(scene, 1, 'H', [], action='wait')
-    job = c.build_job(scene, 2, 'W', [1])
+    job = c.build_job(scene, 2, role, [1])
     work = c.workspace(scene, 2)
     facts = views.load_source_facts(scene, job, work)
     return facts, access_plan.preview(facts, workspace='workspace-write', code_mounts=[])
+
+
+@pytest.mark.parametrize('role', ['H', 'A', 'E'])
+def test_ordinary_role_workspace(scene, role):
+    from pathlib import Path
+    from scidiscovery.research_loop import mac_codex, native_app_server
+    from scidiscovery.research_loop.experiments import UnsupportedExecution
+
+    facts, plan = task_inputs(scene, role)
+    work = facts['work']
+    options = dict(workspace='workspace-write', network=False, web='disabled')
+
+    def prepare(inputs):
+        return mac_codex.prepare(inputs, code_mounts=[], options=options, executable=Path(sys.executable).resolve())
+
+    for change in (dict(formal_review={'selected': True}), dict(final_only=True), dict(purpose='closeout')):
+        with pytest.raises(UnsupportedExecution):
+            prepare(dict(facts, job=dict(facts['job'], **change)))
+        assert not mac_input_view.registered(scene, work)
+    config = native_app_server.tomllib.loads('\n'.join(prepare(facts)[1::2]))
+    rules = config['permissions'][config['default_permissions']]['filesystem']
+    assert {path for path, mode in rules.items() if mode == 'write'} == {
+        str(work/name) for name in ('work', 'artifacts', 'experiments')}
+    assert (work/'inputs/global/objective.md').is_file()
+    assert (work/'inputs/parents/001/conclusion.json').is_file()
+    assert len(mac_input_view.history_nodes(facts, plan)) == 1
+    mac_input_view.retire(scene, work)
+
+
+def test_initial_hypothesis_has_no_experiment_client(scene):
+    from scidiscovery.research_loop.experiments import UnsupportedExecution
+
+    job = c.build_job(scene, 1, 'H', [])
+    work = c.workspace(scene, 1)
+    facts = views.load_source_facts(scene, job, work)
+    options = dict(workspace='workspace-write', web='disabled')
+    facts['job'] = dict(job, experiment_mode='local')
+    facts['policy'] = dict(experiment_mode='local', execution_config=dict(executor='docker_execution:experiment'))
+    unexpected = dict(facts, native=dict(facts['native'], experiment_launcher=work/views.EXPERIMENT_BIN/'exp'))
+    with pytest.raises(UnsupportedExecution):
+        with mac_input_view.task_view(unexpected, code_mounts=[], options=options):
+            pytest.fail('Unexpected experiment client')
+    assert not mac_input_view.registered(scene, work)
+    with mac_input_view.task_view(facts, code_mounts=[], options=options) as (plan, targets):
+        assert plan.history.count == 0
+        assert work/'code' not in plan.write_slots
+        assert (work/'inputs/global/objective.md').is_file()
+    mac_input_view.retire(scene, work)
 
 
 def test_real_worker_reopens_its_own_indexes(worker):
@@ -285,8 +337,9 @@ def _check_installed_profile(declaration, work, env):
 
 @pytest.mark.process_e2e
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Requires native macOS Seatbelt')
-def test_installed_codex_worker_sandbox(worker, tmp_path):
-    """No credentials, model, or turn. Use actual hook inventory and compiled worker grants."""
+@pytest.mark.parametrize('role', ['W', 'H', 'A', 'E'])
+def test_installed_codex_worker_sandbox(scene, tmp_path, role):
+    """No credentials, model, or turn. Use actual hook inventory and compiled task grants."""
     import shutil
     import subprocess
     from pathlib import Path
@@ -296,7 +349,7 @@ def test_installed_codex_worker_sandbox(worker, tmp_path):
     executable = shutil.which('codex')
     if not executable:
         pytest.skip('Local Codex CLI unavailable')
-    facts, plan = worker
+    facts, plan = task_inputs(scene, role)
     work = facts['work']
     root = facts['root']
     home = tmp_path/'home'
@@ -307,6 +360,7 @@ def test_installed_codex_worker_sandbox(worker, tmp_path):
     backend.stage_notice(work)
     context = Deadline(30)
     args = backend.launch(dict(model='fixture'), work, tmp_path/'pending', None, 'test')
+    (work/'code').mkdir(exist_ok=True)
     private = root/'private'
     private.write_text('hidden')
     hint = work/'work/budget-status.json'
@@ -352,7 +406,12 @@ check history cmp inputs/parents/001/conclusion.json "$1/scientific-original.jso
 check index test -s inputs/history/breadth-table.json
 check publication grep -qx published work/execution-results/published
 check budget grep -qx budget work/budget-status.json
-for slot in work code artifacts experiments; do
+if [ "$4" = W ]; then
+    check code-write sh -c 'echo written > code/result'
+else
+    check code-protected deny sh -c 'echo written > code/result'
+fi
+for slot in work artifacts experiments; do
     check "$slot-write" sh -c 'echo written > "$1/result"' probe "$slot"
 done
 check private deny cat "$2"
@@ -366,7 +425,7 @@ exit "$failed"
 '''
     result = subprocess.run([launch['binary'], *launch['flags'], 'sandbox', '-P',
         native_app_server.NATIVE_PROFILE, '-C', work, '--', '/bin/sh', '-c', script, 'probe',
-        node.destination, private, original], cwd=work, env=env, capture_output=True, text=True, timeout=20)
+        node.destination, private, original, role], cwd=work, env=env, capture_output=True, text=True, timeout=20)
     control.unlink()
     assert result.returncode == 0, result.stderr[-3500:]
     assert hint.read_text() == 'budget' and published.read_text() == 'published'
@@ -433,11 +492,11 @@ def test_managed_worker_requires_frozen_docker_and_exact_launcher(worker):
     policy = dict(experiment_mode='local', execution_config=dict(executor='local_execution:command'))
     facts = dict(facts, job=job, policy=policy)
     with pytest.raises(UnsupportedExecution, match='Unsupported native'):
-        with mac_input_view.worker_view(facts, code_mounts=[], options=options):
+        with mac_input_view.task_view(facts, code_mounts=[], options=options):
             pytest.fail('A local subprocess must not inherit the host Worker environment')
     policy['execution_config']['executor'] = 'docker_execution:experiment'
     with pytest.raises(UnsupportedExecution, match='task-bound'):
-        with mac_input_view.worker_view(facts, code_mounts=[], options=options):
+        with mac_input_view.task_view(facts, code_mounts=[], options=options):
             pytest.fail('Missing exp launcher')
     with pytest.raises(UnsupportedExecution, match='cannot launch'):
         bridge.docker_only()
@@ -445,7 +504,7 @@ def test_managed_worker_requires_frozen_docker_and_exact_launcher(worker):
         'scidiscovery.research_loop.worker_execution_bridge', '--submission-directory',
         str(work/bridge.SUBMISSION_DIRECTORY), '--same-turn-wait', '--'])
     facts['native'] = dict(facts['native'], experiment_launcher=launcher)
-    with mac_input_view.worker_view(facts, code_mounts=[], options=options) as (plan, targets):
+    with mac_input_view.task_view(facts, code_mounts=[], options=options) as (plan, targets):
         assert launcher.parent in plan.protected
         assert work/'work/experiment-config.json' in plan.protected
         assert work/'work/retained-experiments' in plan.live_readonly

@@ -214,6 +214,17 @@ M5 的普通 Worker 在 Pi 和 Codex 两个后端均已通过显式 `docker_exec
 
 #### 跨后端回归与上线
 
+M6 第一批覆盖普通 H、A、E。它们与 W 共用工作区准备和回收流程，支持 external 以及显式选择 Docker 的 local 运行。仅 W 可获得托管实验入口。其他角色收到实验入口时在登记输入前拒绝启动，Codex 也不会为它们额外授权实验客户端运行目录。
+
+在 workspace-write 下，普通 H、A、E 的 Codex 可写目录为 work、artifacts 和 experiments，控制文件及动态发布目录继续只读。code 只对 W 开放写入。Pi 沿用宿主账号权限，工作区约定不能阻止 Pi 访问其他目录。正式评审、项目、技能、额外写入根和带实验探针的评审或提取任务仍未开放。
+
+使用 M3 的 process 命令可依次检查 W、H、A、E 的本机 Codex 沙箱。该检查不发送模型请求。
+
+2026-12-19，下面列出的 9 个回归文件加 3 个 test_mac_* 和 test_access_plan 共 13 个文件，结果如下。
+
+- macOS source 通过 638 项，跳过 2 项 Linux 专属检查。当前会话禁止读取 kern.bootsessionuuid，仅在本次 pytest 进程内用固定的临时 UUID 替代。四角色真机沙箱仍待普通终端确认。
+- Colima Linux ARM64 source 通过 628 项，跳过 12 项。process 通过 27 项，跳过 34 项，失败 11 项。相同容器内 3a316cbe 基线也在 test_native_resume_transport_process 的同一组 11 项失败，均因 Bubblewrap 无法创建只读挂载所需的命名空间。仍需在支持用户和挂载命名空间的 Linux 环境复测。
+
 常规回归覆盖 test_shared_input_views、test_native_app_server、test_native_backend_parity、test_native_resume_transport_process、test_pi_backend_interfaces、test_pi_resources、test_pi_observation、test_pi_execution_projection 和 test_native_execution_inputs。按仓库分道规则执行。新增共享夹具与 Darwin 真机测试，分别记录 host、sandbox、RPC、真实轮次与科学执行结果。沙箱被外层环境拒绝时记录未完成，不能算通过。
 
 对声明强制隔离的后端至少跑以下负例。先用宿主正对照验证文件确实存在、服务确实可达，再确认拒绝由策略产生。两个并发节点互不可读，恢复旧任务不可见新历史，私有同级不可读，入口和父目录不可替换，动态发布可读不可写，控制文件不能预占，写槽中的源文件别名不可改，超限配置及不支持的策略在提交前失败。验证宿主原件内容未变和进程已回收。
