@@ -208,6 +208,10 @@ docker --context colima tag public.ecr.aws/docker/library/python@sha256:d85015f0
 
 2026-12-19，`.trial/mac-colima-8s7717sc` 通过 Pi 真实模型验收。W002 在 mac_pi_host 下通过 openai-codex/gpt-6.1-sol 提交一次 Docker 实验。保留输出与 Worker 交付文件均为 42，结果已封存。Pi 预算通知可用，Worker 与实验桥的进程组均已清理。记录输入 17,989 tokens，其中缓存命中 13,196，输出 368。
 
+2026-12-19，`.trial/mac-colima-zprv66nj` 通过 Codex 真实模型验收。W002 使用 `mac_codex_profile` 和 `gpt-6.1-sol`，提交一次 Docker 实验。实验返回 `known_success`，保留输出与 Worker 交付文件均为 42，结果已封存。Worker 与实验桥的进程组均已清理。记录输入 59,925 tokens，其中缓存命中 53,032，输出 587。
+
+M5 的普通 Worker 在 Pi 和 Codex 两个后端均已通过显式 `docker_execution:experiment` 验收。两次运行均使用合成任务，未覆盖默认的 Linux `local_execution:command` 路径或 18 道题的逐题构建与评测。
+
 #### 跨后端回归与上线
 
 常规回归覆盖 test_shared_input_views、test_native_app_server、test_native_backend_parity、test_native_resume_transport_process、test_pi_backend_interfaces、test_pi_resources、test_pi_observation、test_pi_execution_projection 和 test_native_execution_inputs。按仓库分道规则执行。新增共享夹具与 Darwin 真机测试，分别记录 host、sandbox、RPC、真实轮次与科学执行结果。沙箱被外层环境拒绝时记录未完成，不能算通过。
