@@ -1,6 +1,7 @@
 """Author closeout leaves task-specific scientific judgments to the Worker."""
 import json
 import os
+import sys
 from pathlib import Path
 import threading
 
@@ -32,7 +33,7 @@ def test_author_closeout_transport_retains_original_evidence(tmp_path, monkeypat
         (public / 'review-subject.txt').write_text(evidence)
     root = tmp_path / 'instance'
     nodes = {role: dict(max_observed_tokens=10000, max_seconds=120) for role in 'HWAE'}
-    controller.prepare(root, goal, public, ['captured-native'],
+    controller.prepare(root, goal, public, [sys.executable, 'captured-native'],
         max_tokens=100000, max_seconds=600, max_steps=4,
         model='fixture-no-model', reasoning_effort='high', search_policy=None,
         node_budget_policy=nodes, node_budget_mode='soft',
@@ -52,6 +53,7 @@ def test_author_closeout_transport_retains_original_evidence(tmp_path, monkeypat
         def publish_review_task(owner,job,**values):
             # Enter the synthetic review packet before the real publication;
             # native launch must retain the accepted task seal.
+            job['purpose']='formal_review'
             job['formal_review']=dict(fixture='prompt capture only; no scientific verdict')
             values['science_task']=c.science_view(job,owner)
             values['result_schema']=c.result_schema(job['role'],**c.response_options(job))
@@ -123,10 +125,6 @@ def test_author_closeout_transport_retains_original_evidence(tmp_path, monkeypat
         readers.append(reader)
         return os.fdopen(write_fd, 'wb')
 
-    # The prompt sink never execs its argv. Keep the full input and mount
-    # plan, but do not require a host namespace to capture a synthetic stdin.
-    from scidiscovery.research_loop import shared_input_views
-    monkeypatch.setattr(shared_input_views, 'ensure_capability', lambda **kwargs: 'capture-only')
     real_popen = native.subprocess.Popen
 
     class CaptureProcess:
@@ -179,7 +177,7 @@ def test_automatic_recovery_render_points_new_context_to_frozen_brief(tmp_path,c
     public=tmp_path/'public';public.mkdir()
     goal=public/'objective.md';goal.write_text('Continue the original scientific task from retained evidence.')
     root=tmp_path/'instance'
-    controller.prepare(root,goal,public,['captured-native'],max_tokens=10000,max_seconds=120,
+    controller.prepare(root,goal,public,[sys.executable, 'captured-native'],max_tokens=10000,max_seconds=120,
         max_steps=4,model='fixture-no-model',reasoning_effort='high',search_policy=None)
     job=c.build_job(root,1,'W',[])
     task=c.read(c.workspace(root,1)/'science-task.json')

@@ -788,3 +788,29 @@ def test_author_uses_only_projected_inputs_without_overwriting_task(worker):
     assert (work / parent).samefile(author['directory'] / parent)
     mac_input_view.retire(root, work)
     assert (work / 'science-task.json').read_bytes() == task
+
+
+def test_custom_launcher_pins_output_and_treats_paths_as_data(worker, tmp_path):
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import mac_command, execution
+    from scidiscovery.research_loop.experiments import UnsupportedExecution
+    facts, _ = worker
+    record = execution.origin(facts['root'], 2)
+    facts['native']['record'] = record
+    script = tmp_path / 'a"(unsafe).py'
+    script.touch()
+    launcher = [sys.executable, str(script)]
+    backend = SimpleNamespace(standard=False, launcher=launcher,
+                              options=dict(workspace='workspace-write', web='disabled', network=False))
+    args = [*launcher, 'exec', '--json', '--output-last-message', str(record / 'other')]
+    with pytest.raises(UnsupportedExecution, match='result must belong'):
+        mac_command.launch_facts(backend, facts, args, code_mounts=[], context=None)
+    args[-1] = str(record / 'result.pending.json')
+    result = mac_command.launch_facts(backend, facts, args, code_mounts=[], context=None)
+    prefix = result['prefix']
+    assert prefix[0] == '/usr/bin/sandbox-exec' and str(script) not in prefix[-1]
+    assert any(arg.endswith('=' + str(script)) for arg in prefix)
+    assert any(arg.endswith('=' + args[-1]) for arg in prefix)
+    assert not any(arg.endswith('=' + str(record)) and '(subpath (param "' + arg[2:].split('=')[0] + '"))' in prefix[-1]
+                   for arg in prefix)
+    result['release_view'](facts['root'], facts['work'])

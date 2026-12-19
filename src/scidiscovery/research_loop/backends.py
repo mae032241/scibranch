@@ -1089,10 +1089,15 @@ class Codex(Backend):
 
     def load_launch_facts(self, root, job, work, *, home, args, context, selected_code, source_facts, policy):
         from . import shared_input_views
-        if sys.platform == 'darwin' and self.app_server_transport:
-            from . import mac_codex
+        if sys.platform == 'darwin':
+            from . import mac_codex, mac_command
             if not source_facts or (source_facts['root'], source_facts['job'], source_facts['work']) != (root, job, work):
                 raise ValueError('Codex input declaration belongs to another task')
+            if not self.standard:
+                return mac_command.launch_facts(self, source_facts, args, code_mounts=selected_code, context=context)
+            if not self.app_server_transport:
+                from .experiments import UnsupportedExecution
+                raise UnsupportedExecution('macOS Codex requires explicit app-server permissions')
             return mac_codex.launch_facts(self, source_facts, home=home, args=args,
                 code_mounts=selected_code, context=context)
         return shared_input_views.load_wrap_facts(root,job,work,context=context,
@@ -1103,6 +1108,8 @@ class Codex(Backend):
         if view_facts.get('enforcement') == 'mac_codex_profile':
             from .experiments import UnsupportedExecution
             raise UnsupportedExecution('Native Codex profile requires verified metadata hooks')
+        if view_facts.get('enforcement') == 'mac_command':
+            return [*view_facts['prefix'], *args]
         return shared_input_views.wrap_from_facts(view_facts,args)
 
     def combine_failures(self, failures, *, completed_before=None):
