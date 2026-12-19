@@ -15,6 +15,9 @@
   "cpu_wheels": {
     "torch==2.5.1+cpu": "https://download-r2.pytorch.org/whl/cpu/torch-2.5.1-cp311-cp311-manylinux_2_17_aarch64.manylinux2014_aarch64.whl#sha256=d5b3203f191bc40783c99488d2e776dcf93ac431a59491d627a1ca5b3ae20b22"
   },
+  "prepared_bases": {
+    "h5py==3.11.0": "h5py.Dockerfile"
+  },
   "tasks": [
     "tasks/earth-sciences/environmental-sciences/hysteretic-aquifer-control",
     "tasks/earth-sciences/geosciences/duan-thesis",

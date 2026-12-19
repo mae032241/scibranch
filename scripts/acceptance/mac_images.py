@@ -49,6 +49,17 @@ def render(source):
         bases[base] = digest
         return 'FROM ' + local
 
+    prepared = {}
+    for pin, filename in LOCK['prepared_bases'].items():
+        if pin not in source.split():
+            continue
+        recipe = Path(__file__).with_name(filename).read_text()
+        original, = re.findall(r'^FROM .+$', source, re.M)
+        if re.findall(r'^FROM .+$', recipe, re.M)[-1] != original:
+            raise ValueError('Wheel runtime must preserve the task base')
+        source = source.replace(original, recipe, 1)
+        prepared[pin] = filename
+
     text = re.sub(r'^FROM[ \t]+(\S+)', resolve, source, flags=re.M)
     if not bases:
         raise ValueError('No base image')
@@ -57,10 +68,23 @@ def render(source):
         text, count = re.subn(r'(?<!\S)' + re.escape(pin) + r'(?!\S)', url, text)
         if count:
             wheels[pin] = url
-    return text, bases, wheels
+    return text, bases, wheels, prepared
 
 
-def probe(task, role, image):
+DEPENDENCY_CHECKS = {
+    'h5py==3.11.0': (
+        'import h5py, numpy; assert h5py.__version__ == "3.11.0"; '
+        'f = h5py.File("/tmp/check.h5", "w"); f["values"] = numpy.arange(3); '
+        'f.close(); assert h5py.File("/tmp/check.h5")["values"][:].sum() == 3'
+    ),
+    'torch==2.5.1+cpu': (
+        'import torch; assert torch.__version__.split("+")[0] == "2.5.1" '
+        'and torch.version.cuda is None and torch.ones(2).sum().item() == 2'
+    ),
+}
+
+
+def probe(task, role, image, dependencies):
     if role == 'tests':
         check = 'test -s /tests/test.sh && bash -n /tests/test.sh'
         paths = []
@@ -75,6 +99,11 @@ def probe(task, role, image):
                     '--cpus=1', '--memory=512m', '--pids-limit=64', '--entrypoint=/bin/sh',
                     image, '-ec', 'test "$(uname -m)" = aarch64; ' + check, 'check', *paths],
                    check=True, timeout=60)
+
+    for pin in dependencies:
+        subprocess.run([*DOCKER, 'run', '--rm', '--pull=never', '--network=none',
+                        '--cpus=1', '--memory=1g', '--pids-limit=64', image,
+                        'python', '-c', DEPENDENCY_CHECKS[pin]], check=True, timeout=60)
 
 
 def build(repo, output, target):
@@ -93,21 +122,17 @@ def build(repo, output, target):
                     stream.extractall(tmp, filter='data')
                 if archive.wait():
                     raise ValueError('git archive failed')
-            text, bases, wheels = render((Path(tmp) / 'Dockerfile').read_text())
-            tag = f'scid-local/{name}:' + LOCK['commit'][:8] + ('-arm64-cpu' if wheels else '')
+            text, bases, wheels, prepared = render((Path(tmp) / 'Dockerfile').read_text())
+            tag = f'scid-local/{name}:' + LOCK['commit'][:8]
+            if wheels or prepared:
+                tag += '-arm64-cpu'
             subprocess.run([*DOCKER, 'build', '--platform=linux/arm64', '--progress=plain',
                             '-t', tag, '-f', '-', tmp], input=text.encode(), stdout=log,
                            stderr=subprocess.STDOUT, check=True)
         image = inspect(tag)
-        probe(task, role, image)
-        if wheels:
-            subprocess.run([*DOCKER, 'run', '--rm', '--pull=never', '--network=none',
-                            '--cpus=1', '--memory=1g', '--pids-limit=64', image, 'python', '-c',
-                            'import torch; assert torch.__version__.split("+")[0] == "2.5.1" '
-                            'and torch.version.cuda is None and torch.ones(2).sum().item() == 2'],
-                           check=True, timeout=60)
+        probe(task, role, image, wheels.keys() | prepared.keys())
         result = dict(commit=LOCK['commit'], target=str(target), bases=bases,
-                      cpu_wheels=wheels, tag=tag, image=image)
+                      cpu_wheels=wheels, prepared_bases=prepared, tag=tag, image=image)
         receipt.write_text(json.dumps(result, indent=2) + '\n')
     except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError) as exc:
         print('FAIL', name, exc, flush=True)
@@ -121,6 +146,7 @@ def main():
     parser.add_argument('repo', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--task', action='append', choices=[Path(p).name for p in LOCK['tasks']])
+    parser.add_argument('--role', choices=('environment', 'tests'))
     parser.add_argument('--jobs', type=int, default=2)
     parser.add_argument('--pull-bases', action='store_true')
     args = parser.parse_args()
@@ -129,7 +155,8 @@ def main():
     if args.pull_bases:
         pull_bases()
     tasks = [Path(p) for p in LOCK['tasks'] if not args.task or Path(p).name in args.task]
-    targets = [path / role for path in tasks for role in ('environment', 'tests')]
+    roles = [args.role] if args.role else ['environment', 'tests']
+    targets = [path / role for path in tasks for role in roles]
     with ThreadPoolExecutor(args.jobs) as pool:
         results = list(pool.map(lambda path: build(args.repo, args.output, path), targets))
     print(f'{sum(results)}/{len(results)} passed')
