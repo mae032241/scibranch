@@ -256,3 +256,4 @@ Codex 从工作区 .agents/skills 发现任务技能。启动前，主控按角�
 - .trial/mac-harbor-guard-1797680048 记录 macOS 真机进程测试 6 项通过。框架和原生基线都检查了退出码、超时、取消和独立会话子进程清理。Linux 仍通过 subreaper 接管孤儿进程。Mac 按进程创建时间跟踪已观察的后代，并验证原进程组消失。两次采样间完全脱离并被重新托管的进程可能无法追踪。
 - .trial/mac-harbor-sdk-fti5b3mh 使用真实 Harbor SDK 与本地 Colima 禁网镜像。验证框架和原生入口绑定同一容器、任务进程清单以及容器、网络和卷清理。可运行 `.venv/bin/python scripts/acceptance/mac_harbor.py` 复测。
 - tests/harbor_execution 的 source 测试通过 476 项，100 项未选。当前会话无法读取 kern.bootsessionuuid，仅测试进程替换了启动 UUID。未调用模型或执行真实评分，18 题的镜像和运行配置仍需单独验收。
+- 真实 Harbor 0.25.0 的合成批次 --plan 已核对。原生模式 .trial/mac-harbor-native-utaou73j/plan.json 和框架模式 .trial/mac-harbor-framework-gu6b37qs/plan.json 各生成一个任务，分别绑定 NativeCodexHarborAgent 和 SciDiscoveryHarborAgent，均未生成 launch.json。框架测试夹具保留旧执行器声明，此结果仅验证计划生成。Mac 运行模板使用 docker_execution:experiment，不能据此推断旧执行器已支持实际提交。
