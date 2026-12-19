@@ -1972,6 +1972,12 @@ def profile_argv(work):
             '-c', 'permissions.scid-native.network.enabled=false']
 
 
+def worker_config(d):
+    return dict(d['config'], approval_policy='never', web_search='disabled', notify=[],
+                features=dict(apps=False, plugins=False, multi_agent=False),
+                mcp_servers=dict(audit=dict(enabled=False, env=dict(KEY='SECRET'))))
+
+
 @pytest.mark.parametrize('resumed', [False, True])
 def test_named_profile_wire_requires_config_and_thread_agreement(tmp_path, resumed):
     args = profile_argv(tmp_path)
@@ -1983,7 +1989,7 @@ def test_named_profile_wire_requires_config_and_thread_agreement(tmp_path, resum
     transport = rpc.Transport(d, emit=lambda _: None, send=sent.append)
     transport.receive(dict(id=1, result={}), 'private')
     assert sent[-1]['method'] == 'config/read'
-    config = dict(d['config'], developer_instructions='SECRET')
+    config = dict(worker_config(d), developer_instructions='SECRET')
     line = json.dumps(dict(result=dict(config=config, extra='SECRET'*500), id='profile')).encode()
     message, = rpc.native_lines(io.BytesIO(line+b'\n'))
     assert 'SECRET' not in repr(message)
@@ -1993,6 +1999,7 @@ def test_named_profile_wire_requires_config_and_thread_agreement(tmp_path, resum
     assert 'sandbox' not in sent[-1]['params']
     reply = started(d)
     reply['result']['activePermissionProfile'] = dict(id='scid-native')
+    reply['result']['sandbox'].update(writableRoots=['/sample'], excludeTmpdirEnvVar=True, excludeSlashTmp=True)
     transport.receive(rpc.metadata_json(json.dumps(reply).encode()), 'private')
     assert sent[-1]['method'] == 'turn/start'
 
@@ -2003,7 +2010,8 @@ def test_named_profile_stops_before_prompt_on_drift(tmp_path, change):
     sent = []
     transport = rpc.Transport(d, emit=lambda _: None, send=sent.append)
     transport.receive(dict(id=1, result={}), 'private')
-    config = json.loads(json.dumps(d['config']))
+    config = worker_config(d)
+    config = json.loads(json.dumps(config))
     active = config['permissions']['scid-native']
     if change == 'extra':
         active['filesystem']['/unexpected'] = 'read'
@@ -2024,3 +2032,49 @@ def test_named_profile_stops_before_prompt_on_drift(tmp_path, change):
 def test_named_profile_rejects_legacy_override(tmp_path):
     with pytest.raises(ValueError, match='Conflicting'):
         rpc.invocation([*profile_argv(tmp_path), '--sandbox', 'workspace-write'])
+
+
+@pytest.mark.parametrize('change', ['enabled', 'implicit', 'missing', 'plugin', 'notify', 'web',
+                                    'mode', 'hooks', 'roots', 'network'])
+@pytest.mark.parametrize('resumed', [False, True])
+def test_worker_denies_inherited_capabilities_before_submission(tmp_path, change, resumed):
+    args = profile_argv(tmp_path)
+    if resumed:
+        args += ['resume', 'thread-one']
+    d = rpc.invocation(args)
+    config = worker_config(d)
+    config['sandbox_mode'] = 'workspace-write'
+    if change == 'enabled':
+        config['mcp_servers']['audit']['enabled'] = True
+    if change == 'implicit':
+        del config['mcp_servers']['audit']['enabled']
+    if change == 'missing':
+        del config['mcp_servers']
+    if change == 'plugin':
+        config['features']['plugins'] = True
+    if change == 'notify':
+        config['notify'] = ['foreign']
+    if change == 'web':
+        config['web_search'] = 'live'
+    if change == 'mode':
+        config['sandbox_mode'] = 'danger-full-access'
+    if change == 'hooks':
+        d['trusted_hook_bypass'] = True
+        d['config']['hooks'] = {}
+    sent = []
+    transport = rpc.Transport(d, emit=lambda _: None, send=sent.append)
+    transport.receive(dict(id=1, result={}), 'private')
+    with pytest.raises(ValueError):
+        transport.receive(dict(id='profile', result=dict(config=config)), 'private')
+        if change == 'hooks':
+            assert sent[-1]['method'] == 'hooks/list'
+            transport.receive(dict(id='worker-hooks', result={}), 'private')
+        assert change in ('roots', 'network')
+        reply = started(d)
+        reply['result']['activePermissionProfile'] = dict(id='scid-native')
+        reply['result']['sandbox'].update(writableRoots=['/extra' if change == 'roots' else '/sample'],
+            networkAccess=change == 'network', excludeTmpdirEnvVar=True, excludeSlashTmp=True)
+        transport.receive(reply, 'private')
+    assert all(m['method'] != 'turn/start' for m in sent)
+    if change not in ('roots', 'network'):
+        assert all(not m['method'].startswith('thread/') for m in sent)

@@ -384,6 +384,8 @@ def metadata_json(line, *, server_request=False):
     if _control_id(_top_level_controls(line, limit=MAX_EVENT)) == 'profile':
         profile = dict(filesystem='rules', network='rules', extends=True, credentials=True, workspace_roots=True)
         result['config'] = dict(default_permissions=True, sandbox_mode=True,
+            mcp_servers='servers', notify='empty', approval_policy=True, web_search=True,
+            features=dict(apps=True, plugins=True, multi_agent=True),
             permissions={NATIVE_PROFILE:profile})
     params = dict(threadId=True, turnId=True, requestId=True, turn=turn, error=turn_error,
         tokenUsage=dict(last=dict(totalTokens=True), modelContextWindow=True),
@@ -406,7 +408,7 @@ def metadata_json(line, *, server_request=False):
         if selected is True and tag in (123,91):raise ValueError('Native metadata scalar invalid')
         if tag == 123:
             position += 1
-            output = {} if isinstance(selected, dict) or selected == 'rules' else None
+            output = {} if isinstance(selected, dict) or selected in ('rules', 'servers') else None
             whitespace()
             if position < len(line) and line[position] == 125:
                 position += 1
@@ -423,7 +425,10 @@ def metadata_json(line, *, server_request=False):
                 position = match.end(); whitespace()
                 if position >= len(line) or line[position] != 58: raise ValueError('Native metadata separator invalid')
                 position += 1
-                child = True if selected == 'rules' else selected.get(key) if output is not None else None
+                if selected == 'servers':
+                    child = dict(enabled=True)
+                else:
+                    child = True if selected == 'rules' else selected.get(key) if output is not None else None
                 found = value(child, depth + 1)
                 if (output is not None and child is not None
                         and (child!='provider_message' or found is not None)): output[key] = found
@@ -476,7 +481,7 @@ def _verify_profile(expected, actual):
     if not isinstance(policy, dict) or not isinstance(actual.get('permissions'), dict):
         raise ValueError('Native permission profile unavailable')
     effective = actual['permissions'].get(NATIVE_PROFILE)
-    if (actual.get('default_permissions') != NATIVE_PROFILE or actual.get('sandbox_mode') is not None
+    if (actual.get('default_permissions') != NATIVE_PROFILE
             or not isinstance(effective, dict) or set(policy) != {'filesystem', 'network'}
             or any(effective.get(key) is not None for key in ('extends', 'credentials', 'workspace_roots'))
             or not isinstance(policy.get('filesystem'), dict) or policy['filesystem'].get(':minimal') != 'read'
@@ -489,6 +494,21 @@ def _verify_profile(expected, actual):
         rules = effective.get(name)
         if not isinstance(rules, dict) or {k:v for k,v in rules.items() if v is not None} != policy[name]:
             raise ValueError('Native permission profile differs from declaration')
+
+
+def _verify_worker_config(declaration, actual):
+    """Only an explicit named profile may supersede legacy workspace preferences."""
+    _verify_profile(declaration['config'], actual)
+    servers = actual.get('mcp_servers')
+    features = actual.get('features')
+    if (not isinstance(servers, dict) or any(not isinstance(item, dict) or item.get('enabled') is not False
+                                            for item in servers.values())
+            or not isinstance(features, dict)
+            or any(features.get(key) is not False for key in ('apps', 'plugins', 'multi_agent'))
+            or actual.get('approval_policy') != 'never' or actual.get('web_search') != 'disabled'
+            or actual.get('notify') != []
+            or actual.get('sandbox_mode') not in (None, 'workspace-write', 'read-only')):
+        raise ValueError('Native Worker configuration differs from declaration')
 
 
 def invocation(argv):
@@ -660,7 +680,7 @@ def selected_line(line):
     if b'"method"' not in controls:
         request_id=_control_id(controls)
         return (len(line)<=MAX_EVENT and (type(request_id) is int and request_id in (1,2,3)
-            or isinstance(request_id,str) and (request_id in ('interrupt-stall', 'profile')
+            or isinstance(request_id,str) and (request_id in ('interrupt-stall', 'profile', 'worker-hooks')
                 or re.fullmatch(r'input-[0-9a-f]{32}',request_id) is not None)))
     if name in {'turn/started','turn/completed'}:return True
     if name in {'thread/tokenUsage/updated','error','serverRequest/resolved'}:return len(line)<=MAX_EVENT
@@ -731,7 +751,7 @@ def native_lines(stream):
             if selected:
                 if len(line)+len(part)>MAX_EVENT:selected=False;line=b''
                 else:line+=part
-        if not selected and _control_id(controls) == 'profile':
+        if not selected and _control_id(controls) in ('profile', 'worker-hooks'):
             raise ValueError('Native permission profile exceeds the metadata limit')
         if selected:
             controls=_top_level_controls(line,limit=len(line))
@@ -745,7 +765,8 @@ def native_lines(stream):
             if name in ('turn/started','turn/completed'):
                 yield terminal_message(stream,line)
                 continue
-            value=metadata_json(line)
+            # The private inventory must retain exact hook commands for comparison.
+            value = json.loads(line) if _control_id(controls) == 'worker-hooks' else metadata_json(line)
             if not isinstance(value, dict): raise ValueError('Native RPC shape invalid')
             yield value
 
@@ -756,7 +777,7 @@ class Transport:
         features = declaration['config'].get('features')
         self.multi_agent = isinstance(features, dict) and features.get('multi_agent') is True
         self.stage = 1
-        self.checking_profile = False
+        self.pending_check = None
         self.thread, self.turn, self.final = None, None, None
         self.finished = False
         self.completed = False
@@ -1038,11 +1059,24 @@ class Transport:
                                 'No safe public provider message was supplied; the main native turn remains independent.'),
                         **(dict(not_submitted=True) if rejected else {})))
                 return
-            if self.checking_profile:
-                if request_id != 'profile' or 'error' in message:
+            if self.pending_check:
+                if request_id != self.pending_check or 'error' in message:
                     raise ValueError('Native permission profile response unavailable')
-                _verify_profile(self.declaration['config'], message.get('result', {}).get('config') or {})
-                self.checking_profile = False
+                if self.pending_check == 'profile':
+                    _verify_worker_config(self.declaration, message.get('result', {}).get('config') or {})
+                    if self.declaration['trusted_hook_bypass']:
+                        self.pending_check = 'worker-hooks'
+                        self.send(dict(id=self.pending_check, method='hooks/list',
+                                       params=dict(cwds=[self.declaration['cwd']])))
+                        return
+                else:
+                    if __package__:
+                        from . import budget_notice
+                    else:
+                        import budget_notice
+                    budget_notice.validate_hook_trust(None, message.get('result'),
+                        self.declaration['config']['hooks'], self.declaration['cwd'], owned_config=True)
+                self.pending_check = None
                 self._start_thread()
                 return
             if message.get('id') != self.stage:
@@ -1060,7 +1094,7 @@ class Transport:
             if self.stage == 1:
                 self.send(dict(method='initialized'))
                 if self.declaration['sandbox'] is None:
-                    self.checking_profile = True
+                    self.pending_check = 'profile'
                     self.send(dict(id='profile', method='config/read', params=dict(cwd=self.declaration['cwd'])))
                 else:
                     self._start_thread()
@@ -1083,6 +1117,15 @@ class Transport:
                 if self.declaration['sandbox'] is None:
                     if (result.get('activePermissionProfile') or {}).get('id') != NATIVE_PROFILE:
                         mismatch_fields.append('active_permission_profile')
+                    profile = self.declaration['config']['permissions'][NATIVE_PROFILE]
+                    writes = {path for path, mode in profile['filesystem'].items() if mode == 'write'}
+                    policy = result.get('sandbox') or {}
+                    if (policy.get('type') != ('workspaceWrite' if writes else 'readOnly')
+                            or policy.get('networkAccess') is not profile['network']['enabled']
+                            or set(policy.get('writableRoots', [])) != writes
+                            or writes and (policy.get('excludeTmpdirEnvVar') is not True
+                                           or policy.get('excludeSlashTmp') is not True)):
+                        mismatch_fields.append('effective_sandbox')
                 else:
                     mismatch_fields.extend(self._permission_mismatches(result.get('sandbox')))
                 if mismatch_fields:

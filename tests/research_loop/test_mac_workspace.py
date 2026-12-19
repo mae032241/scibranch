@@ -208,7 +208,7 @@ def _check_installed_profile(declaration, work, env):
             methods.append(method)
             if method == 'turn/start':
                 return
-            if method not in ('initialize', 'initialized', 'config/read', operation, 'thread/inject_items'):
+            if method not in ('initialize', 'initialized', 'config/read', 'hooks/list', operation, 'thread/inject_items'):
                 pytest.fail(f'Unexpected offline RPC {method}')
             server.stdin.write((json.dumps(request) + '\n').encode())
             server.stdin.flush()
@@ -225,7 +225,7 @@ def _check_installed_profile(declaration, work, env):
                 transport.receive(event, '')
                 if methods[-1] == 'turn/start':
                     break
-            assert methods == ['initialize', 'initialized', 'config/read', operation, 'turn/start']
+            assert methods == ['initialize', 'initialized', 'config/read', 'hooks/list', operation, 'turn/start']
             assert any(e['type'] == 'thread.started' and e['thread_id'] == transport.thread
                        for e in observed)
             if not declaration['resumed']:

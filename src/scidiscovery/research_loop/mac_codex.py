@@ -94,7 +94,7 @@ def profile_command(args, flags, executable):
         raise UnsupportedExecution('A framework-owned Codex declaration is required')
     if 'scid_experiment' in original['config'].get('mcp_servers', {}):
         raise UnsupportedExecution('Managed experiment tools require a separate execution boundary')
-    result = [str(executable), 'exec', *flags]
+    result = [str(executable), 'exec', *flags, '-c', 'notify=[]']
     index = 2
     while index < len(args):
         flag = args[index]
