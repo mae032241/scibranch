@@ -30,6 +30,7 @@ from uuid import uuid4
 from harbor.agents.base import BaseAgent
 from harbor.environments.docker.docker import DockerEnvironment
 
+from scidiscovery.research_loop.host_clock import boot_id, boottime
 from scidiscovery.research_loop.storage_policy import Deadline
 
 from .tbs_holdout_profiles import HOLDOUT12_PROFILES
@@ -56,14 +57,6 @@ def closeout_reservation(max_seconds):
     if type(max_seconds) not in (int, float) or not math.isfinite(max_seconds) or max_seconds <= 0:
         raise ValueError("closeout reservation requires finite positive total max_seconds")
     return min(600., max_seconds / 3.)
-
-
-def boottime():
-    return time.clock_gettime(time.CLOCK_BOOTTIME)
-
-
-def boot_id():
-    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
 async def _await_boottime(awaitable, cutoff):

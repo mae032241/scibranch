@@ -9,6 +9,8 @@ import subprocess
 import sys
 import time
 
+from scidiscovery.research_loop import host_clock
+
 if __package__:
     from .runner import atomic_json, _subreaper, _owned_descendants, _signal_owned, _reap_adopted
 else:
@@ -30,9 +32,9 @@ def supervise(argv, deadline_epoch, receipt, *, deadline_boottime=None, boot_id=
         signal.signal(number, _request_stop)
     started = time.time()
     if deadline_boottime is not None:
-        if Path('/proc/sys/kernel/random/boot_id').read_text().strip() != boot_id:
+        if host_clock.boot_id() != boot_id:
             raise ValueError('original host deadline boot identity differs')
-        clock = lambda: time.clock_gettime(time.CLOCK_BOOTTIME)
+        clock = host_clock.boottime
         cutoff = deadline_boottime
     else:
         clock = time.monotonic
