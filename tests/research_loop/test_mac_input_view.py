@@ -228,3 +228,13 @@ def test_registered_link_cannot_have_another_name(layout):
     with pytest.raises(ValueError, match='link changed'):
         mac_input_view.retire(root, work)
     assert path.is_symlink()
+
+
+def test_project_slots_cannot_alias_other_draft_paths(layout):
+    _, work, _ = layout
+    name = work / 'inputs/project/src'
+    entry = views.InputBinding(name, work / 'project/src', 'project_slot')
+    assert mac_input_view._layout(work, [entry])[1] == {name: work / 'project/src'}
+    for path in ('project/other', 'work/project-scratch', 'artifacts/project/other'):
+        with pytest.raises(ValueError, match='relative directory'):
+            mac_input_view._layout(work, [views.InputBinding(name, work / path, 'project_slot')])

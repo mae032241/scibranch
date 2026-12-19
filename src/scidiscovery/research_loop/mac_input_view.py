@@ -89,15 +89,18 @@ def _layout(work, entries):
     names = {}
     for entry in entries:
         path, source = entry.destination, entry.source
-        if (not _logical_input(work, path)
-                or path in leaves or (source != path and
-                (work.is_relative_to(source) or source.is_relative_to(work) and not (
-                    entry.kind == 'project_slot' and path.is_relative_to(work / 'inputs/project')
-                    and any(source.is_relative_to(work / root) for root in
-                            ('project', 'work/project-scratch', 'artifacts/project')))))):
+        if not _logical_input(work, path) or path in leaves or work.is_relative_to(source):
             raise ValueError('Invalid or overlapping input binding')
         if source == path:
             contracts.regular(views._exact(source))
+        elif source.is_relative_to(work):
+            base_view = work / 'inputs/project'
+            if entry.kind != 'project_slot' or not path.is_relative_to(base_view) or path == base_view:
+                raise ValueError('Invalid or overlapping input binding')
+            relative = path.relative_to(base_view)
+            if source not in {work / root / relative for root in
+                              ('project', 'work/project-scratch', 'artifacts/project')}:
+                raise ValueError('Project link differs from the declared relative directory')
         leaves[path] = source
         dirs.update(p for p in path.parents if p != work and p.is_relative_to(work))
     if dirs.intersection(leaves):
