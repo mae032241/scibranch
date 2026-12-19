@@ -1,0 +1,120 @@
+"""Disposable Pi filesystem checks. This fixture policy is never a launcher policy."""
+import json
+from pathlib import Path
+import selectors
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+# Limit the experiment to synthetic paths. No actual user data is requested.
+PROFILE = """
+(version 1)
+(allow default)
+(deny network*)
+(deny file-read* file-write* (subpath (param "ROOT")))
+(allow file-read* (subpath (param "WORK")) (subpath (param "PUBLIC")))
+(allow file-read* file-write* (subpath (param "OUTPUT")) (subpath (param "HOME")))
+"""
+
+TOOLS = r"""
+import assert from 'node:assert/strict';
+import {pathToFileURL} from 'node:url';
+const [base,mode] = process.argv.slice(1);
+const tool = name => import(pathToFileURL(base + '/' + name + '.js'));
+const {createReadTool} = await tool('read');
+const {createWriteTool} = await tool('write');
+const {createBashTool} = await tool('bash');
+const cwd = process.cwd();
+const read = path => createReadTool(cwd).execute('read', {path});
+const write = path => createWriteTool(cwd).execute('write', {path, content:'42'});
+const bash = command => createBashTool(cwd).execute('bash', {command, timeout:3});
+const content = result => result.content[0].text.trim();
+assert.equal(content(await read('inputs/data')), '42');
+assert.equal(content(await bash('/bin/cat inputs/data')), '42');
+await write('output/result');
+assert.equal(content(await read('output/result')), '42');
+console.log('PASS', mode, 'Pi read, write and Bash via logical paths');
+const secret = '../private/control';
+if (mode === 'host') {
+  assert.equal(content(await read(secret)), 'private');
+  assert.equal(content(await bash('/bin/cat ../private/control')), 'private');
+  await write('inputs/trial');
+} else {
+  const denied = /EPERM|EACCES|operation not permitted|permission denied/i;
+  await assert.rejects(read(secret), denied);
+  await assert.rejects(write('inputs/trial'), denied);
+  await assert.rejects(bash('/bin/cat ../private/control'), denied);
+  await assert.rejects(bash('echo 1 > inputs/trial'), denied);
+  console.log('PASS sandbox sibling denied and input protected');
+}
+for (const result of [await read('../home/agent/auth.json'), await bash('/bin/cat ../home/agent/auth.json')])
+  assert.equal(JSON.parse(content(result)).fixture, 'synthetic');
+console.log('BOUNDARY',mode,'Pi read and Bash can see the fake credential granted to Pi');
+"""
+
+
+def rpc(command, **options):
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True, **options) as child:
+        try:
+            child.stdin.write('{"id":"probe","type":"get_state"}\n')
+            child.stdin.flush()
+            with selectors.DefaultSelector() as selector:
+                selector.register(child.stdout, selectors.EVENT_READ)
+                if not selector.select(10):
+                    raise TimeoutError('Pi RPC get_state')
+                line = child.stdout.readline()
+            if not line:
+                raise RuntimeError('Pi exited before get_state')
+            reply = json.loads(line)
+            if (reply.get('id'), reply.get('command'), reply.get('success')) != ('probe', 'get_state', True):
+                raise RuntimeError('Invalid Pi response')
+        finally:
+            child.terminate()
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                child.kill()
+
+
+def audit(root):
+    pi = Path(shutil.which('pi')).resolve(strict=True)
+    # Probe the installed Homebrew CLI and its matching SDK, with no npm installs.
+    sdk = (pi.parent.parent / 'libexec/bin/pi').resolve(strict=True).parents[1] / 'core/tools'
+    node = Path(shutil.which('node')).resolve(strict=True)
+    paths = dict(ROOT=root, HOME=root/'home', PUBLIC=root/'public',
+                 WORK=root/'work', OUTPUT=root/'work/output')
+    home, work = paths['HOME'], paths['WORK']
+    for path in (home/'agent', paths['OUTPUT'], paths['PUBLIC'], root/'private'):
+        path.mkdir(parents=True)
+    (home/'agent/auth.json').write_text('{"fixture":"synthetic"}')
+    (root/'private/control').write_text('private')
+    (paths['PUBLIC']/'data').write_text('42')
+    (work/'inputs').symlink_to(paths['PUBLIC'], target_is_directory=True)
+    env = dict(PATH=f'{node.parent}:/usr/bin:/bin', HOME=str(home), TMPDIR=str(home),
+               PI_CODING_AGENT_DIR=str(home/'agent'), PI_OFFLINE='1')
+    cli = [pi, '--mode', 'rpc', '--no-session', '--offline', '--no-approve',
+           '--no-context-files', '--no-skills', '--no-extensions', '--no-mcp',
+           '--no-prompt-templates', '--no-themes', '--tools', 'read,bash,edit,write,grep,find,ls']
+    sandbox = ['/usr/bin/sandbox-exec', *(f'-D{k}={v}' for k,v in paths.items()), '-p', PROFILE]
+    for mode, prefix in [('host', []), ('sandbox', sandbox)]:
+        rpc(prefix + cli, cwd=work, env=env)
+        print('PASS', mode, 'Pi get_state', flush=True)
+        subprocess.run([*prefix, node, '--input-type=module', '-e', TOOLS, sdk, mode],
+                       cwd=work, env=env, timeout=15, check=True)
+        trial = paths['PUBLIC']/'trial'
+        if mode == 'host':
+            trial.unlink()
+        if trial.exists() or (paths['OUTPUT']/'result').read_text() != '42':
+            raise RuntimeError('Host output/input verification failed')
+        (paths['OUTPUT']/'result').unlink()
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory(prefix='scid-pi-') as directory:
+        try:
+            audit(Path(directory).resolve())
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            sys.exit(f'INCOMPLETE: {str(error)[:240]}')
