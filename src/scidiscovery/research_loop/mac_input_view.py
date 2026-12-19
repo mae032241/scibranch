@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
 import unicodedata
 
@@ -386,6 +387,26 @@ def _check_writes(plan, context):
             if inventory.link_facts[path] > 1 and path not in plan.protected and not any(
                     path.is_relative_to(root) for root in plan.live_readonly):
                 raise UnsupportedExecution('A writable slot contains an unqualified hard link')
+
+
+def additional_writes(plan, sources, targets, options, context):
+    roots = options.get('sandbox_workspace_write', {}).get('writable_roots', [])
+    if not roots:
+        return plan
+    job = sources['job']
+    if options['workspace'] != 'workspace-write' or job.get('formal_review') or sources.get('author'):
+        raise UnsupportedExecution('Additional writable roots conflict with restricted task scope')
+    protected = {sources['root'], Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(),
+                 Path(os.environ.get('CODEX_HOME', Path.home() / '.codex')).resolve(), *targets}
+    if job.get('public_root'):
+        protected.add(Path(job['public_root']))
+    extra = tuple(dict.fromkeys(views._exact(path) for path in roots))
+    for path in extra:
+        if (not path.is_dir() or any(p.is_relative_to(path) or path.is_relative_to(p)
+                for p in protected) or Path.home().is_relative_to(path)):
+            raise UnsupportedExecution('Additional writable directory overlaps a protected location')
+    _check_writes(replace(plan, write_slots=extra), context)
+    return replace(plan, write_slots=(*plan.write_slots, *extra))
 
 
 def managed_executor(job, policy):

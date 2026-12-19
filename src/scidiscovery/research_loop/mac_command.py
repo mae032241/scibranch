@@ -21,7 +21,14 @@ _BASE = """(version 1)
 """
 
 
-def command_prefix(*, read, write, protected, output=None, hidden=()):
+_NETWORK = """(allow network-outbound (remote tcp) (remote udp) (literal "/private/var/run/mDNSResponder"))
+(allow file-read* (literal "/private/etc/hosts") (literal "/private/etc/resolv.conf")
+    (literal "/private/var/run/resolv.conf") (literal "/private/var/run/mDNSResponder")
+    (literal "/private/etc/services") (subpath "/private/etc/ssl"))
+"""
+
+
+def command_prefix(*, read, write, protected, output=None, hidden=(), network=False):
     """Pass paths as parameters, never as Seatbelt language fragments."""
     writable = set(write)
     files = {output} if output else set()
@@ -31,6 +38,8 @@ def command_prefix(*, read, write, protected, output=None, hidden=()):
     parents = {parent for path in paths for parent in path.parents}
     names = {path: f'P{i}' for i, path in enumerate(sorted(paths | parents))}
     rules = [_BASE]
+    if network:
+        rules.append(_NETWORK)
 
     def add(operation, values, kind='subpath'):
         if values:
@@ -59,13 +68,12 @@ def python_environment(roots=None):
 
 def launch_facts(backend, sources, args, *, code_mounts, context):
     """Custom external commands receive one result file and no host login directory."""
-    options = backend.options or {}
+    from .backends import _native_options
+    options = _native_options(backend.options)
     job, work = sources['job'], sources['work']
-    if (backend.standard or job['experiment_mode'] != 'external' or options.get('network') is not False
-            or options.get('web') != 'disabled' or options.get('subagents')
-            or options.get('sandbox_workspace_write', {}).get('writable_roots')
+    if (backend.standard or options['web'] != 'disabled' or options['subagents']
             or (job.get('skill_binding') or {}).get('items') or args[:len(backend.launcher)] != backend.launcher):
-        raise UnsupportedExecution('Custom commands require offline external mode and explicit workspace permissions')
+        raise UnsupportedExecution('Custom commands cannot attest native tools or skills')
     record = sources['native']['record']
     output = views._exact(record / 'result.pending.json')
     start = len(backend.launcher)
@@ -76,18 +84,21 @@ def launch_facts(backend, sources, args, *, code_mounts, context):
         raise UnsupportedExecution('Custom command unavailable')
     runtime = {Path(program).resolve(strict=True)}
     runtime.update(Path(arg).resolve() for arg in backend.launcher[1:] if Path(arg).is_absolute() and Path(arg).is_file())
-    if Path(sys.executable).resolve() in runtime:
+    if Path(sys.executable).resolve() in runtime or sources['native'].get('experiment_launcher') is not None:
+        # Python enumerates the import root before opening its package.
+        runtime.update(views.experiment_import_roots())
         runtime.update(python_environment())
-        runtime.add(Path(__file__).resolve().parents[1])
     if any(path in (Path('/'), Path.home()) or sources['root'].is_relative_to(path)
            or path.is_relative_to(sources['root']) for path in runtime):
         raise UnsupportedExecution('Command runtime overlaps the private instance')
     with mac_input_view.task_view(sources, code_mounts=code_mounts, options=options, context=context) as (plan, targets):
+        plan = mac_input_view.additional_writes(plan, sources, (*targets, *runtime), options, context)
         hidden = [work / name for name in ('.git', '.agents', '.codex', '.pi', '.aws')]
         if sources['author'] is not None:
             hidden.append(work / 'science-task.json')
         prefix = command_prefix(read={work, *runtime, *targets}, write=plan.write_slots,
-                                protected=(*plan.protected, *plan.live_readonly), output=output, hidden=hidden)
+                                protected=(*plan.protected, *plan.live_readonly), output=output, hidden=hidden,
+                                network=options['network'])
         return dict(enforcement='mac_command', prefix=prefix, release_view=mac_input_view.retire)
 
 

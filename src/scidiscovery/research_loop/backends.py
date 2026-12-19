@@ -1051,7 +1051,7 @@ class Codex(Backend):
 
     def experiment_tool(self):
         # The macOS profile exposes exp through its own sandboxed shell.
-        if not self.standard or (sys.platform=='darwin' and self.app_server_transport
+        if not self.standard or (sys.platform=='darwin'
                 and (self.settings.get('execution_config') or {}).get('executor') in {'docker_execution:experiment', 'local_execution:command'}):
             return None
         capability=dict(server='scid_experiment',tool='exp')
@@ -1095,9 +1095,6 @@ class Codex(Backend):
                 raise ValueError('Codex input declaration belongs to another task')
             if not self.standard:
                 return mac_command.launch_facts(self, source_facts, args, code_mounts=selected_code, context=context)
-            if not self.app_server_transport:
-                from .experiments import UnsupportedExecution
-                raise UnsupportedExecution('macOS Codex requires explicit app-server permissions')
             return mac_codex.launch_facts(self, source_facts, home=home, args=args,
                 code_mounts=selected_code, context=context)
         return shared_input_views.load_wrap_facts(root,job,work,context=context,
@@ -1108,6 +1105,8 @@ class Codex(Backend):
         if view_facts.get('enforcement') == 'mac_codex_profile':
             from .experiments import UnsupportedExecution
             raise UnsupportedExecution('Native Codex profile requires verified metadata hooks')
+        if view_facts.get('enforcement') == 'mac_codex_exec':
+            return view_facts['command']
         if view_facts.get('enforcement') == 'mac_command':
             return [*view_facts['prefix'], *args]
         return shared_input_views.wrap_from_facts(view_facts,args)

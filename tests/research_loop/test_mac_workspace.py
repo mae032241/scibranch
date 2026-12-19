@@ -837,3 +837,44 @@ def test_explicit_additional_write_is_scoped(worker, tmp_path):
     assert rules[str(extra)] == 'write'
     assert str(extra.parent) not in rules
     mac_input_view.retire(facts['root'], facts['work'])
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='macOS retained exec transport')
+@pytest.mark.parametrize('resume', [False, True])
+def test_retained_exec_preserves_transport_and_scopes_permissions(worker, tmp_path, resume):
+    from scidiscovery.research_loop import backends, native_app_server
+    from scidiscovery.research_loop.storage_policy import Deadline
+    facts, _ = worker
+    work = facts['work']
+    binary = tmp_path / 'codex'
+    binary.touch(mode=0o700)
+    home = tmp_path / 'home'
+    home.mkdir()
+    backend = backends.Codex(dict(native_launcher_argv=[str(binary)], native_options=None),
+                             schema_transport='prompt')
+    profile = dict(model='fixture')
+    pending = tmp_path / 'pending'
+    args = backend.launch(profile, work, pending, None, 'test')
+    if resume:
+        args, _ = backend.resume(args, profile, work, pending, None, dict(thread_id='thread-1'))
+    info = backend.load_launch_facts(facts['root'], facts['job'], work, home=home, args=args,
+        context=Deadline(10), selected_code=[], source_facts=facts, policy=facts['policy'])
+    try:
+        command = backend.wrap_launch(args, info)
+        assert command[:2] == [str(binary), 'exec']
+        parsed = native_app_server.invocation(command)
+        assert parsed['ignore_user_config'] and parsed['sandbox'] is None
+        assert parsed['resumed'] == ('thread-1' if resume else None)
+        rules = parsed['config']['permissions']['scid-native']
+        assert rules['network']['enabled'] is False
+        assert rules['filesystem'][str(work / 'inputs')] == 'read'
+    finally:
+        info['release_view'](facts['root'], work)
+
+
+def test_custom_command_network_is_opt_in():
+    from scidiscovery.research_loop.mac_command import command_prefix
+    for enabled in (False, True):
+        profile = command_prefix(read=set(), write=set(), protected=(), network=enabled)[-1]
+        assert ('network-outbound' in profile) is enabled
+        assert ('mDNSResponder' in profile) is enabled

@@ -1,5 +1,4 @@
 """Compile one native input view to a process-local Codex permission profile."""
-from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -39,26 +38,6 @@ def permission_flags(work, targets, plan, *, executable, network):
             '-c', 'default_permissions='+json.dumps(PROFILE)]
 
 
-def _additional_writes(plan, sources, targets, options, context):
-    roots = options.get('sandbox_workspace_write', {}).get('writable_roots', [])
-    if not roots:
-        return plan
-    job = sources['job']
-    if options['workspace'] != 'workspace-write' or job.get('formal_review') or sources.get('author'):
-        raise UnsupportedExecution('Additional writable roots conflict with restricted task scope')
-    protected = {sources['root'], Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(),
-                 Path(os.environ.get('CODEX_HOME', Path.home() / '.codex')).resolve(), *targets}
-    if job.get('public_root'):
-        protected.add(Path(job['public_root']))
-    extra = tuple(dict.fromkeys(views._exact(path) for path in roots))
-    for path in extra:
-        if (not path.is_dir() or any(p.is_relative_to(path) or path.is_relative_to(p)
-                for p in protected) or Path.home().is_relative_to(path)):
-            raise UnsupportedExecution('Additional writable directory overlaps a protected location')
-    mac_input_view._check_writes(replace(plan, write_slots=extra), context)
-    return replace(plan, write_slots=(*plan.write_slots, *extra))
-
-
 def prepare(sources, *, code_mounts, options, executable, context=None, skills=()):
     """Preflight the task scope before any native submission."""
     binding = sources['job'].get('skill_binding') or {}
@@ -78,7 +57,7 @@ def prepare(sources, *, code_mounts, options, executable, context=None, skills=(
                 raise UnsupportedExecution('The exp runtime overlaps the private instance')
             targets = (*targets, *sorted(runtime))
         targets = (*targets, *(Path(row['path']).parent for row in skills))
-        plan = _additional_writes(plan, sources, targets, options, context)
+        plan = mac_input_view.additional_writes(plan, sources, targets, options, context)
         return permission_flags(sources['work'], targets, plan, executable=executable,
                                 network=options['network'])
 
@@ -177,9 +156,16 @@ def _check_skills(command, work, env, skills, timeout):
 def launch_facts(backend, sources, *, home, args, code_mounts, context):
     """Qualify inherited settings and resolve the actual executable."""
     from . import native_app_server
+    from .backends import _native_options
+    legacy = backend.options is None
+    options = _native_options(None) if legacy else backend.options
+    if legacy:
+        # Retained exec sessions do not have a frozen app-server transport.
+        args = [*args[:2], '--ignore-user-config', '-c', 'web_search="disabled"',
+                '-c', 'features.apps=false', '-c', 'features.plugins=false', *args[2:]]
     declaration = native_app_server.invocation(args)
     if (not declaration['ignore_user_config'] or declaration['cwd'] != str(sources['work'])
-            or declaration['sandbox'] != backend.options['workspace']):
+            or declaration['sandbox'] != options['workspace']):
         raise UnsupportedExecution('Codex invocation differs from the assigned workspace')
     _check_home(home)
     program = shutil.which(backend.launcher[0])
@@ -187,8 +173,15 @@ def launch_facts(backend, sources, *, home, args, code_mounts, context):
         raise UnsupportedExecution('The selected Codex executable is unavailable')
     binary = Path(program).resolve(strict=True)
     skills = _selected_skills(sources, Path(home), context)
-    flags = prepare(sources, skills=skills, code_mounts=code_mounts, options=backend.options,
+    flags = prepare(sources, skills=skills, code_mounts=code_mounts, options=options,
                     executable=binary, context=context)
+    if legacy:
+        try:
+            return dict(enforcement='mac_codex_exec', release_view=mac_input_view.retire,
+                        command=profile_command(args, flags, binary))
+        except BaseException:
+            mac_input_view.retire(sources['root'], sources['work'])
+            raise
     return dict(enforcement='mac_codex_profile', release_view=mac_input_view.retire,
                 binary=binary, flags=flags, home=Path(home), skills=skills)
 
