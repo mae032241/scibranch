@@ -264,14 +264,14 @@ def prepare_from_facts(root, step, record, work, home, args, *, resume_position,
         if settings.get('project')!=project:
             raise e.IntegrityError('Project native policy differs from its frozen job')
         value['project']=project
-    if sys.platform == 'darwin':
+    if sys.platform == 'darwin' and job.get('experiment_mode') == 'local':
         from . import mac_input_view, worker_execution_bridge
-        if mac_input_view.managed_docker(job, settings):
-            # The Docker adapter owns dispatch. Never grant a local subprocess
-            # just to satisfy the bridge's LocalExecution callback interface.
-            value['executor']='docker_execution:experiment'
-            _save_permissions(snapshot, value)
-            return list(args),worker_execution_bridge.docker_only
+        executor = mac_input_view.managed_executor(job, settings)
+        if executor is None:
+            raise e.UnsupportedExecution('Unsupported macOS executor or interpreter')
+        value['executor'] = executor
+        _save_permissions(snapshot, value)
+        return list(args), worker_execution_bridge.mac_launcher(executor)
     public=Path(job['public_root'])
     native_args=list(args)
     try:

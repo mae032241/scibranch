@@ -1052,7 +1052,7 @@ class Codex(Backend):
     def experiment_tool(self):
         # The macOS profile exposes exp through its own sandboxed shell.
         if not self.standard or (sys.platform=='darwin' and self.app_server_transport
-                and (self.settings.get('execution_config') or {}).get('executor')=='docker_execution:experiment'):
+                and (self.settings.get('execution_config') or {}).get('executor') in {'docker_execution:experiment', 'local_execution:command'}):
             return None
         capability=dict(server='scid_experiment',tool='exp')
         if self._workspace_shell_supported():capability['shell_tool']='shell'

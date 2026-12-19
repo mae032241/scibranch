@@ -482,7 +482,7 @@ def test_live_handoff_fixture_uses_nonparent_and_published_original(tmp_path, mo
     assert not mac_input_view.registered(root, c.workspace(root, 6))
 
 
-def test_managed_worker_requires_frozen_docker_and_exact_launcher(worker):
+def test_managed_worker_requires_bound_executor_and_exact_launcher(worker):
     from scidiscovery.research_loop import worker_execution_bridge as bridge
     from scidiscovery.research_loop.experiments import UnsupportedExecution
     facts, _ = worker
@@ -493,7 +493,7 @@ def test_managed_worker_requires_frozen_docker_and_exact_launcher(worker):
     facts = dict(facts, job=job, policy=policy)
     with pytest.raises(UnsupportedExecution, match='Unsupported native'):
         with mac_input_view.task_view(facts, code_mounts=[], options=options):
-            pytest.fail('A local subprocess must not inherit the host Worker environment')
+            pytest.fail('An unbound interpreter must not receive a Worker view')
     policy['execution_config']['executor'] = 'docker_execution:experiment'
     with pytest.raises(UnsupportedExecution, match='task-bound'):
         with mac_input_view.task_view(facts, code_mounts=[], options=options):

@@ -381,9 +381,18 @@ def _check_writes(plan, context):
                 raise UnsupportedExecution('A writable slot contains an unqualified hard link')
 
 
-def managed_docker(job, policy):
-    return (job.get('experiment_mode') == 'local' and (policy or {}).get('experiment_mode') == 'local'
-            and ((policy or {}).get('execution_config') or {}).get('executor') == 'docker_execution:experiment')
+def managed_executor(job, policy):
+    import sys
+    if job.get('experiment_mode') != 'local' or (policy or {}).get('experiment_mode') != 'local':
+        return None
+    selected = policy.get('execution_config') or {}
+    executor = selected.get('executor')
+    if executor == 'docker_execution:experiment':
+        return executor
+    if (executor == 'local_execution:command' and job.get('project') is None
+            and selected.get('configuration', {}).get('run_argv') == [sys.executable]):
+        return executor
+    return None
 
 
 @contextmanager
@@ -391,7 +400,7 @@ def task_view(sources, *, code_mounts, options, context=None):
     """Prepare one task under its owner lease, retiring failures before launch."""
     from . import access_plan, budget_notice
     job, work = sources['job'], sources['work']
-    managed = managed_docker(job, sources.get('policy'))
+    managed = managed_executor(job, sources.get('policy')) is not None
     worker = job.get('role') == 'W'
     review = bool(job.get('formal_review'))
     if review and (job.get('role') != 'A' or job.get('purpose') != 'formal_review'):
@@ -429,7 +438,7 @@ def task_view(sources, *, code_mounts, options, context=None):
     if client and (worker or launcher is not None):
         if (options['workspace'] != 'workspace-write' or launcher != work/views.EXPERIMENT_BIN/'exp'
                 or not stat.S_ISREG(views._exact(launcher).lstat().st_mode)):
-            raise UnsupportedExecution('Managed Docker Worker requires its task-bound exp launcher')
+            raise UnsupportedExecution('Managed task requires its task-bound exp launcher')
         protected += (launcher.parent,)
     plan = replace(plan, protected=protected)
     binding = views._load_dynamic_binding(sources['root'], work)
@@ -460,3 +469,23 @@ def _read_targets(work, entries, plan, context):
                 raise UnsupportedExecution('A read grant would expose the instance')
             targets.add(source)
     return tuple(sorted(targets))
+
+
+def registered_sources(root, work):
+    """Recheck the host registration before sharing the view with an experiment."""
+    store = views._exact(views._binding(root, work).parent / 'mac-inputs')
+    contracts.regular(views._exact(store / 'ready'))
+    record = contracts.read(contracts.regular(views._exact(store / 'bindings.json')))
+    if (record.get('version') != 2 or record['workspace'] != views._identity(work)
+            or os.path.lexists(store / 'retiring')):
+        raise ValueError('Inactive experiment input view')
+    targets = set()
+    for name, (original, identity) in record['sources'].items():
+        logical, source = Path(name), Path(original)
+        if not _logical_input(work, logical) or _source_id(source) != identity:
+            raise ValueError('Registered experiment input changed')
+        if source != logical:
+            views._exact(logical.parent)
+            _check_link(logical, record['links'][name], source)
+        targets.add(source)
+    return targets

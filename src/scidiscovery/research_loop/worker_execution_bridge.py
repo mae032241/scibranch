@@ -2446,14 +2446,23 @@ def docker_only(*args, **kwargs):
     raise UnsupportedExecution('Docker dispatch cannot launch a local scientific process')
 
 
-def _docker_bridge(work, digest, parent, ready):
+def mac_launcher(executor):
+    if executor == 'docker_execution:experiment':
+        return docker_only
+    if executor == 'local_execution:command':
+        from .mac_command import local_python
+        return local_python
+    raise ValueError('Unknown macOS bridge executor')
+
+
+def _mac_bridge(work, digest, parent, ready):
     from . import public_output
     work=Path(work)
     server,initial=_server(work/SUBMISSION_DIRECTORY, work/'work/experiment-config.json',
                            work, docker_only, None, None)
-    if (server.config_sha256!=digest or
-            server.configuration['execution_interface']['executor']!='docker_execution:experiment'):
-        raise ValueError('Original Docker bridge configuration changed')
+    if server.config_sha256 != digest:
+        raise ValueError('Original macOS bridge configuration changed')
+    server.launch = mac_launcher(server.configuration['execution_interface']['executor'])
     server.diagnostic_clean=public_output.cleaner(server.root)
     _bridge_process(server,initial,int(parent),int(ready))
 
@@ -2467,9 +2476,8 @@ def serve(directory, config_path, work, *, launch, environment=None, diagnostic_
     server,initial=_server(directory,config_path,work,launch,environment,diagnostic_clean)
     directory,record,identity=server.directory,server.record,server.identity
     darwin=sys.platform=='darwin'
-    if darwin and (launch is not docker_only or environment or
-            server.configuration['execution_interface']['executor']!='docker_execution:experiment'):
-        raise ValueError('macOS bridge requires the managed Docker executor')
+    if darwin and (environment or launch is not mac_launcher(server.configuration['execution_interface']['executor'])):
+        raise ValueError('macOS bridge requires the selected managed executor')
     read_ready,write_ready=os.pipe()
     parent_pid=os.getpid()
     child=None
@@ -2477,7 +2485,7 @@ def serve(directory, config_path, work, *, launch, environment=None, diagnostic_
         if darwin:
             # Start a fresh interpreter. No inherited locks, callbacks or local launch closure.
             child=subprocess.Popen([sys.executable,'-I','-c',
-                'import sys; from scidiscovery.research_loop.worker_execution_bridge import _docker_bridge; _docker_bridge(*sys.argv[1:])',
+                'import sys; from scidiscovery.research_loop.worker_execution_bridge import _mac_bridge; _mac_bridge(*sys.argv[1:])',
                 str(server.work),server.config_sha256,str(parent_pid),str(write_ready)],
                 stdin=subprocess.PIPE,pass_fds=(write_ready,),start_new_session=True)
             pid=child.pid

@@ -77,3 +77,85 @@ def test_local_source_contract_unknown_originals_and_unknown_execution_do_not_up
     adapter=e.load(config,path=path);metadata=adapter.acceptance_metadata(descriptor,command_options=dict(experiment_directory=str(outside)))
     view=adapter.input_sources(descriptor,metadata)
     assert view['files']==[dict(name='run.py',origin=dict(kind='unknown'))]
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin execution policy')
+def test_mac_python_uses_frozen_code_and_call_output(local_scene, monkeypatch):
+    from scidiscovery.research_loop import mac_input_view, mac_command, shared_input_views as views
+    from scidiscovery.research_loop.local_experiments import artifact_directory
+    root, job, config, path = local_scene
+    directory, script = authored(root)
+    work = c.workspace(root, 2)
+    facts = views.load_source_facts(root, job, work, policy=c.settings(root))
+    facts['native']['experiment_launcher'] = views.prepare_experiment_launcher(work, [sys.executable, '-m',
+        'scidiscovery.research_loop.worker_execution_bridge', '--submission-directory',
+        str(work / bridge.SUBMISSION_DIRECTORY), '--same-turn-wait', '--'])
+    monkeypatch.setattr(LocalExecution, '_execute', lambda *args: None)
+    with mac_input_view.task_view(facts, code_mounts=[], options=dict(workspace='workspace-write', web='disabled')):
+        result = e.dispatch(config, script, mechanism=research(root, '1'),
+                            command_options=dict(experiment_directory=str(directory)))
+        accepted = e.Records(config).accepted(result['call_id'])
+        original = script.read_bytes()
+        script.write_text('raise RuntimeError("unaccepted draft")')
+        output = artifact_directory(config, result['call_id'])
+        output.mkdir(parents=True)
+        body = {key: value for key, value in config.items() if key != 'execution_interface'}
+        command, cwd, finish_call = mac_command.local_python(body, accepted, accepted['command'], accepted['cwd'])
+        try:
+            assert command[:2] == ['/usr/bin/env', '-i'] and '/usr/bin/sandbox-exec' in command
+            assert Path(command[-1]).read_bytes() == original
+            assert (Path(cwd) / 'artifacts').samefile(output)
+            assert (Path(cwd) / '../../inputs/global/objective.md').is_file()
+        finally:
+            finish_call(0, True, True)
+        assert not Path(cwd).exists() and output.is_dir()
+    mac_input_view.retire(root, work)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != 'darwin', reason='requires real Darwin Seatbelt')
+def test_mac_python_bridge_executes_without_inheriting_host_access(local_scene, monkeypatch):
+    import subprocess
+    from scidiscovery.research_loop import mac_input_view, shared_input_views as views
+    from scidiscovery.research_loop.local_experiments import artifact_directory
+    root, job, config, path = local_scene
+    work = c.workspace(root, 2)
+    _, script = authored(root)
+    monkeypatch.setenv('SCID_FIXTURE_PRIVATE', 'must not reach the experiment')
+    script.write_text('''import json, os, sys
+from pathlib import Path
+assert "SCID_FIXTURE_PRIVATE" not in os.environ
+objective = Path("../../inputs/global/objective.md")
+assert "supplied experiment" in objective.read_text()
+try:
+    Path(sys.argv[1]).read_bytes()
+except PermissionError:
+    pass
+else:
+    raise RuntimeError("private settings readable")
+try:
+    objective.open("ab").close()
+except PermissionError:
+    pass
+else:
+    raise RuntimeError("input writable")
+Path("artifacts/answer").write_text("42")
+Path("artifacts/result.json").write_text(json.dumps(dict(version=1, metrics=[],
+    outputs=[dict(path="artifacts/answer",label="answer")], candidates=[])))
+''')
+    facts = views.load_source_facts(root, job, work, policy=c.settings(root))
+    directory = work / bridge.SUBMISSION_DIRECTORY
+    launcher = views.prepare_experiment_launcher(work, [sys.executable, '-m',
+        'scidiscovery.research_loop.worker_execution_bridge', '--submission-directory',
+        str(directory), '--same-turn-wait', '--'])
+    facts['native']['experiment_launcher'] = launcher
+    with mac_input_view.task_view(facts, code_mounts=[], options=dict(workspace='workspace-write', web='disabled')):
+        with bridge.serve(directory, path, work, launch=bridge.mac_launcher('local_execution:command')):
+            result = subprocess.run([launcher, 'run', '--script', 'code/revision/run.py',
+                '--experiment-dir', 'experiments/revision', '--new-plan', '--research', research_path(root, '1'),
+                '--', str(root/'settings.json')], cwd=work, timeout=30, capture_output=True, text=True)
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            receipt = json.loads(result.stdout)
+            assert receipt['status'] == 'known_success', receipt
+            assert (artifact_directory(config, receipt['call_id']) / 'answer').read_text() == '42'
+    mac_input_view.retire(root, work)
