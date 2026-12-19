@@ -123,6 +123,10 @@ def test_author_closeout_transport_retains_original_evidence(tmp_path, monkeypat
         readers.append(reader)
         return os.fdopen(write_fd, 'wb')
 
+    # The prompt sink never execs its argv. Keep the full input and mount
+    # plan, but do not require a host namespace to capture a synthetic stdin.
+    from scidiscovery.research_loop import shared_input_views
+    monkeypatch.setattr(shared_input_views, 'ensure_capability', lambda **kwargs: 'capture-only')
     real_popen = native.subprocess.Popen
 
     class CaptureProcess:
@@ -130,7 +134,7 @@ def test_author_closeout_transport_retains_original_evidence(tmp_path, monkeypat
         returncode = 0
 
         def __new__(cls, args, **kwargs):
-            # The shared subprocess module also serves the real readonly-mount capability probe.
+            # Keep unrelated subprocesses outside the capture.
             if '--output-last-message' not in args:
                 return real_popen(args, **kwargs)
             return super().__new__(cls)

@@ -1727,6 +1727,9 @@ def run_native(root: Path, step: int, attempt=0):
             and (requester_outcome.get('technical_diagnostic') or {}).get('original_call_state')!='not_submitted'
             and (requester_outcome.get('native_activity_observed') is True
                 or requester_outcome.get('terminal_observed') is True)))
+    if sys.platform == 'darwin' and author_context_facts is not None:
+        from .access_plan import AUTHOR_TASK
+        prompt = f'Use {AUTHOR_TASK} for all references to science-task.json in this author turn.\n' + prompt
     home = execution.home(root, step, attempt)
     home.mkdir(parents=True, exist_ok=True)
     backend.bind_attempt(home,work,resume_session)

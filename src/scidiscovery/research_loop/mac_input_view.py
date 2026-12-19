@@ -72,6 +72,14 @@ def _source_id(path):
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
 
 
+def _logical_input(work, path):
+    if '..' in path.parts or not path.is_relative_to(work):
+        return False
+    parts = path.relative_to(work).parts
+    return ((len(parts) >= 2 and parts[0] == 'inputs') or
+            (len(parts) >= 5 and parts[:2] == ('work', 'execution-results') and parts[3] == 'outputs'))
+
+
 def _layout(work, entries):
     """Validate the complete logical tree before touching the workspace."""
     base = work / 'inputs'
@@ -80,14 +88,14 @@ def _layout(work, entries):
     names = {}
     for entry in entries:
         path, source = entry.destination, entry.source
-        if (not path.is_relative_to(base) or path == base or '..' in path.parts
+        if (not _logical_input(work, path)
                 or path in leaves or (source != path and
                 (source.is_relative_to(work) or work.is_relative_to(source)))):
             raise ValueError('Invalid or overlapping input binding')
         if source == path:
             contracts.regular(views._exact(source))
         leaves[path] = source
-        dirs.update(p for p in path.parents if p.is_relative_to(base))
+        dirs.update(p for p in path.parents if p != work and p.is_relative_to(work))
     if dirs.intersection(leaves):
         raise ValueError('Input link cannot contain other bindings')
     for path in [*dirs, *leaves]:
@@ -115,6 +123,11 @@ def _inventory(base, leaves, dirs):
             if child not in dirs or not stat.S_ISDIR(child.lstat().st_mode):
                 raise ValueError('Unregistered workspace input')
             pending.append(child)
+    # The host can publish additional results here while the Agent runs.
+    # Pin each selected ancestor without claiming unrelated live siblings.
+    for directory in dirs:
+        if not directory.is_relative_to(base):
+            directories[str(directory)] = views._identity(views._exact(directory))
     return directories
 
 
@@ -251,8 +264,13 @@ def prepare(sources, plan, *, context=None):
     # Only expose an already public parent original when its identity matches.
     originals_by_step = {node.source.name: node.source / 'scientific-original.json' for node in nodes}
     for entry in plan.inputs:
+        if entry.kind == 'wake':
+            if not entry.destination.is_relative_to(work / 'work/execution-results'):
+                raise ValueError('Wake binding escaped the live result directory')
+            entries.append(entry)
+            continue
         relative = entry.destination.relative_to(work / 'inputs')
-        if (len(relative.parts) == 3 and relative.parts[0] == 'parents'
+        if (entry.kind != 'author' and len(relative.parts) == 3 and relative.parts[0] == 'parents'
                 and relative.name == 'conclusion.json' and relative.parts[1] in originals_by_step):
             public = contracts.regular(views._exact(originals_by_step[relative.parts[1]]))
             if not views._exact(entry.source).samefile(public):
@@ -319,7 +337,8 @@ def retire(root, work):
     sources = record['sources']
     paths = sorted(map(Path, sources))
     directories = set(map(Path, record['directories']))
-    if (any(not p.is_relative_to(work / 'inputs') or '..' in p.parts for p in paths)
+    if (any(not _logical_input(work, p) for p in paths)
+            or any(not p.is_relative_to(work) or '..' in p.parts for p in directories)
             or record['directories'] != _inventory(work / 'inputs', set(paths), directories)):
         raise ValueError('Workspace changed before input retirement')
     marker = store / 'retiring'
@@ -377,31 +396,37 @@ def task_view(sources, *, code_mounts, options, context=None):
     review = bool(job.get('formal_review'))
     if review and (job.get('role') != 'A' or job.get('purpose') != 'formal_review'):
         raise UnsupportedExecution('Formal review requires a dedicated assessment task')
-    # The controller validates the closeout boundary and sources before launch.
-    # The catalogue is a regular input binding, never a writable delivery slot.
-    closeout = (job.get('role') == 'A' and job.get('purpose') == 'closeout'
-                and bool(job.get('closeout_begin')) and job.get('delivery_sources') is not None)
-    if ((not worker and not review and not closeout and job.get('purpose'))
-            or (not worker and (job.get('final_report') or (job.get('final_only') and not closeout)))
-            or (sources['native'].get('experiment_launcher') is not None and not (worker and managed))
-            or (job.get('experiment_mode') != 'external' and not managed)
-            or sources['wake'] or sources['author'] is not None
-            or options.get('subagents') or options.get('web') != 'disabled'
-            or options.get('sandbox_workspace_write', {}).get('writable_roots')):
+    # Contracts already bind consultation and report provenance. The runtime
+    # checks the requested surfaces, independent of the scheduling reason.
+    if job.get('purpose') == 'closeout' and not job.get('closeout_begin'):
+        raise UnsupportedExecution('Missing accepted closeout')
+    if job.get('final_only') and not (job.get('closeout_begin') or job.get('final_report')):
+        raise UnsupportedExecution('Missing final assessment source')
+    if (options.get('subagents') or options.get('web') != 'disabled'
+            or options.get('sandbox_workspace_write', {}).get('writable_roots')
+            or (job.get('experiment_mode') != 'external' and not managed)):
         raise UnsupportedExecution('Unsupported native macOS task or permissions')
+    intent = sources['native']['intent']
+    launcher = sources['native'].get('experiment_launcher')
+    client = managed and sources['author'] is None and intent.get('output_repair') is None
+    if launcher is not None:
+        from .native import _review_probe_intent, _extract_probe_intent
+        if not client or not (worker or _review_probe_intent(job, intent) or _extract_probe_intent(job, intent)):
+            raise UnsupportedExecution('Unexpected experiment client for this task')
     plan = access_plan.preview(sources, code_mounts=code_mounts, workspace=options['workspace'])
     if review:
         # The controller already validated the frozen subject. Keep the
         # platform projection within its exact materials and compiler export.
         allowed = {work / row['path'] for row in (*job['global_materials'], *job['direct_materials'])}
         allowed.update(destination for _, _, _, destination, _ in sources['review_code'])
+        if sources['author'] is not None:
+            allowed.add(work / access_plan.AUTHOR_TASK)
         if plan.history is not None or {entry.destination for entry in plan.inputs} != allowed:
             raise UnsupportedExecution('Formal review view differs from its selected inputs')
     attempt = sources['native']['intent'].get('attempt', 0)
     protected = (*plan.protected, work / 'work/.turn-input',
                  *(budget_notice.metadata_path(work, number) for number in range(attempt + 1)))
-    if managed and worker:
-        launcher = sources['native'].get('experiment_launcher')
+    if client and (worker or launcher is not None):
         if (options['workspace'] != 'workspace-write' or launcher != work/views.EXPERIMENT_BIN/'exp'
                 or not stat.S_ISREG(views._exact(launcher).lstat().st_mode)):
             raise UnsupportedExecution('Managed Docker Worker requires its task-bound exp launcher')
@@ -428,7 +453,7 @@ def _read_targets(work, entries, plan, context):
     targets = set()
     for entry in entries:
         source = views._exact(entry.source)
-        if not entry.destination.is_relative_to(work / 'inputs') or not entry.destination.samefile(source):
+        if not _logical_input(work, entry.destination) or not entry.destination.samefile(source):
             raise UnsupportedExecution('Unverified input view entry')
         if not source.is_relative_to(work):
             if work.is_relative_to(source):

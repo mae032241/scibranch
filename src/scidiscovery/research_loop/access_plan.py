@@ -7,6 +7,7 @@ from . import accepted_prefix, shared_input_views as views
 # These slots describe generated materials only. A writable parent does not
 # protect controls that will be published later. Keep exclusions explicit.
 SCIENTIFIC_SLOTS = ('work', 'artifacts', 'experiments')
+AUTHOR_TASK = 'inputs/science-task.json'
 CONTROL_FILES = ('science-task.json', 'conclusion.json', 'science-result.schema.json',
     'work/experiment-config.json', 'work/science-resume.json',
     'work/author-closeout-science.json', 'work/author-closeout-facts.json',
@@ -63,5 +64,8 @@ def preview(sources, *, code_mounts, workspace):
             raise UnsupportedExecution('Expected an absolute input source without traversal')
         if any(entry.source.is_relative_to(slot) or slot.is_relative_to(entry.source) for slot in slots):
             raise UnsupportedExecution('Input source overlaps a requested write slot')
+        if entry.kind == 'author' and entry.destination == work / 'science-task.json':
+            # No overlay mounts on Darwin. Keep the sealed control file intact.
+            entry = views.InputBinding(work / AUTHOR_TASK, entry.source, 'author_task')
         inputs.append(entry)
     return AccessPlan(tuple(inputs), history, tuple(slots), protected, live)

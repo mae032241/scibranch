@@ -724,3 +724,67 @@ def test_closeout_assessment_uses_frozen_catalogue(tmp_path, final_only):
         assert not any(scene.is_relative_to(path) for path in targets)
     mac_input_view.retire(scene, work)
     c._validate_inputs(scene, work, job)
+
+
+@pytest.mark.parametrize('role,intent', [('H','revise_h'), ('A','review'), ('E','extract')])
+def test_consultation_inputs(scene, role, intent):
+    finish(scene, 1, 'W', [], stage_intent=intent)
+    job = c.build_job(scene, 2, role, [1], evidence_return={'role':'W','step':1})
+    work = c.workspace(scene, 2)
+    facts = views.load_source_facts(scene, job, work)
+    assert job['purpose'] == 'worker_consultation'
+    with mac_input_view.task_view(facts, code_mounts=[], options=dict(workspace='workspace-write', web='disabled')):
+        assert (work / 'inputs/parents/001/conclusion.json').is_file()
+    mac_input_view.retire(scene, work)
+
+
+def test_terminal_report_view(tmp_path):
+    from test_final_a_completion_contract import prepare, final_job
+    root = prepare(tmp_path)
+    job = final_job(root)
+    work = c.workspace(root, job['step'])
+    facts = views.load_source_facts(root, job, work)
+    assert job['final_only'] and job['final_report']
+    with mac_input_view.task_view(facts, code_mounts=[], options=dict(workspace='workspace-write', web='disabled')):
+        assert (work / 'inputs/global/objective.md').is_file()
+    mac_input_view.retire(root, work)
+
+
+def test_wake_outputs_share_registration_and_retire_without_removing_results(worker):
+    from pathlib import Path
+    facts, _ = worker
+    root, work = facts['root'], facts['work']
+    output = root / 'retained-result'
+    output.write_bytes(b'42')
+    logical = Path('work/execution-results/0001-call/outputs/answer')
+    facts['wake'] = [(output, logical)]
+    options = dict(workspace='workspace-write', web='disabled')
+    for _ in range(2):
+        with mac_input_view.task_view(facts, code_mounts=[], options=options) as (plan, targets):
+            assert (work / logical).samefile(output) and output in targets
+            assert work / 'work/execution-results' in plan.live_readonly
+            result = work / logical.parents[1] / 'result.json'
+            result.write_text('{}')
+    mac_input_view.retire(root, work)
+    assert not (work / logical).is_symlink() and result.is_file() and output.read_bytes() == b'42'
+
+
+def test_author_uses_only_projected_inputs_without_overwriting_task(worker):
+    from pathlib import Path
+    from scidiscovery.research_loop import author_closeout, mac_codex, native_app_server
+    facts, _ = worker
+    root, job, work = facts['root'], facts['job'], facts['work']
+    task = (work / 'science-task.json').read_bytes()
+    proof = author_closeout.science_context(root, job, root / 'native-evidence/002')
+    author = author_closeout.load_science_context_facts(root, job, proof)
+    facts['author'] = author
+    flags = mac_codex.prepare(facts, code_mounts=[], executable=Path(sys.executable).resolve(),
+                              options=dict(workspace='workspace-write', web='disabled', network=False))
+    config = native_app_server.tomllib.loads('\n'.join(flags[1::2]))
+    rules = config['permissions'][config['default_permissions']]['filesystem']
+    assert rules[str(work / 'science-task.json')] == 'deny'
+    assert (work / access_plan.AUTHOR_TASK).samefile(author['directory'] / 'science-task.json')
+    parent = 'inputs/parents/001/conclusion.json'
+    assert (work / parent).samefile(author['directory'] / parent)
+    mac_input_view.retire(root, work)
+    assert (work / 'science-task.json').read_bytes() == task

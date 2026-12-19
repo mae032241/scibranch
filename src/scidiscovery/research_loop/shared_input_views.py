@@ -1065,14 +1065,17 @@ def input_plan_from_facts(sources, *, code_mounts):
     if not job.get('formal_review'):
         public = accepted_prefix.visibility(root, accepted_prefix.for_job(job))
         bind(target / 'inputs/history', public, 'history_prefix')
-    for item, historical in _input_rows(job):
-        logical = originals.relative(item['path'])
-        source = sources['material_paths'].get(logical)
-        if source is None:
-            if not historical:
-                raise _unsupported('missing accepted material source')
-            source = item.get('source', work / logical)
-        bind(target / logical, source, 'navigation' if historical else 'material')
+    # The validated author manifest supplies its own scientific display
+    # for task materials. Never merge a raw and projected copy at one name.
+    if sources['author'] is None:
+        for item, historical in _input_rows(job):
+            logical = originals.relative(item['path'])
+            source = sources['material_paths'].get(logical)
+            if source is None:
+                if not historical:
+                    raise _unsupported('missing accepted material source')
+                source = item.get('source', work / logical)
+            bind(target / logical, source, 'navigation' if historical else 'material')
     if job.get('delivery_sources', {}).get('catalogue'):
         bind(target / 'inputs/delivery-candidates.json',
              c.regular(work / 'inputs/delivery-candidates.json'), 'catalogue')

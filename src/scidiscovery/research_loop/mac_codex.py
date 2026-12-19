@@ -25,6 +25,8 @@ def permission_flags(work, targets, plan, *, executable, network):
         rules[str(views._exact(path))] = 'read'
     for source in targets:
         rules[str(source)] = 'read'
+    if any(entry.kind == 'author_task' for entry in plan.inputs):
+        rules[str(work / 'science-task.json')] = 'deny'
     for name in ('.git', '.agents', '.codex', '.pi', '.aws'):
         rules[str(work / name)] = 'deny'
     if any(any(char in key for char in '*?[]') for key in rules):
