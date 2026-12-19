@@ -18,6 +18,8 @@ def snapshot(config, *, dirty=0, available=None):
 
 
 def test_memory_sampling_does_not_require_dirty(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(guard, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(guard.Path, 'read_text', lambda _: 'MemAvailable: 12000000 kB\n')
     assert guard.memory()=={'MemAvailable':12_000_000*1024}
 
@@ -98,3 +100,131 @@ def test_guard_process_limits_remain_effective(tmp_path,monkeypatch,scenario):
         assert result['stop_reason']=={'rss':'observed_tree_rss_limit','timeout':'timeout','log':'log_limit'}[scenario]
         assert result['memory_stop_triggers']==[]
         if scenario=='log':assert (tmp_path/'pytest.log').stat().st_size==64
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin memory accounting')
+def test_darwin_available_memory_is_in_bytes(monkeypatch):
+    from types import SimpleNamespace
+    import psutil
+    monkeypatch.setattr(psutil, 'virtual_memory', lambda: SimpleNamespace(available=123456789))
+    assert guard.memory() == {'MemAvailable': 123456789}
+
+
+def test_sampler_admission_error_prevents_launch(monkeypatch, tmp_path):
+    def denied():
+        raise PermissionError('no process list')
+    monkeypatch.setattr(guard, '_preflight_sampler', denied)
+    monkeypatch.setattr(guard, 'memory', lambda: snapshot(limits()))
+    with (tmp_path / 'lock').open('w') as lock, pytest.raises(PermissionError, match='no process list'):
+        guard.run_one([], {}, limits(), tmp_path, lock.fileno())
+    result = json.loads((tmp_path / 'resource.json').read_text())
+    assert result['child_pid'] is None and result['stop_reason'] == 'supervisor_error'
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin process API')
+def test_darwin_sampler_observes_self_and_rejects_incomplete_table(monkeypatch):
+    import psutil
+    from scripts import compiled_worker_process_guard as sampler
+    pid = os.getpid()
+    monkeypatch.setattr(psutil, 'pids', lambda: [0, pid])
+    row = sampler._darwin_table('test')[pid]
+    assert row.identity == sampler._process_record(pid, 'test').identity
+    assert row.resident_kib is None and row.parent_pid == os.getppid()
+    assert sampler._tree_sample({pid: row}, {row.identity})[1] > 0
+    monkeypatch.setattr(psutil, 'pids', lambda: [])
+    with pytest.raises(PermissionError):
+        sampler._darwin_table('test')
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin exit observation')
+@pytest.mark.parametrize('reused', [False, True])
+def test_session_children_are_captured_before_reaping(monkeypatch, reused):
+    import psutil
+    from types import SimpleNamespace
+    from scripts import compiled_worker_process_guard as sampler
+    root = sampler.ProcessIdentity(10, 'test', 50)
+    child = sampler.ProcessIdentity(11, 'test', 51)
+    observed = {root}
+    leader = root._replace(start_ticks=51) if reused else root
+    table = {10: sampler._ProcessRecord(leader, 5, 0, -1, -1),
+             11: sampler._ProcessRecord(child, 1, 10, 11, 10)}
+    monkeypatch.setattr(sampler, '_process_table', lambda: table)
+    monkeypatch.setattr(psutil, 'Process', lambda pid: SimpleNamespace(status=lambda: psutil.STATUS_ZOMBIE))
+    def reap():
+        assert (child in observed) == (not reused)
+        return 0
+    assert sampler._poll_process(SimpleNamespace(pid=10, returncode=None, poll=reap), observed) == 0
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin session observation')
+def test_darwin_reap_tracks_survivor_after_leader_exit():
+    import subprocess
+    import time
+    from scripts import compiled_worker_process_guard as sampler
+
+    # Bound the survivor's lifetime even if the assertion or supervisor fails.
+    script = ('import subprocess; '
+              'print(subprocess.Popen(["/bin/sleep", "5"], stdout=subprocess.DEVNULL).pid)')
+    with subprocess.Popen([sys.executable, '-I', '-c', script], stdout=subprocess.PIPE,
+                          start_new_session=True) as leader:
+        observed = {sampler._process_identity(leader.pid)}
+        pid = int(leader.stdout.readline())
+        survivor = sampler._process_identity(pid)
+        assert survivor is not None
+        try:
+            assert sampler._wait_process(leader, observed, timeout=3) == 0
+            assert survivor in observed
+        finally:
+            sampler._cleanup_after_root_exit(observed | {survivor})
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            if sampler._process_identity(pid) != survivor:
+                return
+            time.sleep(.01)
+        pytest.fail('Observed survivor still running after cleanup')
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin task permissions')
+def test_darwin_rss_denied_only_blocks_owned_processes(monkeypatch):
+    import psutil
+    from scripts import compiled_worker_process_guard as sampler
+
+    pid = os.getpid()
+    other = pid + 1
+    calls = []
+
+    class Peer:
+        def __init__(self, number):
+            self.pid = number
+
+        def create_time(self):
+            return 1.
+
+        def ppid(self):
+            return 1
+
+        def memory_info(self):
+            from types import SimpleNamespace
+            calls.append(self.pid)
+            if self.pid == other:
+                raise psutil.AccessDenied(self.pid)
+            return SimpleNamespace(rss=8192)
+
+    monkeypatch.setattr(psutil, 'Process', Peer)
+    monkeypatch.setattr(psutil, 'pids', lambda: [pid, other])
+    monkeypatch.setattr(sampler, '_boot_id', lambda: 'test')
+    from types import SimpleNamespace
+    monkeypatch.setattr(sampler, 'os', SimpleNamespace(getpid=lambda: pid, kill=lambda *_: None,
+                                                       getpgid=lambda n: n, getsid=lambda n: n))
+    sampler._preflight_sampler()
+    table = sampler._process_table()
+    root = table[pid].identity
+    assert sampler._tree_sample(table, {root}) == ({root}, 8)
+    assert calls == [pid, pid]
+    with pytest.raises(PermissionError, match='owned process'):
+        sampler._tree_sample({}, {root})
+    table[other] = table[other]._replace(parent_pid=pid)
+    with pytest.raises(psutil.AccessDenied):
+        sampler._tree_sample(table, {root})
+    assert table[other].identity in sampler._tree_members(table, {root})

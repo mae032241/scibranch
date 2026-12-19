@@ -22,9 +22,9 @@ import sys
 import time
 
 try:
-    from scripts.compiled_worker_process_guard import _descendant_rss_kib, _poll_process, _process_identity, _signal_processes, _wait_process
+    from scripts.compiled_worker_process_guard import _descendant_rss_kib, _observed_members, _poll_process, _preflight_sampler, _process_identity, _signal_processes, _wait_process
 except ModuleNotFoundError:  # Direct execution puts scripts/ on sys.path.
-    from compiled_worker_process_guard import _descendant_rss_kib, _poll_process, _process_identity, _signal_processes, _wait_process
+    from compiled_worker_process_guard import _descendant_rss_kib, _observed_members, _poll_process, _preflight_sampler, _process_identity, _signal_processes, _wait_process
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = ROOT / "scripts/test_resources.json"
@@ -45,6 +45,9 @@ def serial_lock(inherited_fd=None):
 
 
 def memory() -> dict[str, int]:
+    if sys.platform == "darwin":
+        import psutil
+        return {"MemAvailable": psutil.virtual_memory().available}
     fields = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
     return {"MemAvailable": int(fields["MemAvailable"].split()[0]) * 1024}
 
@@ -158,6 +161,7 @@ def run_one(command, environment, limits, output, lock_fd):
             if result["memory_stop_triggers"]:
                 result["stop_reason"] = "system_memory_admission"
             else:
+                _preflight_sampler()
                 def restrict():
                     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
                 # Defer cancellation until the owned identity has been captured.
@@ -256,7 +260,7 @@ def run_one(command, environment, limits, output, lock_fd):
                             if time.monotonic() >= deadline:
                                 raise
                 def observe():
-                    descendants, _ = _descendant_rss_kib(observed)
+                    descendants = _observed_members(observed)
                     observed.update(descendants)
                 cleanup(observe)
                 cleanup(lambda: _signal_processes(observed, signal.SIGTERM))
