@@ -80,9 +80,71 @@ def exercise(base, container, name, source, seconds):
         raise RuntimeError('Timeout failed')
 
 
+def check_bridge(base, container):
+    """Use an accepted Worker job and the real exp client without a model request."""
+    import sys
+    from scidiscovery.research_loop import (accepted_budget, budget, contracts as c, controller,
+        execution, search, shared_input_views as views, worker_execution_bridge as bridge)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'tests/research_loop'))
+    try:
+        from test_history_handoff import finish
+        from test_nonlocal_execution_observation import research_path
+    finally:
+        sys.path.pop(0)
+    public = base/'public'
+    public.mkdir()
+    objective = public/'objective.md'
+    objective.write_text('Double the observation.')
+    root = base/'instance'
+    controller.prepare(root, objective, public, ['pi'], native_backend='pi',
+        model='openai-codex/gpt-6.1-sol', reasoning_effort='low', service_tier=None,
+        max_tokens=30000, max_seconds=180, max_steps=4, search_policy=None, experiment_mode='local',
+        native_options=dict(workspace='workspace-write', network=True, web='disabled', subagents=False),
+        execution_config=dict(executor='docker_execution:experiment', configuration=dict(
+            container_id=container, container_root='/tmp/scid-bridge', docker_argv=DOCKER, max_seconds=30)))
+    finish(root, 1, 'H', [], action='experiment')
+    job = c.build_job(root, 2, 'W', [1])
+    record = execution.record(root, 2)
+    work = c.workspace(root, 2)
+    c.write(root/'host-started.json', budget.clock_stamp())
+    budget.transition(root, 'advance', 'macOS Docker bridge acceptance')
+    node = budget.accept_node(root, job)
+    anchor = dict(budget_slice=node) if node is not None else dict(search_slice=search.accept(root, job))
+    accepted_budget.accept_native(root, 2, record, dict(task_ref=c.record_ref(root/'jobs/002.json'), **anchor))
+    selected = c.settings(root)['execution_config']
+    path = work/'work/experiment-config.json'
+    config = e.configure(root, 2, selected['executor'], selected['configuration'], path)
+    directory = work/bridge.SUBMISSION_DIRECTORY
+    launcher = views.prepare_experiment_launcher(work, [sys.executable, '-m',
+        'scidiscovery.research_loop.worker_execution_bridge', '--submission-directory', str(directory),
+        '--same-turn-wait', '--'])
+    (work/'code').mkdir(exist_ok=True)
+    (work/'code/run.py').write_text(CALCULATE)
+    research = research_path(root, '1')
+    with bridge.serve(directory, path, work, launch=bridge.docker_only):
+        result = subprocess.run([launcher, 'run', '--script', 'code/run.py', '--new-plan',
+            '--research', research], cwd=work, timeout=60)
+        result.check_returncode()
+    verify_bridge(work, config)
+
+
+def verify_bridge(work, config):
+    from scidiscovery.research_loop import contracts as c, worker_execution_bridge as bridge
+    from scidiscovery.research_loop.local_experiments import artifact_directory
+    receipt = c.read(c.regular(work/bridge.SUBMISSION_DIRECTORY/'response.json'))
+    result = receipt['result']
+    if receipt['code'] or result['status'] != 'known_success':
+        raise RuntimeError('The bridge did not confirm terminal success')
+    answer = artifact_directory(config, result['call_id'])/'answer'
+    if c.regular(answer, limit=16).read_text() != '42':
+        raise RuntimeError('Missing retained Worker output')
+    print('PASS Worker exp dispatch, Docker output and bridge cleanup')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--image', default='scid-local/python:3.12-arm64')
+    parser.add_argument('--bridge', action='store_true', help='Run the Worker exp client on macOS')
     args = parser.parse_args()
     trial = Path(__file__).resolve().parents[2]/'.trial'
     trial.mkdir(exist_ok=True)
@@ -95,6 +157,9 @@ def main():
         '--cpus=1', '--memory=512m', '--pids-limit=64', '--mount', f'type=bind,src={inputs},dst=/inputs,readonly',
         args.image, 'sleep', '180'], text=True, timeout=20).strip()
     try:
+        if args.bridge:
+            check_bridge(base, container)
+            return
         exercise(base, container, 'calculate', CALCULATE, 20)
         if (inputs/'number').read_text() != '21':
             raise RuntimeError('Input changed')

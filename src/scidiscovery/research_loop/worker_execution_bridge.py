@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import tempfile
 import time
 from types import SimpleNamespace
@@ -2300,6 +2301,19 @@ class _BridgeStopped(BaseException):
 def _descendants(owner):
     """Snapshot actual parentage, including children with their own session."""
     from . import runtime
+    if sys.platform == 'darwin':
+        import psutil
+        try:
+            children=psutil.Process(owner['pid']).children(recursive=True)
+        except psutil.NoSuchProcess:
+            return []
+        rows=[]
+        for child in children:
+            try:
+                identity=runtime.process_identity(child.pid,owner['task_ref'])
+                if child.is_running():rows.append(identity)
+            except ProcessLookupError:pass
+        return rows
     children=[];parents={owner['pid']}
     rows=[]
     for path in Path('/proc').iterdir():
@@ -2334,21 +2348,28 @@ def _bridge_process(server,initial,parent_pid,ready):
     try:
         signal.signal(signal.SIGUSR1,lambda *_:server.stop.set())
         signal.signal(signal.SIGTERM,interrupted)
-        os.setsid();runtime._subreaper()
-        libc=ctypes.CDLL(None,use_errno=True)
-        if libc.prctl(1,signal.SIGTERM,0,0,0)!=0:
-            raise OSError(ctypes.get_errno(),'Cannot bind execution bridge to its runner')
+        if sys.platform == 'darwin':
+            # The runner owns the only write end. EOF also covers an abrupt exit.
+            def watch_parent():
+                os.read(0,1)
+                os.kill(os.getpid(),signal.SIGTERM)
+            threading.Thread(target=watch_parent,daemon=True).start()
+        else:
+            os.setsid();runtime._subreaper()
+            libc=ctypes.CDLL(None,use_errno=True)
+            if libc.prctl(1,signal.SIGTERM,0,0,0)!=0:
+                raise OSError(ctypes.get_errno(),'Cannot bind execution bridge to its runner')
+            # Fork transfers only the immutable launch closure. Never retain the
+            # parent's owner/controller/record locks or their logical held tokens.
+            c._record_writers.set({})
+            instance_owner._held.set({});instance_owner._gates.set({})
+            for path in Path('/proc/self/fd').iterdir():
+                descriptor=int(path.name)
+                if descriptor>=3 and descriptor!=ready:
+                    try:os.close(descriptor)
+                    except OSError:pass
         if os.getppid()!=parent_pid:raise _BridgeStopped()
-        # Fork transfers only the immutable launch closure. Never retain the
-        # parent's owner/controller/record locks or their logical held tokens.
-        c._record_writers.set({})
-        instance_owner._held.set({});instance_owner._gates.set({})
-        for path in Path('/proc/self/fd').iterdir():
-            descriptor=int(path.name)
-            if descriptor>=3 and descriptor!=ready:
-                try:os.close(descriptor)
-                except OSError:pass
-        # Construct after fork, but do not open/create a ledger for idle tasks.
+        # Do not open/create a ledger for idle tasks.
         server.ledger=submission_ledger.SubmissionLedger(server.ledger_path, retain_writer=True)
         identity=runtime.process_identity(os.getpid(),server.identity)
         c.write(server.record/'bridge-process.json',identity)
@@ -2391,14 +2412,11 @@ def _bridge_deadline(root,configuration):
     return None if seconds is None else host_clock.boottime()+max(0.,seconds)
 
 
-@contextmanager
-def serve(directory, config_path, work, *, launch, environment=None, diagnostic_clean=None, cancelled=None):
-    """One isolated host bridge, stopped and reaped before the task can seal."""
-    from . import contracts as c,experiment_client,experiments as e,execution,runtime,submission_ledger
+def _server(directory, config_path, work, launch, environment, diagnostic_clean):
+    from . import contracts as c,experiment_client,experiments as e,execution,submission_ledger
     directory=Path(directory).absolute();work=Path(work).absolute();config_path=Path(config_path).absolute()
     if (directory!=work/SUBMISSION_DIRECTORY or directory.resolve()!=directory
-            or work.resolve()!=work or not callable(launch)
-            or cancelled is not None and not callable(cancelled)):
+            or work.resolve()!=work or not callable(launch)):
         raise ValueError('Exact ordinary scientific submission directory required')
     directory.mkdir(mode=0o700,parents=True,exist_ok=True)
     client=c.read(c.regular(config_path));configuration=experiment_client.resolve(config_path,client)
@@ -2420,12 +2438,58 @@ def serve(directory, config_path, work, *, launch, environment=None, diagnostic_
         diagnostic=diagnostic/'latest-error.json',record=record,identity=identity,stop=threading.Event())
     try:initial=_read_file(directory/'submit.json')
     except FileNotFoundError:initial=None
+    return server,initial
+
+
+def docker_only(*args, **kwargs):
+    from .experiments import UnsupportedExecution
+    raise UnsupportedExecution('Docker dispatch cannot launch a local scientific process')
+
+
+def _docker_bridge(work, digest, parent, ready):
+    from . import public_output
+    work=Path(work)
+    server,initial=_server(work/SUBMISSION_DIRECTORY, work/'work/experiment-config.json',
+                           work, docker_only, None, None)
+    if (server.config_sha256!=digest or
+            server.configuration['execution_interface']['executor']!='docker_execution:experiment'):
+        raise ValueError('Original Docker bridge configuration changed')
+    server.diagnostic_clean=public_output.cleaner(server.root)
+    _bridge_process(server,initial,int(parent),int(ready))
+
+
+@contextmanager
+def serve(directory, config_path, work, *, launch, environment=None, diagnostic_clean=None, cancelled=None):
+    """One isolated host bridge, stopped and reaped before the task can seal."""
+    from . import contracts as c,runtime
+    if cancelled is not None and not callable(cancelled):
+        raise ValueError('Expected cancellation callback')
+    server,initial=_server(directory,config_path,work,launch,environment,diagnostic_clean)
+    directory,record,identity=server.directory,server.record,server.identity
+    darwin=sys.platform=='darwin'
+    if darwin and (launch is not docker_only or environment or
+            server.configuration['execution_interface']['executor']!='docker_execution:experiment'):
+        raise ValueError('macOS bridge requires the managed Docker executor')
     read_ready,write_ready=os.pipe()
-    parent_pid=os.getpid();pid=os.fork()
-    if pid==0:
+    parent_pid=os.getpid()
+    child=None
+    try:
+        if darwin:
+            # Start a fresh interpreter. No inherited locks, callbacks or local launch closure.
+            child=subprocess.Popen([sys.executable,'-I','-c',
+                'import sys; from scidiscovery.research_loop.worker_execution_bridge import _docker_bridge; _docker_bridge(*sys.argv[1:])',
+                str(server.work),server.config_sha256,str(parent_pid),str(write_ready)],
+                stdin=subprocess.PIPE,pass_fds=(write_ready,),start_new_session=True)
+            pid=child.pid
+        else:
+            pid=os.fork()
+            if pid==0:
+                os.close(read_ready)
+                _bridge_process(server,initial,parent_pid,write_ready)
+    except BaseException:
         os.close(read_ready)
-        _bridge_process(server,initial,parent_pid,write_ready)
-    os.close(write_ready)
+        raise
+    finally:os.close(write_ready)
     receipt=None
     try:
         import select
@@ -2465,7 +2529,13 @@ def serve(directory, config_path, work, *, launch, environment=None, diagnostic_
                     try:os.kill(child['pid'],signal.SIGKILL)
                     except ProcessLookupError:pass
             if runtime.process_matches(receipt,identity):os.kill(pid,signal.SIGKILL)
-        os.waitpid(pid,0)
+        if child is None:
+            os.waitpid(pid,0)
+        else:
+            child.stdin.close()
+            try:child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill();child.wait()
         # A killed bridge has stopped writing, but has no positive cleanup
         # receipt. Sealing must defer; accepted external calls stay unknown.
         stopped(record,identity)
