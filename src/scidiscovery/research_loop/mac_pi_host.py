@@ -1,0 +1,66 @@
+"""Trusted macOS Pi Workers use managed workspace paths with host permissions."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+from . import pi_namespace as namespace
+
+
+def launch(child, **options):
+    """Keep controller variables and the private turn inbox out of the Pi environment."""
+    env = {key: os.environ[key] for key in ('PATH', 'HOME', 'LANG', 'TMPDIR') if key in os.environ}
+    agent = namespace.agent_directory()
+    env['PATH'] = os.pathsep.join((env.get('PATH', os.defpath), str(agent/'bin')))
+    env.update(PI_CODING_AGENT_DIR=str(agent), PI_OFFLINE='1', PI_SKIP_VERSION_CHECK='1')
+    return subprocess.Popen(child, env=env, **options)
+
+
+def load_facts(root, job, work, *, policy, native_home, native_argv, context, selected_code,
+               source_facts, observation=None, tools_extension=None):
+    """Qualify closed Pi resources before publishing registered external Worker inputs."""
+    import sys
+    from . import mac_input_view, pi_backend, pi_observation, pi_tools, pi_transport
+    from .backends import _verify_budget_helper, role_settings
+    from .pi_sessions import session_path
+
+    options = pi_backend.validate_configuration(policy.get('native_options'))
+    pi_backend.validate_launcher(native_argv)
+    if (options.get('resource_mode', 'closed') != 'closed' or policy.get('experiment_mode') != 'external'
+            or policy.get('project') is not None or source_facts is None or selected_code is None
+            or source_facts['root'] != root or source_facts['work'] != work or source_facts['job'] != job
+            or policy.get('native_launcher_argv') != list(native_argv)
+            or role_settings(source_facts['policy'], job=job) != policy or observation is None):
+        raise namespace._unsupported('requires the owner-bound closed external Worker and observer')
+    home = namespace._ordinary(native_home, directory=True)
+    agent = namespace._ordinary(namespace.agent_directory(), directory=True)
+    namespace._ordinary(home/'sessions', directory=True)
+    if (not home.is_relative_to(root/'native-homes') or namespace.overlaps(agent, root)
+            or namespace.overlaps(work, home)):
+        raise namespace._unsupported('Pi runtime, login or session roots overlap')
+    resource_policy = pi_transport.load_resource_settings(agent, work, mode='closed')
+    proof = pi_transport.observation_proof(observation)
+    if proof['workspace'] != str(work) or proof['path'] != str(session_path(home, work)):
+        raise namespace._unsupported('Pi observer belongs to another session')
+    helper = _verify_budget_helper(work)
+    observer = namespace._ordinary(proof['extension'], directory=False)
+    if observer.read_bytes() != pi_observation.extension_source(work, proof).encode():
+        raise namespace._unsupported('Pi observer source changed')
+    tools = ()
+    if tools_extension is not None:
+        if str(tools_extension) != pi_tools.extension_path(str(observer)):
+            raise namespace._unsupported('Pi tool source belongs to another observer')
+        tool = namespace._ordinary(tools_extension, directory=False)
+        if tool.read_bytes() != pi_tools.extension_source().encode():
+            raise namespace._unsupported('Pi tool source changed')
+        tools = (tool,)
+    entry = shutil.which(native_argv[0])
+    if entry is None:
+        raise namespace._unsupported('selected launcher unavailable')
+    launcher = namespace._ordinary(Path(entry).resolve(strict=True), directory=False)
+    with mac_input_view.worker_view(source_facts, code_mounts=selected_code, options=options, context=context):
+        return dict(enforcement='mac_pi_host', release_view=mac_input_view.retire,
+            launcher=launcher, launcher_argument=native_argv[0], work=work,
+            rpc_prefix=(sys.executable, '-m', 'scidiscovery.research_loop.pi_transport'),
+            readonly=options['workspace'] == 'read-only', resource_policy=resource_policy, resources=(),
+            observer_sources=(observer,), tools_sources=tools, readonly_sources={str(helper): helper})

@@ -10,7 +10,7 @@ import tempfile
 
 from scidiscovery.research_loop import (
     access_plan, backends, budget, contracts as c, controller, execution, host_clock,
-    mac_codex, mac_input_view, mac_pi_sandbox, native, shared_input_views as views,
+    mac_codex, mac_input_view, native, shared_input_views as views,
 )
 
 REPO = Path(__file__).resolve().parents[2]
@@ -74,14 +74,8 @@ def reader(facts, binary, home):
     options = c.settings(root)['native_options']
     try:
         if c.settings(root)['native_backend'] == 'pi':
-            runtime = mac_pi_sandbox.installed()
-            agent, scratch = home/'agent', home/'scratch'
-            agent.mkdir()
-            scratch.mkdir()
-            with mac_input_view.worker_view(facts, code_mounts=[], options=options) as (plan, targets):
-                prefix = mac_pi_sandbox.prefix(runtime, agent=agent, scratch=scratch,
-                    read=[work, *targets], write=[], protected=[], network=False)
-                yield prefix, runtime.environment(agent=agent, scratch=scratch)
+            with mac_input_view.worker_view(facts, code_mounts=[], options=options):
+                yield [], dict(HOME=str(home), PATH='/usr/bin:/bin')
         else:
             flags = mac_codex.prepare(facts, code_mounts=[], options=options, executable=binary)
             env = dict(HOME=str(home), CODEX_HOME=str(home), PATH=f'{binary.parent}:/usr/bin:/bin')
@@ -111,7 +105,7 @@ def successor(root, expected, binary):
         result = subprocess.run([*prefix, '/bin/cat', *paths], cwd=work, env=env, timeout=20,
             check=True, text=True, stdout=subprocess.PIPE)
         if result.stdout != artifact.read_text() * 2:
-            raise ValueError('W006 sandbox returned different artifact data')
+            raise ValueError('W006 returned different artifact data')
 
 
 def main():
@@ -146,7 +140,7 @@ def main():
     outcome = c.native_outcome(record)
     if outcome.get('returncode') != 0 or outcome.get('stop_reason') or not outcome.get('native_started'):
         raise RuntimeError('W005 did not complete a native turn')
-    enforcement = 'mac_pi_seatbelt' if args.pi_model else 'mac_codex_profile'
+    enforcement = 'mac_pi_host' if args.pi_model else 'mac_codex_profile'
     if args.pi_model:
         meter = c.read(c.regular(record / 'usage.json'))
         if not outcome.get('terminal_observed') or meter.get('output_tokens', 0) <= 0:
@@ -155,7 +149,7 @@ def main():
     if (outcome.get('shared_inputs', {}).get('enforcement') != enforcement
             or outcome.get('budget_notification', {}).get('status') != 'available'
             or not outcome.get('thread_id')):
-        raise RuntimeError('Missing Worker sandbox, budget hooks or native thread receipt')
+        raise RuntimeError('Missing Worker execution mode, budget hooks or native thread receipt')
     print('PASS W005 native response and seal', flush=True)
     successor(root, expected, binary)
     print('PASS W005 calculation and W006 direct and historical reads', flush=True)

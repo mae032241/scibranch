@@ -1,4 +1,4 @@
-"""Check installed Pi Worker binding under Seatbelt. Stop before any model prompt."""
+"""Check installed Pi Worker binding on the macOS host. Stop before any model prompt."""
 import argparse
 import json
 from pathlib import Path
@@ -8,21 +8,21 @@ import tempfile
 import threading
 
 from scidiscovery.research_loop import (
-    backends, contracts as c, controller, mac_pi_sandbox, pi_transport,
+    backends, contracts as c, controller, mac_pi_host, pi_transport,
     shared_input_views as views,
 )
 from scidiscovery.research_loop.storage_policy import Deadline
 
 
 def handshake(command, work):
-    argv, launch = mac_pi_sandbox.transport_launcher(command[4:])
+    argv = command[4:]
     proof = pi_transport.observation_proof(json.loads(argv[argv.index('--observation-proof') + 1]))
     child, provider, model, thinking, path, skills = pi_transport._arguments(
         argv[argv.index('--'):], observation=proof)
     if skills or proof['workspace'] != str(work):
         raise ValueError('Expected a closed Worker with a bound observer')
     binding = pi_transport.Binding(provider, model, thinking, path, '', observation=proof)
-    with launch(child, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    with mac_pi_host.launch(child, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, text=True) as process:
         timer = threading.Timer(25, process.kill)
         timer.start()
@@ -93,7 +93,7 @@ def check(base, model):
     launch = backend.load_launch_facts(root, job, work, home=home, args=args, context=context,
         selected_code=[], source_facts=facts, policy=policy)
     try:
-        print('PASS Worker Seatbelt preflight', flush=True)
+        print('PASS Worker host workspace', flush=True)
         command, _ = backend.prepare_launch(args, work, 0, {}, launch, context)
         handshake(command, work)
     finally:

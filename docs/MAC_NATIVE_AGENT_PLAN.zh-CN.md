@@ -6,7 +6,7 @@
 
 Python 主控、Codex app-server、Pi RPC 都在 Mac 的 dev 账号运行。沿用本机 CLI 与登录状态，不复制凭据，不改用户全局配置。Colima 只承载需要 Linux 的科研任务和评测镜像。Linux 保留现有 bwrap 实现。
 
-两种 Agent 共用同一份任务可见性清单及逻辑路径。主控创建只读输入入口，Codex 用每次启动注入的命名权限，Pi 优先验证外层 macOS Seatbelt。每种后端分别报告实际覆盖的工具、网络、认证及会话范围。Pi 原型和 Codex 接入可独立推进。
+两种 Agent 共用同一份任务可见性清单及逻辑路径。主控创建只读输入入口，Codex 用每次启动注入的命名权限，Pi 在 macOS 宿主直接运行，输入只读仅为任务约定。每种后端分别报告实际覆盖的工具、网络、认证及会话范围。Pi 原型和 Codex 接入可独立推进。
 
 首个可交付场景为普通 W、非工程、显式 external、无额外插件。先打通 W005 读取已接受的非父节点 W002 成果、父节点 W004 结论、旧版代码和最新代码，在自己的 code/ 修改脚本、向 artifacts/ 写结果，主控收集并发布，再由下一节点读取。随后覆盖中断恢复、其他角色、评审、项目和 managed Local。external 只用于明确选择该模式的任务，保留原有默认值。默认 Local 尚未支持时启动前给出具体缺口。
 
@@ -21,7 +21,7 @@ Python 主控、Codex app-server、Pi RPC 都在 Mac 的 dev 账号运行。沿�
 
 1. 主控取得节点独占权，读取已接受任务、角色策略、来源、选中代码、历史前缀和输出槽。复用现有接受和预算检查。禁止从工作区扫描结果反推授权。
 2. 生成不可变的 AccessPlan。先验证后端能执行全部要求，再建立输入视图。在任何模型请求前失败都要说明缺失能力。
-3. 主控创建受保护的真实目录及已登记符号链接。Agent 保留现有相对路径，可直接使用原生 read、grep、Python、mmap 和 Git。大输入继续使用原件。符号链接负责寻址，实际读写限制由后端执行。
+3. 主控创建受保护的真实目录及已登记符号链接。Agent 保留现有相对路径，可直接使用原生 read、grep、Python、mmap 和 Git。大输入继续使用原件。符号链接负责寻址。Codex 强制执行读写限制，宿主 Pi 依赖任务约定。
 4. 将运行时、通知、必要桥接通道合并进最终策略，计算摘要。启动后校验生效权限，验证通过才发送 prompt。子进程只继承必需的描述符与环境。
 5. 宿主可向已声明的动态目录发布。结束或中断时先收敛进程树，再核对登记、输出和证据。复用现有接收、冻结、用量和发布流程。状态不明时保留现场，禁止自动重放。
 
@@ -90,16 +90,14 @@ app-server 前后两种位置均拒绝 --ignore-user-config。空表不能清除
 
 ### Pi
 
-1. 保留 pi_backend.py、pi_transport.py、pi_sessions.py、pi_observation.py 的 RPC、用量、恢复和观察者约束。新增 mac_pi_sandbox.py，在 Pi 进程创建之前对整个启动链施加 Seatbelt。覆盖 Homebrew 包装脚本、Node、进程内文件工具、Bash 和后代。只包装 Bash 无法约束 read、edit 和 write。
-2. 首轮只支持 closed，沿用 RESOURCE_FLAGS 及设置、包、SYSTEM.md、技能和扩展来源检查。精确声明运行依赖、临时目录、当前会话、观察者及必要认证路径。先用假 HOME、假认证文件和临时会话做测试，不能为启动方便开放整个 Homebrew、用户目录或继承全部环境。策略由固定模板和安全参数生成，执行前探测本机能力。启动失败禁止裸跑。
-3. Pi 当前契约要求 network=true，Bash 也能联网。web=disabled 只关闭专用扩展。整进程隔离无法区分同进程内的模型请求和工具请求。首版仅接受明确允许该行为的任务。禁网工具加联网模型的场景需独立工具进程或可信模型代理，另行验收，不能修改任务要求。
-4. 同一进程能读的认证和会话路径也可能被工具读取。用合成密钥验证进程内 read、Bash、环境与继承描述符可见性，明确记录结果。沿用 Linux 软边界时只能用于接受该信任条件的配置。要求工具看不到认证时，先实现外部认证代理或经过验证的工具隔离，未完成前拒绝。真实登录测试不得把凭据写入日志、夹具或工作区。
-5. 先验证受限 CLI 的 get_state，再执行已安装版本的真实工具夹具，最后走同一 CLI 的完整 RPC 轮次、会话恢复和取消。若 Seatbelt 对本机版本不可用或不能达到声明要求，保留 Linux Pi，Mac Pi 报告具体未支持能力。禁止静默切换到 Codex。
+macOS 直接启动本机 Pi，沿用当前账号的登录目录。SciBranch 继续管理每个节点的工作区、登记链接、会话、预算、观察器和成果封存。仅开放 closed external 普通 Worker。Linux 保留 bwrap。
+
+**只运行可信任务。** mac_pi_host 没有文件系统隔离。只读输入是任务约定，工具可以沿链接修改原件，也可访问当前用户有权限的其他任务、主控记录和登录材料。网络开放。要求强制隔离的任务不能交给该模式。
 
 ## 5. 主控、科学执行与结果记录
 
 - native.py 保留现有生命周期和预算所有权。普通启动、notice、恢复、已注册 launcher 均先选择具备相应能力的适配器。已注册 launcher 需单独证明最终边界。保留 shared_input_views.ensure_capability 对 Linux 的检查，不能让 Darwin 跳过后继续执行 Linux 命令。
-- 将 native.py 的 shared_inputs.enforcement 和两个 backend 的 permissions 回执改为来自实际执行器。拟用 mac_codex_profile、mac_pi_seatbelt，保留 Linux 旧值。同步更新校验、恢复、公共展示与测试。主控私有记录含版本、策略摘要、规则计数、差异和失败阶段，公共回执不暴露私有路径、凭据或完整命令。
+- 将 native.py 的 shared_inputs.enforcement 和两个 backend 的 permissions 回执改为来自实际执行器。分别使用 mac_codex_profile、mac_pi_host，保留 Linux 旧值。同步更新校验、恢复、公共展示与测试。主控私有记录含版本、策略摘要、规则计数、差异和失败阶段，公共回执不暴露私有路径、凭据或完整命令。
 - managed Local 单独实现。native_execution.py、experiment_tool.py 和 pi_namespace.execution_projection 中的 ELF、codexLinuxSandboxExe、bwrap 及 Linux 路径假设逐个拆开。保留 worker_execution_bridge 的接受、取消、预算与输出核验。在宿主由可信主控根据已接受描述符启动独立受限科学子进程，空 HOME，明示运行时、输入、临时区、输出和网络，不继承 Agent 登录、会话和控制描述符。若所需执行契约依赖 Linux，使用已声明的 Linux 执行器，不能擅自改变实验环境。
 - Colima 任务单独验证宿主路径共享、只读挂载、容器内路径映射、架构、资源回收和结果回传。由宿主将授权源映射到容器内逻辑路径，不能假设 Mac 绝对链接在容器中可用。Agent 不直接控制 Docker。18 题逐题记录镜像、构建、启动、最小科学用例及评测结果。
 - 进程监控须区分无关进程拒绝访问和受管进程采样丢失。后者不能按零内存计。验证 PID 复用、进程组、超时、取消、遗留后代与未知执行恢复。不能确认已停止时禁止发布及复用工作区。
@@ -108,7 +106,7 @@ app-server 前后两种位置均拒绝 --ignore-user-config。空表不能清除
 
 | 顺序 | 改动及独立交付 | 允许进入下一阶段的证据 |
 |---|---|---|
-| M0 | 收口现有 P1，冻结 Linux 行为样本。并行验证 Pi 外层沙箱与 Codex 动态注入 | 原四个失败逐项复核。两后端分别记录能力，Pi 未通过不阻塞 Codex |
+| M0 | 收口现有 P1，冻结 Linux 行为样本。验证 Pi 宿主运行与 Codex 动态注入 | 原四个失败逐项复核。两后端分别记录能力，Pi 未通过不阻塞 Codex |
 | M1 | 提取只读计划生成与预览，无需模型 | 普通、部分选择、fork、增长前缀、正式评审、工程和混合目录均有允许或拒绝原因。与 Linux 样本对账 |
 | M2 | 接入受控视图、证据解析、创建日志与恢复 | W005 示例、已有目录、同名冲突、原件变化、崩溃重进和并发隔离通过。大数据输入无逐文件复制 |
 | M3 | Codex external 纵向接入，覆盖启动、通知、续跑、接收发布 | 真正的 W 轮次读取 W002 与 W004、比较版本并写新成果。重启后权限不扩大，下一节点能读取成果 |
@@ -164,30 +162,20 @@ M3 的离线真机验收使用临时 HOME，不需要登录，不发送模型轮
 
 #### M4 本机 Pi 验收
 
-2026-12-19 在 macOS arm64、Homebrew Pi 1.10.0、Node 26.15.0 的普通终端通过以下两步。均在 scibranch 根目录运行，不提交模型提示词。
+在 scibranch 根目录运行。前两条分别检查本机工具及登录、发送提示词前的 Worker 握手。最后一条才提交 W005，可能消耗模型额度。
 
 ```sh
-.venv/bin/python scripts/acceptance/mac_pi_probe.py --local-provider google-ai-ultra
-.venv/bin/python scripts/acceptance/mac_pi_worker.py --model google-ai-ultra/gemini-4-hydrogen
+.venv/bin/python scripts/acceptance/mac_pi_probe.py --local-provider openai-codex
+.venv/bin/python scripts/acceptance/mac_pi_worker.py --model openai-codex/gpt-6.1-sol
+.venv/bin/python scripts/acceptance/mac_codex_handoff.py --live --pi-model openai-codex/gpt-6.1-sol
 ```
 
-- 工具探针使用合成账号。宿主与 Seatbelt 均通过 read、write、edit、ls、find、grep、Bash 和框架 apply_patch。沙箱拒绝读取私有同级目录、修改只读输入和写入受保护的控制文件。真实登录检查由本机 Pi 执行，禁用刷新。新增 apply_patch 后另行复测了无登录参数的工具探针。
-- Worker 握手走正式权限计划、会话目录、扩展和 Pi RPC 绑定流程。两次 get_state、模型设置、low 思考等级设置、get_commands 及观察器绑定通过。探针只发送这四类控制请求。该结果不证明模型服务能完成推理。
-- 仅支持 closed、external、普通 W。Python RPC 桥持有主控收件箱。Pi 使用独立 HOME、临时目录和任务会话，通过 PI_CODING_AGENT_DIR 读取本机登录、设置和模型目录。仅允许必要锁路径写入，认证过期需在宿主刷新。启动预检失败即停止。
-- **仅用于可信任务。** 合成凭据实验确认 Read 与 Bash 都可读 Pi 获准访问的凭据。正式 Worker 要求 network=true，web=disabled 只关闭专用扩展。要求工具禁网或对工具隐藏登录材料的任务不能使用这一模式。
-
-接受上述权限且允许使用模型额度后，可用同一个交接脚本运行一次 Pi 验收。
-
-```sh
-.venv/bin/python scripts/acceptance/mac_codex_handoff.py --live --pi-model google-ai-ultra/gemini-4-hydrogen
-```
-
-只向 W005 提交任务。额外核验 Pi 终止事件和输出用量。W006 使用空认证目录、禁网和只读 Seatbelt 执行 cat，核对两个入口的文件身份和内容。若中断，先检查本次 .trial/mac-live-*/instance 的执行记录，避免重复计费。完整轮次、真实会话恢复及运行中取消需要分别取得证据。
+工具探针用合成数据核验 read、write、edit、ls、find、grep、Bash 和 apply_patch，同时验证宿主可读取假认证、写入输入链接。真实登录只由 Pi 检查。W006 在宿主用 cat 核对直接和历史入口的文件身份与内容，不提交模型请求。若中断，先检查 .trial/mac-live-*/instance 的执行记录，避免重复计费。
 
 #### 跨后端回归与上线
 
 常规回归覆盖 test_shared_input_views、test_native_app_server、test_native_backend_parity、test_native_resume_transport_process、test_pi_backend_interfaces、test_pi_resources、test_pi_observation、test_pi_execution_projection 和 test_native_execution_inputs。按仓库分道规则执行。新增共享夹具与 Darwin 真机测试，分别记录 host、sandbox、RPC、真实轮次与科学执行结果。沙箱被外层环境拒绝时记录未完成，不能算通过。
 
-每个后端至少跑以下负例。先用宿主正对照验证文件确实存在、服务确实可达，再确认拒绝由策略产生。两个并发节点互不可读，恢复旧任务不可见新历史，私有同级不可读，入口和父目录不可替换，动态发布可读不可写，控制文件不能预占，写槽中的源文件别名不可改，超限配置及不支持的策略在提交前失败。验证宿主原件内容未变和进程已回收。
+对声明强制隔离的后端至少跑以下负例。先用宿主正对照验证文件确实存在、服务确实可达，再确认拒绝由策略产生。两个并发节点互不可读，恢复旧任务不可见新历史，私有同级不可读，入口和父目录不可替换，动态发布可读不可写，控制文件不能预占，写槽中的源文件别名不可改，超限配置及不支持的策略在提交前失败。验证宿主原件内容未变和进程已回收。
 
 上线按平台、后端、角色和执行模式显式启用。回滚时停止新接单，保留已接受记录、登记和会话，按原执行器收敛在途任务。未确认的执行不跨后端续跑。Linux 路径不依赖 Mac 工具。首个实现批次限 M0 和 M1，先取得两种后端的真实权限差异与计划预览，再改正式启动链。

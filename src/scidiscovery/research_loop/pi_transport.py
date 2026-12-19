@@ -767,7 +767,6 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
         expected_session=session['thread_id'] if session is not None else None, resources=resources,
         observation=observation, resource_mode=mode)
     process = popen(child, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    diagnostics = process.stderr
     failed = emitted_header = closing = stdout_eof = stall_aborted = False
     invalid_settlement = prompt_submitted = False
     stdin_written = 0
@@ -846,8 +845,6 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
         send(binding.start())
         with selectors.DefaultSelector() as selector:
             selector.register(process.stdout, selectors.EVENT_READ)
-            if diagnostics is not None:
-                selector.register(diagnostics, selectors.EVENT_READ)
             selector.register(process.stdin, selectors.EVENT_WRITE)
             while selector.get_map() or process.poll() is None:
                 if context_deadline is not None and clock() >= context_deadline and not failed:
@@ -864,16 +861,6 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
                         session_id=binding.session_id) == 'abort'):
                     stall_aborted = True; break
                 for key, _ in ready:
-                    if key.fileobj is diagnostics:
-                        # Relay to the private host log without feeding diagnostics
-                        # into RPC framing or resetting the progress deadline.
-                        data = os.read(diagnostics.fileno(), 65536)
-                        if data:
-                            sys.stderr.buffer.write(data)
-                            sys.stderr.buffer.flush()
-                        else:
-                            selector.unregister(diagnostics)
-                        continue
                     if key.fileobj is process.stdin:
                         if stdout_eof: continue
                         try: write_stdin(65536)
@@ -1077,8 +1064,6 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
             try: process.wait(timeout=SHUTDOWN_SECONDS)
             except subprocess.TimeoutExpired: process.kill(); process.wait(timeout=SHUTDOWN_SECONDS)
         process.stdout.close()
-        if diagnostics is not None:
-            diagnostics.close()
 
 
 def main(argv=None):
@@ -1090,8 +1075,7 @@ def main(argv=None):
         if len(prompt) > REQUEST_BYTES: raise TransportFault('request_limit')
         args = sys.argv[1:] if argv is None else argv
         if sys.platform == 'darwin':
-            from .mac_pi_sandbox import transport_launcher
-            args, launch = transport_launcher(args)
+            from .mac_pi_host import launch
             return run(args, prompt.decode('utf-8'), emit, popen=launch)
         return run(args, prompt.decode('utf-8'), emit)
     except (OSError, ValueError, TypeError, UnicodeError, RecursionError) as error:

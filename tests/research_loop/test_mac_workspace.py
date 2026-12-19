@@ -401,10 +401,6 @@ def test_live_handoff_fixture_uses_nonparent_and_published_original(tmp_path, mo
     from scripts.acceptance import mac_codex_handoff as live
 
     root, expected = live.prepare(tmp_path, pi_model=pi_model)
-    if pi_model:
-        runtime = live.mac_pi_sandbox.Runtime(tmp_path/'pi', tmp_path/'node', tmp_path/'install',
-            (), (tmp_path/'bin/fd', tmp_path/'bin/rg'))
-        monkeypatch.setattr(live.mac_pi_sandbox, 'installed', lambda: runtime)
     work = c.workspace(root, 5)
     (work/'code').mkdir(exist_ok=True)
     (work/'code/calibrate.py').write_text(
@@ -415,9 +411,8 @@ def test_live_handoff_fixture_uses_nonparent_and_published_original(tmp_path, mo
     def host_read(argv, **kwargs):
         assert argv[-3] == '/bin/cat'
         if pi_model:
-            assert argv[0] == '/usr/bin/sandbox-exec'
-            assert '(allow network*)' not in argv[-4]
-            assert Path(kwargs['env']['PI_CODING_AGENT_DIR']).is_relative_to(tmp_path)
+            assert argv[0] == '/bin/cat'
+            assert 'PI_CODING_AGENT_DIR' not in kwargs['env']
         seen.extend(path.relative_to(kwargs['cwd']) for path in argv[-2:])
         return SimpleNamespace(stdout=''.join(path.read_text() for path in argv[-2:]))
 

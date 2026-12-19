@@ -236,6 +236,7 @@ def _participant_from_facts(outcome, intent, workspace):
     binding = outcome.get('native_identity') or {}
     proof = binding.get('controlled')
     session = binding.get('session')
+    enforcement = (outcome.get('shared_inputs') or {}).get('enforcement')
     if (binding.get('backend') != 'pi' or binding.get('participant_scope') != PARTICIPANT_SCOPE
             or not isinstance(proof, dict) or set(proof) != {'version', 'kind', 'capability', 'session',
                 'launch', 'transport', 'persisted', 'prefix_verified', 'intent_sha256', 'outcome_sha256', 'process'}
@@ -259,9 +260,9 @@ def _participant_from_facts(outcome, intent, workspace):
             or outcome['returncode'] != 0 or outcome.get('cleanup') != 'observed_group_cleaned'
             or outcome.get('terminal_observed') is not True or outcome.get('native_failure') is not None
             or outcome.get('stop_reason') is not None or outcome.get('native_activity_observed') is not True
-            or (outcome.get('shared_inputs') or {}).get('enforcement') not in {'kernel_readonly_mounts', 'mac_pi_seatbelt'}
-            or ((outcome.get('shared_inputs') or {}).get('enforcement') == 'mac_pi_seatbelt'
-                and outcome.get('native_permissions', {}).get('enforcement', {}).get('workspace') != 'mac_pi_seatbelt')):
+            or enforcement not in {'kernel_readonly_mounts', 'mac_pi_seatbelt', 'mac_pi_host'}
+            or (enforcement != 'kernel_readonly_mounts'
+                and outcome.get('native_permissions', {}).get('enforcement', {}).get('workspace') != enforcement)):
         raise ValueError('pi_authorship_owner_binding_changed')
     validate_resume_binding(session, workspace, session['home'])  # lexical/original only; NOT live EOF
     validate_header(session.get('header'), session['thread_id'], workspace)
@@ -1120,13 +1121,13 @@ class Pi(Backend):
                 'Observations cover the primary session only. Extension model calls are not completely metered; token receipts are a lower bound, exhaustive native calls and complete authorship are unsupported.',
                 'Native extensions and same-user processes remain trusted; this is not a hostile-worker or confidentiality boundary.']
             result['observation_scope'] = 'primary_session'
-        if getattr(self, '_seatbelt', False):
-            result['enforcement']['workspace'] = 'mac_pi_seatbelt'
+        if getattr(self, '_mac_host', False):
+            result['enforcement']['workspace'] = 'mac_pi_host'
+            result['effective']['workspace'] = 'host'
             result['limitations'] = [
-                'Only closed external Workers use this macOS profile. Session storage is private to the task.',
-                'Pi tools share the process login read access and unrestricted network. Only trusted work is supported.',
-                'Local authentication and settings files are read-only. Refresh credentials outside the Worker.',
-                'Only the primary Pi session is metered. Auxiliary calls may be unobserved.']
+                'Trusted macOS host process. Workspace paths and read-only inputs are conventions only.',
+                'Tools can read and modify files accessible to the user, including credentials and other tasks.',
+                'Network is unrestricted. Only the primary Pi session is metered.']
         return result
     def launcher_contract(self, launcher, *, retained):
         validate_launcher(launcher)
@@ -1345,7 +1346,7 @@ class Pi(Backend):
                 or (str(home), str(work)) != (self._binding['home'], self._binding['workspace'])):
             raise ValueError('Pi accepted launch argv/home/work changed')
         if sys.platform == 'darwin':
-            from .mac_pi_sandbox import load_facts
+            from .mac_pi_host import load_facts
         else:
             from .pi_namespace import load_facts
         return load_facts(root, job, work, policy=policy, native_home=home,
@@ -1355,14 +1356,15 @@ class Pi(Backend):
     def wrap_launch(self, args, view_facts):
         from . import pi_namespace
         if list(args) != self._args: raise ValueError('Pi accepted launch argv changed')
-        if view_facts.get('enforcement') == 'mac_pi_seatbelt':
-            from . import mac_pi_sandbox
-            return mac_pi_sandbox.wrap_from_facts(view_facts, args)
+        if view_facts.get('enforcement') == 'mac_pi_host':
+            command = pi_namespace.rpc_command(view_facts, args, readonly_sources=view_facts['readonly_sources'])
+            command.insert(1, '-I')
+            return command
         return pi_namespace.wrap_from_facts(view_facts, args)
     def prepare_launch(self, args, work, attempt, env, view_facts, context, *, diagnostic=None):
         from .pi_transport import runtime_resource_mode
         mode = runtime_resource_mode(view_facts.get('resource_policy'))
-        self._seatbelt = view_facts.get('enforcement') == 'mac_pi_seatbelt'
+        self._mac_host = view_facts.get('enforcement') == 'mac_pi_host'
         if mode != self.settings['native_options'].get('resource_mode', 'closed'):
             raise ValueError('Pi launch resource profile changed from its frozen declaration')
         if self._observer_staged:
@@ -1379,7 +1381,7 @@ class Pi(Backend):
         self._notice_writable = not view_facts.get('readonly', True) and self._observer_staged
         channel = dict(status='unavailable', reason='not_preflighted' if self._notice_writable else 'helper_unavailable')
         self._notice_channel = channel
-        if view_facts.get('enforcement') == 'mac_pi_seatbelt':
+        if self._mac_host:
             from .turn_input import ENV
             env.pop(ENV, None)
             if self._turn_input is not None:
