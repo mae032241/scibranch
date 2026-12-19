@@ -17,6 +17,7 @@ class Runtime:
     libraries: tuple[Path, ...]
     tools: tuple[Path, ...]
     aliases: tuple[Path, ...] = ()
+    tls_files: tuple[Path, ...] = ()
 
     def environment(self, *, agent, scratch):
         """Use local Pi auth, but keep shell startup files and temporary writes private."""
@@ -35,6 +36,26 @@ def _library_aliases(libraries, opt):
             if link.is_symlink() and link.resolve() in libraries:
                 aliases.add(link)
     return tuple(sorted(aliases))
+
+
+def _tls_files(libraries, etc):
+    """Grant only the matching Homebrew OpenSSL configuration and public CA bundle."""
+    files = set()
+    for library in libraries:
+        if not library.name.startswith('libcrypto.'):
+            continue
+        formula = library.parents[2].name
+        if formula.split('@')[0] != 'openssl':
+            continue
+        config = etc/formula/'openssl.cnf'
+        files.add(namespace._ordinary(config, directory=False))
+        bundle = etc/formula/'cert.pem'
+        if bundle.exists():
+            target = bundle.resolve(strict=True)
+            if target not in (bundle, etc/'ca-certificates/cert.pem'):
+                raise ValueError('Unsupported OpenSSL certificate bundle location')
+            files.update((bundle, target))
+    return tuple(sorted(files))
 
 
 def installed(launcher='pi', *, timeout=5):
@@ -65,7 +86,8 @@ def installed(launcher='pi', *, timeout=5):
             raise ValueError('Unrecognized Node runtime dependency')
         libraries.add(path.resolve(strict=True))
     opt = installation.parents[2] / 'opt'
-    return Runtime(pi, node, installation, tuple(sorted(libraries)), tools, _library_aliases(libraries, opt))
+    return Runtime(pi, node, installation, tuple(sorted(libraries)), tools,
+                   _library_aliases(libraries, opt), _tls_files(libraries, opt.parent/'etc'))
 
 
 _BASE = """(version 1)
@@ -109,7 +131,7 @@ def prefix(runtime, *, agent, scratch, read, write, protected, network):
     # Node lstat/realpath needs each ancestor, never a listing of its children.
     # Only read the link itself. Its resolved library already has a separate
     # grant. A recursive grant on an opt alias would expose a complete keg.
-    aliases = set(runtime.aliases)
+    aliases = set(runtime.aliases) | set(runtime.tls_files)
     paths.update(aliases)
     parents = {parent for path in paths for parent in path.parents}
     names = {path: f'P{i}' for i, path in enumerate(sorted(paths | parents))}

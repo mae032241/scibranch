@@ -108,3 +108,20 @@ def test_transport_keeps_inbox_and_controller_environment_outside_pi(policy, mon
         launch(['pi'])
     launch(remaining[1:], stdin=-1, stdout=-1)
     assert calls == [(prefix + remaining[1:], dict(env=env, stdin=-1, stdout=-1))]
+
+
+def test_openssl_read_dependencies_are_exact_and_versioned(tmp_path):
+    lib = tmp_path/'Cellar/openssl@9/9.1/lib/libcrypto.9.dylib'
+    etc = tmp_path/'etc'
+    config = etc/'openssl@9/openssl.cnf'
+    bundle = etc/'ca-certificates/cert.pem'
+    for path in (config, bundle):
+        path.parent.mkdir(parents=True)
+        path.touch()
+    alias = config.with_name('cert.pem')
+    alias.symlink_to(bundle)
+    assert set(seatbelt._tls_files([lib], etc)) == {config, alias, bundle}
+    alias.unlink()
+    alias.symlink_to(config)
+    with pytest.raises(ValueError, match='certificate bundle'):
+        seatbelt._tls_files([lib], etc)
