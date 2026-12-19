@@ -115,17 +115,22 @@ def _inventory(base, leaves, dirs):
     return directories
 
 
-def _check_link(path, pin, source):
+def _link_id(path, source):
     info = path.lstat()
-    if (not stat.S_ISLNK(info.st_mode) or not os.path.samestat(info, pin.lstat())
-            or os.readlink(path) != str(source)):
+    if (not stat.S_ISLNK(info.st_mode) or info.st_nlink != 1 or os.readlink(path) != str(source)):
+        raise ValueError('Registered input link changed')
+    return [info.st_dev, info.st_ino, getattr(info, 'st_birthtime_ns', None), info.st_mtime_ns]
+
+
+def _check_link(path, identity, source):
+    if _link_id(path, source) != identity:
         raise ValueError('Registered input link changed')
 
 
 def prepare_links(root, work, entries):
     """Called under the node owner lease, before launching any untrusted process.
 
-    A private hard link to each symlink pins its inode, not the dataset. An
+    Record each staged symlink before moving it into the workspace. An
     interrupted publication can continue only from the exact same declaration.
     Once ready, missing links are damage, never an invitation to recreate them.
     """
@@ -148,15 +153,21 @@ def prepare_links(root, work, entries):
         store.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=store.parent) as temporary:
             stage = Path(temporary)
+            links = {}
             for i, path in enumerate(sorted(leaves)):
                 if leaves[path] != path:
-                    (stage / str(i)).symlink_to(leaves[path])
-            record = dict(version=1, workspace=views._identity(work), directories=directories, sources=sources)
+                    staged = stage / str(i)
+                    staged.symlink_to(leaves[path])
+                    links[str(path)] = _link_id(staged, leaves[path])
+            record = dict(version=2, links=links, workspace=views._identity(work), directories=directories, sources=sources)
             atomic_files.publish_bytes(stage / manifest.name, json.dumps(record, sort_keys=True).encode())
             stage.rename(store)
             fsync_directory(store.parent)
     record = contracts.read(contracts.regular(views._exact(manifest)))
-    if record != dict(version=1, workspace=views._identity(work),
+    links = record.get('links', {})
+    if set(links) != {str(p) for p, source in leaves.items() if p != source}:
+        raise ValueError('Input registration differs from the accepted view')
+    if record != dict(version=2, links=links, workspace=views._identity(work),
                       directories=_inventory(base, leaves, dirs), sources=sources):
         raise ValueError('Input registration differs from the accepted view')
     published = os.path.lexists(ready)
@@ -166,13 +177,14 @@ def prepare_links(root, work, entries):
         source = leaves[path]
         if source == path:
             continue
-        pin = store / str(i)
-        if not published and not os.path.lexists(path):
-            if os.readlink(pin) != str(source):
-                raise ValueError('Staged input link changed')
-            os.link(pin, path, follow_symlinks=False)
+        staged = store / str(i)
+        identity = links[str(path)]
+        if not published and os.path.lexists(staged):
+            _check_link(staged, identity, source)
+            atomic_files.rename_exclusive(staged, path)
             fsync_directory(path.parent)
-        _check_link(path, pin, source)
+            fsync_directory(store)
+        _check_link(path, identity, source)
     if not published:
         atomic_files.publish_bytes(ready, b'')
 
@@ -268,7 +280,7 @@ def verify_material(root, work, path, original, *, preparing=False):
             raise ValueError('Input view is being retired')
         contracts.regular(views._exact(store / 'ready'))
     record = contracts.read(contracts.regular(views._exact(store / 'bindings.json')))
-    if record.get('version') != 1 or record['workspace'] != views._identity(work):
+    if record.get('version') != 2 or record['workspace'] != views._identity(work):
         raise ValueError('Input registration belongs to a different workspace')
     parent = path.parent
     while parent != work:
@@ -287,8 +299,7 @@ def verify_material(root, work, path, original, *, preparing=False):
         # interrupted link publication. Evidence always requires readiness.
         if preparing and (retiring or not os.path.lexists(store / 'ready')) and not os.path.lexists(path):
             return
-        index = sorted(map(Path, sources)).index(path)
-        _check_link(path, store / str(index), source)
+        _check_link(path, record['links'][str(path)], source)
 
 
 def retire(root, work):
@@ -300,7 +311,7 @@ def retire(root, work):
     work = views._exact(work)
     store = views._exact(views._binding(root, work).parent / 'mac-inputs')
     record = contracts.read(contracts.regular(views._exact(store / 'bindings.json')))
-    if record.get('version') != 1 or record['workspace'] != views._identity(work):
+    if record.get('version') != 2 or record['workspace'] != views._identity(work):
         raise ValueError('Refusing to retire a different workspace')
     sources = record['sources']
     paths = sorted(map(Path, sources))
@@ -315,20 +326,20 @@ def retire(root, work):
     else:
         contracts.regular(views._exact(store / 'ready'))
     links = []
-    for index, path in enumerate(paths):
+    for path in paths:
         target, identity = sources[str(path)]
         source = Path(target)
         if identity != _source_id(source):
             raise ValueError('Original changed before input retirement')
         if source == path or (started and not os.path.lexists(path)):
             continue
-        pin = store / str(index)
-        _check_link(path, pin, source)
-        links.append((path, pin, source))
+        link_id = record['links'][str(path)]
+        _check_link(path, link_id, source)
+        links.append((path, link_id, source))
     if not started:
         atomic_files.publish_bytes(marker, b'')
-    for path, pin, source in links:
-        _check_link(path, pin, source)
+    for path, link_id, source in links:
+        _check_link(path, link_id, source)
         path.unlink()
         fsync_directory(path.parent)
     with tempfile.TemporaryDirectory(dir=store.parent) as trash:

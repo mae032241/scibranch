@@ -106,6 +106,7 @@ def test_links_keep_existing_files_and_reopen_without_duplicating_data(layout):
     catalogue = entries[-2].source
     original = catalogue.stat()
     mac_input_view.prepare_links(*layout)
+    assert all(e.destination.lstat().st_nlink == 1 for e in entries if e.destination.is_symlink())
     links = [entry.destination.lstat().st_ino for entry in entries]
     mac_input_view.prepare_links(root, work, reversed(entries))
     assert [entry.destination.lstat().st_ino for entry in entries] == links
@@ -118,16 +119,16 @@ def test_links_keep_existing_files_and_reopen_without_duplicating_data(layout):
 
 def test_interrupted_publication_reuses_first_link(layout, monkeypatch):
     import os
-    link = os.link
+    move = mac_input_view.atomic_files.rename_exclusive
     seen = []
-    def interrupt(pin, path, **kw):
+    def interrupt(stage, path):
         if path.is_relative_to(layout[1]):
             if seen:
                 raise InterruptedError()
             seen.append(path)
-        link(pin, path, **kw)
+        move(stage, path)
     with monkeypatch.context() as patch:
-        patch.setattr(os, 'link', interrupt)
+        patch.setattr(mac_input_view.atomic_files, 'rename_exclusive', interrupt)
         with pytest.raises(InterruptedError):
             mac_input_view.prepare_links(*layout)
     first = seen[0].lstat()
@@ -214,3 +215,16 @@ def test_retirement_resumes_after_interruption(layout, monkeypatch):
             mac_input_view.retire(root, work)
     mac_input_view.prepare_links(*layout)
     assert all(row.destination.samefile(row.source) for row in entries)
+
+
+def test_registered_link_cannot_have_another_name(layout):
+    import os
+    root, work, entries = layout
+    mac_input_view.prepare_links(*layout)
+    path = entries[-1].destination
+    os.link(path, root / 'alias', follow_symlinks=False)
+    with pytest.raises(ValueError, match='link changed'):
+        mac_input_view.prepare_links(*layout)
+    with pytest.raises(ValueError, match='link changed'):
+        mac_input_view.retire(root, work)
+    assert path.is_symlink()
