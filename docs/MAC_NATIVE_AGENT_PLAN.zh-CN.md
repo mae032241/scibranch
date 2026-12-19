@@ -138,13 +138,13 @@ M3 的离线真机验收使用临时 HOME，不需要登录，不发送模型轮
 2026-12-19 在 macOS arm64、Codex 0.179.0 上分两步验证。
 
 - 在普通终端运行 7a0aa661 的 process 测试，结果为 1 passed、9 deselected。单一符号链接可读，父节点结论和历史索引可读，四个写槽可写，私有文件、已发布结果、预算和未创建的恢复文件受到保护。保留额外硬链接的符号链接在此前对照测试中被拒绝。主控现在先登记链接身份，再以独占重命名发布。
-- 用合成启动 UUID 单独运行扩展后的线程检查。正式传输层核验权限并创建线程，用合成消息建立历史，重启 app-server 后恢复同一线程。测试拦截 turn/start，不验证真实登录、模型调用或下一节点接收成果。扩展后的组合测试尚待普通终端整体验收。
+- 在普通终端运行 f3cecab5 的扩展 process 测试，结果为 1 passed、14 deselected，进程清理完成。测试在临时 HOME 下验证沙箱和钩子，创建线程并写入合成历史。加入合成 MCP 后旧参数被拒绝，重新发现配置并禁用该服务后，重启 app-server 成功恢复同一线程。用户配置内容未变，合成服务未产生标记文件。测试在发送 turn/start 前停止。
+- 本机默认环境的 codex login status 报告已登录。临时 HOME 验收与登录状态检查互相独立，尚未验证 Worker 使用该登录完成真实模型轮次及下一节点接收成果。
 
 当前仅支持明确声明权限的 external W 子集。保留原 CODEX_HOME，无需改动全局文件。主控只接受已审查的配置类别，拒绝未知配置、非普通文件及超过 1 MiB 的配置。额外模型提供方、无法安全表示为单个命令行键的服务名称等仍不支持。
 
 1. 启动和恢复都先用无钩子信任绕过的元数据进程读取有效配置，不创建线程。读取服务清单时仅保留服务名和启用状态。逐项生成禁用参数，关闭 apps、plugins、multi_agent、Web 搜索及外部 notify。用户 MCP 命令、环境变量和凭据不拼入启动命令。
 2. 正式 app-server 在创建和恢复线程前独立复核权限、服务、功能开关及预算钩子。发现新增服务或额外启用的钩子即拒绝。允许回读中保留旧 read-only、workspace-write 偏好，要求线程实际采用指定权限、网络和写入范围，核对通过后才能提交轮次。
-3. 合成混合配置下，单独验证了新建和重启恢复。新增 MCP 后旧参数被拒绝，重新发现并禁用后恢复成功。配置内容未变，合成 MCP 未产生标记文件。该验证使用临时 HOME 和合成启动 UUID，未提交真实模型轮次。
 
 常规回归覆盖 test_shared_input_views、test_native_app_server、test_native_backend_parity、test_native_resume_transport_process、test_pi_backend_interfaces、test_pi_resources、test_pi_observation、test_pi_execution_projection 和 test_native_execution_inputs。按仓库分道规则执行。新增共享夹具与 Darwin 真机测试，分别记录 host、sandbox、RPC、真实轮次与科学执行结果。沙箱被外层环境拒绝时记录未完成，不能算通过。
 
