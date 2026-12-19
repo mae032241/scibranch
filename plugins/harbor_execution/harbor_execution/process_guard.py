@@ -1,7 +1,7 @@
 """Native-process lifecycle instrumentation, with an optional overall deadline.
 
-The Linux descendant helpers follow the repository's existing standard-library
-runner lifecycle. Only /proc process metadata is enumerated; task files are not.
+Linux also copies this module into task containers without host dependencies.
+Darwin supervision is restricted to the host and observes process metadata.
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from pathlib import Path
 import selectors
 import signal
 import subprocess
+import sys
 import time
 
 
@@ -96,6 +97,71 @@ def reap_adopted():
             return
 
 
+class LinuxChildren:
+    def __init__(self):
+        subreaper()
+
+    def observe(self):
+        pass  # Linux adopts orphaned descendants even between samples.
+
+    def stop(self, child, number):
+        if child.returncode is not None:
+            reap_adopted()
+        members = owned_descendants()
+        if members:
+            signal_owned(members, number)
+        return child.returncode is not None and not members
+
+
+class DarwinChildren:
+    """One dedicated supervisor, one detached launch. No Linux adoption claim."""
+
+    def __init__(self):
+        import psutil
+        self.owner = psutil.Process()
+        self.peers = set()
+        self.owner.children()  # Require process visibility before launching anything.
+        self.next_sample = 0.
+
+    def observe(self, *, force=False):
+        import psutil
+        now = time.monotonic()
+        if not force and now < self.next_sample:
+            return
+        self.next_sample = now + .25
+        # Process objects retain birth time and recheck it before signalling.
+        # Retain observed children even if an intermediate parent exits.
+        self.peers.update(self.owner.children(recursive=True))
+        if len(self.peers) > MAX_PROCESSES:
+            raise RuntimeError("native process snapshot exceeds its count bound")
+        for peer in tuple(self.peers):
+            try:
+                if not peer.is_running() or peer.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                    self.peers.discard(peer)
+            except psutil.NoSuchProcess:
+                self.peers.discard(peer)
+
+    def stop(self, child, number):
+        import psutil
+        from scidiscovery.research_loop.darwin_process import group_absent
+        self.observe(force=True)
+        for peer in self.peers:
+            try:
+                peer.send_signal(number)
+            except psutil.NoSuchProcess:
+                pass
+        # Never signal a stale numeric group after losing the leader.
+        return child.returncode is not None and not self.peers and group_absent(child.pid)
+
+
+def host_children():
+    if sys.platform == 'darwin':
+        return DarwinChildren()
+    if sys.platform == 'linux':
+        return LinuxChildren()
+    raise RuntimeError('Harbor supervision requires a Linux or macOS host')
+
+
 def request_stop(_number, _frame):
     global _STOP
     _STOP = True
@@ -150,7 +216,7 @@ class UsageMeter:
 
 
 def supervise(args, argv):
-    subreaper()
+    children = host_children()
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(number, request_stop)
     started = time.time()
@@ -177,6 +243,7 @@ def supervise(args, argv):
                 os.set_blocking(stream.fileno(), False)
                 selector.register(stream, selectors.EVENT_READ, name)
             while True:
+                children.observe()
                 returncode = child.poll()
                 if _STOP:
                     reason = "cancelled"
@@ -186,11 +253,8 @@ def supervise(args, argv):
                 if reason != "exited" or returncode is not None:
                     if cleanup_started is None:
                         cleanup_started = time.monotonic()
-                    members = owned_descendants()
-                    signal_owned(members, signal.SIGTERM if time.monotonic() - cleanup_started < 1 else signal.SIGKILL)
-                    if returncode is not None:
-                        reap_adopted()
-                    if not members and returncode is not None and not selector.get_map():
+                    number = signal.SIGTERM if time.monotonic() - cleanup_started < 1 else signal.SIGKILL
+                    if children.stop(child, number) and not selector.get_map():
                         cleanup = True
                         break
                     if time.monotonic() - cleanup_started > 8:
@@ -217,12 +281,16 @@ def supervise(args, argv):
         if child is not None and not cleanup:
             until = time.monotonic() + 8
             while time.monotonic() < until:
-                members = owned_descendants()
-                signal_owned(members, signal.SIGKILL)
                 returncode = child.poll()
-                if returncode is not None:
-                    reap_adopted()
-                if not members and returncode is not None:
+                try:
+                    stopped = children.stop(child, signal.SIGKILL)
+                except Exception:
+                    reason = "supervisor_error"
+                    if returncode is None:
+                        child.kill()
+                        returncode = child.wait(timeout=3)
+                    break
+                if stopped:
                     cleanup = True
                     break
                 time.sleep(.04)

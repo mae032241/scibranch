@@ -374,10 +374,9 @@ def test_host_supervisor_uses_boot_deadline_without_epoch_authority(entry, monke
     import importlib
 
     runner = importlib.import_module('harbor_execution.host_runner')
-    monkeypatch.setattr(runner, '_subreaper', lambda: None)
     monkeypatch.setattr(runner.signal, 'signal', lambda *args: None)
-    monkeypatch.setattr(runner, '_owned_descendants', lambda: [])
-    monkeypatch.setattr(runner, '_reap_adopted', lambda: None)
+    monkeypatch.setattr(runner, 'host_children', lambda: types.SimpleNamespace(
+        observe=lambda: None, stop=lambda child, number: True))
     monkeypatch.setattr(runner.time, 'time', lambda: 1.e12)
     monkeypatch.setattr(runner.time, 'clock_gettime', lambda clock: boot_now)
     calls = []
@@ -400,23 +399,21 @@ def test_host_supervisor_keeps_term_and_kill_grace_across_suspend(entry, monkeyp
     clocks = dict(boot=10., monotonic=0.)
     signals = []
     monkeypatch.setattr(runner, '_STOP', False)
-    monkeypatch.setattr(runner, '_subreaper', lambda: None)
     monkeypatch.setattr(runner.signal, 'signal', lambda *args: None)
-    monkeypatch.setattr(runner, '_reap_adopted', lambda: None)
     monkeypatch.setattr(runner.subprocess, 'Popen', lambda *args, **kwargs: types.SimpleNamespace(poll=lambda: 0))
     monkeypatch.setattr(runner.time, 'clock_gettime', lambda clock: clocks['boot'])
     monkeypatch.setattr(runner.time, 'monotonic', lambda: clocks['monotonic'])
     monkeypatch.setattr(runner.time, 'sleep', lambda seconds: clocks.update(monotonic=clocks['monotonic']+seconds))
-    monkeypatch.setattr(runner, '_owned_descendants',
-        lambda: [] if runner.signal.SIGKILL in signals else [123])
-
-    def signal_owned(processes, number):
-        assert processes == [123]
+    def stop(child, number):
+        if runner.signal.SIGKILL in signals:
+            return True
         if not signals:
             clocks['boot'] += 60.
         signals.append(number)
+        return False
 
-    monkeypatch.setattr(runner, '_signal_owned', signal_owned)
+    monkeypatch.setattr(runner, 'host_children', lambda: types.SimpleNamespace(
+        observe=lambda: None, stop=stop))
     receipt = tmp_path / 'terminal.json'
     result = runner.supervise(['original-cli'], None, receipt,
         deadline_boottime=100., boot_id=entry.boot_id())

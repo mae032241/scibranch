@@ -1,4 +1,4 @@
-"""Host CLI supervisor using the container runner's Linux process helpers."""
+"""Host CLI supervisor using the shared Harbor process guard."""
 from __future__ import annotations
 
 import argparse
@@ -6,15 +6,14 @@ import math
 from pathlib import Path
 import signal
 import subprocess
-import sys
 import time
 
 from scidiscovery.research_loop import host_clock
 
 if __package__:
-    from .runner import atomic_json, _subreaper, _owned_descendants, _signal_owned, _reap_adopted
+    from .process_guard import atomic_json, host_children
 else:
-    from runner import atomic_json, _subreaper, _owned_descendants, _signal_owned, _reap_adopted
+    from process_guard import atomic_json, host_children
 
 _STOP = False
 
@@ -25,9 +24,7 @@ def _request_stop(_number, _frame):
 
 
 def supervise(argv, deadline_epoch, receipt, *, deadline_boottime=None, boot_id=None):
-    if sys.platform != "linux":
-        raise RuntimeError("the host supervisor requires Linux")
-    _subreaper()
+    children = host_children()
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(number, _request_stop)
     started = time.time()
@@ -46,6 +43,7 @@ def supervise(argv, deadline_epoch, receipt, *, deadline_boottime=None, boot_id=
         reason, cleanup = "exited", False
     try:
         while process is not None:
+            children.observe()
             returncode = process.poll()
             if returncode is not None:
                 break
@@ -58,16 +56,17 @@ def supervise(argv, deadline_epoch, receipt, *, deadline_boottime=None, boot_id=
         stop_started = time.monotonic()
         while process is not None and time.monotonic() - stop_started < 8:
             returncode = process.poll()
-            # Do not let generic adopted-child reaping consume Popen's status.
-            if returncode is not None:
-                _reap_adopted()
-            observed = _owned_descendants()
-            if not observed and returncode is not None:
+            number = signal.SIGTERM if time.monotonic() - stop_started < 2 else signal.SIGKILL
+            if children.stop(process, number):
                 cleanup = True
                 break
-            number = signal.SIGTERM if time.monotonic() - stop_started < 2 else signal.SIGKILL
-            _signal_owned(observed, number)
             time.sleep(.05)
+    except BaseException:
+        reason = "supervisor_error"
+        if process is not None and process.poll() is None:
+            process.kill()
+            returncode = process.wait(timeout=3)
+        raise
     finally:
         atomic_json(receipt, {"reason": reason, "returncode": returncode,
             "cleanup_confirmed": cleanup, "started_at": started,
