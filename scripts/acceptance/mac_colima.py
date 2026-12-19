@@ -237,6 +237,13 @@ def main():
     modes.add_argument('--bridge', action='store_true', help='Run the Worker exp client on macOS')
     parser.add_argument('--backend', choices=['pi', 'codex'], default='pi')
     args = parser.parse_args()
+    # Check the selected daemon before allocating trial files or submitting work.
+    try:
+        subprocess.run([*DOCKER, 'info', '--format', '{{.ServerVersion}}'],
+                       check=True, stdout=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise SystemExit('Colima Docker API unavailable. Check docker --context colima info. '
+                         'If stopped, run env -u SSH_AUTH_SOCK colima start. No trial started.') from error
     trial = Path(__file__).resolve().parents[2]/'.trial'
     trial.mkdir(exist_ok=True)
     base = Path(tempfile.mkdtemp(prefix='mac-colima-', dir=trial))
