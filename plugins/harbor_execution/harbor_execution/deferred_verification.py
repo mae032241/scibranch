@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import sys
 import time
 from types import MethodType, SimpleNamespace
 
@@ -14,6 +13,7 @@ from harbor.models.trial.config import ArtifactConfig, TrialConfig
 from harbor.trial.artifact_handler import artifact_host_path
 from harbor.trial.trial import Trial
 
+from . import supported_host
 from .batch_summary import initial_row, publish_summary, read_json, retain_original_work, summarize, write_json
 
 
@@ -298,11 +298,11 @@ async def score_case(config_path, case_id, launch, *, bounded_score=False):
             result_path=str(root / 'trials' / name / 'result.json'), trial_name=name,
             config=config, roles=roles, artifacts=[ArtifactConfig(**item['declaration'])
                 for item in seal['artifacts']], source_seal=seal, score=True, defer_verification=False)
-        if (batch.version('harbor') != '0.25.0' or sys.platform != 'linux'
+        if (not supported_host(batch.version('harbor'))
                 or list(batch.DockerEnvironment.runtime().engine) != ['docker']
                 or not shutil.which('docker') or CACHED_COMPOSE.read_text() != CACHED_COMPOSE_TEXT
                 or document['kernel_probe_image'] != batch.DockerEnvironment._EGRESS_CONTROL_KERNEL_PROBE_IMAGE):
-            raise RuntimeError('original Harbor 0.25.0 Linux cached Docker transport is required')
+            raise RuntimeError('Harbor 0.25.0 with cached Docker transport on Linux or macOS is required')
         if bounded_score:
             daemon = json.loads(await batch.command(['docker', 'info', '--format', '{{json .}}'], timeout=15))
             if (daemon.get('MemoryLimit') is not True or daemon.get('SwapLimit') is not True

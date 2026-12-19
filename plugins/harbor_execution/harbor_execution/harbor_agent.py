@@ -33,10 +33,10 @@ from harbor.environments.docker.docker import DockerEnvironment
 from scidiscovery.research_loop.host_clock import boot_id, boottime
 from scidiscovery.research_loop.storage_policy import Deadline
 
+from . import supported_host
 from .tbs_holdout_profiles import HOLDOUT12_PROFILES
 
 
-HARBOR_VERSION = "0.25.0"
 DOCKER_EXECUTOR = "docker_execution:experiment"
 CONTAINER_PYTHON = "/usr/local/bin/python"
 MAX_STATUS_BYTES = 4 * 1024 * 1024
@@ -729,8 +729,8 @@ async def _command(argv, *, timeout=30, output=None, env=None):
 
 async def bind_main_container(environment, private_root, task_profile="symbolic-regression"):
     """Pinned private shim: exact main query, canonical inspection, cross-check."""
-    if version("harbor") != HARBOR_VERSION or sys.platform != "linux" or type(environment) is not DockerEnvironment:
-        raise ValueError("host entry requires Harbor 0.25.0 and its local Linux Docker environment")
+    if not supported_host(version("harbor")) or type(environment) is not DockerEnvironment:
+        raise ValueError("host entry requires Harbor 0.25.0 with local Docker on Linux or macOS")
     engine = list(type(environment).runtime().engine)
     if engine != ["docker"]:
         raise ValueError("only the original local Docker runtime is supported")

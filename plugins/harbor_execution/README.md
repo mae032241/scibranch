@@ -349,7 +349,8 @@ For a framework batch, `budget.max_seconds` and the accepted template's
 original `budget.max_seconds` declare the trial wall allowance. The host agent
 starts that clock before staging task inputs and reserves up to 600 seconds for
 final assessment, delivery and cleanup. The generated research configuration
-uses the earlier cutoff on Linux `CLOCK_BOOTTIME`. Managed execution waits use
+uses the earlier cutoff on the SciBranch host boot clock. Only a matching
+container boot ID permits forwarding the host boot deadline. Managed execution waits use
 that research allowance, and ordinary W receives an advisory at the last 10%
 when a local tool boundary is available. If the research cutoff arrives during
 an experiment wait, the host retains the original execution state and then
@@ -372,9 +373,8 @@ Install SciDiscovery and this plugin in the original host Python environment;
 for the batch and host-agent entry install the declared optional SDK dependency,
 for example `pip install . ./plugins/docker_execution './plugins/harbor_execution[harbor]'` from this checkout.
 The provider-only install has no Harbor SDK requirement. The host entries use
-Python's `tomllib` and require Python 3.11 or later, Linux, Harbor 0.25.0 with the
-consumed separate-verifier/Docker APIs, the local Docker engine and original
-native `codex` launcher. Framework mode also needs the explicitly bound
+Python 3.12 or later with Harbor 0.25.0 on Linux or macOS. Docker must run
+Linux containers. Native mode needs the original `codex` launcher. Framework mode also needs the explicitly bound
 SciDiscovery CLI and its dependencies. Supply these prerequisites in the host
 environment; this entry does not install them, build/pull cached images or copy
 credentials. Shared work/verifier images remain separately prepared exact
@@ -385,3 +385,21 @@ records to check the two modes, original resources, queued-template identity,
 original-call claims, retained upload receipts and summaries without Docker or
 models. These checks establish mechanical contracts, not clean-host dependency
 qualification or a scientific/model-to-verifier end-to-end result.
+
+### macOS host checks
+
+Install the optional Harbor dependency in the SciBranch environment. Use a
+writable native login directory and select the local Colima Docker context.
+Linux supervisors adopt orphaned descendants. macOS supervisors track observed
+descendants by PID and birth time and require the original process group to
+disappear before confirming cleanup. They cannot guarantee detection of a
+process that detaches and is reparented entirely between observations.
+
+From the repository root, these checks use no model. The SDK check uses the
+existing local `scid-local/python:3.12-arm64` image and a synthetic directory
+layout. It does not download images or run a verifier.
+
+```sh
+.venv/bin/python scripts/run_tests.py --lane process --output ".trial/mac-harbor-guard-$(date +%s)" tests/harbor_execution/test_host_children.py
+.venv/bin/python scripts/acceptance/mac_harbor.py
+```

@@ -265,8 +265,16 @@ def test_shell_one_second_per_call_cap_preserves_available_output_and_early_exit
 def test_boot_mismatch_cannot_prepare_or_claim_native_launch(tmp_path, monkeypatch):
     root = _call(tmp_path, "raise AssertionError('must not execute')\n")
     request = runner.read_json(root / 'control/request.json')
-    request['execution_deadline'] = dict(boot_id='another-original-boot',
-        at_boottime=time.clock_gettime(time.CLOCK_BOOTTIME) + 10)
+    # The runner belongs to the Linux container, independently of pytest's host.
+    # A different boot must fail before consulting the container clock.
+    boot_file = Path('/proc/sys/kernel/random/boot_id')
+    read_text = Path.read_text
+    def container_text(path, *args, **kwargs):
+        if path == boot_file:
+            return 'container-boot\n'
+        return read_text(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'read_text', container_text)
+    request['execution_deadline'] = dict(boot_id='another-original-boot', at_boottime=10.)
     target = tmp_path / 'unclaimed'
     with pytest.raises(ValueError, match='another native boot'):
         runner.prepare(target, request)

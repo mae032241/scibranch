@@ -249,4 +249,10 @@ Codex 从工作区 .agents/skills 发现任务技能。启动前，主控按角�
 
 上述容器内工作区不要求开启 SciBranch 的 [project]。后者在主控配置中冻结 Git 仓库和提交，W 的可编辑草稿已由 contracts 写入节点 project/。Linux 还在原 base_root 上遮蔽 .git，覆盖 editable、scratch 和 outputs，使用独立的成果目录。Mac 上直接开放 base_root 无法满足该契约。保持拒绝启动，后续若支持，应先统一任务说明、执行 cwd、草稿版本及成果路径，再验证原仓库保持不变。
 
-18 题的下一项依赖是 Harbor 批处理。batch.py 的预检要求 Linux、Harbor 0.25.0 和 Docker，当前 Mac 虚拟环境未安装 Harbor。需要区分 Linux 容器编排与本机 Agent 启动，保留清理和资源校验。
+#### macOS Harbor 宿主适配
+
+2026-12-19 在 SciBranch 的 Python 3.12 虚拟环境中安装 Harbor 0.25.0 和本仓库的 harbor_execution。框架、原生基线、批处理和延期评分使用统一的宿主兼容性检查。Docker 运行 Linux 容器，镜像身份、Compose 归属、原件绑定和评分资源检查保持有效。宿主使用 SciBranch 的启动时钟，容器启动标识不同时不转发宿主启动时钟截止值。
+
+- .trial/mac-harbor-guard-1797680048 记录 macOS 真机进程测试 6 项通过。框架和原生基线都检查了退出码、超时、取消和独立会话子进程清理。Linux 仍通过 subreaper 接管孤儿进程。Mac 按进程创建时间跟踪已观察的后代，并验证原进程组消失。两次采样间完全脱离并被重新托管的进程可能无法追踪。
+- .trial/mac-harbor-sdk-fti5b3mh 使用真实 Harbor SDK 与本地 Colima 禁网镜像。验证框架和原生入口绑定同一容器、任务进程清单以及容器、网络和卷清理。可运行 `.venv/bin/python scripts/acceptance/mac_harbor.py` 复测。
+- tests/harbor_execution 的 source 测试通过 476 项，100 项未选。当前会话无法读取 kern.bootsessionuuid，仅测试进程替换了启动 UUID。未调用模型或执行真实评分，18 题的镜像和运行配置仍需单独验收。

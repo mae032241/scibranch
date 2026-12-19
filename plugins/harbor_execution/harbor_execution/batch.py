@@ -31,6 +31,7 @@ from harbor.models.trial.config import TrialConfig
 from harbor.trial.artifact_handler import artifact_host_path
 from harbor.trial.trial import Trial
 
+from . import supported_host
 from .cached_image import (CACHED_COMPOSE, CACHED_COMPOSE_TEXT, cached_constructor_identity,
     bounded_score_resources, confirm_kernel_probe_cleanup, effective_constructor_config, start_cached_environment)
 from .native_agent import command, native_workspace
@@ -343,8 +344,8 @@ async def preflight(document, jobs, *, check_native_home=True):
                 blockers.extend(native_home_blockers(req_backend))
     if blockers:
         return dict(**scope, ready=False, launch_ready=False, blockers=blockers)
-    if version('harbor') != '0.25.0' or sys.platform != 'linux' or list(DockerEnvironment.runtime().engine) != ['docker']:
-        raise RuntimeError('original Harbor 0.25.0 Linux Docker is required')
+    if not supported_host(version('harbor')) or list(DockerEnvironment.runtime().engine) != ['docker']:
+        raise RuntimeError('Harbor 0.25.0 with Docker on Linux or macOS is required')
     for name in dict.fromkeys([*launchers, 'docker']):
         if not shutil.which(name):
             raise RuntimeError('original launcher must exist: ' + name)

@@ -21,6 +21,7 @@ import time
 from harbor.agents.base import BaseAgent
 from harbor.environments.docker.docker import DockerEnvironment
 
+from . import supported_host
 from .process_guard import COMMAND_MAX_SECONDS, atomic_json
 from .task_mcp import call_original, registered_calls
 
@@ -180,8 +181,8 @@ class NativeCodexHarborAgent(BaseAgent):
         return "1"
 
     async def setup(self, environment):
-        if version("harbor") != "0.25.0" or sys.platform != "linux" or type(environment) is not DockerEnvironment:
-            raise ValueError("native baseline requires original Harbor 0.25.0 Docker on Linux")
+        if not supported_host(version("harbor")) or type(environment) is not DockerEnvironment:
+            raise ValueError("native baseline requires Harbor 0.25.0 with Docker on Linux or macOS")
         if list(type(environment).runtime().engine) != ["docker"]:
             raise ValueError("the original local Docker runtime is required")
         located = await environment._run_docker_compose_command(["ps", "--all", "--quiet", "main"], timeout_sec=15)
