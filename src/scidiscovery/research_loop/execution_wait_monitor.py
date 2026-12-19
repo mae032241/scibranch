@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import time
 
 from . import contracts as c, runtime
@@ -100,7 +101,22 @@ def process_observation(identity, binding, *, errors=None, clean=None):
             and all(current[key] == identity[key] for key in (*keys, 'boot_id')))
 
 
-def _observed_flock(info):
+def _observed_flock(info, descriptor):
+    if sys.platform == 'darwin':
+        import fcntl
+        import struct
+        # Darwin struct flock: start, length, pid, type, whence. A whole-file
+        # write query conflicts with either kind of flock without taking one.
+        layout = struct.Struct('qqihh')
+        query = layout.pack(0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
+        _, _, owner, kind, _ = layout.unpack(fcntl.fcntl(descriptor, fcntl.F_GETLK, query))
+        if kind == fcntl.F_UNLCK:
+            return False
+        return True if owner == -1 and kind in (fcntl.F_RDLCK, fcntl.F_WRLCK) else None
+    return _linux_flock(info)
+
+
+def _linux_flock(info):
     """Passive Linux snapshot, limited to the proc mount's PID namespace."""
     locked = False
     for line in Path('/proc/locks').read_text(encoding='ascii').splitlines():
@@ -123,7 +139,7 @@ def controller_observation(root, operations, live=None):
         descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
         before = os.fstat(descriptor)
         if stat.S_ISREG(before.st_mode) and before.st_nlink == 1:
-            locked = _observed_flock(before)
+            locked = _observed_flock(before, descriptor)
             after = path.stat(follow_symlinks=False)
             if (not stat.S_ISREG(after.st_mode) or after.st_nlink != 1
                     or (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)):

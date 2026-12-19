@@ -1215,3 +1215,18 @@ def test_enrolled_anchor_retirement_survives_crashes_and_fences_legacy_owner(ins
         owner._active(root, binding)
     assert not root.exists()
     assert historical.read_bytes() == retained_evidence
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin system mount table')
+def test_delete_rejects_missing_and_nested_mounts(tmp_path, monkeypatch):
+    import psutil
+    from types import SimpleNamespace
+    mounts = []
+    monkeypatch.setattr(psutil, 'disk_partitions', lambda *, all: mounts)
+    with pytest.raises(deletion.DeleteError, match='Incomplete'):
+        deletion._check_mounts(tmp_path)
+    mounts.append(SimpleNamespace(mountpoint='/'))
+    deletion._check_mounts(tmp_path)
+    mounts.append(SimpleNamespace(mountpoint=str(tmp_path / 'nested volume')))
+    with pytest.raises(deletion.DeleteError, match='mounted tree'):
+        deletion._check_mounts(tmp_path)

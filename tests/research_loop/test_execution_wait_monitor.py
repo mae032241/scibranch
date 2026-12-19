@@ -151,6 +151,7 @@ def test_controller_observation_is_passive_and_only_counts_granted_flocks(tmp_pa
     table = (f'1: -> FLOCK ADVISORY WRITE 42 {device} 0 EOF\n'
              f'2: POSIX ADVISORY WRITE 42 {device} 0 EOF\n'
              f'3: FLOCK ADVISORY WRITE 42 {device}0 0 EOF\n')
+    monkeypatch.setattr(monitor.sys, 'platform', 'linux')
     original_read = Path.read_text
 
     def read_table(path, *args, **kwargs):
@@ -170,6 +171,7 @@ def test_controller_observation_is_passive_and_only_counts_granted_flocks(tmp_pa
 
 def test_controller_observation_keeps_unavailable_or_malformed_lock_table_unknown(tmp_path, monkeypatch):
     (tmp_path / 'host-run.lock').touch()
+    monkeypatch.setattr(monitor.sys, 'platform', 'linux')
     original_read = Path.read_text
     table = 'malformed lock row\n'
 
@@ -188,6 +190,7 @@ def test_controller_observation_keeps_unavailable_or_malformed_lock_table_unknow
 
 def test_controller_observation_rejects_replaced_symlink_and_nonregular_lock(tmp_path, monkeypatch):
     lock_path = tmp_path / 'host-run.lock'; lock_path.touch()
+    monkeypatch.setattr(monitor.sys, 'platform', 'linux')
     original_read = Path.read_text
 
     def replace_during_observation(path, *args, **kwargs):

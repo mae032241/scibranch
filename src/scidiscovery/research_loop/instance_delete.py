@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import sys
 
 from scidiscovery import archive_io as files
 from . import contracts as c, instance_archive as archive, instance_owner as owner, protocol
@@ -52,6 +53,12 @@ def _write_record(path, record):
 
 
 def _mount_points():
+    if sys.platform == 'darwin':
+        import psutil
+        mounts = [Path(row.mountpoint) for row in psutil.disk_partitions(all=True)]
+        if Path('/') not in mounts or any(not path.is_absolute() for path in mounts):
+            raise DeleteError('delete_mount_unsafe', 'Incomplete system mount table')
+        return mounts
     # Same-device bind mounts are not detected by st_dev or Path.is_mount().
     def decode(value):
         return re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), value)
