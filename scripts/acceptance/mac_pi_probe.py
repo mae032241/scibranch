@@ -33,8 +33,17 @@ const {createBashTool} = await tool('bash');
 const cwd = process.cwd();
 const read = path => createReadTool(cwd).execute('read', {path});
 const write = path => createWriteTool(cwd).execute('write', {path, content:'42'});
-const bash = command => createBashTool(cwd).execute('bash', {command, timeout:3});
+// Pi reports nonzero shell exits as completed tool calls, unlike read/write.
+async function bash(command) {
+  const result = await createBashTool(cwd).execute('bash', {command, timeout:3});
+  const {exit_code, output} = result.structuredContent;
+  assert.ok(Number.isInteger(exit_code));
+  assert.equal(result.isError === true, exit_code !== 0);
+  if (exit_code !== 0) throw new Error(output);
+  return result;
+}
 const content = result => result.content[0].text.trim();
+const denied = /EPERM|EACCES|operation not permitted|permission denied/i;
 assert.ok((await lstat(resolve('..'))).isDirectory());
 assert.equal(await realpath('output'), resolve('output'));
 await assert.rejects(realpath('output/result'), {code:'ENOENT'});
@@ -42,9 +51,9 @@ if (mode === 'host') {
   assert.ok((await readdir('..')).includes('private'));
   assert.ok((await lstat('../private')).isDirectory());
 } else {
-  const denied = err => ['EPERM','EACCES'].includes(err.code);
-  await assert.rejects(readdir('..'), denied);
-  await assert.rejects(lstat('../private'), denied);
+  const accessError = err => ['EPERM','EACCES'].includes(err.code);
+  await assert.rejects(readdir('..'), accessError);
+  await assert.rejects(lstat('../private'), accessError);
 }
 console.log('PASS', mode, 'ancestor metadata, output resolution and directory visibility');
 assert.equal(content(await read('inputs/data')), '42');
@@ -55,11 +64,13 @@ assert.equal(content(await read('output/result')), '42');
 console.log('PASS', mode, 'Pi read, write and Bash via logical paths');
 const secret = '../private/control';
 if (mode === 'host') {
+  // Exercise the shell error contract independently of Seatbelt.
+  await assert.rejects(bash('/bin/cat ../private/unreadable'), denied);
+  console.log('PASS host Pi Bash reports permission denial');
   assert.equal(content(await read(secret)), 'private');
   assert.equal(content(await bash('/bin/cat ../private/control')), 'private');
   await write('inputs/trial');
 } else {
-  const denied = /EPERM|EACCES|operation not permitted|permission denied/i;
   await assert.rejects(read(secret), denied);
   await assert.rejects(write('inputs/trial'), denied);
   await assert.rejects(bash('/bin/cat ../private/control'), denied);
@@ -108,6 +119,7 @@ def audit(root):
         path.mkdir(parents=True)
     (home/'agent/auth.json').write_text('{"fixture":"synthetic"}')
     (root/'private/control').write_text('private')
+    (root/'private/unreadable').touch(mode=0)
     (paths['PUBLIC']/'data').write_text('42')
     (work/'inputs').symlink_to(paths['PUBLIC'], target_is_directory=True)
     env = dict(PATH=f'{node.parent}:/usr/bin:/bin', HOME=str(home), TMPDIR=str(home),
