@@ -886,3 +886,18 @@ def test_pi_premature_null_settled_before_prompt_write_reports_not_submitted(tmp
     assert diagnostics == [dict(
         phase='rpc_response', code='terminal_status_unavailable',
         original_call_state='not_submitted', thread_bound=True, turn_bound=False)]
+
+
+@pytest.mark.process_e2e
+def test_private_stderr_drains_independently_before_handshake(tmp_path, capfdbinary):
+    """A startup failure can fill a pipe before the first RPC response."""
+    def launch(child, **kwargs):
+        code = 'import sys;sys.stdin.readline();sys.stderr.buffer.write(b"z"*262144);sys.exit(1)'
+        return subprocess.Popen([sys.executable, '-c', code], stderr=subprocess.PIPE, **kwargs)
+
+    events = []
+    result = pi_transport.run(_transport_argv(tmp_path/'session.jsonl'), 'unused', events.append, popen=launch)
+    assert result == 1
+    assert capfdbinary.readouterr().err == b'z' * 262144
+    assert 'zzzz' not in repr(events)
+    assert events[-1]['diagnostic']['original_call_state'] == 'not_submitted'

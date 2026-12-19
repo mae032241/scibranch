@@ -184,6 +184,9 @@ def transport_launcher(argv):
     def launch(child, **options):
         if child[0] != sandbox['launcher']:
             raise ValueError('Pi launcher changed before sandbox startup')
+        # Node inspects all three descriptors at startup. The host evidence file
+        # cannot be stat'ed inside Seatbelt. Only pass pipes or the null device.
+        options.setdefault('stderr', subprocess.PIPE)
         return subprocess.Popen([*prefix_args, *child], env=sandbox['env'], **options)
 
     return argv[2:], launch

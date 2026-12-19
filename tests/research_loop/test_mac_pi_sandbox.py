@@ -110,7 +110,7 @@ def test_transport_keeps_inbox_and_controller_environment_outside_pi(policy, mon
     with pytest.raises(ValueError, match='launcher'):
         launch(['pi'])
     launch(remaining[1:], stdin=-1, stdout=-1)
-    assert calls == [(prefix + remaining[1:], dict(env=env, stdin=-1, stdout=-1))]
+    assert calls == [(prefix + remaining[1:], dict(env=env, stdin=-1, stdout=-1, stderr=seatbelt.subprocess.PIPE))]
 
 
 def test_openssl_read_dependencies_are_exact_and_versioned(tmp_path):
