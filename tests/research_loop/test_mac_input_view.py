@@ -170,3 +170,47 @@ def test_invalid_layout_has_no_workspace_effects(layout, paths):
         mac_input_view.prepare_links(root, work, [
             views.InputBinding(work / 'inputs' / name, entries[-1].source, 'material') for name in paths])
     assert set(work.rglob('*')) == before
+
+
+def test_retirement_preserves_originals_and_accepts_new_export_generation(layout):
+    root, work, entries = layout
+    export = root / 'code-export'
+    export.mkdir()
+    code = views.InputBinding(work/'inputs/code', export, 'code')
+    bindings = (*entries, code)
+    mac_input_view.prepare_links(root, work, bindings)
+    mac_input_view.retire(root, work)
+    assert all(row.source.exists() for row in bindings)
+    assert not any(row.destination.is_symlink() for row in bindings)
+    assert (work/'inputs/parents/004/artifacts').is_dir()
+    export.rename(root/'retired-code')
+    export.mkdir()
+    mac_input_view.prepare_links(root, work, bindings)
+    assert code.destination.samefile(export)
+
+
+def test_retirement_does_not_remove_replaced_link(layout):
+    root, work, entries = layout
+    mac_input_view.prepare_links(*layout)
+    path = entries[-1].destination
+    path.unlink()
+    path.symlink_to(entries[-1].source)
+    with pytest.raises(ValueError, match='link changed'):
+        mac_input_view.retire(root, work)
+    assert all(row.destination.exists() for row in entries)
+
+
+def test_retirement_resumes_after_interruption(layout, monkeypatch):
+    root, work, entries = layout
+    mac_input_view.prepare_links(*layout)
+    sync = mac_input_view.fsync_directory
+    def interrupt(path):
+        if path.is_relative_to(work):
+            raise InterruptedError()
+        sync(path)
+    with monkeypatch.context() as patch:
+        patch.setattr(mac_input_view, 'fsync_directory', interrupt)
+        with pytest.raises(InterruptedError):
+            mac_input_view.retire(root, work)
+    mac_input_view.prepare_links(*layout)
+    assert all(row.destination.samefile(row.source) for row in entries)

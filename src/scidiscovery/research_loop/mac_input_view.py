@@ -133,6 +133,8 @@ def prepare_links(root, work, entries):
     dirs, leaves = _layout(work, entries)
     base = work / 'inputs'
     store = views._exact(views._binding(root, work).parent / 'mac-inputs')
+    if os.path.lexists(store / 'retiring'):
+        retire(root, work)
     manifest = store / 'bindings.json'
     ready = store / 'ready'
     sources = {str(path): [str(source), _source_id(source)] for path, source in leaves.items()}
@@ -260,7 +262,10 @@ def verify_material(root, work, path, original, *, preparing=False):
     if not store.exists():
         views._exact(path)
         return
+    retiring = os.path.lexists(store / 'retiring')
     if not preparing:
+        if retiring:
+            raise ValueError('Input view is being retired')
         contracts.regular(views._exact(store / 'ready'))
     record = contracts.read(contracts.regular(views._exact(store / 'bindings.json')))
     if record.get('version') != 1 or record['workspace'] != views._identity(work):
@@ -280,7 +285,52 @@ def verify_material(root, work, path, original, *, preparing=False):
     if path != source:
         # A new owner can reconstruct the declaration before finishing an
         # interrupted link publication. Evidence always requires readiness.
-        if preparing and not os.path.lexists(store / 'ready') and not os.path.lexists(path):
+        if preparing and (retiring or not os.path.lexists(store / 'ready')) and not os.path.lexists(path):
             return
         index = sorted(map(Path, sources)).index(path)
         _check_link(path, store / str(index), source)
+
+
+def retire(root, work):
+    """Release verified links before export cleanup, only after readers have stopped.
+
+    Keep the per-job index snapshot for later attempts. Never descend into a
+    target or remove pre-existing workspace files or directories.
+    """
+    work = views._exact(work)
+    store = views._exact(views._binding(root, work).parent / 'mac-inputs')
+    record = contracts.read(contracts.regular(views._exact(store / 'bindings.json')))
+    if record.get('version') != 1 or record['workspace'] != views._identity(work):
+        raise ValueError('Refusing to retire a different workspace')
+    sources = record['sources']
+    paths = sorted(map(Path, sources))
+    directories = set(map(Path, record['directories']))
+    if (any(not p.is_relative_to(work / 'inputs') or '..' in p.parts for p in paths)
+            or record['directories'] != _inventory(work / 'inputs', set(paths), directories)):
+        raise ValueError('Workspace changed before input retirement')
+    marker = store / 'retiring'
+    started = os.path.lexists(marker)
+    if started:
+        contracts.regular(views._exact(marker))
+    else:
+        contracts.regular(views._exact(store / 'ready'))
+    links = []
+    for index, path in enumerate(paths):
+        target, identity = sources[str(path)]
+        source = Path(target)
+        if identity != _source_id(source):
+            raise ValueError('Original changed before input retirement')
+        if source == path or (started and not os.path.lexists(path)):
+            continue
+        pin = store / str(index)
+        _check_link(path, pin, source)
+        links.append((path, pin, source))
+    if not started:
+        atomic_files.publish_bytes(marker, b'')
+    for path, pin, source in links:
+        _check_link(path, pin, source)
+        path.unlink()
+        fsync_directory(path.parent)
+    with tempfile.TemporaryDirectory(dir=store.parent) as trash:
+        store.rename(Path(trash) / 'retired')
+        fsync_directory(store.parent)
