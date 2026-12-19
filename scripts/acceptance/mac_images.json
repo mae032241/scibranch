@@ -1,0 +1,35 @@
+{
+  "bases": {
+    "node:22.14.0-bookworm-slim@sha256:1c18d9ab3af4585870b92e4dbc5cac5a0dc77dd13df1a5905cea89fc720eb05b": "sha256:663c09e4fd483fbcb2bb7297b3618061ac23f0a1925b0958db2ab734efad7c94",
+    "python:3.11-slim": "sha256:0c62af2243181e03e0725d7e69b09e5509fdf843d7d84d88b53b4617945ab02a",
+    "python:3.11-slim-bookworm": "sha256:8a0b046f63a9fb3f749a20e87478cdf76fc947f79fb884f2bc9e776772568adb",
+    "python:3.11-slim@sha256:90744cff8f32887f075c47d747a173ff333e9e98801667af93c357fa9f5e28ff": "sha256:20eadabc42589e6543b24a64ab305b9895e9fcf6dbb2cadb14812f394ecdbadf",
+    "python:3.12-slim": "sha256:d85015f061f0c189e6cc615135bf107d344b9eedcfaaf9d13c45aca0377c6a35",
+    "python:3.12-slim@sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36": "sha256:adbc7c33e0abc183557d1d14ce5eb5d261aaadff5451c81a8db636b3ebefcdf6",
+    "python:3.12.11-slim-bookworm": "sha256:9bb659dc6d5218917236f3711e866a5634bb4c2f208de9d4533aa4863f57c1d3",
+    "rocker/r-ver:4.3.0": "sha256:c6706a4f10d44cfbb38f956b23a1c75f31b3240a77269e0c9f434d775515939c",
+    "ubuntu:24.04": "sha256:90aa95dc2dc1c90f4757324b71c82f19bcafc69e46b22ac44fa3aeef7541a563",
+    "ubuntu:24.04@sha256:4fbb8e6a8395de5a7550b33509421a2bafbc0aab6c06ba2cef9ebffbc7092d90": "sha256:7f622ca8766bccb22f04242ecb6f19f770b2f08827dc4b8c707de5e78a6da7ab"
+  },
+  "commit": "f81afac4f11048e77a15dfc8fb1dbfb897fea0ce",
+  "tasks": [
+    "tasks/earth-sciences/environmental-sciences/hysteretic-aquifer-control",
+    "tasks/earth-sciences/geosciences/duan-thesis",
+    "tasks/earth-sciences/ocean-sciences/masked-spherical-remap",
+    "tasks/engineering-sciences/chemical-engineering/reactor-safety-control",
+    "tasks/engineering-sciences/electrical-engineering/microarch-modeling",
+    "tasks/engineering-sciences/mechanical-engineering/inelastic-constitutive-discovery",
+    "tasks/life-sciences/biology/diag-chipseq",
+    "tasks/life-sciences/biology/genomic-model-ranking",
+    "tasks/life-sciences/neuroscience/eeg-erp-recovery",
+    "tasks/mathematical-sciences/applied-mathematics/amr-poisson-optimize",
+    "tasks/mathematical-sciences/applied-mathematics/ode-law-discovery",
+    "tasks/mathematical-sciences/formal-mathematics/finite-free-stam",
+    "tasks/mathematical-sciences/operations-research/regularized-game-proof",
+    "tasks/mathematical-sciences/statistics/symbolic-regression",
+    "tasks/physical-sciences/astronomy/variable-star-vetting",
+    "tasks/physical-sciences/materials-science/nanoindentation-property-extraction",
+    "tasks/physical-sciences/materials-science/xrd-multiphase-qpa",
+    "tasks/physical-sciences/physics/inverse-waveguide-shape"
+  ]
+}
