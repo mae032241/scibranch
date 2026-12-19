@@ -42,6 +42,7 @@ except ImportError:  # This owned shim is also launched by exact script path.
         parse_stall_interval as _stall_setting, stall_error_event as _stall_error_event,
     )
 
+NATIVE_PROFILE = 'scid-native'
 MAX_EVENT = 65536
 MAX_HEADER = 2048
 IDENTITY = re.compile(r'[A-Za-z0-9_-]{1,256}\Z')
@@ -379,7 +380,11 @@ def metadata_json(line, *, server_request=False):
     policy = dict(type=True, networkAccess=True, writableRoots='strings',
         excludeSlashTmp=True, excludeTmpdirEnvVar=True)
     result = dict(thread=thread, turn=turn, turnId=True, cwd=True, model=True, approvalPolicy=True,
-        sandbox=policy, reasoningEffort=True, serviceTier=True)
+        sandbox=policy, reasoningEffort=True, serviceTier=True, activePermissionProfile=dict(id=True))
+    if _control_id(_top_level_controls(line, limit=MAX_EVENT)) == 'profile':
+        profile = dict(filesystem='rules', network='rules', extends=True, credentials=True, workspace_roots=True)
+        result['config'] = dict(default_permissions=True, sandbox_mode=True,
+            permissions={NATIVE_PROFILE:profile})
     params = dict(threadId=True, turnId=True, requestId=True, turn=turn, error=turn_error,
         tokenUsage=dict(last=dict(totalTokens=True), modelContextWindow=True),
         item=dict(id=True, type=True, text=True, phase=True))
@@ -401,7 +406,7 @@ def metadata_json(line, *, server_request=False):
         if selected is True and tag in (123,91):raise ValueError('Native metadata scalar invalid')
         if tag == 123:
             position += 1
-            output = {} if isinstance(selected, dict) else None
+            output = {} if isinstance(selected, dict) or selected == 'rules' else None
             whitespace()
             if position < len(line) and line[position] == 125:
                 position += 1
@@ -412,13 +417,13 @@ def metadata_json(line, *, server_request=False):
                 match = _STRING.match(line, position)
                 if match is None: raise ValueError('Native metadata object invalid')
                 key = json.loads(match[0]) if output is not None else None
-                if output is not None and (len(match[0]) > 256 or key in seen):
+                if output is not None and (len(match[0]) > (4096 if selected == 'rules' else 256) or key in seen):
                     raise ValueError('Native metadata key invalid')
                 if output is not None: seen.add(key)
                 position = match.end(); whitespace()
                 if position >= len(line) or line[position] != 58: raise ValueError('Native metadata separator invalid')
                 position += 1
-                child = selected.get(key) if output is not None else None
+                child = True if selected == 'rules' else selected.get(key) if output is not None else None
                 found = value(child, depth + 1)
                 if (output is not None and child is not None
                         and (child!='provider_message' or found is not None)): output[key] = found
@@ -465,6 +470,27 @@ def identity(value):
     return value
 
 
+def _verify_profile(expected, actual):
+    """Compare only the active filesystem and network declarations, never config prose."""
+    policy = expected['permissions'][NATIVE_PROFILE]
+    if not isinstance(policy, dict) or not isinstance(actual.get('permissions'), dict):
+        raise ValueError('Native permission profile unavailable')
+    effective = actual['permissions'].get(NATIVE_PROFILE)
+    if (actual.get('default_permissions') != NATIVE_PROFILE or actual.get('sandbox_mode') is not None
+            or not isinstance(effective, dict) or set(policy) != {'filesystem', 'network'}
+            or any(effective.get(key) is not None for key in ('extends', 'credentials', 'workspace_roots'))
+            or not isinstance(policy.get('filesystem'), dict) or policy['filesystem'].get(':minimal') != 'read'
+            or not isinstance(policy.get('network'), dict) or set(policy['network']) != {'enabled'}
+            or type(policy['network'].get('enabled')) is not bool
+            or not isinstance(effective.get('network'), dict)
+            or effective['network'].get('enabled') is not policy['network']['enabled']):
+        raise ValueError('Native permission profile unavailable')
+    for name in ('filesystem', 'network'):
+        rules = effective.get(name)
+        if not isinstance(rules, dict) or {k:v for k,v in rules.items() if v is not None} != policy[name]:
+            raise ValueError('Native permission profile differs from declaration')
+
+
 def invocation(argv):
     """Translate only the existing supported exec contract; reject extensions."""
     if len(argv) < 3 or Path(argv[0]).name != 'codex' or argv[1] != 'exec':
@@ -497,7 +523,7 @@ def invocation(argv):
         else:
             raise ValueError('Unsupported native app-server launch option')
         index += 1
-    if not model or not cwd or not pending or sandbox not in ('read-only', 'workspace-write', 'danger-full-access'):
+    if not model or not cwd or not pending:
         raise ValueError('Native app-server launch declaration unavailable')
     if resumed == '': raise ValueError('Native resume identity unavailable')
     values = {}
@@ -515,7 +541,18 @@ def invocation(argv):
         else: values.update(parsed)
     # Native values, including the exact bridge/config declarations, remain CLI
     # config overrides. The caller owns ignore-user-config's readonly overlay.
-    command = [argv[0], '-C', cwd, *config, '-c', 'sandbox_mode='+json.dumps(sandbox)]
+    command = [argv[0], '-C', cwd, *config]
+    if 'default_permissions' in values or 'permissions' in values:
+        if (sandbox is not None or 'sandbox_mode' in values or 'sandbox_workspace_write' in values
+                or values.get('default_permissions') != NATIVE_PROFILE
+                or not isinstance(values.get('permissions'), dict)
+                or set(values['permissions']) != {NATIVE_PROFILE}):
+            raise ValueError('Conflicting native permission declarations')
+        _verify_profile(values, values)
+    elif sandbox in ('read-only', 'workspace-write', 'danger-full-access'):
+        command.extend(['-c', 'sandbox_mode='+json.dumps(sandbox)])
+    else:
+        raise ValueError('Native app-server launch declaration unavailable')
     if trusted: command.append('--dangerously-bypass-hook-trust')
     command.extend(['app-server', '--stdio'])
     return dict(command=command, model=model, cwd=cwd, sandbox=sandbox, pending=Path(pending),
@@ -623,7 +660,7 @@ def selected_line(line):
     if b'"method"' not in controls:
         request_id=_control_id(controls)
         return (len(line)<=MAX_EVENT and (type(request_id) is int and request_id in (1,2,3)
-            or isinstance(request_id,str) and (request_id=='interrupt-stall'
+            or isinstance(request_id,str) and (request_id in ('interrupt-stall', 'profile')
                 or re.fullmatch(r'input-[0-9a-f]{32}',request_id) is not None)))
     if name in {'turn/started','turn/completed'}:return True
     if name in {'thread/tokenUsage/updated','error','serverRequest/resolved'}:return len(line)<=MAX_EVENT
@@ -694,6 +731,8 @@ def native_lines(stream):
             if selected:
                 if len(line)+len(part)>MAX_EVENT:selected=False;line=b''
                 else:line+=part
+        if not selected and _control_id(controls) == 'profile':
+            raise ValueError('Native permission profile exceeds the metadata limit')
         if selected:
             controls=_top_level_controls(line,limit=len(line))
             name=_control_method(controls)
@@ -717,6 +756,7 @@ class Transport:
         features = declaration['config'].get('features')
         self.multi_agent = isinstance(features, dict) and features.get('multi_agent') is True
         self.stage = 1
+        self.checking_profile = False
         self.thread, self.turn, self.final = None, None, None
         self.finished = False
         self.completed = False
@@ -880,9 +920,18 @@ class Transport:
             clientInfo=dict(name='scidiscovery-native', version='1'),
             capabilities=dict(experimentalApi=True))))
 
+    def _start_thread(self):
+        self.stage = 2
+        self.send(dict(id=2, method='thread/resume' if self.declaration['resumed'] else 'thread/start',
+            params=self._thread_params()))
+
     def _thread_params(self):
         d = self.declaration
-        value = dict(model=d['model'], cwd=d['cwd'], sandbox=d['sandbox'], approvalPolicy='never')
+        value = dict(model=d['model'], cwd=d['cwd'], approvalPolicy='never')
+        if d.get('sandbox') is None:
+            value['permissions'] = NATIVE_PROFILE
+        else:
+            value['sandbox'] = d['sandbox']
         # Native exec forwards its already-qualified session bypass through
         # this supported thread config override; the top-level CLI flag alone
         # does not apply it to app-server thread/start or thread/resume.
@@ -989,6 +1038,13 @@ class Transport:
                                 'No safe public provider message was supplied; the main native turn remains independent.'),
                         **(dict(not_submitted=True) if rejected else {})))
                 return
+            if self.checking_profile:
+                if request_id != 'profile' or 'error' in message:
+                    raise ValueError('Native permission profile response unavailable')
+                _verify_profile(self.declaration['config'], message.get('result', {}).get('config') or {})
+                self.checking_profile = False
+                self._start_thread()
+                return
             if message.get('id') != self.stage:
                 raise ValueError('Native RPC submission response unavailable')
             if 'error' in message:
@@ -1003,9 +1059,11 @@ class Transport:
             result = message['result']
             if self.stage == 1:
                 self.send(dict(method='initialized'))
-                self.stage = 2
-                self.send(dict(id=2, method='thread/resume' if self.declaration['resumed'] else 'thread/start',
-                    params=self._thread_params()))
+                if self.declaration['sandbox'] is None:
+                    self.checking_profile = True
+                    self.send(dict(id='profile', method='config/read', params=dict(cwd=self.declaration['cwd'])))
+                else:
+                    self._start_thread()
             elif self.stage == 2:
                 thread = result.get('thread')
                 if not isinstance(thread,dict):raise ValueError('Native thread launch metadata unavailable')
@@ -1022,7 +1080,11 @@ class Transport:
                     ('service_tier',requested_tier is not None
                         and ('serviceTier' not in result or effective_tier!=requested_tier))]
                 mismatch_fields=[name for name,mismatch in checks if mismatch]
-                mismatch_fields.extend(self._permission_mismatches(result.get('sandbox')))
+                if self.declaration['sandbox'] is None:
+                    if (result.get('activePermissionProfile') or {}).get('id') != NATIVE_PROFILE:
+                        mismatch_fields.append('active_permission_profile')
+                else:
+                    mismatch_fields.extend(self._permission_mismatches(result.get('sandbox')))
                 if mismatch_fields:
                     # Retain an actual created/resumed identity even when it
                     # fails qualification. It cannot confer a participant proof

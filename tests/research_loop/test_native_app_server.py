@@ -1961,3 +1961,64 @@ def test_queued_activity_crossing_stall_interval_is_processed_before_new_interru
     assert rpc.run([],'Private prompt',output=io.StringIO(),stall_seconds=.15,stall_grace_seconds=.15)==0
     assert not any(message.get('method')=='turn/interrupt' for message in sent)
     assert d['pending'].read_text()=='{}'
+
+
+def profile_argv(work):
+    return ['codex', 'exec', '-C', str(work), '--output-last-message', str(work/'pending'),
+            '--model', 'fixture', '-c', 'default_permissions="scid-native"',
+            '-c', 'permissions.scid-native.filesystem={":minimal"="read","/sample"="write"}',
+            '-c', 'permissions.scid-native.network.enabled=false']
+
+
+@pytest.mark.parametrize('resumed', [False, True])
+def test_named_profile_wire_requires_config_and_thread_agreement(tmp_path, resumed):
+    args = profile_argv(tmp_path)
+    if resumed:
+        args.extend(['resume', 'thread-one'])
+    d = rpc.invocation(args)
+    assert not any('sandbox_mode' in arg for arg in d['command'])
+    sent = []
+    transport = rpc.Transport(d, emit=lambda _: None, send=sent.append)
+    transport.receive(dict(id=1, result={}), 'private')
+    assert sent[-1]['method'] == 'config/read'
+    config = dict(d['config'], developer_instructions='SECRET')
+    line = json.dumps(dict(result=dict(config=config, extra='SECRET'*500), id='profile')).encode()
+    message, = rpc.native_lines(io.BytesIO(line+b'\n'))
+    assert 'SECRET' not in repr(message)
+    transport.receive(message, 'private')
+    assert sent[-1]['method'] == ('thread/resume' if resumed else 'thread/start')
+    assert sent[-1]['params']['permissions'] == 'scid-native'
+    assert 'sandbox' not in sent[-1]['params']
+    reply = started(d)
+    reply['result']['activePermissionProfile'] = dict(id='scid-native')
+    transport.receive(rpc.metadata_json(json.dumps(reply).encode()), 'private')
+    assert sent[-1]['method'] == 'turn/start'
+
+
+@pytest.mark.parametrize('change', ['extra', 'network', 'default', 'thread', 'missing'])
+def test_named_profile_stops_before_prompt_on_drift(tmp_path, change):
+    d = rpc.invocation(profile_argv(tmp_path))
+    sent = []
+    transport = rpc.Transport(d, emit=lambda _: None, send=sent.append)
+    transport.receive(dict(id=1, result={}), 'private')
+    config = json.loads(json.dumps(d['config']))
+    active = config['permissions']['scid-native']
+    if change == 'extra':
+        active['filesystem']['/unexpected'] = 'read'
+    if change == 'network':
+        active['network']['enabled'] = True
+    if change == 'default':
+        config['default_permissions'] = 'other'
+    with pytest.raises(ValueError):
+        transport.receive(dict(id='profile', result=dict(config=config)), 'private')
+        assert change in ('thread', 'missing')
+        reply = started(d)
+        if change == 'thread':
+            reply['result']['activePermissionProfile'] = dict(id='other')
+        transport.receive(reply, 'private')
+    assert all(item['method'] != 'turn/start' for item in sent)
+
+
+def test_named_profile_rejects_legacy_override(tmp_path):
+    with pytest.raises(ValueError, match='Conflicting'):
+        rpc.invocation([*profile_argv(tmp_path), '--sandbox', 'workspace-write'])

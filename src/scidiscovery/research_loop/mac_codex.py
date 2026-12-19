@@ -5,7 +5,7 @@ import stat
 from . import mac_input_view, shared_input_views as views
 from .experiments import UnsupportedExecution
 
-PROFILE = 'scid-native'
+from .native_app_server import NATIVE_PROFILE as PROFILE
 
 
 def _check_writes(plan, context):
