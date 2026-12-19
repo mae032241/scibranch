@@ -84,6 +84,10 @@ def test_turn_input_checks_actual_owner_birth_time():
 @pytest.mark.parametrize('error, expected', [(PermissionError, 'cleanup_unknown'),
                                              (ProcessLookupError, 'observed_group_cleaned')])
 def test_darwin_cleanup_requires_confirmed_absence(monkeypatch, error, expected):
+    from types import SimpleNamespace
+    now = [0.]
+    monkeypatch.setattr(runtime, 'time', SimpleNamespace(monotonic=lambda: now[0],
+                        sleep=lambda seconds: now.__setitem__(0, now[0] + 1)))
     calls = []
     def probe(pgid, sig):
         calls.append((pgid, sig))
@@ -92,7 +96,7 @@ def test_darwin_cleanup_requires_confirmed_absence(monkeypatch, error, expected)
     child = dict(pid=42, pgid=42, sid=42, ppid=5, start_ticks=17, boot_id='a', task_ref='probe')
     assert runtime.cleanup_owned_group(dict(child, pgid=43)) == 'cleanup_unknown'
     assert runtime.cleanup_owned_group(child) == expected
-    assert calls == [(42, 0)]
+    assert calls == [(42, 0)] * (3 if error is PermissionError else 1)
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin group observation')
