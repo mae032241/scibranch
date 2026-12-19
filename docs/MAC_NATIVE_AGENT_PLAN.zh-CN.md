@@ -146,6 +146,16 @@ M3 的离线真机验收使用临时 HOME，不需要登录，不发送模型轮
 1. 启动和恢复都先用无钩子信任绕过的元数据进程读取有效配置，不创建线程。读取服务清单时仅保留服务名和启用状态。逐项生成禁用参数，关闭 apps、plugins、multi_agent、Web 搜索及外部 notify。用户 MCP 命令、环境变量和凭据不拼入启动命令。
 2. 正式 app-server 在创建和恢复线程前独立复核权限、服务、功能开关及预算钩子。发现新增服务或额外启用的钩子即拒绝。允许回读中保留旧 read-only、workspace-write 偏好，要求线程实际采用指定权限、网络和写入范围，核对通过后才能提交轮次。
 
+#### M3 真实模型交接验收
+
+在 scibranch 根目录的普通 macOS 终端执行。每次运行创建新的 .trial/mac-live-* 实例并可能消耗模型额度。遇到错误先检查原实例的 native-evidence/005，避免重复提交。
+
+```sh
+.venv/bin/python scripts/acceptance/mac_codex_handoff.py --live
+```
+
+前四个节点由测试夹具封存。W005 使用本机 Codex、gpt-6.1-sol、low 推理强度和默认服务层，显式关闭子代理。实例预算为 30,000 tokens 和 180 秒，使用现有软预算及计量机制。W005 从非父节点 W002 历史和父节点 W004 读取随机生成的输入及两版代码，提交公式和校准结果。主控校验数值、公式、执行回执及发布身份，W006 通过 Codex 沙箱独立读取直接和历史两个入口，不再提交模型轮次。该场景只比较已发布的代码文件，尚未覆盖 managed 实验生成的 Git 版本库。
+
 常规回归覆盖 test_shared_input_views、test_native_app_server、test_native_backend_parity、test_native_resume_transport_process、test_pi_backend_interfaces、test_pi_resources、test_pi_observation、test_pi_execution_projection 和 test_native_execution_inputs。按仓库分道规则执行。新增共享夹具与 Darwin 真机测试，分别记录 host、sandbox、RPC、真实轮次与科学执行结果。沙箱被外层环境拒绝时记录未完成，不能算通过。
 
 每个后端至少跑以下负例。先用宿主正对照验证文件确实存在、服务确实可达，再确认拒绝由策略产生。两个并发节点互不可读，恢复旧任务不可见新历史，私有同级不可读，入口和父目录不可替换，动态发布可读不可写，控制文件不能预占，写槽中的源文件别名不可改，超限配置及不支持的策略在提交前失败。验证宿主原件内容未变和进程已回收。

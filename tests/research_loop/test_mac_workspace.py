@@ -390,3 +390,30 @@ exit "$failed"
     assert not marker.exists() and (home/'config.toml').read_text() == settings
     launch['release_view'](root, work)
     assert not mac_input_view.registered(root, work)
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Native macOS Worker acceptance')
+def test_live_handoff_fixture_uses_nonparent_and_published_original(tmp_path, monkeypatch):
+    """Exercise the ledger and both successor bindings without sending a model request."""
+    from pathlib import Path
+    from types import SimpleNamespace
+    from scripts.acceptance import mac_codex_handoff as live
+
+    root, expected = live.prepare(tmp_path)
+    work = c.workspace(root, 5)
+    (work/'code').mkdir(exist_ok=True)
+    (work/'code/calibrate.py').write_text(
+        'def calibrate(score, factor, offset):\n    return score * factor + offset\n')
+    finish(root, 5, 'W', [4], files={'calibration.txt': expected + '\n'})
+    seen = []
+
+    def host_read(argv, **kwargs):
+        assert argv[-3] == '/bin/cat'
+        seen.extend(path.relative_to(kwargs['cwd']) for path in argv[-2:])
+        return SimpleNamespace(stdout=''.join(path.read_text() for path in argv[-2:]))
+
+    monkeypatch.setattr(live.subprocess, 'run', host_read)
+    live.successor(root, expected, Path(sys.executable).resolve())
+    assert seen[0] == Path('inputs/parents/005/artifacts/calibration.txt')
+    assert seen[1].match('inputs/history/nodes/*/005/artifacts/calibration.txt')
+    assert not mac_input_view.registered(root, c.workspace(root, 6))
