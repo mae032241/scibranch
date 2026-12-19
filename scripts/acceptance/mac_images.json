@@ -12,6 +12,9 @@
     "ubuntu:24.04@sha256:4fbb8e6a8395de5a7550b33509421a2bafbc0aab6c06ba2cef9ebffbc7092d90": "sha256:7f622ca8766bccb22f04242ecb6f19f770b2f08827dc4b8c707de5e78a6da7ab"
   },
   "commit": "f81afac4f11048e77a15dfc8fb1dbfb897fea0ce",
+  "cpu_wheels": {
+    "torch==2.5.1+cpu": "https://download-r2.pytorch.org/whl/cpu/torch-2.5.1-cp311-cp311-manylinux_2_17_aarch64.manylinux2014_aarch64.whl#sha256=d5b3203f191bc40783c99488d2e776dcf93ac431a59491d627a1ca5b3ae20b22"
+  },
   "tasks": [
     "tasks/earth-sciences/environmental-sciences/hysteretic-aquifer-control",
     "tasks/earth-sciences/geosciences/duan-thesis",

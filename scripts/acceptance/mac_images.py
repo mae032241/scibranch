@@ -52,7 +52,12 @@ def render(source):
     text = re.sub(r'^FROM[ \t]+(\S+)', resolve, source, flags=re.M)
     if not bases:
         raise ValueError('No base image')
-    return text, bases
+    wheels = {}
+    for pin, url in LOCK['cpu_wheels'].items():
+        text, count = re.subn(r'(?<!\S)' + re.escape(pin) + r'(?!\S)', url, text)
+        if count:
+            wheels[pin] = url
+    return text, bases, wheels
 
 
 def probe(task, role, image):
@@ -75,7 +80,6 @@ def probe(task, role, image):
 def build(repo, output, target):
     task, role = target.parent.name, target.name
     name = f'{task}-{role}'
-    tag = f'scid-local/{name}:' + LOCK['commit'][:8]
     receipt = output / (name + '.json')
     receipt.unlink(missing_ok=True)
     print('START', name, flush=True)
@@ -89,13 +93,21 @@ def build(repo, output, target):
                     stream.extractall(tmp, filter='data')
                 if archive.wait():
                     raise ValueError('git archive failed')
-            text, bases = render((Path(tmp) / 'Dockerfile').read_text())
+            text, bases, wheels = render((Path(tmp) / 'Dockerfile').read_text())
+            tag = f'scid-local/{name}:' + LOCK['commit'][:8] + ('-arm64-cpu' if wheels else '')
             subprocess.run([*DOCKER, 'build', '--platform=linux/arm64', '--progress=plain',
                             '-t', tag, '-f', '-', tmp], input=text.encode(), stdout=log,
                            stderr=subprocess.STDOUT, check=True)
         image = inspect(tag)
         probe(task, role, image)
-        result = dict(commit=LOCK['commit'], target=str(target), bases=bases, tag=tag, image=image)
+        if wheels:
+            subprocess.run([*DOCKER, 'run', '--rm', '--pull=never', '--network=none',
+                            '--cpus=1', '--memory=1g', '--pids-limit=64', image, 'python', '-c',
+                            'import torch; assert torch.__version__.split("+")[0] == "2.5.1" '
+                            'and torch.version.cuda is None and torch.ones(2).sum().item() == 2'],
+                           check=True, timeout=60)
+        result = dict(commit=LOCK['commit'], target=str(target), bases=bases,
+                      cpu_wheels=wheels, tag=tag, image=image)
         receipt.write_text(json.dumps(result, indent=2) + '\n')
     except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError) as exc:
         print('FAIL', name, exc, flush=True)
