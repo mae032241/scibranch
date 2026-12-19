@@ -222,7 +222,7 @@ M6 第一批覆盖普通 H、A、E。它们与 W 共用工作区准备和回收�
 
 2026-12-19，下面列出的 9 个回归文件加 3 个 test_mac_* 和 test_access_plan 共 13 个文件，结果如下。
 
-- macOS source 通过 638 项，跳过 2 项 Linux 专属检查。当前会话禁止读取 kern.bootsessionuuid，仅在本次 pytest 进程内用固定的临时 UUID 替代。四角色真机沙箱仍待普通终端确认。
+- macOS source 通过 638 项，跳过 2 项 Linux 专属检查。当前会话禁止读取 kern.bootsessionuuid，仅在本次 pytest 进程内用固定的临时 UUID 替代。普通终端运行 6b7705a5 的四角色 Codex 沙箱测试，.trial/m6-roles-1797678749 记录 4 passed、22 deselected，进程清理完成。
 - Colima Linux ARM64 source 通过 628 项，跳过 12 项。process 通过 27 项，跳过 34 项，失败 11 项。相同容器内 3a316cbe 基线也在 test_native_resume_transport_process 的同一组 11 项失败，均因 Bubblewrap 无法创建只读挂载所需的命名空间。仍需在支持用户和挂载命名空间的 Linux 环境复测。
 
 常规回归覆盖 test_shared_input_views、test_native_app_server、test_native_backend_parity、test_native_resume_transport_process、test_pi_backend_interfaces、test_pi_resources、test_pi_observation、test_pi_execution_projection 和 test_native_execution_inputs。按仓库分道规则执行。新增共享夹具与 Darwin 真机测试，分别记录 host、sandbox、RPC、真实轮次与科学执行结果。沙箱被外层环境拒绝时记录未完成，不能算通过。
