@@ -131,3 +131,34 @@ def prefix(runtime, *, agent, scratch, read, write, protected, network):
     rule('deny file-write*', protected, 'subpath')
     return ['/usr/bin/sandbox-exec', *(f'-D{name}={path}' for path, name in names.items()),
             '-p', '\n'.join(rules)]
+
+
+def wrap_from_facts(facts, argv):
+    """Keep the host RPC bridge outside Seatbelt. Only it owns the private inbox."""
+    command = namespace.rpc_command(facts, argv, readonly_sources=facts['readonly_sources'])
+    index = len(facts['rpc_prefix'])
+    command[index:index] = ['--mac-seatbelt', json.dumps(facts['sandbox'], separators=(',', ':'))]
+    # Never import bridge code from the writable task or inherited PYTHONPATH.
+    command.insert(1, '-I')
+    return command
+
+
+def transport_launcher(argv):
+    """Consume host controls before parsing Pi argv. Never pass them to the CLI."""
+    if len(argv) < 3 or argv[0] != '--mac-seatbelt':
+        raise ValueError('Missing macOS Pi sandbox')
+    sandbox = json.loads(argv[1])
+    if not isinstance(sandbox, dict) or set(sandbox) != {'prefix', 'env', 'launcher'}:
+        raise ValueError('Invalid macOS Pi sandbox declaration')
+    prefix_args = sandbox['prefix']
+    if (not isinstance(prefix_args, list) or len(prefix_args) < 3
+            or prefix_args[0] != '/usr/bin/sandbox-exec' or prefix_args[-2] != '-p'
+            or any(not item.startswith('-D') for item in prefix_args[1:-2])):
+        raise ValueError('Invalid macOS Pi sandbox')
+
+    def launch(child, **options):
+        if child[0] != sandbox['launcher']:
+            raise ValueError('Pi launcher changed before sandbox startup')
+        return subprocess.Popen([*prefix_args, *child], env=sandbox['env'], **options)
+
+    return argv[2:], launch

@@ -1073,7 +1073,12 @@ def main(argv=None):
     try:
         prompt = sys.stdin.buffer.read(REQUEST_BYTES + 1)
         if len(prompt) > REQUEST_BYTES: raise TransportFault('request_limit')
-        return run(sys.argv[1:] if argv is None else argv, prompt.decode('utf-8'), emit)
+        args = sys.argv[1:] if argv is None else argv
+        if sys.platform == 'darwin':
+            from .mac_pi_sandbox import transport_launcher
+            args, launch = transport_launcher(args)
+            return run(args, prompt.decode('utf-8'), emit, popen=launch)
+        return run(args, prompt.decode('utf-8'), emit)
     except (OSError, ValueError, TypeError, UnicodeError, RecursionError) as error:
         emit(fault_event(error)); return 1
 

@@ -88,3 +88,23 @@ def test_homebrew_link_grants_follow_loaded_libraries_only(tmp_path, policy):
         name, = [arg[2:].split('=', 1)[0] for arg in args[1:-2] if arg.endswith('=' + str(path))]
         assert f'(literal (param "{name}"))' in args[-1]
         assert f'(subpath (param "{name}"))' not in args[-1]
+
+
+def test_transport_keeps_inbox_and_controller_environment_outside_pi(policy, monkeypatch):
+    import json
+    runtime = policy['runtime']
+    prefix = seatbelt.prefix(**policy)
+    env = runtime.environment(agent=policy['agent'], scratch=policy['scratch'])
+    with pytest.raises(ValueError, match='Missing'):
+        seatbelt.transport_launcher(['--', 'pi'])
+    argv = ['--mac-seatbelt', json.dumps(dict(prefix=prefix, env=env, launcher=str(runtime.launcher))),
+            '--', str(runtime.launcher), '--mode', 'rpc']
+    remaining, launch = seatbelt.transport_launcher(argv)
+    assert remaining == argv[2:]
+    monkeypatch.setenv('SCID_TURN_INPUT', '/private/inbox')
+    calls = []
+    monkeypatch.setattr(seatbelt.subprocess, 'Popen', lambda command, **kw: calls.append((command, kw)))
+    with pytest.raises(ValueError, match='launcher'):
+        launch(['pi'])
+    launch(remaining[1:], stdin=-1, stdout=-1)
+    assert calls == [(prefix + remaining[1:], dict(env=env, stdin=-1, stdout=-1))]

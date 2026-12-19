@@ -317,8 +317,8 @@ def arguments_from_facts(facts):
     return args
 
 
-def wrap_from_facts(facts, argv):
-    from .shared_input_views import _BwrapCommand, mount_arguments_from_facts
+def rpc_command(facts, argv, *, readonly_sources):
+    """Bind the same Pi command and resource proofs on each host."""
     command = list(argv)
     prefix = list(facts['rpc_prefix'])
     if command[:len(prefix)] != prefix or len(command) <= len(prefix):
@@ -347,7 +347,7 @@ def wrap_from_facts(facts, argv):
         path = resource['path']
         if (str(Path(path)) != path or not Path(path).is_absolute()
                 or Path(path).name != 'SKILL.md'
-                or facts['mounts']['mappings'].get(str(Path(path).parent)) != Path(path).parent):
+                or readonly_sources.get(str(Path(path).parent)) != Path(path).parent):
             raise _unsupported('selected Skill differs from its readonly source facts')
         paths.append(path)
     if (len(paths) != len(set(paths)) or any(flag in command
@@ -358,7 +358,7 @@ def wrap_from_facts(facts, argv):
         extension = Path(observation['extension'])
         helper = Path(facts['work']) / 'work' / '.scid-budget-notice.py'
         if (facts.get('observer_sources') != (extension,)
-                or facts['mounts']['mappings'].get(str(helper)) != helper
+                or readonly_sources.get(str(helper)) != helper
                 or '--extension' in command or '--observation-proof' in command):
             raise _unsupported('controlled observer differs from readonly source facts')
         command[len(prefix):len(prefix)] = ['--observation-proof', json.dumps(observation,
@@ -378,6 +378,12 @@ def wrap_from_facts(facts, argv):
         ensure_ascii=True, separators=(',', ':')), '--resource-proof', json.dumps(list(resources),
         ensure_ascii=True, separators=(',', ':'))]
     command.extend(part for path in paths for part in ('--skill', path))
+    return command
+
+
+def wrap_from_facts(facts, argv):
+    from .shared_input_views import _BwrapCommand, mount_arguments_from_facts
+    command = rpc_command(facts, argv, readonly_sources=facts['mounts']['mappings'])
     controls = [facts['program'], *arguments_from_facts(facts),
         *mount_arguments_from_facts(facts['mounts']), '--remount-ro', str(facts['root']),
         '--chdir', str(facts['work'])]
