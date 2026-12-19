@@ -1109,8 +1109,7 @@ class Codex(Backend):
             from .experiments import UnsupportedExecution
             raise UnsupportedExecution('Native Codex profile requires verified metadata hooks')
         if view_facts.get('enforcement') == 'mac_command':
-            from . import mac_command
-            return mac_command.sandbox_command(view_facts['prefix'], args)
+            return [*view_facts['prefix'], *args]
         return shared_input_views.wrap_from_facts(view_facts,args)
 
     def combine_failures(self, failures, *, completed_before=None):

@@ -48,16 +48,12 @@ def command_prefix(*, read, write, protected, output=None, hidden=()):
             '-p', '\n'.join(rules)]
 
 
-def sandbox_command(prefix, args):
-    """Execute CPython directly while retaining its macOS virtual environment."""
-    if args[0] == sys.executable:
-        binary = str(Path(sys.executable).resolve(strict=True))
-        if binary != sys.executable:
-            # Seatbelt grants the resolved runtime, not intermediate symlinks.
-            # CPython uses the launcher path to find the original pyvenv.cfg.
-            return [*prefix, '/usr/bin/env', f'__PYVENV_LAUNCHER__={sys.executable}',
-                    binary, *args[1:]]
-    return [*prefix, *args]
+def python_environment():
+    """Read the active venv and the Python installation, including uv version links."""
+    base = Path(sys.base_prefix).resolve()
+    if base.parent.name == 'python' and base.name.startswith('cpython-'):
+        base = base.parent
+    return {Path(sys.prefix).resolve(), base}
 
 
 def launch_facts(backend, sources, args, *, code_mounts, context):
@@ -78,7 +74,8 @@ def launch_facts(backend, sources, args, *, code_mounts, context):
     runtime = {Path(program).resolve(strict=True)}
     runtime.update(Path(arg).resolve() for arg in backend.launcher[1:] if Path(arg).is_absolute() and Path(arg).is_file())
     if Path(sys.executable).resolve() in runtime:
-        runtime.update((Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(), Path(__file__).resolve().parents[1]))
+        runtime.update(python_environment())
+        runtime.add(Path(__file__).resolve().parents[1])
     if any(path in (Path('/'), Path.home()) or sources['root'].is_relative_to(path)
            or path.is_relative_to(sources['root']) for path in runtime):
         raise UnsupportedExecution('Command runtime overlaps the private instance')
@@ -120,7 +117,7 @@ def local_python(config, accepted, command, cwd):
     views._exact(output)
     if not output.is_dir() or any(p.is_relative_to(output) or output.is_relative_to(p) for p in inputs):
         raise UnsupportedExecution('Experiment artifacts must be separate from the inputs')
-    libraries = {Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve()}
+    libraries = python_environment()
     if any(p in (Path('/'), Path.home()) or root.is_relative_to(p) or p.is_relative_to(root) for p in libraries):
         raise UnsupportedExecution('Python runtime overlaps private controls')
     # Keep the Agent's draft and all host evidence at their original paths.
@@ -140,7 +137,7 @@ def local_python(config, accepted, command, cwd):
                                 write={output, scratch}, protected=())
         python = [sys.executable, '-B', '-E', '-s', str(code / version['entry']), *command[2:]]
         argv = ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', f'HOME={scratch}', f'TMPDIR={scratch}',
-                'LANG=en_US.UTF-8', *sandbox_command(prefix, python)]
+                'LANG=en_US.UTF-8', *prefix, *python]
     except BaseException:
         shutil.rmtree(view)
         raise

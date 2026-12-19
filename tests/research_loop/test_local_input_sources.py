@@ -79,6 +79,17 @@ def test_local_source_contract_unknown_originals_and_unknown_execution_do_not_up
     assert view['files']==[dict(name='run.py',origin=dict(kind='unknown'))]
 
 
+def test_python_environment_grants_venv_and_uv_installation(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import mac_command
+    venv = tmp_path / 'project/.venv'
+    installation = tmp_path / '.mac/python'
+    monkeypatch.setattr(sys, 'prefix', str(venv))
+    monkeypatch.setattr(sys, 'base_prefix', str(installation / 'cpython-3.12.16-macos-aarch64-none'))
+    assert mac_command.python_environment() == {venv, installation}
+    monkeypatch.setattr(sys, 'base_prefix', '/usr/local')
+    assert mac_command.python_environment() == {venv, Path('/usr/local').resolve()}
+
+
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin execution policy')
 def test_mac_python_uses_frozen_code_and_call_output(local_scene, monkeypatch):
     from scidiscovery.research_loop import mac_input_view, mac_command, shared_input_views as views
@@ -103,7 +114,7 @@ def test_mac_python_uses_frozen_code_and_call_output(local_scene, monkeypatch):
         command, cwd, finish_call = mac_command.local_python(body, accepted, accepted['command'], accepted['cwd'])
         try:
             assert command[:2] == ['/usr/bin/env', '-i'] and '/usr/bin/sandbox-exec' in command
-            assert command[command.index('-B') - 1] == str(Path(sys.executable).resolve())
+            assert command[command.index('-B') - 1] == sys.executable
             assert Path(command[-1]).read_bytes() == original
             assert (Path(cwd) / 'artifacts').samefile(output)
             assert (Path(cwd) / '../../inputs/global/objective.md').is_file()
