@@ -416,7 +416,8 @@ def test_codex_child_path_contains_only_task_alias_and_known_runtime_paths(tmp_p
     bound=backend.experiment_tool_path(args,child_path)
     config=next(item for item in bound if item.startswith('shell_environment_policy.set.PATH='))
     assert tomllib.loads(config)['shell_environment_policy']['set']['PATH']==child_path
-    assert '/private/' not in config
+    # macOS temporary workspaces themselves live under /private/var.
+    assert set(child_path.split(os.pathsep)).isdisjoint(os.environ['PATH'].split(os.pathsep))
     assert os.environ['PATH']=='/private/operator-tools:/private/other-tools'
 
 
