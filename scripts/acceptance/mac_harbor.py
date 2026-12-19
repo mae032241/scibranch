@@ -1,4 +1,5 @@
 """Offline Harbor SDK and SciBranch binding smoke test using a local Colima image."""
+import argparse
 import asyncio
 import json
 import os
@@ -16,9 +17,8 @@ from harbor_execution.harbor_agent import bind_main_container
 from harbor_execution.native_agent import NativeCodexHarborAgent, command
 
 
-async def check(base):
+async def check(base, *, profile=None, image='scid-local/python:3.12-arm64'):
     session = 'scid-harbor-' + uuid4().hex
-    image = 'scid-local/python:3.12-arm64'
     image_id = (await command(['docker', 'image', 'inspect', '--format', '{{.Id}}', image])).decode().strip()
     directory = base/'environment'
     directory.mkdir()
@@ -33,9 +33,10 @@ async def check(base):
     forbid_build_and_pull(environment, None)
     try:
         await environment.start(force_build=False)
-        # Synthetic layout only. No original task data, solver or verifier.
-        await environment._run_docker_compose_command(['exec', '-T', 'main', 'mkdir', '-p', '/app/data'])
-        binding = await bind_main_container(environment, base, 'inverse-waveguide-shape')
+        if profile is None:
+            await environment._run_docker_compose_command(['exec', '-T', 'main', 'mkdir', '-p', '/app/data'])
+            profile = 'inverse-waveguide-shape'
+        binding = await bind_main_container(environment, base, profile)
         metadata, = json.loads(await command(['docker', 'inspect', binding['container_id']]))
         if metadata['Image'] != image_id or metadata['HostConfig']['NetworkMode'] != 'none':
             raise RuntimeError('Unexpected image or network mode')
@@ -53,13 +54,25 @@ async def check(base):
         await environment.stop(delete=True)
         if any((await project_resources(session)).values()):
             raise RuntimeError('Harbor Compose resources remain')
-    print('PASS Harbor project cleanup')
+    print('PASS Harbor project cleanup', profile, image_id, flush=True)
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('receipts', nargs='*', type=Path, help='mac_images.py environment receipts')
+    args = parser.parse_args()
     os.environ['DOCKER_CONTEXT'] = 'colima'
     trial = Path(__file__).resolve().parents[2]/'.trial'
     trial.mkdir(exist_ok=True)
     base = Path(tempfile.mkdtemp(prefix='mac-harbor-sdk-', dir=trial))
     print('Trial', base, flush=True)
-    asyncio.run(check(base))
+    if not args.receipts:
+        asyncio.run(check(base))
+    for receipt in args.receipts:
+        record = json.loads(receipt.read_text())
+        target = Path(record['target'])
+        if target.name != 'environment' or target.parent.name in ('', '..'):
+            parser.error(f'Expected a work image, got {target}')
+        directory = base / target.parent.name
+        directory.mkdir()
+        asyncio.run(check(directory, profile=target.parent.name, image=record['image']))
