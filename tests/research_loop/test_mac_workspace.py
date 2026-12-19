@@ -1,4 +1,4 @@
-"""Real accepted jobs and public indexes, no model call or kernel sandbox."""
+"""Real accepted jobs and public indexes, no model calls."""
 import sys
 
 import pytest
@@ -185,3 +185,112 @@ def test_worker_launch_requires_scoped_rpc_and_trusted_hooks(worker, tmp_path, m
     assert invocation['resumed'] == ('previous' if resume else None)
     assert invocation['config']['default_permissions'] == 'scid-native'
     assert invocation['sandbox'] is None and invocation['trusted_hook_bypass']
+
+
+def _check_installed_profile(declaration, work, env):
+    """Run the production handshake, stopping before any thread is created."""
+    import json
+    import subprocess
+    import threading
+    from scidiscovery.research_loop import native_app_server
+
+    with subprocess.Popen(declaration['command'], cwd=work, env=env,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as server:
+        methods = []
+
+        def send(request):
+            method = request['method']
+            methods.append(method)
+            if method == 'thread/start':
+                return
+            assert method in ('initialize', 'initialized', 'config/read')
+            server.stdin.write((json.dumps(request) + '\n').encode())
+            server.stdin.flush()
+
+        timeout = threading.Timer(15, server.kill)
+        timeout.start()
+        try:
+            transport = native_app_server.Transport(declaration, emit=pytest.fail, send=send)
+            transport.initialize()
+            for event in native_app_server.native_lines(server.stdout):
+                transport.receive(event, '')
+                if methods[-1] == 'thread/start':
+                    break
+            assert methods == ['initialize', 'initialized', 'config/read', 'thread/start']
+        finally:
+            timeout.cancel()
+            server.kill()
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Requires native macOS Seatbelt')
+def test_installed_codex_worker_sandbox(worker, tmp_path):
+    """No credentials, model, or turn. Use actual hook inventory and compiled worker grants."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from scidiscovery.research_loop import backends, native_app_server
+    from scidiscovery.research_loop.storage_policy import Deadline
+
+    executable = shutil.which('codex')
+    if not executable:
+        pytest.skip('Local Codex CLI unavailable')
+    facts, plan = worker
+    work = facts['work']
+    root = facts['root']
+    home = tmp_path/'home'
+    home.mkdir()
+    env = dict(HOME=str(home), CODEX_HOME=str(home), PATH='/usr/bin:/bin', LC_ALL='C')
+    backend = backends.Codex(dict(native_launcher_argv=[executable],
+        native_options=backends._native_options({})), schema_transport='prompt')
+    backend.stage_notice(work)
+    context = Deadline(30)
+    args = backend.launch(dict(model='fixture'), work, tmp_path/'pending', None, 'test')
+    private = root/'private'
+    private.write_text('hidden')
+    hint = work/'work/budget-status.json'
+    hint.write_text('budget')
+    launch = backend.load_launch_facts(root, facts['job'], work, home=home, args=args,
+        context=context, selected_code=[], source_facts=facts, policy=facts['policy'])
+    command, channel = backend.prepare_launch(args, work, 0, env, launch, context)
+    assert channel['status'] == 'available'
+    declaration = native_app_server.invocation(command[command.index('--')+1:])
+    assert declaration['config']['default_permissions'] == native_app_server.NATIVE_PROFILE
+    assert declaration['trusted_hook_bypass']
+    assert Path(declaration['command'][0]) == launch['binary']
+    _check_installed_profile(declaration, work, env)
+    published = work/'work/execution-results/published'
+    published.write_text('published')
+    node = mac_input_view.history_nodes(facts, plan)[0]
+    script = r'''
+set -eu
+deny() {
+    if message=$("$@" 2>&1); then echo "unexpected success: $*" >&2; exit 1; fi
+    case "$message" in
+        *"Operation not permitted"*|*"Permission denied"*|*"Read-only file system"*) ;;
+        *) echo "unexpected failure: $message" >&2; exit 1 ;;
+    esac
+}
+grep -q 'Test a revised' inputs/global/objective.md
+cmp inputs/parents/001/conclusion.json "$1/scientific-original.json"
+test -s inputs/history/breadth-table.json
+test "$(cat work/execution-results/published)" = published
+test "$(cat work/budget-status.json)" = budget
+for slot in work code artifacts experiments; do echo written > "$slot/result"; done
+deny cat "$2"
+deny rm inputs/parents/001/conclusion.json
+deny mv inputs/history inputs/replaced
+deny sh -c 'echo changed > work/budget-status.json'
+deny sh -c 'echo changed > work/science-resume.json'
+deny sh -c 'echo changed > work/execution-results/published'
+deny sh -c 'echo changed > inputs/global/objective.md'
+'''
+    result = subprocess.run([launch['binary'], *launch['flags'], 'sandbox', '-P',
+        native_app_server.NATIVE_PROFILE, '-C', work, '--', '/bin/sh', '-c', script, 'probe',
+        node.destination, private], cwd=work, env=env, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr[-1500:]
+    assert hint.read_text() == 'budget' and published.read_text() == 'published'
+    assert not (work/'work/science-resume.json').exists()
+    assert all((slot/'result').read_text() == 'written\n' for slot in plan.write_slots)
+    launch['release_view'](root, work)
+    assert not mac_input_view.registered(root, work)
