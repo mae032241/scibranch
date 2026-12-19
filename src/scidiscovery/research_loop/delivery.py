@@ -1187,10 +1187,9 @@ def _call(spec, request, seconds, *, on_process=None, evidence=None, on_diagnost
             # publication. Every later failure must reap that exact child.
             # Without identity we can stop our child, but cannot certify a group.
             try:
-                if process.poll() is None:
+                if process.returncode is None:
                     try:
-                        if identity is not None and runtime.process_matches(identity, identity['task_ref']):
-                            os.killpg(identity['pgid'], signal.SIGKILL)
+                        runtime.signal_child_group(process, identity, signal.SIGKILL)
                     except (OSError, ValueError):
                         pass  # A failed group proof cannot forfeit direct child ownership.
                     if process.poll() is None:process.kill()

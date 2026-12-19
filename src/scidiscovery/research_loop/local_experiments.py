@@ -454,17 +454,12 @@ class LocalExecution:
             finally:
                 # An identity/receipt/IO exception after Popen must not leave an
                 # unregistered running child. Preserve that original exception.
-                if process.poll() is None:
-                    if identity is not None and runtime.process_matches(identity,identity['task_ref']):
-                        try:os.killpg(identity['pgid'],signal.SIGTERM)
-                        except ProcessLookupError:pass
-                    else:process.terminate()
+                if process.returncode is None and not runtime.signal_child_group(process, identity, signal.SIGTERM):
+                    process.terminate()
                 try:process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    if identity is not None and runtime.process_matches(identity,identity['task_ref']):
-                        try:os.killpg(identity['pgid'],signal.SIGKILL)
-                        except ProcessLookupError:pass
-                    else:process.kill()
+                    if not runtime.signal_child_group(process, identity, signal.SIGKILL):
+                        process.kill()
                     process.wait(timeout=5)
                 if identity is not None:
                     cleanup=runtime.cleanup_owned_group(identity)=='observed_group_cleaned'

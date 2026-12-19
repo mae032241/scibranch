@@ -38,3 +38,15 @@ def group_absent(pgid: int) -> bool:
     except ProcessLookupError:
         return True
     return False
+
+
+def owns_child(pid: int) -> bool:
+    """Check child ownership without reaping a group leader that already exited.
+
+    The caller is the sole waiter. Darwin exposes waitid in libc but not os.
+    WNOWAIT keeps the child's PID reserved until Popen.wait() reaps it.
+    """
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    info = ctypes.create_string_buffer(512)  # opaque siginfo_t, never interpreted
+    return libc.waitid(os.P_PID, pid, info, os.WEXITED | os.WNOHANG | os.WNOWAIT) == 0

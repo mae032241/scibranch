@@ -21,3 +21,14 @@ def test_darwin_delivery_recovery_requires_positive_absence(monkeypatch, absent)
     monkeypatch.setattr(darwin_process, 'group_absent', probe)
     runtime.prepare_group_owner()
     assert budget._delivery_group_live(identity) is (absent is not True)
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin child ownership')
+def test_group_signal_refuses_already_reaped_leader(monkeypatch):
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import darwin_process
+    process = SimpleNamespace(pid=33, returncode=None)
+    identity = dict(pid=33, sid=33, pgid=33)
+    monkeypatch.setattr(darwin_process, 'owns_child', lambda pid: False)
+    monkeypatch.setattr(runtime.os, 'killpg', lambda *_: pytest.fail('signalled an unowned group'))
+    assert not runtime.signal_child_group(process, identity, 9)

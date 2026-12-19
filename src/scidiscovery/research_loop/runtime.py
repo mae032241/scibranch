@@ -90,6 +90,25 @@ def _subreaper():
         raise OSError(ctypes.get_errno(), 'Cannot establish native descendant ownership')
 
 
+def signal_child_group(process, identity, number):
+    """Only for the exclusive Popen owner of a fresh session, before poll/wait."""
+    if identity is None or process.returncode is not None:
+        return False
+    if sys.platform == 'darwin':
+        from .darwin_process import owns_child
+        if (process.pid <= 1 or identity.get('pid') != process.pid
+                or identity.get('sid') != process.pid or identity.get('pgid') != process.pid
+                or not owns_child(process.pid)):
+            return False
+    elif not process_matches(identity, identity['task_ref']):
+        return False
+    try:
+        os.killpg(identity['pgid'], number)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def cleanup_owned_group(child):
     """Clean surviving children by actual ownership, never a stale PGID."""
     deadline = time.monotonic() + 3
@@ -98,14 +117,18 @@ def cleanup_owned_group(child):
         if not isinstance(child, dict) or not child.get('task_ref') or not _bound_group_identity(child, child['task_ref']):
             return 'cleanup_unknown'
         from .darwin_process import group_absent
-        try:
-            while not group_absent(child['pgid']):
-                if time.monotonic() >= deadline:
-                    return 'cleanup_unknown'
-                time.sleep(.02)
-        except (OSError, ValueError):
-            return 'cleanup_unknown'
-        return 'observed_group_cleaned'
+        while time.monotonic() < deadline:
+            try:
+                if group_absent(child['pgid']):
+                    return 'observed_group_cleaned'
+            except PermissionError:
+                # A dying orphan may be unobservable until reaped. Only
+                # subsequent ESRCH can establish absence, never EPERM.
+                pass
+            except (OSError, ValueError):
+                return 'cleanup_unknown'
+            time.sleep(.02)
+        return 'cleanup_unknown'
     while True:
         members = _observed_group_members(child)
         if not members:
