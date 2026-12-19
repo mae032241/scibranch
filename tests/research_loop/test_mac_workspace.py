@@ -1,4 +1,6 @@
 """Real accepted jobs and public indexes, no model call or kernel sandbox."""
+import sys
+
 import pytest
 
 from scidiscovery.research_loop import access_plan, accepted_prefix, contracts as c
@@ -50,3 +52,51 @@ def test_rejects_wrong_public_conclusion(worker):
     c.write(node.source / 'scientific-original.json', {'foreign': True})
     with pytest.raises(ValueError, match='differs from its accepted original'):
         mac_input_view.prepare(facts, plan)
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin registered material lookup')
+def test_recovery_rebuilds_sources_and_proves_only_registered_links(worker):
+    from scidiscovery.research_loop import experiment_client, experiments
+    facts, plan = worker
+    root, work, job = facts['root'], facts['work'], facts['job']
+    mac_input_view.prepare(facts, plan)
+    refreshed = views.load_source_facts(root, job, work)
+    assert refreshed['material_paths'] == facts['material_paths']
+    client = experiment_client.client_bindings_from_facts(root, work, job,
+        material_paths=refreshed['material_paths'], material_sources={})
+    for logical in ['inputs/global/objective.md', 'inputs/parents/001/conclusion.json']:
+        path = work / logical
+        reference = experiment_client._observe_input_reference({}, path, facts=client)
+        assert reference == experiments.proof(facts['material_paths'][logical])
+        source = path.readlink()
+        path.unlink()
+        path.symlink_to(source)
+        with pytest.raises(experiments.IntegrityError):
+            experiment_client._observe_input_reference({}, path, facts=client)
+        path.unlink()
+        with pytest.raises(experiments.IntegrityError):
+            experiment_client._observe_input_reference({}, path, facts=client)
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin registered material lookup')
+def test_reacquire_sources_across_crash_before_ready(worker, monkeypatch):
+    from scidiscovery.research_loop import atomic_files
+    facts, plan = worker
+    publish = atomic_files.publish_bytes
+    def crash(path, *args, **kwargs):
+        if path.name == 'ready':
+            raise InterruptedError()
+        return publish(path, *args, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(atomic_files, 'publish_bytes', crash)
+        with pytest.raises(InterruptedError):
+            mac_input_view.prepare(facts, plan)
+    root, work, job = facts['root'], facts['work'], facts['job']
+    refreshed = views.load_source_facts(root, job, work)
+    mac_input_view.prepare(refreshed, plan)
+    parent = work / 'inputs/parents/001/conclusion.json'
+    body = parent.read_bytes()
+    parent.unlink()
+    parent.write_bytes(body)
+    with pytest.raises(ValueError, match='link changed'):
+        views.load_source_facts(root, job, work)

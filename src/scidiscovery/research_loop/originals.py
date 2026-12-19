@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
+import sys
 from pathlib import Path, PurePosixPath
 
 from scidiscovery import archive_io as files
@@ -547,6 +548,18 @@ def resolve_root_ref(root, ref, *, context=None, observed=None):
     else:
         path = relative(str(reference_path))
     actual = root / path
+    if sys.platform == 'darwin' and path.startswith('project/nodes/'):
+        # Select through the job even if a registered link was removed or
+        # replaced with an ordinary file of the same size.
+        parts = PurePosixPath(path).parts
+        if len(parts) >= 5 and parts[3] == 'inputs':
+            from . import mac_input_view
+            work = root.joinpath(*parts[:3])
+            if mac_input_view.registered(root, work):
+                bound = _logical_input(root, path, context=context)
+                if bound is not None:
+                    mac_input_view.verify_material(root, work, actual, bound, preparing=True)
+                    return _check_identity(bound, ref, context=context, observed=observed)
     if not actual.exists():
         bound=_logical_input(root,path,context=context)
         if bound is not None:return _check_identity(bound,ref,context=context,observed=observed)

@@ -467,11 +467,16 @@ def _observe_input_reference(config,path,*,facts):
         if len(matches)!=1:raise IntegrityError('Scientific input binding is ambiguous')
         material=next(iter(matches.values()))
         try:
-            if path.resolve()!=path:raise IntegrityError('Scientific input requires an exact ordinary path')
+            logical = sys.platform == 'darwin' and path == work/material['path'] and path.is_relative_to(work/'inputs')
+            if not logical and path.resolve()!=path:
+                raise IntegrityError('Scientific input requires an exact ordinary path')
             if material in job['direct_materials']:
                 original=facts['material_paths'][material['path']]
             else:
                 original=originals.material_path(root,dict(material,source=material.get('source',str(work/material['path']))))
+            if logical:
+                from . import mac_input_view
+                mac_input_view.verify_material(root, work, path, original)
             reference=proof(original)
         except (OSError,ValueError) as error:
             raise IntegrityError('Scientific input original is unavailable or changed') from error

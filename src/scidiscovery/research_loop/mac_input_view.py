@@ -244,3 +244,43 @@ def prepare(sources, plan, *, context=None):
         entries.append(entry)
     prepare_links(root, work, entries)
     return tuple(entries)
+
+
+def registered(root, work):
+    return os.path.lexists(views._binding(root, work).parent / 'mac-inputs')
+
+
+def verify_material(root, work, path, original, *, preparing=False):
+    """Check one logical name against an independently selected original.
+
+    Only a direct, registered file link can participate in this lookup. The
+    caller always fingerprints the accepted original, never the symlink.
+    """
+    store = views._exact(views._binding(root, work).parent / 'mac-inputs')
+    if not store.exists():
+        views._exact(path)
+        return
+    if not preparing:
+        contracts.regular(views._exact(store / 'ready'))
+    record = contracts.read(contracts.regular(views._exact(store / 'bindings.json')))
+    if record.get('version') != 1 or record['workspace'] != views._identity(work):
+        raise ValueError('Input registration belongs to a different workspace')
+    parent = path.parent
+    while parent != work:
+        if not parent.is_relative_to(work) or record['directories'].get(str(parent)) != views._identity(parent):
+            raise ValueError('Logical input parent changed')
+        parent = parent.parent
+    sources = record['sources']
+    if str(path) not in sources:
+        raise ValueError('Logical input is not registered')
+    source, identity = sources[str(path)]
+    source = Path(source)
+    if identity != _source_id(source) or not views._exact(original).samefile(source):
+        raise ValueError('Input differs from its accepted original')
+    if path != source:
+        # A new owner can reconstruct the declaration before finishing an
+        # interrupted link publication. Evidence always requires readiness.
+        if preparing and not os.path.lexists(store / 'ready') and not os.path.lexists(path):
+            return
+        index = sorted(map(Path, sources)).index(path)
+        _check_link(path, store / str(index), source)
