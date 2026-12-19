@@ -8,6 +8,7 @@ import fcntl
 import json
 import math
 import os
+import sys
 from pathlib import Path
 import time
 
@@ -1264,6 +1265,8 @@ def execution_blocked(root, *, ignore_operation=None, include_managed=True):
 def _delivery_group_live(identity):
     """Read-only recovery check under the launcher's same-group contract."""
     from . import runtime
+    if sys.platform == 'darwin':
+        return not runtime.bound_group_stopped(identity, identity['task_ref'])
     for path in Path('/proc').glob('[0-9]*'):
         try:
             member = runtime.process_identity(int(path.name), identity['task_ref'])

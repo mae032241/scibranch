@@ -1,0 +1,21 @@
+import sys
+
+import pytest
+
+from scidiscovery.research_loop import budget, darwin_process, runtime
+
+
+@pytest.mark.parametrize('absent', [True, False, None])
+def test_darwin_delivery_recovery_requires_positive_absence(monkeypatch, absent):
+    identity = dict(pid=33, pgid=33, sid=33, ppid=2, boot_id='boot', start_ticks=1, task_ref='operation')
+    def probe(group):
+        assert group == 33
+        if absent is None:
+            raise PermissionError
+        return absent
+
+    monkeypatch.setattr(sys, 'platform', 'darwin')
+    monkeypatch.setattr(runtime, 'process_matches', lambda *args: False)
+    monkeypatch.setattr(darwin_process, 'group_absent', probe)
+    runtime.prepare_group_owner()
+    assert budget._delivery_group_live(identity) is (absent is not True)

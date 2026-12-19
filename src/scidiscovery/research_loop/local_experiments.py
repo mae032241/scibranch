@@ -372,7 +372,7 @@ class LocalExecution:
             if self.frozen_interface is not None else self.config)
         e.verify_scientific_inputs(accepted,config=config)
         directory=self.records.directory(call_id)
-        runtime._subreaper()
+        runtime.prepare_group_owner()
         started=time.monotonic()
         transport_complete=True;cleanup=False;returncode=None
         cwd=accepted.get('cwd')

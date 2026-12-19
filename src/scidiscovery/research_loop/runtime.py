@@ -74,6 +74,12 @@ def process_live(identity, task_ref):
         and all(current.get(key)==identity[key] for key in ('pid','boot_id','start_ticks','pgid','sid')))
 
 
+def prepare_group_owner():
+    """Own a detached group. Darwin proves group absence without orphan adoption."""
+    if sys.platform != 'darwin':
+        _subreaper()
+
+
 def _subreaper():
     # Linux-only runtime: orphaned ordinary descendants remain owned by this
     # runner, so their PIDs cannot be recycled before we signal and reap them.
@@ -490,11 +496,7 @@ def _run(root, step, attempt=0):
         if any((record / name).exists() for name in
                ('runner-process.json', 'native-process.json', 'native-outcome.json')):
             raise RuntimeError('Original runner identity is retained; refusing duplicate execution')
-        # Direct native calls own a fresh session. Darwin can verify group
-        # disappearance but cannot adopt orphans. Managed launchers retain
-        # their separate mandatory subreaper and namespace checks.
-        if sys.platform != 'darwin':
-            _subreaper()
+        prepare_group_owner()
         contracts.write(record / 'runner-process.json', process_identity(os.getpid(), binding))
         from .native import run_native
         from . import handoff_state

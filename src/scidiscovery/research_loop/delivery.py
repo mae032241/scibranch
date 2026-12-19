@@ -1126,7 +1126,7 @@ def _call(spec, request, seconds, *, on_process=None, evidence=None, on_diagnost
         from . import code_versions
         try:code_versions.cleanup_export(code['root'],step=code['step'],call_id=code['call_id'])
         except (OSError,ValueError):keep('code_export_cleanup_failed')
-    runtime._subreaper()  # Same actual ownership cleanup used by native runners.
+    runtime.prepare_group_owner()
     output, errors, totals = bytearray(), bytearray(), dict(stdout=0, stderr=0)
     def keep(outcome, returncode=None):
         nonlocal leaf_ref, leaf_stderr
