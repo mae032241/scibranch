@@ -947,6 +947,24 @@ def validate_hook_trust(before, after, declared, work, *, owned_config=False):
 
 
 def list_hooks(argv, work, env, *, pass_fds=(), timeout=5):
+    return _metadata_request(argv, work, env, method='hooks/list', params=dict(cwds=[str(work)]),
+                             pass_fds=pass_fds, timeout=timeout)
+
+
+def read_config(argv, work, env, *, timeout):
+    """Project config metadata without retaining MCP commands, environment or credentials."""
+    from .native_app_server import metadata_json
+    try:
+        result = _metadata_request(argv, work, env, method='config/read', params=dict(cwd=str(work)),
+                                   timeout=timeout, decode=metadata_json, request_id='profile')
+    except (ValueError, TypeError, RecursionError):
+        raise ValueError('Native configuration inventory unavailable') from None
+    if not isinstance(result, dict) or not isinstance(result.get('config'), dict):
+        raise ValueError('Native configuration inventory unavailable')
+    return result['config']
+
+
+def _metadata_request(argv, work, env, *, method, params, timeout, pass_fds=(), decode=json.loads, request_id=2):
     """Bounded metadata-only app-server session; never create a thread or turn."""
     process = subprocess.Popen(argv, cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, start_new_session=True, pass_fds=pass_fds)
@@ -982,7 +1000,7 @@ def list_hooks(argv, work, env, *, pass_fds=(), timeout=5):
                     pending += chunk
                 while b'\n' in pending:
                     line, pending = pending.split(b'\n', 1)
-                    message = json.loads(line)
+                    message = decode(line)
                     if isinstance(message, dict) and 'error' in message:
                         error=message['error']
                         detail=({key:error[key] for key in ('code','message') if key in error}
@@ -993,8 +1011,8 @@ def list_hooks(argv, work, env, *, pass_fds=(), timeout=5):
                     if message.get('id') == 1 and not initialized and 'result' in message:
                         initialized = True
                         send(dict(method='initialized'))
-                        send(dict(id=2, method='hooks/list', params=dict(cwds=[str(work)])))
-                    elif message.get('id') == 2 and initialized and 'result' in message:
+                        send(dict(id=request_id, method=method, params=params))
+                    elif message.get('id') == request_id and initialized and 'result' in message:
                         return message['result']
                     elif 'id' in message:
                         raise ValueError('Unexpected native hook inventory RPC')

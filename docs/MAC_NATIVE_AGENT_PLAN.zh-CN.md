@@ -74,12 +74,12 @@ with prepare_view(plan, owner, attempt) as view:
 
 #### 继承配置对照实验
 
-2026-12-19，macOS arm64，Codex CLI 0.179.0。临时 HOME 和 CODEX_HOME，仅使用合成配置。用 Worker 生成的启动参数直接测试 app-server，不经过 Mac 入口的非空配置检查，不开启钩子信任绕过，不发送 turn/start。以 config/read、hooks/list、thread/start 的结果和临时标记文件交叉验证。
+2026-12-19，macOS arm64，Codex CLI 0.179.0。临时 HOME 和 CODEX_HOME，仅使用合成配置。用 Worker 生成的启动参数直接测试 app-server，不经过当时 Mac 入口的非空配置检查，不开启钩子信任绕过，不发送 turn/start。以 config/read、hooks/list、thread/start 的结果和临时标记文件交叉验证。
 
 | 合成输入 | 观察结果 |
 |---|---|
 | 默认模型、审批偏好、启用插件 | 配置层仍有原模型，线程采用显式请求的模型和 never，features.plugins 回读为 false |
-| 旧 sandbox_mode 和允许联网的 sandbox_workspace_write | 旧模式仍在回读中，现有校验拒绝。单独创建对照线程时命名权限生效，网络关闭 |
+| 旧 sandbox_mode 和允许联网的 sandbox_workspace_write | 旧模式仍在回读中，原校验拒绝。单独创建对照线程时命名权限生效，网络关闭 |
 | 同名权限表增加读取目录 | 额外目录保留，现有校验拒绝 |
 | hooks.json 增加 Stop 钩子 | 清单出现第四个钩子，预算钩子校验拒绝 |
 | 用户 MCP 服务 audit 以 /usr/bin/touch 创建临时标记 | 权限和钩子校验均通过。读取配置时无标记，创建线程后出现标记 |
@@ -140,7 +140,11 @@ M3 的离线真机验收使用临时 HOME，不需要登录，不发送模型轮
 - 在普通终端运行 7a0aa661 的 process 测试，结果为 1 passed、9 deselected。单一符号链接可读，父节点结论和历史索引可读，四个写槽可写，私有文件、已发布结果、预算和未创建的恢复文件受到保护。保留额外硬链接的符号链接在此前对照测试中被拒绝。主控现在先登记链接身份，再以独占重命名发布。
 - 用合成启动 UUID 单独运行扩展后的线程检查。正式传输层核验权限并创建线程，用合成消息建立历史，重启 app-server 后恢复同一线程。测试拦截 turn/start，不验证真实登录、模型调用或下一节点接收成果。扩展后的组合测试尚待普通终端整体验收。
 
-当前仅支持明确声明权限的 external W 子集。非空用户 config.toml 仍会触发启动拒绝，避免继承额外的 MCP、插件和沙箱设置。不得为通过测试清空用户配置。
+当前仅支持明确声明权限的 external W 子集。保留原 CODEX_HOME，无需改动全局文件。主控只接受已审查的配置类别，拒绝未知配置、非普通文件及超过 1 MiB 的配置。额外模型提供方、无法安全表示为单个命令行键的服务名称等仍不支持。
+
+1. 启动和恢复都先用无钩子信任绕过的元数据进程读取有效配置，不创建线程。读取服务清单时仅保留服务名和启用状态。逐项生成禁用参数，关闭 apps、plugins、multi_agent、Web 搜索及外部 notify。用户 MCP 命令、环境变量和凭据不拼入启动命令。
+2. 正式 app-server 在创建和恢复线程前独立复核权限、服务、功能开关及预算钩子。发现新增服务或额外启用的钩子即拒绝。允许回读中保留旧 read-only、workspace-write 偏好，要求线程实际采用指定权限、网络和写入范围，核对通过后才能提交轮次。
+3. 合成混合配置下，单独验证了新建和重启恢复。新增 MCP 后旧参数被拒绝，重新发现并禁用后恢复成功。配置内容未变，合成 MCP 未产生标记文件。该验证使用临时 HOME 和合成启动 UUID，未提交真实模型轮次。
 
 常规回归覆盖 test_shared_input_views、test_native_app_server、test_native_backend_parity、test_native_resume_transport_process、test_pi_backend_interfaces、test_pi_resources、test_pi_observation、test_pi_execution_projection 和 test_native_execution_inputs。按仓库分道规则执行。新增共享夹具与 Darwin 真机测试，分别记录 host、sandbox、RPC、真实轮次与科学执行结果。沙箱被外层环境拒绝时记录未完成，不能算通过。
 

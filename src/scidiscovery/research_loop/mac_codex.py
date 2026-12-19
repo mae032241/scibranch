@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 
@@ -111,13 +112,43 @@ def profile_command(args, flags, executable):
 
 
 def _check_home(home):
+    """Accept only understood preference groups. Never relay user values into argv."""
+    from .native_app_server import tomllib
     config = views._exact(Path(home) / 'config.toml')
-    if os.path.lexists(config) and (not config.is_file() or config.stat().st_size):
-        raise UnsupportedExecution('Codex app-server cannot isolate inherited config.toml on macOS')
+    if not os.path.lexists(config):
+        return
+    if not config.is_file() or config.stat().st_size > 1024 * 1024:
+        raise UnsupportedExecution('Invalid Codex config.toml')
+    try:
+        with config.open('rb') as stream:
+            settings = tomllib.load(stream)
+    except (ValueError, RecursionError):
+        raise UnsupportedExecution('Invalid Codex config.toml') from None
+    supported = {'model', 'approval_policy', 'sandbox_mode', 'sandbox_workspace_write', 'notify',
+                 'mcp_servers', 'plugins', 'marketplaces', 'projects', 'service_tier', 'tui', 'notice',
+                 'features'}
+    features = settings.get('features', {})
+    if (settings.keys() - supported or not isinstance(features, dict)
+            or features.keys() - {'apps', 'plugins', 'multi_agent', 'fast_mode'}):
+        raise UnsupportedExecution('Unsupported inherited settings in Codex config.toml')
+
+
+def _disable_services(config):
+    """Codex merges tables. Disable each service by its literal CLI key."""
+    servers = config.get('mcp_servers')
+    if not isinstance(servers, dict):
+        raise UnsupportedExecution('Codex service inventory unavailable')
+    flags = []
+    for name, server in sorted(servers.items()):
+        if not isinstance(server, dict) or not re.fullmatch(r'[A-Za-z0-9_-]+', name):
+            raise UnsupportedExecution('Unsupported Codex service declaration')
+        if server.get('enabled') is not False:
+            flags.extend(['-c', f'mcp_servers.{name}.enabled=false'])
+    return flags
 
 
 def launch_facts(backend, sources, *, home, args, code_mounts, context):
-    """Resolve the actual executable and refuse unisolated user configuration."""
+    """Qualify inherited settings and resolve the actual executable."""
     from . import native_app_server
     declaration = native_app_server.invocation(args)
     if (not declaration['ignore_user_config'] or declaration['cwd'] != str(sources['work'])
@@ -136,7 +167,7 @@ def launch_facts(backend, sources, *, home, args, code_mounts, context):
 
 def launch(backend, args, work, attempt, env, facts, context):
     """Require the verified hook transport. Never fall through to bare exec."""
-    from . import budget_notice, turn_input
+    from . import budget_notice, native_app_server, turn_input
     from .backends import _verify_budget_helper
     _check_home(facts['home'])
     binary = facts['binary']
@@ -145,6 +176,11 @@ def launch(backend, args, work, attempt, env, facts, context):
     env.pop(turn_input.ENV, None)
     _verify_budget_helper(work)
     scoped = profile_command(args, facts['flags'], binary)
+    # The probe never starts a thread. The final server independently checks
+    # its own configuration before either thread/start or thread/resume.
+    probe = native_app_server.invocation(scoped)['command']
+    config = budget_notice.read_config(probe, work, env, timeout=min(15, context.remaining_seconds()))
+    scoped[2:2] = _disable_services(config)
     hooks = budget_notice.definition(work, attempt)
     candidate = backend.budget_hook_args(scoped, hooks)
     inventory = backend.hook_inventory_args(candidate, work)

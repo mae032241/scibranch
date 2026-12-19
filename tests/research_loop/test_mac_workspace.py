@@ -160,17 +160,23 @@ def test_worker_launch_requires_scoped_rpc_and_trusted_hooks(worker, tmp_path, m
         return backend.load_launch_facts(root, job, work, home=home, args=args, context=context,
             selected_code=[], source_facts=facts, policy=facts['policy'])
     config = home/'config.toml'
-    config.write_text('model="foreign"')
+    config.write_text('model_provider="foreign"')
     with pytest.raises(ValueError, match='config.toml'):
         acquire()
     assert not mac_input_view.registered(root, work)
-    config.unlink()
+    config.write_text('model="foreign"')
     launch = acquire()
     with pytest.raises(ValueError, match='hooks'):
         backend.wrap_launch(args, launch)
     env = {}
     backend._turn_input = dict(inbox=root/'host-control/current')
+    def discover(argv, directory, environment, **kwargs):
+        assert turn_input.ENV not in environment
+        assert '--dangerously-bypass-hook-trust' not in argv
+        return dict(mcp_servers=dict(foreign=dict(enabled=True), dormant=dict(enabled=False)))
+    monkeypatch.setattr(budget_notice, 'read_config', discover)
     def inventory(argv, directory, environment, **kwargs):
+        assert 'mcp_servers.foreign.enabled=false' in argv
         assert turn_input.ENV not in environment
         return {}
     monkeypatch.setattr(budget_notice, 'list_hooks', inventory)
@@ -185,9 +191,40 @@ def test_worker_launch_requires_scoped_rpc_and_trusted_hooks(worker, tmp_path, m
     assert env[turn_input.ENV] == str(backend._turn_input['inbox'])
     assert command[1] == native_app_server.__file__
     invocation = native_app_server.invocation(command[command.index('--')+1:])
+    assert invocation['config']['mcp_servers']['foreign'] == {'enabled': False}
+    assert 'dormant' not in invocation['config']['mcp_servers']
     assert invocation['resumed'] == ('previous' if resume else None)
     assert invocation['config']['default_permissions'] == 'scid-native'
     assert invocation['sandbox'] is None and invocation['trusted_hook_bypass']
+
+
+@pytest.mark.parametrize('name', ['nested.name', 'a=b', '', 'a b', 'x\ny'])
+def test_ambiguous_service_names_are_never_cli_assignments(name):
+    from scidiscovery.research_loop import mac_codex
+    with pytest.raises(ValueError, match='service declaration'):
+        mac_codex._disable_services({'mcp_servers': {name: {'enabled': True}}})
+
+
+def _inherited_preferences(home):
+    import json
+    marker = home/'unexpected-service'
+    target = json.dumps(str(marker))
+    settings = f"""model = "foreign"
+approval_policy = "on-request"
+notify = ["/usr/bin/touch", {target}]
+sandbox_mode = "workspace-write"
+[sandbox_workspace_write]
+network_access = true
+writable_roots = [{json.dumps(str(home))}]
+[features]
+apps = true
+plugins = true
+[mcp_servers.foreign]
+command = "/usr/bin/touch"
+args = [{target}]
+"""
+    (home/'config.toml').write_text(settings)
+    return settings, marker
 
 
 def _check_installed_profile(declaration, work, env):
@@ -336,12 +373,20 @@ exit "$failed"
     assert not (work/'work/science-resume.json').exists()
     assert all((slot/'result').read_text() == 'written\n' for slot in plan.write_slots)
     thread = _check_installed_profile(declaration, work, env)
+    assert not (home/'config.toml').exists()
+    # Simulate a preference change after discovery. Stale flags must fail
+    # before even creating a thread. A fresh resume must disable the service.
+    settings, marker = _inherited_preferences(home)
+    with pytest.raises(ValueError, match='Worker configuration'):
+        _check_installed_profile(declaration, work, env)
+    assert not marker.exists()
     resumed, _ = backend.resume(args, dict(model='fixture'), work, tmp_path/'pending', None,
                                 dict(thread_id=thread))
     restart, _ = backend.prepare_launch(resumed, work, 0, env, launch, Deadline(30))
     resume = native_app_server.invocation(restart[restart.index('--')+1:])
     assert resume['resumed'] == thread
     assert _check_installed_profile(resume, work, env) == thread
-    assert not (home/'config.toml').exists()
+    assert resume['config']['mcp_servers']['foreign'] == {'enabled': False}
+    assert not marker.exists() and (home/'config.toml').read_text() == settings
     launch['release_view'](root, work)
     assert not mac_input_view.registered(root, work)
