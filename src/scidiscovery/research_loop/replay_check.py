@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import json
-import time
 
 from scidiscovery.operations.execution import AdapterCapability
+from . import host_clock
 from . import budget, experiments as e
 
 KEY = 'isolated_replay'
@@ -175,7 +175,7 @@ def complete(config, adapter, call_id, observation):
                 result = dict(status='not_run', note='original_engineering_capability_unavailable', cleanup_confirmed=True)
             elif observation['status'] != 'known_success':
                 result = dict(status='not_run', note='original_execution_not_successful', cleanup_confirmed=True)
-            elif deadline is None or deadline <= time.clock_gettime(time.CLOCK_BOOTTIME):
+            elif deadline is None or deadline <= host_clock.boottime():
                 result = dict(status='not_run', note='original_budget_or_feedback_margin_unavailable', cleanup_confirmed=True)
             else:
                 def process(phase, identity):

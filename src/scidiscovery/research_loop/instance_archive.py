@@ -9,6 +9,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
+import sys
 
 from scidiscovery import archive_io as files
 
@@ -385,14 +386,22 @@ def _quiescent(root, *, head):
 
 
 def _publish(stage, output):
-    # Linux, like the original runtime. No replacement fallback if unsupported.
+    # Keep no-replacement atomic even when another writer races publication.
     libc = ctypes.CDLL(None, use_errno=True)
-    function = getattr(libc, 'renameat2', None)
+    src, dst = os.fsencode(stage), os.fsencode(output)
+    if sys.platform == 'darwin':
+        function = getattr(libc, 'renamex_np', None)
+        args = (src, dst, 0x00000004)  # RENAME_EXCL
+        types = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+    else:
+        function = getattr(libc, 'renameat2', None)
+        args = (-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
+        types = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     if function is None:
         raise files.ArchiveError('Atomic no-replacement directory publication is unavailable')
-    function.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    function.argtypes = types
     function.restype = ctypes.c_int
-    if function(-100, os.fsencode(stage), -100, os.fsencode(output), 1):
+    if function(*args):
         error = ctypes.get_errno()
         if error == errno.EEXIST:
             raise files.ArchiveError('Archive destination already exists')

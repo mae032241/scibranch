@@ -14,6 +14,7 @@ import time
 from scidiscovery.operations.execution import (AdapterCapability, ExecutionInterfaceRegistration,
     LifecycleCapabilities, LocalFileDescriptor)
 from scidiscovery.operations.runtime_plugins import RuntimePluginContribution, RuntimePluginFactory
+from . import host_clock
 from . import configuration_updates
 from . import experiments as e
 from . import storage_policy as storage, shared_originals
@@ -401,7 +402,7 @@ class LocalExecution:
                 at_boottime=stamp['at_boottime']+max(0.,deadline-time.monotonic()))
         def expired():
             return (time.monotonic()>=deadline or execution_deadline is not None
-                and time.clock_gettime(time.CLOCK_BOOTTIME)>=execution_deadline['at_boottime'])
+                and host_clock.boottime()>=execution_deadline['at_boottime'])
         from . import experiment_client
         storage_root = experiment_client.root_for_configuration(self.config, allow_standalone=True) or self.records.root
         limits = storage.configuration(self.config.get('storage_policy'))

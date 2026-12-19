@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import traceback
+from . import host_clock
 
 
 START_TIMEOUT = 20.0
@@ -38,7 +39,13 @@ def state_directory(value=None):
 
 def _identity(pid):
     try:
-        boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        boot = host_clock.boot_id()
+        if sys.platform == "darwin":
+            from .darwin_process import snapshot
+            record = snapshot(int(pid))
+            if record['state'] in {'Z', 'X'}:
+                return None
+            return dict(pid=int(pid), boot_id=boot, start_ticks=record['start_ticks'])
         fields = Path(f'/proc/{int(pid)}/stat').read_text().rsplit(')', 1)[1].split()
         if fields[0] in {'Z', 'X'}:
             return None

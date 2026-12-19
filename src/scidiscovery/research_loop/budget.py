@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import time
 
+from . import host_clock
 from . import accepted_budget, atomic_files, budget_limits, contracts, history, originals, delivery_review
 
 REVIEW_MAX_BYTES = 16_000
@@ -92,8 +93,8 @@ def supervision_budget_facts(basis, observed, limits):
 
 
 def clock_stamp():
-    return dict(at_unix=time.time(), at_boottime=time.clock_gettime(time.CLOCK_BOOTTIME),
-                boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip())
+    return dict(at_unix=time.time(), at_boottime=host_clock.boottime(),
+                boot_id=host_clock.boot_id())
 
 
 def wall_deadline_policy(value):

@@ -23,6 +23,7 @@ import threading
 import traceback
 import uuid
 
+from . import host_clock
 from .experiment_client import DEFAULT_RPC_TIMEOUT_SECONDS as WAIT_SECONDS
 
 MAX_BYTES = 256_000
@@ -577,7 +578,7 @@ def _execute(server, arguments, *, submission_ref=None, ledger_context=None, not
     operation_seconds = (e.collection_operation_seconds(config)
         if arguments[:1] in (['collect'], ['reconcile']) else config['max_seconds'])
     deadline = budget_limits.minimum(shared_deadline,
-        time.clock_gettime(time.CLOCK_BOOTTIME) + operation_seconds + 8)
+        host_clock.boottime() + operation_seconds + 8)
     # This atomic deadline marker is consumed only while the bridge is alive;
     # it is not an execution acknowledgement that needs crash durability.
     atomic_files.replace_ephemeral_bytes(server.record / 'bridge-operation.json', c.json_bytes(dict(
@@ -602,7 +603,7 @@ def _execute(server, arguments, *, submission_ref=None, ledger_context=None, not
             # plus group-cleanup(3) grace within the frozen shared permission.
             atomic_files.replace_ephemeral_bytes(server.record / 'bridge-operation.json', c.json_bytes(dict(boot_id=budget.clock_stamp()['boot_id'],
                 deadline_boottime=budget_limits.minimum(shared_deadline,
-                    time.clock_gettime(time.CLOCK_BOOTTIME) + config['max_seconds'] + 8))))
+                    host_clock.boottime() + config['max_seconds'] + 8))))
         return server.launch(config, accepted, command, cwd)
     trusted_launch.check_available = getattr(server.launch, 'check_available', lambda: None)
     token = _LOCAL_LAUNCH.set(trusted_launch)
@@ -2387,7 +2388,7 @@ def _bridge_deadline(root,configuration):
     stamp=budget.clock_stamp();limits=budget.snapshot(root,sample_stamp=stamp)
     seconds=budget.execution_available(root,job,limits,native.usage(root))['seconds']
     budget.node_mode(root)  # Historical hard settings remain read-only.
-    return None if seconds is None else time.clock_gettime(time.CLOCK_BOOTTIME)+max(0.,seconds)
+    return None if seconds is None else host_clock.boottime()+max(0.,seconds)
 
 
 @contextmanager
@@ -2440,7 +2441,7 @@ def serve(directory, config_path, work, *, launch, environment=None, diagnostic_
             try:receipt=runtime.process_identity(pid,identity)
             except (OSError,ValueError,IndexError):pass
         if receipt is not None and runtime.process_matches(receipt,identity):os.kill(pid,signal.SIGUSR1)
-        idle_deadline=time.clock_gettime(time.CLOCK_BOOTTIME)+5
+        idle_deadline=host_clock.boottime()+5
         while (receipt is not None and runtime.process_matches(receipt,identity)
                 and not (cancelled is not None and cancelled())):
             # Read the operation's original permission, not today's balance.
@@ -2452,7 +2453,7 @@ def serve(directory, config_path, work, *, launch, environment=None, diagnostic_
                 operation=c.read(c.regular(path))
                 if operation.get('boot_id')==budget.clock_stamp()['boot_id']:
                     deadline=operation['deadline_boottime']
-            if deadline is not None and time.clock_gettime(time.CLOCK_BOOTTIME)>=deadline:break
+            if deadline is not None and host_clock.boottime()>=deadline:break
             time.sleep(.05)
         if receipt is not None and runtime.process_matches(receipt,identity):
             descendants=_descendants(receipt)

@@ -9,6 +9,7 @@ import math
 import os
 import re
 
+from . import host_clock
 from . import budget, contracts as c, configuration_updates
 
 AUDIT_STATUSES = {'audited', 'rejected', 'engineering_error', 'unclassified', 'unknown'}
@@ -125,16 +126,15 @@ def recover_preflight(root, operation):
 
 def run(root, spec, source, request, seconds, *, on_process=None, author_required=True, job=None, deadline=None):
     from pathlib import Path
-    import time
     from . import budget, delivery, native, runtime
     from .candidate_audit import _save
     root = Path(root).resolve()
-    deadline = deadline if deadline is not None else time.clock_gettime(time.CLOCK_BOOTTIME) + seconds
+    deadline = deadline if deadline is not None else host_clock.boottime() + seconds
 
     def call(item, callback, *, retry=False):
         phase_request = dict(item, phase='audit')
         diagnostics, record_diagnostic = delivery._diagnostic_recorder(root, spec, phase_request)
-        if deadline-time.clock_gettime(time.CLOCK_BOOTTIME)<=0:
+        if deadline-host_clock.boottime()<=0:
             record_diagnostic(dict(message='TimeoutError: original audit deadline expired before leaf dispatch'))
             return dict(status='engineering_error',note='audit_transport_timeout',cleanup_confirmed=True,diagnostic=diagnostics[-1])
         try:
@@ -144,7 +144,7 @@ def run(root, spec, source, request, seconds, *, on_process=None, author_require
                 from . import candidate_audit
                 candidate_audit.mark_dispatch(root,job,request['operation_id'])
             value = delivery._call(spec, phase_request,
-                max(0, deadline-time.clock_gettime(time.CLOCK_BOOTTIME)), on_process=callback,
+                max(0, deadline-host_clock.boottime()), on_process=callback,
                 evidence=delivery.leaf_output(root), on_diagnostic=record_diagnostic, root=root)
         except delivery.DeliveryUnresolved as error:
             if not diagnostics:record_diagnostic(dict(message=type(error).__name__ + ': ' + error.code))
@@ -204,7 +204,7 @@ def run(root, spec, source, request, seconds, *, on_process=None, author_require
     step = job['step'] if job is not None else head.current_job['step']
     accepted_budget.accept_audit(root, step=step, operation_id=request['operation_id'],
         path=intent_path, intent=intent)
-    deadline=time.clock_gettime(time.CLOCK_BOOTTIME)+intent['max_seconds']
+    deadline=host_clock.boottime()+intent['max_seconds']
     fresh=request
     try:
         fresh = delivery._staged(root, spec, source, request['operation_id'], Path(request['stage'])/'recovery-1', job=job, context=delivery._Deadline(deadline))

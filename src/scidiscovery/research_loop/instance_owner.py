@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 import uuid
 
 from scidiscovery import archive_io as files
@@ -22,7 +23,8 @@ _disposing = ContextVar('instance_owner_disposing', default={})
 
 def _gate_directory():
     # Deliberately independent of TMPDIR and other caller-selected environments.
-    return Path('/tmp') / f'scidiscovery-owner-gates-{os.geteuid()}'
+    base = Path('/private/tmp' if sys.platform == 'darwin' else '/tmp')
+    return base / f'scidiscovery-owner-gates-{os.geteuid()}'
 
 
 def _gate_root(root):

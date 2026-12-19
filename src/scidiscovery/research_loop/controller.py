@@ -14,6 +14,7 @@ from functools import partial
 from pathlib import Path
 import uuid
 
+from . import host_clock
 from . import budget, contracts, history, native, runtime, search, correction, semantic, execution, continuation, guidance, checkpoint, role_share, shortlist, engineering, worker_delivery
 from .output_repair import OutputRepairRequired
 from .routing import Route
@@ -869,18 +870,18 @@ def _wait_automatic_recovery(root, step, decision, *, inventory):
                 raise _AutomaticRecoveryUnavailable('automatic_recovery_paused', paused=True, inventory=inventory)
             # BOOTTIME includes same-boot suspend; service wait below deliberately
             # uses MONOTONIC and only counts this controller's actual waiting.
-            shared_now = time.clock_gettime(time.CLOCK_BOOTTIME) if active else time.time()
+            shared_now = host_clock.boottime() if active else time.time()
             # New active policies hold their shared balance during waiting.
             # Existing charged waits and elapsed budgets keep their deadline.
             shared_left = (float('inf') if shared_until is None else
                 max(0., remaining_seconds if not limits['waiting_consumes_budget'] else shared_until - shared_now))
             if wall is not None:
-                wall_left = wall['at_boottime'] - time.clock_gettime(time.CLOCK_BOOTTIME) if wall['boot_id']==stamp['boot_id'] else 0.
+                wall_left = wall['at_boottime'] - host_clock.boottime() if wall['boot_id']==stamp['boot_id'] else 0.
                 shared_left = min(shared_left, max(0.,wall_left))
             if final_transport:
                 shared_left = float('inf')
             if final_deadline is not None:
-                final_left=(final_deadline['at_boottime']-time.clock_gettime(time.CLOCK_BOOTTIME)
+                final_left=(final_deadline['at_boottime']-host_clock.boottime()
                     if final_deadline['boot_id']==stamp['boot_id'] else 0.)
                 if final_left<=0:
                     saved.update(status='stopped',next_attempt_at=None,limitation='worker_resume_node_exhausted')
@@ -2474,7 +2475,7 @@ def _run_final(root, begin, *, sources=None):
             from . import stopped_candidates as stopped_sources
             try:
                 seconds = min(delivery.SOURCE_SECONDS, policy['cleanup_seconds'])
-                deadline = delivery._Deadline(time.clock_gettime(time.CLOCK_BOOTTIME) + seconds)
+                deadline = delivery._Deadline(host_clock.boottime() + seconds)
                 stopped_candidates = stopped_sources.freeze_for_final(root, step, stopped_original, context=deadline)
             except (ValueError, OSError):
                 handoff_unavailable = True

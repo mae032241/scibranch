@@ -1,6 +1,7 @@
 """Bounded delivery bindings and isolated calls; the control ledger owns actions."""
 from __future__ import annotations
 
+from . import host_clock
 from . import configuration_updates
 from . import execution
 
@@ -26,7 +27,7 @@ class _Deadline:
         self.end = end
 
     def remaining_seconds(self):
-        remaining = self.end - time.clock_gettime(time.CLOCK_BOOTTIME)
+        remaining = self.end - host_clock.boottime()
         if remaining <= 0:
             raise TimeoutError('Original delivery preparation deadline reached')
         return remaining
@@ -265,7 +266,7 @@ def _freeze_stopped_source(root, job, candidate_id):
     seconds = min(SOURCE_SECONDS, settings['delivery_policy']['cleanup_seconds'])
     if seconds <= 0:
         raise DeliveryUnresolved('delivery_source_preparation_unavailable')
-    deadline = _Deadline(time.clock_gettime(time.CLOCK_BOOTTIME) + seconds)
+    deadline = _Deadline(host_clock.boottime() + seconds)
     bundle = job['stopped_candidates']
     stopped_candidates.verify_originals(root, bundle, candidate_id=candidate_id, job=job, context=deadline)
     spec = _adapter_from_settings(root, settings, context=deadline)
@@ -395,7 +396,7 @@ def freeze_sources(root, source_nodes, *, candidate_id=None, job=None):
         allowance = min(allowance, remaining)
     if allowance <= 0:
         raise DeliveryUnresolved('delivery_source_preparation_unavailable')
-    deadline = time.clock_gettime(time.CLOCK_BOOTTIME) + allowance
+    deadline = host_clock.boottime() + allowance
     from . import shared_originals, storage_policy as storage, experiments
     io_context = _Deadline(deadline)
     spec = _adapter(root, job, context=io_context)
@@ -565,7 +566,7 @@ def freeze_sources(root, source_nodes, *, candidate_id=None, job=None):
                 config=spec['config'],target=spec['target'],stage=str(stage),deadline_boottime=deadline)
             diagnostics, record_diagnostic = _diagnostic_recorder(root, spec, request)
             try:
-                resolved = _call(spec, request, deadline - time.clock_gettime(time.CLOCK_BOOTTIME),
+                resolved = _call(spec, request, deadline - host_clock.boottime(),
                     evidence=leaf_output(root), on_diagnostic=record_diagnostic, root=root)
             except DeliveryUnresolved as error:
                 if diagnostics:raise DeliveryUnresolved(error.code, diagnostic=diagnostics[-1]) from error
@@ -1094,7 +1095,7 @@ def _call(spec, request, seconds, *, on_process=None, evidence=None, on_diagnost
         if type(bound) not in (int, float) or not 0 < bound < float('inf'):
             report('ValueError: original leaf deadline is missing or invalid')
             return None
-        now = time.clock_gettime(time.CLOCK_BOOTTIME)
+        now = host_clock.boottime()
         replay_deadline = min(bound, now + seconds)
         if replay_deadline <= now:
             report('TimeoutError: original leaf deadline expired before dispatch')
@@ -1139,7 +1140,7 @@ def _call(spec, request, seconds, *, on_process=None, evidence=None, on_diagnost
         leaf_ref = _keep(evidence, request, outcome, returncode, streams)
     with tempfile.TemporaryFile(mode='w+',encoding='utf-8') as input_file, tempfile.TemporaryFile() as output_file:
         json.dump(request,input_file,ensure_ascii=False,allow_nan=False,sort_keys=True);input_file.flush();input_file.seek(0)
-        if replay_deadline is not None and time.clock_gettime(time.CLOCK_BOOTTIME) >= replay_deadline:
+        if replay_deadline is not None and host_clock.boottime() >= replay_deadline:
             report('TimeoutError: original leaf deadline expired before dispatch')
             return None
         try:
@@ -1165,12 +1166,12 @@ def _call(spec, request, seconds, *, on_process=None, evidence=None, on_diagnost
             identity = runtime.process_identity(process.pid, request['operation_id'])
             if on_process is not None:
                 on_process(request['phase'], identity)
-            deadline = replay_deadline if replay_deadline is not None else time.clock_gettime(time.CLOCK_BOOTTIME) + seconds
+            deadline = replay_deadline if replay_deadline is not None else host_clock.boottime() + seconds
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)
                 selector.register(process.stderr, selectors.EVENT_READ)
                 while selector.get_map() or process.poll() is None:
-                    remaining = deadline - time.clock_gettime(time.CLOCK_BOOTTIME)
+                    remaining = deadline - host_clock.boottime()
                     if remaining <= 0:failed = True;break
                     for key, _ in selector.select(min(.1, remaining)):
                         block = os.read(key.fileobj.fileno(), 65536)
@@ -1221,7 +1222,7 @@ def _call(spec, request, seconds, *, on_process=None, evidence=None, on_diagnost
             report(f'Leaf process exited with returncode={process.returncode}; cleanup_confirmed=True')
             if request.get('phase')=='audit':raise DeliveryUnresolved('delivery_audit_process_failed')
             return None
-        if replay_deadline is not None and time.clock_gettime(time.CLOCK_BOOTTIME) >= replay_deadline:
+        if replay_deadline is not None and host_clock.boottime() >= replay_deadline:
             report('TimeoutError: original leaf deadline expired before its reply could be accepted; cleanup_confirmed=True')
             return None
         output_file.seek(0)
@@ -1280,7 +1281,7 @@ def leaf_phase(root, source, operation_id, phase, seconds, *, on_process=None, j
     if (phase not in {'smoke', 'audit'} or source.get('status') != 'audit_pending'
             or type(seconds) not in (int, float) or not 0 < seconds < float('inf')):
         raise ValueError('Control screening requires an exact pending original and bounded phase')
-    deadline = time.clock_gettime(time.CLOCK_BOOTTIME) + seconds
+    deadline = host_clock.boottime() + seconds
     spec = _adapter(root, job, context=_Deadline(deadline))
     with _stage(root, 'scid-selection-') as directory:
         request = dict(_staged(root, spec, source, operation_id, Path(directory), job=job, context=_Deadline(deadline)),
@@ -1291,7 +1292,7 @@ def leaf_phase(root, source, operation_id, phase, seconds, *, on_process=None, j
             return value
         diagnostics, record_diagnostic = _diagnostic_recorder(root, spec, request)
         try:
-            value = _call(spec, request, max(0, deadline - time.clock_gettime(time.CLOCK_BOOTTIME)), on_process=on_process,
+            value = _call(spec, request, max(0, deadline - host_clock.boottime()), on_process=on_process,
                 evidence=leaf_output(root), on_diagnostic=record_diagnostic, root=root)
         except DeliveryUnresolved as error:
             if error.code != 'delivery_cleanup_unknown':raise
@@ -1341,7 +1342,7 @@ def invoke(root, intent, max_seconds, *, on_process=None, audit_only=False):
     if not protected:
         max_seconds = min(max_seconds, budget.snapshot(root)['seconds_remaining'])
     if max_seconds <= 0:return _result(intent['binding'], 'unknown', 'action_time_limit')
-    deadline = time.clock_gettime(time.CLOCK_BOOTTIME) + max_seconds
+    deadline = host_clock.boottime() + max_seconds
     bound = intent['binding']
     if intent['operation_id'] != bound['operation_id'] or intent['decision'] != bound['decision']:
         raise ValueError('Delivery action identity differs from frozen decision')
@@ -1378,7 +1379,7 @@ def invoke(root, intent, max_seconds, *, on_process=None, audit_only=False):
         phases = ('audit',) if audit_only else (('audit', 'promote') if bound['source'].get('audit_required', True)
             else ('promote',)) if intent['action_kind'] == 'submit' else ('confirm',)
         for phase in phases:
-            remaining = deadline - time.clock_gettime(time.CLOCK_BOOTTIME)
+            remaining = deadline - host_clock.boottime()
             if phase == 'audit':
                 from . import audit_recovery
                 value, request, deadline = audit_recovery.run(root, spec, bound['source'], request, remaining, on_process=on_process, author_required=audit_only, job=job, deadline=deadline)
