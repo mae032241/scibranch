@@ -63,3 +63,28 @@ def test_agent_directory_is_never_an_input_or_write_slot(policy, key):
     policy[key].append(policy['agent'])
     with pytest.raises(ValueError, match='overlaps'):
         seatbelt.prefix(**policy)
+
+
+def test_homebrew_link_grants_follow_loaded_libraries_only(tmp_path, policy):
+    from dataclasses import replace
+    opt = tmp_path/'opt'
+    opt.mkdir()
+    keg = tmp_path/'Cellar/example/1.0'
+    lib = keg/'lib'
+    lib.mkdir(parents=True)
+    loaded = lib/'example.1.0.dylib'
+    loaded.touch()
+    other = lib/'other.1.0.dylib'
+    other.touch()
+    (lib/'example.1.dylib').symlink_to(loaded.name)
+    (lib/'other.dylib').symlink_to(other.name)
+    (opt/'example').symlink_to(keg)
+    (opt/'unrelated').symlink_to(policy['agent'])
+    aliases = seatbelt._library_aliases({loaded}, opt)
+    assert set(aliases) == {opt/'example', lib/'example.1.dylib'}
+    policy['runtime'] = replace(policy['runtime'], libraries=(loaded,), aliases=aliases)
+    args = seatbelt.prefix(**policy)
+    for path in aliases:
+        name, = [arg[2:].split('=', 1)[0] for arg in args[1:-2] if arg.endswith('=' + str(path))]
+        assert f'(literal (param "{name}"))' in args[-1]
+        assert f'(subpath (param "{name}"))' not in args[-1]

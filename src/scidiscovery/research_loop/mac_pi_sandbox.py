@@ -16,12 +16,25 @@ class Runtime:
     installation: Path
     libraries: tuple[Path, ...]
     tools: tuple[Path, ...]
+    aliases: tuple[Path, ...] = ()
 
     def environment(self, *, agent, scratch):
         """Use local Pi auth, but keep shell startup files and temporary writes private."""
         return dict(HOME=str(scratch), TMPDIR=str(scratch), PI_CODING_AGENT_DIR=str(agent),
                     PATH=f'{self.node.parent}:{self.tools[0].parent}:/usr/bin:/bin:/usr/sbin:/sbin',
                     LANG='en_US.UTF-8', PI_OFFLINE='1', PI_SKIP_VERSION_CHECK='1')
+
+
+def _library_aliases(libraries, opt):
+    """dyld traverses Homebrew opt links and versioned install names before the real file."""
+    directories = {path.parent for path in libraries}
+    kegs = {directory.parent for directory in directories}
+    aliases = {link for link in opt.iterdir() if link.is_symlink() and link.resolve() in kegs}
+    for directory in directories:
+        for link in directory.glob('*.dylib'):
+            if link.is_symlink() and link.resolve() in libraries:
+                aliases.add(link)
+    return tuple(sorted(aliases))
 
 
 def installed(launcher='pi', *, timeout=5):
@@ -51,7 +64,8 @@ def installed(launcher='pi', *, timeout=5):
         if path.suffix != '.dylib' or not path.is_absolute():
             raise ValueError('Unrecognized Node runtime dependency')
         libraries.add(path.resolve(strict=True))
-    return Runtime(pi, node, installation, tuple(sorted(libraries)), tools)
+    opt = installation.parents[2] / 'opt'
+    return Runtime(pi, node, installation, tuple(sorted(libraries)), tools, _library_aliases(libraries, opt))
 
 
 _BASE = """(version 1)
@@ -93,6 +107,10 @@ def prefix(runtime, *, agent, scratch, read, write, protected, network):
     if any(not p.is_absolute() or p == Path('/') or '..' in p.parts or p.resolve() != p for p in paths):
         raise ValueError('Pi grants require canonical paths')
     # Node lstat/realpath needs each ancestor, never a listing of its children.
+    # Only read the link itself. Its resolved library already has a separate
+    # grant. A recursive grant on an opt alias would expose a complete keg.
+    aliases = set(runtime.aliases)
+    paths.update(aliases)
     parents = {parent for path in paths for parent in path.parents}
     names = {path: f'P{i}' for i, path in enumerate(sorted(paths | parents))}
     rules = [_BASE]
@@ -106,7 +124,7 @@ def prefix(runtime, *, agent, scratch, read, write, protected, network):
 
     rule('allow file-read-metadata', parents)
     rule('allow file-read*', readable, 'subpath')
-    rule('allow file-read*', files)
+    rule('allow file-read*', files | aliases)
     rule('allow file-read* file-write*', locks)
     rule('allow file-read* file-write*', writable, 'subpath')
     rule('deny file-write-unlink', writable)
