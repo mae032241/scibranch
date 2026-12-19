@@ -450,3 +450,26 @@ def test_managed_worker_requires_frozen_docker_and_exact_launcher(worker):
         assert work/'work/experiment-config.json' in plan.protected
         assert work/'work/retained-experiments' in plan.live_readonly
     mac_input_view.retire(facts['root'], work)
+
+
+def test_codex_exp_reads_import_root_without_repo_or_instance(worker):
+    from pathlib import Path
+    from scidiscovery.research_loop import mac_codex, native_app_server
+    facts, _ = worker
+    work = facts['work']
+    launcher = views.prepare_experiment_launcher(work, [sys.executable, '-m',
+        'scidiscovery.research_loop.worker_execution_bridge', '--submission-directory',
+        str(work/'work/experiment'), '--same-turn-wait', '--'])
+    managed = dict(facts, job=dict(facts['job'], experiment_mode='local'),
+        policy=dict(experiment_mode='local', execution_config=dict(executor='docker_execution:experiment')),
+        native=dict(facts['native'], experiment_launcher=launcher))
+    flags = mac_codex.prepare(managed, code_mounts=[], executable=Path(sys.executable).resolve(),
+        options=dict(workspace='workspace-write', network=False, web='disabled'))
+    try:
+        config = native_app_server.tomllib.loads('\n'.join(flags[1::2]))
+        rules = config['permissions'][config['default_permissions']]['filesystem']
+        source = Path(views.__file__).resolve().parents[2]
+        assert rules[str(source)] == rules[str(launcher.parent)] == 'read'
+        assert str(facts['root']) not in rules and str(source.parent) not in rules
+    finally:
+        mac_input_view.retire(facts['root'], work)
