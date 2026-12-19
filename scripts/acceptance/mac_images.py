@@ -37,6 +37,18 @@ def pull_bases():
         subprocess.run([*DOCKER, 'tag', ref, base_tag(digest)], check=True)
 
 
+def omit_host_agent_install(source):
+    """Only omit a reviewed standalone install, never a mixed dependency layer."""
+    packages = ['@openai/codex@0.144.6', '@anthropic-ai/claude-code@2.1.220']
+    command = ['RUN', 'npm', 'install', '-g', '--omit=dev', *packages,
+               '&&', 'npm', 'cache', 'clean', '--force',
+               '&&', 'codex', '--version', '&&', 'claude', '--version']
+    for layer in re.finditer(r'^RUN npm install (?:.*\\\n)*.*$', source, re.M):
+        if layer[0].replace('\\\n', ' ').split() == command:
+            return source[:layer.start()] + source[layer.end():], packages
+    return source, []
+
+
 def render(source):
     bases = {}
 
@@ -127,8 +139,11 @@ def build(repo, output, target):
                     stream.extractall(tmp, filter='data')
                 if archive.wait():
                     raise ValueError('git archive failed')
-            text, bases, wheels, prepared = render((Path(tmp) / 'Dockerfile').read_text())
+            source, omitted = omit_host_agent_install((Path(tmp) / 'Dockerfile').read_text())
+            text, bases, wheels, prepared = render(source)
             tag = f'scid-local/{name}:' + LOCK['commit'][:8]
+            if omitted:
+                tag += '-host-agent'
             if wheels or prepared:
                 tag += '-arm64-cpu'
             subprocess.run([*DOCKER, 'build', '--platform=linux/arm64', '--progress=plain',
@@ -136,7 +151,11 @@ def build(repo, output, target):
                            stderr=subprocess.STDOUT, check=True)
         image = inspect(tag)
         probe(task, role, image, wheels.keys() | prepared.keys())
-        result = dict(commit=LOCK['commit'], target=str(target), bases=bases,
+        if omitted:
+            subprocess.run([*DOCKER, 'run', '--rm', '--pull=never', '--network=none', image,
+                            'sh', '-ec', 'for tool in codex claude; do if command -v "$tool"; '
+                            'then exit 1; fi; done; python -m pip check'], check=True, timeout=60)
+        result = dict(omitted_host_tools=omitted, commit=LOCK['commit'], target=str(target), bases=bases,
                       cpu_wheels=wheels, prepared_bases=prepared, tag=tag, image=image)
         receipt.write_text(json.dumps(result, indent=2) + '\n')
     except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError) as exc:
