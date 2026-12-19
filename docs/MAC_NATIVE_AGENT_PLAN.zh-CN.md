@@ -139,7 +139,7 @@ M3 的离线真机验收使用临时 HOME，不需要登录，不发送模型轮
 
 - 在普通终端运行 7a0aa661 的 process 测试，结果为 1 passed、9 deselected。单一符号链接可读，父节点结论和历史索引可读，四个写槽可写，私有文件、已发布结果、预算和未创建的恢复文件受到保护。保留额外硬链接的符号链接在此前对照测试中被拒绝。主控现在先登记链接身份，再以独占重命名发布。
 - 在普通终端运行 f3cecab5 的扩展 process 测试，结果为 1 passed、14 deselected，进程清理完成。测试在临时 HOME 下验证沙箱和钩子，创建线程并写入合成历史。加入合成 MCP 后旧参数被拒绝，重新发现配置并禁用该服务后，重启 app-server 成功恢复同一线程。用户配置内容未变，合成服务未产生标记文件。测试在发送 turn/start 前停止。
-- 本机默认环境的 codex login status 报告已登录。临时 HOME 验收与登录状态检查互相独立，尚未验证 Worker 使用该登录完成真实模型轮次及下一节点接收成果。
+- 本机默认环境的 codex login status 报告已登录。真实模型交接在下述独立实例中验证。
 
 当前仅支持明确声明权限的 external W 子集。保留原 CODEX_HOME，无需改动全局文件。主控只接受已审查的配置类别，拒绝未知配置、非普通文件及超过 1 MiB 的配置。额外模型提供方、无法安全表示为单个命令行键的服务名称等仍不支持。
 
@@ -155,6 +155,12 @@ M3 的离线真机验收使用临时 HOME，不需要登录，不发送模型轮
 ```
 
 前四个节点由测试夹具封存。W005 使用本机 Codex、gpt-6.1-sol、low 推理强度和默认服务层，显式关闭子代理。实例预算为 30,000 tokens 和 180 秒，使用现有软预算及计量机制。W005 从非父节点 W002 历史和父节点 W004 读取随机生成的输入及两版代码，提交公式和校准结果。主控校验数值、公式、执行回执及发布身份，W006 通过 Codex 沙箱独立读取直接和历史两个入口，不再提交模型轮次。该场景只比较已发布的代码文件，尚未覆盖 managed 实验生成的 Git 版本库。
+
+2026-12-19 在 dev-mac 的 c5ccf511 上通过真实交接验收，实例为 .trial/mac-live-as3zy2xp。终端两项 PASS 与本地回执一致。
+
+- W005 使用本机 Codex 完成一个模型轮次，退出码为 0。预算钩子可用，权限按 mac_codex_profile 执行，主控已清理进程组并封存结果。
+- 独立复算使用分数 6,734、旧系数 3、新系数 8 和偏移量 3,372，得到旧值 23,574、新值 57,244、差值 33,670。公式和结果文件均通过校验。公开历史中的结果与 W005 成果为同一原件，W006 沙箱通过直接和历史入口读取成功。
+- W005 的 usage.json 记录输入 74,740 tokens，其中缓存命中 67,703，输出 708。含四个夹具节点的实例共计入 75,488 tokens。共享 30,000 tokens 软预算耗尽后，提示已发布，当前轮次继续到完成。该计量不等于实际费用。
 
 常规回归覆盖 test_shared_input_views、test_native_app_server、test_native_backend_parity、test_native_resume_transport_process、test_pi_backend_interfaces、test_pi_resources、test_pi_observation、test_pi_execution_projection 和 test_native_execution_inputs。按仓库分道规则执行。新增共享夹具与 Darwin 真机测试，分别记录 host、sandbox、RPC、真实轮次与科学执行结果。沙箱被外层环境拒绝时记录未完成，不能算通过。
 
