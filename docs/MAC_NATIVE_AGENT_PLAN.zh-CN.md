@@ -72,6 +72,22 @@ with prepare_view(plan, owner, attempt) as view:
 4. 已观察到客户端 fs/readFile 能读取测试中的私有同级文件。该 RPC 限可信主控，禁止做通用 Agent 代理。真实模型工具、补丁、搜索、子进程以及插件逐项验收。关闭未经验证的 MCP、扩展和额外通道。命令层通过不能替代模型工具验收。
 5. 预算通知、helper、元数据查询和队列入口必须在编译前声明。移除 Mac 路径上对 view_facts['mounts'] 的隐式依赖，验证预启动、运行中通知和恢复使用同一授权边界。
 
+#### 继承配置对照实验
+
+2026-12-19，macOS arm64，Codex CLI 0.179.0。临时 HOME 和 CODEX_HOME，仅使用合成配置。用 Worker 生成的启动参数直接测试 app-server，不经过 Mac 入口的非空配置检查，不开启钩子信任绕过，不发送 turn/start。以 config/read、hooks/list、thread/start 的结果和临时标记文件交叉验证。
+
+| 合成输入 | 观察结果 |
+|---|---|
+| 默认模型、审批偏好、启用插件 | 配置层仍有原模型，线程采用显式请求的模型和 never，features.plugins 回读为 false |
+| 旧 sandbox_mode 和允许联网的 sandbox_workspace_write | 旧模式仍在回读中，现有校验拒绝。单独创建对照线程时命名权限生效，网络关闭 |
+| 同名权限表增加读取目录 | 额外目录保留，现有校验拒绝 |
+| hooks.json 增加 Stop 钩子 | 清单出现第四个钩子，预算钩子校验拒绝 |
+| 用户 MCP 服务 audit 以 /usr/bin/touch 创建临时标记 | 权限和钩子校验均通过。读取配置时无标记，创建线程后出现标记 |
+| 追加 mcp_servers={} 或仅含禁用内置服务的整表 | audit 仍然启用并创建标记 |
+| 追加 mcp_servers.audit.enabled=false | 回读为禁用，创建线程并关闭服务后未见标记 |
+
+app-server 前后两种位置均拒绝 --ignore-user-config。空表不能清除继承的服务。命名权限回读只证明该权限表符合声明。放开继承前，必须在创建或恢复线程之前独立核验有效服务清单，并处理其他能改变执行行为的配置来源。以上实验未验证真实登录。
+
 ### Pi
 
 1. 保留 pi_backend.py、pi_transport.py、pi_sessions.py、pi_observation.py 的 RPC、用量、恢复和观察者约束。新增 mac_pi_sandbox.py，在 Pi 进程创建之前对整个启动链施加 Seatbelt。覆盖 Homebrew 包装脚本、Node、进程内文件工具、Bash 和后代。只包装 Bash 无法约束 read、edit 和 write。
