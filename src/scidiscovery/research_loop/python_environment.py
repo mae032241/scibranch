@@ -95,6 +95,11 @@ def is_python_interpreter(value):
         and _PYTHON.fullmatch(Path(value).name) is not None)
 
 
+def is_python_command(argv):
+    return (isinstance(argv, list) and bool(argv) and is_python_interpreter(argv[0])
+            and all(isinstance(flag, str) and flag in _FLAGS for flag in argv[1:]))
+
+
 def runtime_roots(interpreter):
     """Capture only stdlib prefix locations for one new private native attempt."""
     prefix = _python_prefix([interpreter], allow_script=False, plugin_id='local_execution')

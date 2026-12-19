@@ -172,3 +172,54 @@ Path("artifacts/result.json").write_text(json.dumps(dict(version=1, metrics=[],
             assert receipt['status'] == 'known_success', receipt
             assert (artifact_directory(config, receipt['call_id']) / 'answer').read_text() == '42'
     mac_input_view.retire(root, work)
+
+
+@pytest.mark.parametrize('entry', [None, 'sub/main.py'])
+def test_mac_retained_script_binds_only_original_call(tmp_path, entry):
+    from scidiscovery.research_loop import mac_command
+    config = dict(record_dir=str(tmp_path))
+    call = '0001-' + 'a' * 32
+    directory = tmp_path / 'calls' / call
+    run = directory / 'inputs' if entry else tmp_path / 'work'
+    script = run / entry if entry else directory / 'source.py'
+    script.parent.mkdir(parents=True)
+    script.touch()
+    (run / 'artifacts').mkdir(parents=True)
+    accepted = dict(call_id=call, script_index=1)
+    if entry:
+        accepted['entry'] = entry
+    args = [sys.executable, str(script)]
+    assert mac_command._retained_script(config, accepted, tmp_path/'work', args, str(run)) == (
+        run, script, {run if entry else script}, run/'artifacts')
+    with pytest.raises(e.IntegrityError):
+        mac_command._retained_script(config, accepted, tmp_path/'work', [sys.executable, '/other'], str(run))
+
+
+def test_mac_alternate_python_uses_selected_runtime(tmp_path):
+    from scidiscovery.research_loop import mac_command, mac_input_view, python_environment
+    interpreter = tmp_path / 'python3'
+    interpreter.symlink_to(sys.executable)
+    mode = dict(experiment_mode='local')
+    argv = [str(interpreter), '-I', '-B']
+    policy = dict(mode, execution_config=dict(executor='local_execution:command', configuration=dict(run_argv=argv)))
+    assert mac_input_view.managed_executor(mode, policy) == 'local_execution:command'
+    assert any(Path(sys.base_prefix).resolve().is_relative_to(root)
+               for root in mac_command.python_environment(python_environment.runtime_roots(str(interpreter))))
+    argv.append('-c')
+    assert mac_input_view.managed_executor(mode, policy) is None
+
+
+def test_mac_snapshot_rechecks_material_and_relative_name(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import mac_command
+    source = tmp_path / 'data'
+    source.write_text('original')
+    item = dict(e.proof(source), name='nested/value')
+    monkeypatch.setattr(experiment_client, 'input_reference', lambda config, path: e.proof(source))
+    run = tmp_path / 'run'
+    assert mac_command._snapshot_files({}, tmp_path, run, [item]) == {source}
+    assert (run / item['name']).samefile(source)
+    source.write_text('changed data')
+    with pytest.raises(e.IntegrityError):
+        mac_command._snapshot_files({}, tmp_path, run, [item])
+    with pytest.raises(e.IntegrityError):
+        mac_command._snapshot_files({}, tmp_path, run, [dict(item, name='../outside')])

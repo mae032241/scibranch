@@ -269,6 +269,9 @@ def prepare_from_facts(root, step, record, work, home, args, *, resume_position,
         executor = mac_input_view.managed_executor(job, settings)
         if executor is None:
             raise e.UnsupportedExecution('Unsupported macOS executor or interpreter')
+        experiment_python = _experiment_python(settings, sys.executable)
+        if experiment_python is not None:
+            value['experiment_python'] = experiment_python
         value['executor'] = executor
         _save_permissions(snapshot, value)
         return list(args), worker_execution_bridge.mac_launcher(executor)

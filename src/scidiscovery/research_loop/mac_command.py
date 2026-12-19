@@ -48,12 +48,13 @@ def command_prefix(*, read, write, protected, output=None, hidden=()):
             '-p', '\n'.join(rules)]
 
 
-def python_environment():
-    """Read the active venv and the Python installation, including uv version links."""
-    base = Path(sys.base_prefix).resolve()
-    if base.parent.name == 'python' and base.name.startswith('cpython-'):
-        base = base.parent
-    return {Path(sys.prefix).resolve(), base}
+def python_environment(roots=None):
+    """Read the selected environment and its Python installation, including uv links."""
+    if roots is None:
+        roots = (sys.prefix, sys.base_prefix)
+    paths = {Path(root).resolve() for root in roots}
+    return {p.parent if p.parent.name == 'python' and p.name.startswith('cpython-') else p
+            for p in paths}
 
 
 def launch_facts(backend, sources, args, *, code_mounts, context):
@@ -88,56 +89,112 @@ def launch_facts(backend, sources, args, *, code_mounts, context):
         return dict(enforcement='mac_command', prefix=prefix, release_view=mac_input_view.retire)
 
 
-def local_python(config, accepted, command, cwd):
-    """Run an accepted Python export in a private view of the logical node."""
-    import tempfile
-    from . import code_versions, contracts, experiments, local_experiments, worker_execution_bridge
+def _snapshot_files(config, runtime, run, files):
+    """Expose only accepted task materials at their original relative names."""
+    from . import experiment_client, experiments
+    sources = set()
+    for item in files:
+        name = Path(item['name'])
+        if name.is_absolute() or '..' in name.parts or not name.parts or name.parts[0] == 'artifacts':
+            raise experiments.IntegrityError('Invalid experiment material path')
+        current = experiment_client.input_reference(config, runtime / name)
+        if any(current[key] != item.get(key) for key in ('path', 'size_bytes', 'file_stat')):
+            raise experiments.IntegrityError('Scientific input differs from its accepted original')
+        source = views._exact(item['path'])
+        target = run / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.symlink_to(source)
+        sources.add(source)
+    return sources
 
-    if (config.get('run_argv') != [sys.executable] or command != accepted['command']
-            or command[:1] != config['run_argv'] or accepted['script_index'] != 1
-            or accepted.get('base_identity') is not None or 'code_version' not in accepted
-            or accepted.get('snapshot_files') or cwd != accepted.get('cwd')):
-        raise UnsupportedExecution('Local macOS execution requires frozen code and the host Python interpreter')
+
+def _retained_script(config, accepted, work, command, cwd):
+    """Legacy commands execute from the call snapshot verified by LocalExecution."""
+    from . import experiments
+    directory = experiments.Records(config).directory(accepted['call_id'])
+    if 'entry' in accepted:
+        run = views._exact(directory / 'inputs')
+        script = views._exact(run / accepted['entry'])
+        if not script.is_relative_to(run) or cwd != str(run):
+            raise experiments.IntegrityError('Experiment snapshot escaped its retained directory')
+        read = {run}
+    else:
+        run = work
+        script = views._exact(directory / 'source.py')
+        if cwd not in (None, str(work)):
+            raise UnsupportedExecution('Standalone script requires the task workspace')
+        read = {script}
+    if command[accepted['script_index']] != str(script):
+        raise experiments.IntegrityError('Experiment script differs from the retained snapshot')
+    return run, script, read, views._exact(run / 'artifacts')
+
+
+def local_python(config, accepted, command, cwd):
+    """Run only an accepted Python invocation with its own isolated input view."""
+    import tempfile
+    from . import (code_versions, contracts, experiment_client, experiments, local_experiments,
+                   python_environment as python, worker_execution_bridge)
+
+    argv = config['run_argv']
+    if (not python.is_python_command(argv) or command != accepted['command']
+            or command[:len(argv)] != argv or accepted['script_index'] != len(argv)
+            or accepted.get('base_identity') is not None or cwd != accepted.get('cwd')):
+        raise UnsupportedExecution('Expected the frozen macOS Python command and working directory')
     frozen = dict(config, execution_interface=accepted['interface'])
-    root = experiments._code_version_binding(frozen, accepted)
+    version = accepted.get('code_version')
+    root = (experiments._code_version_binding(frozen, accepted) if version
+            else experiment_client.root_for_configuration(frozen))
     step = config['scope']['step']
     work = views._exact(contracts.workspace(root, step))
-    runtime = views._exact(Path(cwd) if cwd else work)
-    if runtime != work and (not runtime.is_relative_to(work / 'experiments')
-            or runtime == work / 'experiments' or cwd != accepted.get('experiment_directory')):
-        raise UnsupportedExecution('Expected a task-bound experiments directory')
-    version = accepted['code_version']
-    if command[1] != accepted['source_script']:
-        raise ValueError('Experiment script differs from the accepted code')
     inputs = mac_input_view.registered_sources(root, work)
-    export = code_versions.materialize(root, step=step, call_id=accepted['call_id'],
-                                       code_version=version, context=worker_execution_bridge.operation_context())
-    output = (local_experiments.artifact_directory(frozen, accepted['call_id'])
-              if runtime != work else work / 'artifacts')
-    views._exact(output)
-    if not output.is_dir() or any(p.is_relative_to(output) or output.is_relative_to(p) for p in inputs):
-        raise UnsupportedExecution('Experiment artifacts must be separate from the inputs')
-    libraries = python_environment()
+    if argv[0] == sys.executable:
+        libraries = python_environment()
+    else:
+        from . import execution
+        attempt = accepted['native_attempt']
+        record = execution.record(root, step, attempt['number'])
+        permissions = contracts.read(contracts.regular(record / 'native-execution-permissions.json'))
+        runtime = permissions['experiment_python']
+        if (permissions['native_attempt'] != attempt or permissions['workspace'] != str(work)
+                or runtime['run_argv'] != argv):
+            raise experiments.IntegrityError('Experiment Python differs from its frozen attempt')
+        libraries = python_environment([views._exact(path) for path in runtime['runtime_roots']])
     if any(p in (Path('/'), Path.home()) or root.is_relative_to(p) or p.is_relative_to(root) for p in libraries):
         raise UnsupportedExecution('Python runtime overlaps private controls')
-    # Keep the Agent's draft and all host evidence at their original paths.
-    # Only this call sees the frozen export as code/ and its own artifacts/.
     view = Path(tempfile.mkdtemp(prefix='scid-local-')).resolve()
     try:
-        run = view / runtime.relative_to(work)
-        run.mkdir(parents=True, exist_ok=True)
-        code = view / version['logical_root']
-        code.parent.mkdir(parents=True, exist_ok=True)
-        code.symlink_to(export)
-        (view / 'inputs').symlink_to(work / 'inputs')
-        (run / 'artifacts').symlink_to(output)
+        if version:
+            runtime = views._exact(Path(cwd) if cwd else work)
+            if runtime != work and (not runtime.is_relative_to(work / 'experiments')
+                    or runtime == work / 'experiments' or cwd != accepted.get('experiment_directory')):
+                raise UnsupportedExecution('Expected a task-bound experiments directory')
+            source = work / version['logical_root'] / version['entry']
+            if command[len(argv)] != str(source) or accepted['source_script'] != str(source):
+                raise experiments.IntegrityError('Experiment script differs from the accepted code')
+            export = code_versions.materialize(root, step=step, call_id=accepted['call_id'],
+                code_version=version, context=worker_execution_bridge.operation_context())
+            run = view / runtime.relative_to(work)
+            run.mkdir(parents=True, exist_ok=True)
+            code = view / version['logical_root']
+            code.symlink_to(export)
+            script = code / version['entry']
+            read = {export, *_snapshot_files(frozen, runtime, run, accepted.get('snapshot_files', []))}
+            output = (local_experiments.artifact_directory(frozen, accepted['call_id'])
+                      if runtime != work else work / 'artifacts')
+            (view / 'inputs').symlink_to(work / 'inputs')
+            (run / 'artifacts').symlink_to(output)
+        else:
+            run, script, read, output = _retained_script(frozen, accepted, work, command, cwd)
+        views._exact(output)
+        if not output.is_dir() or any(p.is_relative_to(output) or output.is_relative_to(p) for p in inputs):
+            raise UnsupportedExecution('Experiment artifacts must be separate from the inputs')
         scratch = view / 'tmp'
         scratch.mkdir()
-        prefix = command_prefix(read={view, export, work / 'inputs', *inputs, *libraries},
+        prefix = command_prefix(read={view, *read, work / 'inputs', *inputs, *libraries},
                                 write={output, scratch}, protected=())
-        python = [sys.executable, '-B', '-E', '-s', str(code / version['entry']), *command[2:]]
+        invocation = [*argv, '-B', '-E', '-s', str(script), *command[len(argv)+1:]]
         argv = ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', f'HOME={scratch}', f'TMPDIR={scratch}',
-                'LANG=en_US.UTF-8', *prefix, *python]
+                'LANG=en_US.UTF-8', *prefix, *invocation]
     except BaseException:
         shutil.rmtree(view)
         raise

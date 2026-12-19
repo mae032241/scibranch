@@ -382,7 +382,7 @@ def _check_writes(plan, context):
 
 
 def managed_executor(job, policy):
-    import sys
+    from .python_environment import is_python_command
     if job.get('experiment_mode') != 'local' or (policy or {}).get('experiment_mode') != 'local':
         return None
     selected = policy.get('execution_config') or {}
@@ -390,7 +390,7 @@ def managed_executor(job, policy):
     if executor == 'docker_execution:experiment':
         return executor
     if (executor == 'local_execution:command' and job.get('project') is None
-            and selected.get('configuration', {}).get('run_argv') == [sys.executable]):
+            and is_python_command(selected.get('configuration', {}).get('run_argv'))):
         return executor
     return None
 
