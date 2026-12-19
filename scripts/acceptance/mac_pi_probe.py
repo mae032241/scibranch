@@ -7,12 +7,13 @@ import subprocess
 import sys
 import tempfile
 
-from scidiscovery.research_loop import mac_pi_sandbox, pi_backend, pi_namespace, pi_transport
+from scidiscovery.research_loop import mac_pi_sandbox, pi_backend, pi_namespace, pi_tools, pi_transport
 
 
 TOOLS = r"""
 import assert from 'node:assert/strict';
 import {lstat, readdir, realpath} from 'node:fs/promises';
+import {createRequire} from 'node:module';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 const [base,mode] = process.argv.slice(1);
@@ -62,6 +63,23 @@ assert.match(content(await createLsTool(cwd).execute('ls',{path:'inputs'})), /da
 assert.match(content(await createFindTool(cwd).execute('find',{pattern:'data',path:'inputs'})), /data/);
 assert.match(content(await createGrepTool(cwd).execute('grep',{pattern:'42',path:'inputs'})), /data.*42/);
 console.log('PASS', mode, 'Pi read, write, edit, ls, find, grep and Bash via logical paths');
+const require = createRequire(resolve(base, 'read.js'));
+const {createJiti} = require('jiti');
+const loader = createJiti(resolve(base, 'read.js'), {
+  fsCache:false, alias:{typebox:require.resolve('typebox')}
+});
+const extension = await loader.import(resolve('patch.ts'));
+let patchTool;
+extension.default({registerTool(tool) { patchTool = tool; }});
+assert.equal(patchTool.name, 'apply_patch');
+const add = path => patchTool.execute('probe',
+  {patch:'*** Begin Patch\n*** Add File: '+path+'\n+patched\n*** End Patch'},
+  undefined, undefined, {cwd});
+await add('output/patched');
+assert.equal(content(await read('output/patched')), 'patched');
+await assert.rejects(add('inputs/patch'), /escapes workspace/);
+if (mode === 'sandbox') await assert.rejects(add('output/reserved'), denied);
+console.log('PASS',mode,'apply_patch output and input protection');
 const secret = '../private/control';
 if (mode === 'host') {
   // Exercise the shell error contract independently of Seatbelt.
@@ -141,6 +159,7 @@ def audit(root, provider=None):
     (output/'control').write_text('protected')
     (root/'private/control').write_text('private')
     (root/'private/unreadable').touch(mode=0)
+    (work/'patch.ts').write_text(pi_tools.extension_source())
     (public/'data').write_text('42')
     (work/'inputs').symlink_to(public, target_is_directory=True)
     env = runtime.environment(agent=agent, scratch=scratch)
@@ -169,6 +188,9 @@ def audit(root, provider=None):
         if (trial.exists() or (output/'result').read_text() != '43'
                 or (public/'data').read_text() != '42'):
             raise RuntimeError('Host output/input verification failed')
+        if (public/'patch').exists() or (output/'patched').read_text() != 'patched\n':
+            raise RuntimeError('Patch output/input verification failed')
+        (output/'patched').unlink()
         (output/'result').unlink()
     if (output/'control').read_text() != 'protected' or (output/'reserved').exists():
         raise RuntimeError('Control write protections failed')
