@@ -223,6 +223,12 @@ def prepare(root, step, record, work, home, args, *, standard, resume_position=N
         material_sources=producers,projection=codex_projection(standard,native_options))
 
 
+def _save_permissions(snapshot, value):
+    with snapshot.open('x') as stream:
+        json.dump(value,stream,ensure_ascii=False,allow_nan=False);stream.flush();os.fsync(stream.fileno())
+    snapshot.chmod(0o400)
+
+
 def prepare_from_facts(root, step, record, work, home, args, *, resume_position, job, intent,
                        settings, source_facts, selected_code, material_sources, projection):
     """Existing bridge closure, with an explicit provider projection, not an executor.
@@ -258,6 +264,14 @@ def prepare_from_facts(root, step, record, work, home, args, *, resume_position,
         if settings.get('project')!=project:
             raise e.IntegrityError('Project native policy differs from its frozen job')
         value['project']=project
+    if sys.platform == 'darwin':
+        from . import mac_input_view, worker_execution_bridge
+        if mac_input_view.managed_docker(job, settings):
+            # The Docker adapter owns dispatch. Never grant a local subprocess
+            # just to satisfy the bridge's LocalExecution callback interface.
+            value['executor']='docker_execution:experiment'
+            _save_permissions(snapshot, value)
+            return list(args),worker_execution_bridge.docker_only
     public=Path(job['public_root'])
     native_args=list(args)
     try:
@@ -277,9 +291,7 @@ def prepare_from_facts(root, step, record, work, home, args, *, resume_position,
     except e.UnsupportedExecution as error:
         if project is not None:raise
         value['unsupported']=str(error)
-    with snapshot.open('x') as stream:
-        json.dump(value,stream,ensure_ascii=False,allow_nan=False);stream.flush();os.fsync(stream.fileno())
-    snapshot.chmod(0o400)
+    _save_permissions(snapshot, value)
 
     def check_available():
         if 'unsupported' in value:raise e.UnsupportedExecution(value['unsupported'])

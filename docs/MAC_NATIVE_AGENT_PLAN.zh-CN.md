@@ -90,7 +90,7 @@ app-server 前后两种位置均拒绝 --ignore-user-config。空表不能清除
 
 ### Pi
 
-macOS 直接启动本机 Pi，沿用当前账号的登录目录。SciBranch 继续管理每个节点的工作区、登记链接、会话、预算、观察器和成果封存。仅开放 closed external 普通 Worker。Linux 保留 bwrap。
+macOS 直接启动本机 Pi，沿用当前账号的登录目录。SciBranch 继续管理每个节点的工作区、登记链接、会话、预算、观察器和成果封存。普通 Worker 使用 closed 模式，支持 external 和明确选定 Docker 执行器的 local。Linux 保留 bwrap。
 
 **只运行可信任务。** mac_pi_host 没有文件系统隔离。只读输入是任务约定，工具可以沿链接修改原件，也可访问当前用户有权限的其他任务、主控记录和登录材料。网络开放。要求强制隔离的任务不能交给该模式。
 
@@ -139,7 +139,7 @@ M3 的离线真机验收使用临时 HOME，不需要登录，不发送模型轮
 - 在普通终端运行 f3cecab5 的扩展 process 测试，结果为 1 passed、14 deselected，进程清理完成。测试在临时 HOME 下验证沙箱和钩子，创建线程并写入合成历史。加入合成 MCP 后旧参数被拒绝，重新发现配置并禁用该服务后，重启 app-server 成功恢复同一线程。用户配置内容未变，合成服务未产生标记文件。测试在发送 turn/start 前停止。
 - 本机默认环境的 codex login status 报告已登录。真实模型交接在下述独立实例中验证。
 
-当前仅支持明确声明权限的 external W 子集。保留原 CODEX_HOME，无需改动全局文件。主控只接受已审查的配置类别，拒绝未知配置、非普通文件及超过 1 MiB 的配置。额外模型提供方、无法安全表示为单个命令行键的服务名称等仍不支持。
+M3 验收覆盖明确声明权限的 external W 子集。保留原 CODEX_HOME，无需改动全局文件。主控只接受已审查的配置类别，拒绝未知配置、非普通文件及超过 1 MiB 的配置。额外模型提供方、无法安全表示为单个命令行键的服务名称等仍不支持。
 
 1. 启动和恢复都先用无钩子信任绕过的元数据进程读取有效配置，不创建线程。读取服务清单时仅保留服务名和启用状态。逐项生成禁用参数，关闭 apps、plugins、multi_agent、Web 搜索及外部 notify。用户 MCP 命令、环境变量和凭据不拼入启动命令。
 2. 正式 app-server 在创建和恢复线程前独立复核权限、服务、功能开关及预算钩子。发现新增服务或额外启用的钩子即拒绝。允许回读中保留旧 read-only、workspace-write 偏好，要求线程实际采用指定权限、网络和写入范围，核对通过后才能提交轮次。
@@ -175,6 +175,27 @@ M3 的离线真机验收使用临时 HOME，不需要登录，不发送模型轮
 2026-12-19 在 dev-mac 的 95d4e80c 上，实例 `.trial/mac-live-6dh15qxp` 通过本机 Pi 真实交接验收。W005 通过 `openai-codex/gpt-6.1-sol` 执行，回执为 `mac_pi_host`，退出码 0，预算通知可用，进程组已清理，成果已封存。输入 27,724 tokens，其中缓存命中 22,667，输出 667。
 
 独立复算得到旧值 20,705、新值 52,530，差值 31,825。公开历史和 W005 的成果指向同一文件。W006 在宿主通过直接和历史入口读取成功。本次未覆盖运行中取消和会话恢复。
+
+#### M5 本机 Worker 与 Colima
+
+在 macOS 上保留本机 Agent 和主控，用现有 `docker_execution:experiment` 插件运行科学代码。仅支持明确配置的普通 Worker，保留原生 Linux 路径。默认的 `local_execution:command` 依赖 Linux 的进程回收和挂载能力，在 Mac 上仍不可用。
+
+1. 操作者指定运行中的容器完整 ID、解释器和独立临时根。容器的生命周期、资源限制、只读输入和网络策略由操作者管理。配置示例见 [Docker 执行器](../plugins/docker_execution/README.md)。跨系统使用默认剩余时间预算，不把 Mac 的启动 UUID 当作 Linux 容器的启动 UUID。
+2. 主控校验任务、配置和执行尝试，启动独立 Python 实验桥。桥只接收同一冻结配置，不提供宿主科学子进程启动能力。Worker 使用任务目录的 `exp`，不需要将 Docker socket 挂给实验容器。宿主 Pi 仍有本机账号的访问权限。
+3. 只上传本次冻结的代码。实验容器直接读取提前挂载的输入，执行器回收已声明结果和日志。通过 `work/retained-experiments/<call_id>/outputs` 读取结果，私有提交回执由主控保管。
+
+以下验收使用 Linux ARM64 Python 3.12、独立临时容器、禁网和只读输入。每次结束删除测试容器，保留 .trial 记录。均不发送模型请求。
+
+```sh
+uv pip install --python .venv/bin/python -e ./plugins/docker_execution
+docker --context colima pull --platform linux/arm64 public.ecr.aws/docker/library/python@sha256:d85015f061f0c189e6cc615135bf107d344b9eedcfaaf9d13c45aca0377c6a35
+docker --context colima tag public.ecr.aws/docker/library/python@sha256:d85015f061f0c189e6cc615135bf107d344b9eedcfaaf9d13c45aca0377c6a35 scid-local/python:3.12-arm64
+.venv/bin/python scripts/acceptance/mac_colima.py
+.venv/bin/python scripts/acceptance/mac_colima.py --bridge --backend pi
+.venv/bin/python scripts/acceptance/mac_colima.py --bridge --backend codex
+```
+
+2026-12-19，`.trial/mac-colima-83luae8e` 通过计算、只读拒写、重复收集、取消、超时和进程清理。早期实验桥验收 `.trial/mac-colima-41uf5qr8` 已返回 known_success，记录显示进程组清理成功。首次验收误查独立调用目录，改用 artifact_directory 后复核已发布结果为 42。
 
 #### 跨后端回归与上线
 

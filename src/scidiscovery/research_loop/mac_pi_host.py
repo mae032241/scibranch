@@ -7,18 +7,22 @@ import subprocess
 from . import pi_namespace as namespace
 
 
-def launch(child, **options):
+def environment():
     """Keep controller variables and the private turn inbox out of the Pi environment."""
     env = {key: os.environ[key] for key in ('PATH', 'HOME', 'LANG', 'TMPDIR') if key in os.environ}
     agent = namespace.agent_directory()
     env['PATH'] = os.pathsep.join((env.get('PATH', os.defpath), str(agent/'bin')))
     env.update(PI_CODING_AGENT_DIR=str(agent), PI_OFFLINE='1', PI_SKIP_VERSION_CHECK='1')
-    return subprocess.Popen(child, env=env, **options)
+    return env
+
+
+def launch(child, **options):
+    return subprocess.Popen(child, env=environment(), **options)
 
 
 def load_facts(root, job, work, *, policy, native_home, native_argv, context, selected_code,
                source_facts, observation=None, tools_extension=None):
-    """Qualify closed Pi resources before publishing registered external Worker inputs."""
+    """Qualify closed Pi resources before publishing registered Worker inputs."""
     import sys
     from . import mac_input_view, pi_backend, pi_observation, pi_tools, pi_transport
     from .backends import _verify_budget_helper, role_settings
@@ -26,12 +30,12 @@ def load_facts(root, job, work, *, policy, native_home, native_argv, context, se
 
     options = pi_backend.validate_configuration(policy.get('native_options'))
     pi_backend.validate_launcher(native_argv)
-    if (options.get('resource_mode', 'closed') != 'closed' or policy.get('experiment_mode') != 'external'
+    if (options.get('resource_mode', 'closed') != 'closed'
             or policy.get('project') is not None or source_facts is None or selected_code is None
             or source_facts['root'] != root or source_facts['work'] != work or source_facts['job'] != job
             or policy.get('native_launcher_argv') != list(native_argv)
             or role_settings(source_facts['policy'], job=job) != policy or observation is None):
-        raise namespace._unsupported('requires the owner-bound closed external Worker and observer')
+        raise namespace._unsupported('requires the owner-bound closed Worker and observer')
     home = namespace._ordinary(native_home, directory=True)
     agent = namespace._ordinary(namespace.agent_directory(), directory=True)
     namespace._ordinary(home/'sessions', directory=True)

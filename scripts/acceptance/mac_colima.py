@@ -80,9 +80,11 @@ def exercise(base, container, name, source, seconds):
         raise RuntimeError('Timeout failed')
 
 
-def check_bridge(base, container):
+def check_bridge(base, container, provider):
     """Use an accepted Worker job and the real exp client without a model request."""
     import sys
+    from scidiscovery.research_loop import backends, native_execution, experiment_client
+    from scidiscovery.research_loop.storage_policy import Deadline
     from scidiscovery.research_loop import (accepted_budget, budget, contracts as c, controller,
         execution, search, shared_input_views as views, worker_execution_bridge as bridge)
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'tests/research_loop'))
@@ -96,10 +98,12 @@ def check_bridge(base, container):
     objective = public/'objective.md'
     objective.write_text('Double the observation.')
     root = base/'instance'
-    controller.prepare(root, objective, public, ['pi'], native_backend='pi',
-        model='openai-codex/gpt-6.1-sol', reasoning_effort='low', service_tier=None,
+    pi = provider == 'pi'
+    profile = dict(model='openai-codex/gpt-6.1-sol' if pi else 'gpt-6.1-sol', reasoning_effort='low',
+                   service_tier=None if pi else 'default')
+    controller.prepare(root, objective, public, [provider], native_backend=provider, **profile,
         max_tokens=30000, max_seconds=180, max_steps=4, search_policy=None, experiment_mode='local',
-        native_options=dict(workspace='workspace-write', network=True, web='disabled', subagents=False),
+        native_options=dict(workspace='workspace-write', network=pi, web='disabled', subagents=False),
         execution_config=dict(executor='docker_execution:experiment', configuration=dict(
             container_id=container, container_root='/tmp/scid-bridge', docker_argv=DOCKER, max_seconds=30)))
     finish(root, 1, 'H', [], action='experiment')
@@ -121,11 +125,61 @@ def check_bridge(base, container):
     (work/'code').mkdir(exist_ok=True)
     (work/'code/run.py').write_text(CALCULATE)
     research = research_path(root, '1')
-    with bridge.serve(directory, path, work, launch=bridge.docker_only):
-        result = subprocess.run([launcher, 'run', '--script', 'code/run.py', '--new-plan',
-            '--research', research], cwd=work, timeout=60)
-        result.check_returncode()
-    verify_bridge(work, config)
+    settings = c.settings(root)
+    policy = backends.role_settings(settings, job=job)
+    backend = backends.selected(policy).for_job(job)
+    home = root/'native-homes/002'
+    home.mkdir(parents=True, exist_ok=True)
+    backend.bind_attempt(home, work)
+    args = backend.launch(profile, work, record/'result.pending.json', None, 'test')
+    args = backend.experiment_tool_path(args, experiment_client.child_path(launcher))
+    backend.stage_notice(work)
+    native = native_execution.load_native_facts(record, task_ref=c.record_ref(root/'jobs/002.json'))
+    native['experiment_launcher'] = launcher
+    facts = views.load_source_facts(root, job, work, policy=settings, native=native)
+    args, launch = backend.prepare_execution(root, 2, record, work, home, args,
+        resume_position=None, job=job, intent=native['intent'], settings=policy,
+        source_facts=facts, selected_code=[], material_sources={})
+    with bridge.serve(directory, path, work, launch=launch):
+        context = Deadline(30)
+        acquired = backend.load_launch_facts(root, job, work, home=home, args=args,
+            context=context, selected_code=[], source_facts=facts, policy=policy)
+        try:
+            command = ['exp', 'run', '--script', 'code/run.py', '--new-plan', '--research', research]
+            if pi:
+                import os
+                import shlex
+                from scidiscovery.research_loop import mac_pi_host
+                binary = acquired['launcher']
+                sdk = (binary.parent.parent/'libexec/bin/pi').resolve(strict=True).parents[1]/'core/tools/bash.js'
+                probe = """
+import {pathToFileURL} from 'node:url';
+const {createBashTool} = await import(pathToFileURL(process.argv[1]));
+const result = await createBashTool(process.cwd()).execute('probe', {command:process.argv[2],timeout:55});
+if (result.structuredContent.exit_code !== 0) {
+  console.error(result.structuredContent.output.slice(-1200));
+  process.exit(1);
+}
+"""
+                env = mac_pi_host.environment()
+                env['PATH'] = str(launcher.parent)+os.pathsep+env['PATH']
+                subprocess.run(['node', '--input-type=module', '-e', probe, sdk, shlex.join(command)],
+                               cwd=work, env=env, check=True, timeout=60)
+            else:
+                from scidiscovery.research_loop import mac_codex
+                env = dict(HOME=str(home), CODEX_HOME=str(home), PATH=experiment_client.child_path(launcher))
+                command = [str(acquired['binary']), *acquired['flags'], 'sandbox', '-P', mac_codex.PROFILE,
+                           '-C', str(work), '--', *command]
+                if subprocess.run(command, cwd=work, env=env, timeout=60).returncode:
+                    raise RuntimeError('Codex sandbox exp failed')
+        finally:
+            acquired['release_view'](root, work)
+    original = verify_bridge(work, config)
+    # Startup reconciles a retained submission. It must not dispatch another call.
+    with bridge.serve(directory, path, work, launch=launch):
+        if verify_bridge(work, config) != original or len(e.Records(config).calls()) != 1:
+            raise RuntimeError('Bridge restart changed the accepted call')
+    print('PASS', provider, 'exp dispatch, retained output, bridge restart and cleanup')
 
 
 def verify_bridge(work, config):
@@ -138,13 +192,14 @@ def verify_bridge(work, config):
     answer = artifact_directory(config, result['call_id'])/'answer'
     if c.regular(answer, limit=16).read_text() != '42':
         raise RuntimeError('Missing retained Worker output')
-    print('PASS Worker exp dispatch, Docker output and bridge cleanup')
+    return result['call_id']
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--image', default='scid-local/python:3.12-arm64')
     parser.add_argument('--bridge', action='store_true', help='Run the Worker exp client on macOS')
+    parser.add_argument('--backend', choices=['pi', 'codex'], default='pi')
     args = parser.parse_args()
     trial = Path(__file__).resolve().parents[2]/'.trial'
     trial.mkdir(exist_ok=True)
@@ -158,7 +213,7 @@ def main():
         args.image, 'sleep', '180'], text=True, timeout=20).strip()
     try:
         if args.bridge:
-            check_bridge(base, container)
+            check_bridge(base, container, args.backend)
             return
         exercise(base, container, 'calculate', CALCULATE, 20)
         if (inputs/'number').read_text() != '21':

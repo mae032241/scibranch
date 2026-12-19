@@ -362,12 +362,19 @@ def _check_writes(plan, context):
                 raise UnsupportedExecution('A writable slot contains an unqualified hard link')
 
 
+def managed_docker(job, policy):
+    return (job.get('experiment_mode') == 'local' and (policy or {}).get('experiment_mode') == 'local'
+            and ((policy or {}).get('execution_config') or {}).get('executor') == 'docker_execution:experiment')
+
+
 @contextmanager
 def worker_view(sources, *, code_mounts, options, context=None):
-    """Prepare one external Worker under its owner lease, retiring failures before launch."""
+    """Prepare one Worker under its owner lease, retiring failures before launch."""
     from . import access_plan, budget_notice
     job, work = sources['job'], sources['work']
-    if (job.get('role') != 'W' or job.get('formal_review') or job.get('experiment_mode') != 'external'
+    managed = managed_docker(job, sources.get('policy'))
+    if (job.get('role') != 'W' or job.get('formal_review')
+            or (job.get('experiment_mode') != 'external' and not managed)
             or (job.get('skill_binding') or {}).get('items') or sources['wake'] or sources['author'] is not None
             or options.get('subagents') or options.get('web') != 'disabled'
             or options.get('sandbox_workspace_write', {}).get('writable_roots')):
@@ -376,6 +383,12 @@ def worker_view(sources, *, code_mounts, options, context=None):
     attempt = sources['native']['intent'].get('attempt', 0)
     protected = (*plan.protected, work / 'work/.turn-input',
                  *(budget_notice.metadata_path(work, number) for number in range(attempt + 1)))
+    if managed:
+        launcher = sources['native'].get('experiment_launcher')
+        if (options['workspace'] != 'workspace-write' or launcher != work/views.EXPERIMENT_BIN/'exp'
+                or not stat.S_ISREG(views._exact(launcher).lstat().st_mode)):
+            raise UnsupportedExecution('Managed Docker Worker requires its task-bound exp launcher')
+        protected += (launcher.parent,)
     plan = replace(plan, protected=protected)
     binding = views._load_dynamic_binding(sources['root'], work)
     for slot in plan.write_slots:

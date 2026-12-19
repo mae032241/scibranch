@@ -1050,7 +1050,10 @@ class Codex(Backend):
             review_probe=review_probe, extract_probe=extract_probe)
 
     def experiment_tool(self):
-        if not self.standard:return None
+        # The macOS profile exposes exp through its own sandboxed shell.
+        if not self.standard or (sys.platform=='darwin' and self.app_server_transport
+                and (self.settings.get('execution_config') or {}).get('executor')=='docker_execution:experiment'):
+            return None
         capability=dict(server='scid_experiment',tool='exp')
         if self._workspace_shell_supported():capability['shell_tool']='shell'
         return capability

@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import sys
 
 from . import mac_input_view, shared_input_views as views
 from .experiments import UnsupportedExecution
@@ -36,11 +37,19 @@ def permission_flags(work, targets, plan, *, executable, network):
 
 
 def prepare(sources, *, code_mounts, options, executable, context=None):
-    """Preflight the initial external Worker scope before any native submission."""
+    """Preflight the Worker scope before any native submission."""
     if options['workspace'] == 'read-only' and options['network']:
         raise UnsupportedExecution('Unsupported read-only Codex network policy')
     with mac_input_view.worker_view(sources, code_mounts=code_mounts, options=options,
                                     context=context) as (plan, targets):
+        if mac_input_view.managed_docker(sources['job'], sources.get('policy')):
+            # The thin exp client needs the interpreter and installed package.
+            # The Docker CLI and its socket remain with the host bridge.
+            runtime = {Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(), Path(__file__).resolve().parents[1]}
+            if any(p in (Path('/'), Path.home()) or sources['root'].is_relative_to(p)
+                   or p.is_relative_to(sources['root']) for p in runtime):
+                raise UnsupportedExecution('The exp runtime overlaps the private instance')
+            targets = (*targets, *sorted(runtime))
         return permission_flags(sources['work'], targets, plan, executable=executable,
                                 network=options['network'])
 

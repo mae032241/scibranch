@@ -421,3 +421,32 @@ def test_live_handoff_fixture_uses_nonparent_and_published_original(tmp_path, mo
     assert seen[0] == Path('inputs/parents/005/artifacts/calibration.txt')
     assert seen[1].match('inputs/history/nodes/*/005/artifacts/calibration.txt')
     assert not mac_input_view.registered(root, c.workspace(root, 6))
+
+
+def test_managed_worker_requires_frozen_docker_and_exact_launcher(worker):
+    from scidiscovery.research_loop import worker_execution_bridge as bridge
+    from scidiscovery.research_loop.experiments import UnsupportedExecution
+    facts, _ = worker
+    work = facts['work']
+    options = dict(workspace='workspace-write', network=False, web='disabled')
+    job = dict(facts['job'], experiment_mode='local')
+    policy = dict(experiment_mode='local', execution_config=dict(executor='local_execution:command'))
+    facts = dict(facts, job=job, policy=policy)
+    with pytest.raises(UnsupportedExecution, match='Unsupported native'):
+        with mac_input_view.worker_view(facts, code_mounts=[], options=options):
+            pytest.fail('A local subprocess must not inherit the host Worker environment')
+    policy['execution_config']['executor'] = 'docker_execution:experiment'
+    with pytest.raises(UnsupportedExecution, match='task-bound'):
+        with mac_input_view.worker_view(facts, code_mounts=[], options=options):
+            pytest.fail('Missing exp launcher')
+    with pytest.raises(UnsupportedExecution, match='cannot launch'):
+        bridge.docker_only()
+    launcher = views.prepare_experiment_launcher(work, [sys.executable, '-m',
+        'scidiscovery.research_loop.worker_execution_bridge', '--submission-directory',
+        str(work/bridge.SUBMISSION_DIRECTORY), '--same-turn-wait', '--'])
+    facts['native'] = dict(facts['native'], experiment_launcher=launcher)
+    with mac_input_view.worker_view(facts, code_mounts=[], options=options) as (plan, targets):
+        assert launcher.parent in plan.protected
+        assert work/'work/experiment-config.json' in plan.protected
+        assert work/'work/retained-experiments' in plan.live_readonly
+    mac_input_view.retire(facts['root'], work)
