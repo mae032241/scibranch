@@ -140,7 +140,7 @@ def local_python(config, accepted, command, cwd):
     argv = config['run_argv']
     if (not python.is_python_command(argv) or command != accepted['command']
             or command[:len(argv)] != argv or accepted['script_index'] != len(argv)
-            or accepted.get('base_identity') is not None or cwd != accepted.get('cwd')):
+            or cwd != accepted.get('cwd')):
         raise UnsupportedExecution('Expected the frozen macOS Python command and working directory')
     frozen = dict(config, execution_interface=accepted['interface'])
     version = accepted.get('code_version')
@@ -165,9 +165,16 @@ def local_python(config, accepted, command, cwd):
         raise UnsupportedExecution('Python runtime overlaps private controls')
     view = Path(tempfile.mkdtemp(prefix='scid-local-')).resolve()
     try:
+        scratch = view / 'tmp'
+        scratch.mkdir()
+        project = None
         if version:
+            project = contracts.read(contracts.regular(root / 'jobs' / f'{step:03d}.json')).get('project')
             runtime = views._exact(Path(cwd) if cwd else work)
-            if runtime != work and (not runtime.is_relative_to(work / 'experiments')
+            if project:
+                if runtime != Path(project['base_root']) or accepted.get('snapshot_files'):
+                    raise UnsupportedExecution('Project command requires the frozen base directory')
+            elif runtime != work and (not runtime.is_relative_to(work / 'experiments')
                     or runtime == work / 'experiments' or cwd != accepted.get('experiment_directory')):
                 raise UnsupportedExecution('Expected a task-bound experiments directory')
             source = work / version['logical_root'] / version['entry']
@@ -175,25 +182,32 @@ def local_python(config, accepted, command, cwd):
                 raise experiments.IntegrityError('Experiment script differs from the accepted code')
             export = code_versions.materialize(root, step=step, call_id=accepted['call_id'],
                 code_version=version, context=worker_execution_bridge.operation_context())
-            run = view / runtime.relative_to(work)
-            run.mkdir(parents=True, exist_ok=True)
-            code = view / version['logical_root']
-            code.symlink_to(export)
-            script = code / version['entry']
-            read = {export, *_snapshot_files(frozen, runtime, run, accepted.get('snapshot_files', []))}
             output = (local_experiments.artifact_directory(frozen, accepted['call_id'])
                       if runtime != work else work / 'artifacts')
             (view / 'inputs').symlink_to(work / 'inputs')
-            (run / 'artifacts').symlink_to(output)
+            if project:
+                from . import mac_project
+                run = view / 'project'
+                read = mac_project.experiment(project, run, export, output, scratch,
+                                              worker_execution_bridge.operation_context())
+                script = run / version['entry']
+            else:
+                run = view / runtime.relative_to(work)
+                run.mkdir(parents=True, exist_ok=True)
+                code = view / version['logical_root']
+                code.parent.mkdir(parents=True, exist_ok=True)
+                code.symlink_to(export)
+                script = code / version['entry']
+                read = {export, *_snapshot_files(frozen, runtime, run, accepted.get('snapshot_files', []))}
+                (run / 'artifacts').symlink_to(output)
         else:
             run, script, read, output = _retained_script(frozen, accepted, work, command, cwd)
         views._exact(output)
         if not output.is_dir() or any(p.is_relative_to(output) or output.is_relative_to(p) for p in inputs):
             raise UnsupportedExecution('Experiment artifacts must be separate from the inputs')
-        scratch = view / 'tmp'
-        scratch.mkdir()
+        outputs = ({output / 'project' / name for name in project['outputs']} if project else {output})
         prefix = command_prefix(read={view, *read, work / 'inputs', *inputs, *libraries},
-                                write={output, scratch}, protected=())
+                                write={*outputs, scratch}, protected=())
         invocation = [*argv, '-B', '-E', '-s', str(script), *command[len(argv)+1:]]
         argv = ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', f'HOME={scratch}', f'TMPDIR={scratch}',
                 'LANG=en_US.UTF-8', *prefix, *invocation]

@@ -237,3 +237,55 @@ def test_project_local_original_call_launches_real_sandbox_and_seals_same_output
     assert successor['project_code_seed']['code_version']==accepted['code_version']
     assert (c.workspace(root,4)/'project/src/main.py').read_bytes()==_PAYLOAD
     assert not parent_export.exists()
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='macOS project view')
+@pytest.mark.parametrize('execute', [False, pytest.param(True, marks=pytest.mark.process_e2e)])
+def test_mac_project_view_and_frozen_launch(project_instance, monkeypatch, execute):
+    from scidiscovery.research_loop import mac_command, mac_input_view, experiment_client, accepted_budget
+    root, project, options, execution = project_instance
+    job = c.build_job(root, 2, 'W', [1])
+    work = c.workspace(root, 2)
+    record = c.host_record(work)
+    intent = dict(task_ref=c.record_ref(root / 'jobs/002.json'))
+    c.write(record / 'native-intent.json', intent)
+    accepted_budget.accept_native(root, 2, record, intent)
+    config = e.configure(root, 2, 'local_execution:command', execution, work / 'work/experiment-config.json')
+    facts = shared_input_views.load_source_facts(root, job, work, policy=c.settings(root))
+    facts['native']['experiment_launcher'] = shared_input_views.prepare_experiment_launcher(work,
+        [sys.executable, '-m', 'scidiscovery.research_loop.worker_execution_bridge',
+         '--submission-directory', str(work / bridge.SUBMISSION_DIRECTORY), '--same-turn-wait', '--'])
+    base = Path(project['base_root'])
+    logical = work / 'inputs/project'
+    monkeypatch.setattr(local_experiments.LocalExecution, '_execute', lambda *args: None)
+    with mac_input_view.task_view(facts, code_mounts=[], options=options) as (plan, targets):
+        assert (logical / 'config.txt').samefile(base / 'config.txt')
+        assert (logical / 'ignored.txt').samefile(base / 'ignored.txt')
+        assert not (logical / '.git').exists() and base not in targets
+        draft = work / 'project/src/main.py'
+        assert (logical / 'src/main.py').samefile(draft)
+        assert experiment_client._observe_code_path(logical / 'src/main.py', facts=facts) == draft
+        assert draft.parent in plan.write_slots
+        from test_nonlocal_execution_observation import research
+        result = e.dispatch(config, base / 'src/main.py', mechanism=research(root, '1'))
+        accepted = e.Records(config).accepted(result['call_id'])
+        output = local_experiments.artifact_directory(config, result['call_id'])
+        output.mkdir(parents=True)
+        draft.write_text('changed after acceptance')
+        command, cwd, finish_call = mac_command.local_python(config, accepted, accepted['command'], accepted['cwd'])
+        try:
+            run = Path(cwd)
+            assert Path(command[-1]) == run / 'src/main.py'
+            assert Path(command[-1]).read_bytes() == _PAYLOAD
+            assert (run / 'config.txt').samefile(base / 'config.txt')
+            assert not (run / '.git').exists()
+            if execute:
+                subprocess.run(command, cwd=cwd, timeout=15, check=True)
+                assert (output / 'project/out/kept.txt').read_bytes() == b'exact original call output\n'
+                assert not (base / 'build/temporary').exists()
+            (run / 'out/result').write_text('42')
+            assert (output / 'project/out/result').read_text() == '42'
+            assert not (base / 'out/result').exists()
+        finally:
+            finish_call(0, True, True)
+    mac_input_view.retire(root, work)

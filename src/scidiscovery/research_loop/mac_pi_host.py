@@ -30,7 +30,7 @@ def load_facts(root, job, work, *, policy, native_home, native_argv, context, se
 
     options = pi_backend.validate_configuration(policy.get('native_options'))
     pi_backend.validate_launcher(native_argv)
-    if (policy.get('project') is not None or source_facts is None or selected_code is None
+    if (policy.get('project') != job.get('project') or source_facts is None or selected_code is None
             or source_facts['root'] != root or source_facts['work'] != work or source_facts['job'] != job
             or policy.get('native_launcher_argv') != list(native_argv)
             or role_settings(source_facts['policy'], job=job) != policy or observation is None):

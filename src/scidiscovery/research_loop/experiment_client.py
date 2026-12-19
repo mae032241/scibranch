@@ -317,7 +317,10 @@ def _code_path_from_facts(facts,path):
     project=job.get('project')
     if project is None:return path,False
     layout=project_layout.code_roots(project,work)
-    for alias in (Path(project['base_root']),layout['root']):
+    aliases = [Path(project['base_root']), layout['root']]
+    if sys.platform == 'darwin':
+        aliases.append(work / 'inputs/project')
+    for alias in aliases:
         if not path.is_relative_to(alias):continue
         relative=path.relative_to(alias)
         if '..' in relative.parts or not any(

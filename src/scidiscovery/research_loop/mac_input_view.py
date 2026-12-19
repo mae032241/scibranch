@@ -90,7 +90,10 @@ def _layout(work, entries):
         path, source = entry.destination, entry.source
         if (not _logical_input(work, path)
                 or path in leaves or (source != path and
-                (source.is_relative_to(work) or work.is_relative_to(source)))):
+                (work.is_relative_to(source) or source.is_relative_to(work) and not (
+                    entry.kind == 'project_slot' and path.is_relative_to(work / 'inputs/project')
+                    and any(source.is_relative_to(work / root) for root in
+                            ('project', 'work/project-scratch', 'artifacts/project')))))):
             raise ValueError('Invalid or overlapping input binding')
         if source == path:
             contracts.regular(views._exact(source))
@@ -255,7 +258,7 @@ def _frozen_indexes(root, work, prefix, public, context):
 def prepare(sources, plan, *, context=None):
     """Materialize logical inputs under the node lease, outside the ledger lock."""
     root, job, work = sources['root'], sources['job'], sources['work']
-    if work != contracts.workspace(root, job['step']) or work != sources['target']:
+    if work != contracts.workspace(root, job['step']):
         raise ValueError('Input view belongs to a different workspace')
     nodes = history_nodes(sources, plan, context=context)
     entries = list(nodes)
@@ -277,6 +280,10 @@ def prepare(sources, plan, *, context=None):
                 raise ValueError('Public conclusion differs from its accepted original')
             entry = views.InputBinding(entry.destination, public, entry.kind)
         entries.append(entry)
+    if job.get('project') is not None:
+        from . import mac_project
+        entries.extend(mac_project.agent_entries(sources, writable=job['role'] == 'W' and bool(plan.write_slots),
+                                                 context=context))
     prepare_links(root, work, entries)
     return tuple(entries)
 
@@ -389,7 +396,7 @@ def managed_executor(job, policy):
     executor = selected.get('executor')
     if executor == 'docker_execution:experiment':
         return executor
-    if (executor == 'local_execution:command' and job.get('project') is None
+    if (executor == 'local_execution:command'
             and is_python_command(selected.get('configuration', {}).get('run_argv'))):
         return executor
     return None
@@ -485,5 +492,6 @@ def registered_sources(root, work):
         if source != logical:
             views._exact(logical.parent)
             _check_link(logical, record['links'][name], source)
-        targets.add(source)
+        if not logical.is_relative_to(work / 'inputs/project'):
+            targets.add(source)
     return targets

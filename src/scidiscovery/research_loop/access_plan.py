@@ -45,17 +45,31 @@ def preview(sources, *, code_mounts, workspace):
     job, work = sources['job'], sources['work']
     if workspace not in ('workspace-write', 'read-only') or job.get('role') not in {'H', 'W', 'A', 'E'}:
         raise UnsupportedExecution('Unknown workspace or role')
-    if job.get('project') is not None or work != sources['target']:
-        raise UnsupportedExecution('Project and remapped workspaces require their own layout')
+    project = job.get('project')
+    if project is not None:
+        from . import project_layout
+        if (sources.get('policy') or {}).get('project') != project:
+            raise UnsupportedExecution('Project layout differs from the frozen policy')
+        project_layout.code_roots(project, work)
+    target = sources['target']
+    if not target.is_absolute() or '..' in target.parts or target == Path('/'):
+        raise UnsupportedExecution('Invalid logical workspace target')
     writable = workspace == 'workspace-write'
     slots = [work / name for name in SCIENTIFIC_SLOTS] if writable else []
     if code_draft_writable(job, sources['native'], writable):
-        slots.append(work / 'code')
+        if project is None:
+            slots.append(work / 'code')
+        else:
+            slots.extend(work / 'project' / name for name in project['editable'])
     live = tuple(work / 'work' / name for name in views.DYNAMIC_ROOTS)
     protected = tuple(work / name for name in (*CONTROL_FILES, 'work/budget-status.json', 'inputs'))
     inputs = []
     history = None
     for entry in views.input_plan_from_facts(sources, code_mounts=code_mounts):
+        if target != work:
+            if not entry.destination.is_relative_to(target) or '..' in entry.destination.parts:
+                raise UnsupportedExecution('Input outside the logical workspace')
+            entry = views.InputBinding(work / entry.destination.relative_to(target), entry.source, entry.kind)
         if entry.kind == 'history_prefix':
             prefix = accepted_prefix.for_job(job)
             history = HistoryScope(entry.source, prefix['count'], prefix['cutoff'])

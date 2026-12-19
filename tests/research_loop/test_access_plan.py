@@ -58,3 +58,16 @@ def test_rejects_implicit_project_grants(sources):
     sources['job']['project'] = {'base_root': '/unrelated'}
     with pytest.raises(UnsupportedExecution, match='layout'):
         access_plan.preview(sources, code_mounts=[], workspace='workspace-write')
+
+
+def test_remapped_inputs_preserve_task_relative_destinations(sources):
+    work = sources['work']
+    sources['target'] = Path('/task')
+    name = 'inputs/global/data'
+    sources['job']['global_materials'] = [dict(path=name)]
+    source = sources['root'].parent / 'data'
+    source.touch()
+    sources['material_paths'][name] = source
+    plan = access_plan.preview(sources, code_mounts=[], workspace='workspace-write')
+    assert plan.inputs == (views.InputBinding(work / name, source, 'material'),)
+    assert all(path.is_relative_to(work) for path in plan.write_slots)
