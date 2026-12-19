@@ -90,6 +90,13 @@ def _subreaper():
         raise OSError(ctypes.get_errno(), 'Cannot establish native descendant ownership')
 
 
+def poll_session(child):
+    if sys.platform == 'darwin':
+        from .darwin_process import poll_session as poll
+        return poll(child)
+    return child.poll()
+
+
 def signal_child_group(process, identity, number):
     """Only for the exclusive Popen owner of a fresh session, before poll/wait."""
     if identity is None or process.returncode is not None:

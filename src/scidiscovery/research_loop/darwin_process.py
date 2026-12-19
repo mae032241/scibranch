@@ -1,5 +1,7 @@
 """Darwin peer identity. This does not provide Linux subreaper ownership."""
+import ctypes
 import errno
+import signal
 import os
 
 import psutil
@@ -40,13 +42,41 @@ def group_absent(pgid: int) -> bool:
     return False
 
 
-def owns_child(pid: int) -> bool:
-    """Check child ownership without reaping a group leader that already exited.
-
-    The caller is the sole waiter. Darwin exposes waitid in libc but not os.
-    WNOWAIT keeps the child's PID reserved until Popen.wait() reaps it.
-    """
-    import ctypes
+def _child_status(pid):
+    """waitid without reaping. A zero si_signo means no exit was reported."""
     libc = ctypes.CDLL(None, use_errno=True)
-    info = ctypes.create_string_buffer(512)  # opaque siginfo_t, never interpreted
-    return libc.waitid(os.P_PID, pid, info, os.WEXITED | os.WNOHANG | os.WNOWAIT) == 0
+    info = ctypes.create_string_buffer(512)
+    while libc.waitid(os.P_PID, pid, info, os.WEXITED | os.WNOHANG | os.WNOWAIT) != 0:
+        error = ctypes.get_errno()
+        if error != errno.EINTR:
+            raise OSError(error, os.strerror(error))
+    return ctypes.c_int.from_buffer(info).value
+
+
+def owns_child(pid: int) -> bool:
+    try:
+        _child_status(pid)
+        return True
+    except OSError:
+        return False
+
+
+def poll_session(child):
+    """Sole waiter for a Popen started with start_new_session=True.
+
+    Keep the leader unreaped until its residual group is stopped. In particular,
+    a short-lived leader can exit before any descendant sample was taken.
+    """
+    if child.returncode is not None:
+        return child.returncode
+    if child.pid <= 1:
+        raise ValueError('Expected a detached session leader')
+    if _child_status(child.pid) != signal.SIGCHLD:
+        return None
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        # Darwin may report EPERM for a lone zombie. The caller still has
+        # to prove group absence independently after reaping.
+        pass
+    return child.wait()

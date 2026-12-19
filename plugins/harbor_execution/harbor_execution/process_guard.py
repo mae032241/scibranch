@@ -97,6 +97,13 @@ def reap_adopted():
             return
 
 
+def poll_session(process):
+    if sys.platform == 'darwin':
+        from scidiscovery.research_loop.darwin_process import poll_session as poll
+        return poll(process)
+    return process.poll()
+
+
 class LinuxChildren:
     def __init__(self):
         subreaper()
@@ -244,7 +251,7 @@ def supervise(args, argv):
                 selector.register(stream, selectors.EVENT_READ, name)
             while True:
                 children.observe()
-                returncode = child.poll()
+                returncode = poll_session(child)
                 if _STOP:
                     reason = "cancelled"
                 elif args.deadline_epoch is not None and (
@@ -281,7 +288,7 @@ def supervise(args, argv):
         if child is not None and not cleanup:
             until = time.monotonic() + 8
             while time.monotonic() < until:
-                returncode = child.poll()
+                returncode = poll_session(child)
                 try:
                     stopped = children.stop(child, signal.SIGKILL)
                 except Exception:

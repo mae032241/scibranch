@@ -427,7 +427,7 @@ class LocalExecution:
                 with selectors.DefaultSelector() as selector:
                     selector.register(process.stdout,selectors.EVENT_READ);selector.register(process.stderr,selectors.EVENT_READ)
                     count=0
-                    while selector.get_map() or process.poll() is None:
+                    while selector.get_map() or runtime.poll_session(process) is None:
                         for key,_ in selector.select(.1):
                             chunk=os.read(key.fileobj.fileno(),65536)
                             if not chunk:selector.unregister(key.fileobj);continue

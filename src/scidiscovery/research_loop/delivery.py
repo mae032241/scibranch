@@ -1170,7 +1170,7 @@ def _call(spec, request, seconds, *, on_process=None, evidence=None, on_diagnost
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)
                 selector.register(process.stderr, selectors.EVENT_READ)
-                while selector.get_map() or process.poll() is None:
+                while selector.get_map() or runtime.poll_session(process) is None:
                     remaining = deadline - host_clock.boottime()
                     if remaining <= 0:failed = True;break
                     for key, _ in selector.select(min(.1, remaining)):

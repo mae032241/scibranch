@@ -32,3 +32,29 @@ def test_group_signal_refuses_already_reaped_leader(monkeypatch):
     monkeypatch.setattr(darwin_process, 'owns_child', lambda pid: False)
     monkeypatch.setattr(runtime.os, 'killpg', lambda *_: pytest.fail('signalled an unowned group'))
     assert not runtime.signal_child_group(process, identity, 9)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin child ownership')
+def test_session_poll_closes_unsampled_descendant_without_losing_exit_status():
+    import subprocess
+    import time
+    from scidiscovery.research_loop import darwin_process
+    code = 'import subprocess; subprocess.Popen(["/bin/sleep", "6"]); raise SystemExit(7)'
+    with subprocess.Popen([sys.executable, '-c', code], start_new_session=True,
+                          stdout=subprocess.PIPE) as child:
+        deadline = time.monotonic() + 3
+        while runtime.poll_session(child) is None:
+            assert time.monotonic() < deadline
+            time.sleep(.02)
+        assert child.returncode == 7
+        assert child.communicate(timeout=1)[0] == b''
+        assert runtime.poll_session(child) == 7
+        while time.monotonic() < deadline:
+            try:
+                if darwin_process.group_absent(child.pid):
+                    return
+            except PermissionError:
+                pass
+            time.sleep(.02)
+        pytest.fail('Unobserved child still occupies the original group')

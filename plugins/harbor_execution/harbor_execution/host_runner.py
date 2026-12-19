@@ -11,9 +11,9 @@ import time
 from scidiscovery.research_loop import host_clock
 
 if __package__:
-    from .process_guard import atomic_json, host_children
+    from .process_guard import atomic_json, host_children, poll_session
 else:
-    from process_guard import atomic_json, host_children
+    from process_guard import atomic_json, host_children, poll_session
 
 _STOP = False
 
@@ -44,7 +44,7 @@ def supervise(argv, deadline_epoch, receipt, *, deadline_boottime=None, boot_id=
     try:
         while process is not None:
             children.observe()
-            returncode = process.poll()
+            returncode = poll_session(process)
             if returncode is not None:
                 break
             expired = cutoff is not None and (clock() >= cutoff or (
@@ -55,7 +55,7 @@ def supervise(argv, deadline_epoch, receipt, *, deadline_boottime=None, boot_id=
             time.sleep(.05)
         stop_started = time.monotonic()
         while process is not None and time.monotonic() - stop_started < 8:
-            returncode = process.poll()
+            returncode = poll_session(process)
             number = signal.SIGTERM if time.monotonic() - stop_started < 2 else signal.SIGKILL
             if children.stop(process, number):
                 cleanup = True
