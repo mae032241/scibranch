@@ -687,3 +687,40 @@ def test_installed_codex_skill_inventory(skill_inputs, tmp_path):
         backend.prepare_launch(args, work, 0, env, launch, context)
     finally:
         launch['release_view'](facts['root'], work)
+
+
+@pytest.mark.parametrize('final_only', [False, True])
+def test_closeout_assessment_uses_frozen_catalogue(tmp_path, final_only):
+    from scidiscovery.research_loop import budget, controller, delivery, execution
+    from test_delivery import delivery_policy
+
+    public = tmp_path/'public'
+    public.mkdir()
+    objective = public/'objective.md'
+    objective.write_text('Select a retained candidate.')
+    script = tmp_path/'adapter.py'
+    script.write_text('raise AssertionError("No delivery during view preparation")')
+    adapter = dict(adapter=str(script), launcher_argv=[sys.executable, str(script)],
+                   config={}, target={}, inputs=[], source_roots=[str(public)], readonly_inputs_version=1)
+    scene = tmp_path/'instance'
+    controller.prepare(scene, objective, public, ['fake'], max_tokens=10000, max_seconds=600,
+                       max_steps=6, model='fake', reasoning_effort='high', search_policy=None,
+                       node_budget_policy={role: dict(max_observed_tokens=1000, max_seconds=30) for role in "HWAE"},
+                       delivery_policy=delivery_policy(adapter))
+
+    finish(scene, 1, 'H', [], action='wait')
+    nodes = [dict(step=1, seal_ref=c.record_ref(execution.origin(scene, 1) / 'result-identity.json'))]
+    sources = delivery.catalogue_sources(scene, nodes)
+    budget.begin_closeout(scene, 1, 2, 'assessment fixture', final_only=final_only, delivery_sources=sources)
+    job = c.build_job(scene, 2, 'A', [1], purpose='closeout', source_cutoff=1, delivery_sources=sources)
+    work = c.workspace(scene, 2)
+    facts = views.load_source_facts(scene, job, work)
+    catalogue = work/'inputs/delivery-candidates.json'
+    original = catalogue.read_bytes()
+    with mac_input_view.task_view(facts, code_mounts=[], options=dict(workspace='workspace-write', web='disabled')) as (plan, targets):
+        assert catalogue.read_bytes() == original and work/'inputs' in plan.protected
+        assert work/'code' not in plan.write_slots
+        assert (work/'inputs/parents/001/conclusion.json').is_file()
+        assert not any(scene.is_relative_to(path) for path in targets)
+    mac_input_view.retire(scene, work)
+    c._validate_inputs(scene, work, job)

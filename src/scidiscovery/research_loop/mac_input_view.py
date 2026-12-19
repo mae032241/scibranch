@@ -377,8 +377,12 @@ def task_view(sources, *, code_mounts, options, context=None):
     review = bool(job.get('formal_review'))
     if review and (job.get('role') != 'A' or job.get('purpose') != 'formal_review'):
         raise UnsupportedExecution('Formal review requires a dedicated assessment task')
-    if ((not worker and not review and job.get('purpose'))
-            or (not worker and (job.get('final_only') or job.get('final_report')))
+    # The controller validates the closeout boundary and sources before launch.
+    # The catalogue is a regular input binding, never a writable delivery slot.
+    closeout = (job.get('role') == 'A' and job.get('purpose') == 'closeout'
+                and bool(job.get('closeout_begin')) and job.get('delivery_sources') is not None)
+    if ((not worker and not review and not closeout and job.get('purpose'))
+            or (not worker and (job.get('final_report') or (job.get('final_only') and not closeout)))
             or (sources['native'].get('experiment_launcher') is not None and not (worker and managed))
             or (job.get('experiment_mode') != 'external' and not managed)
             or sources['wake'] or sources['author'] is not None
