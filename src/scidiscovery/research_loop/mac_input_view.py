@@ -1,7 +1,14 @@
 """Host-side projection of accepted inputs for a native macOS workspace."""
+import json
+import os
 from pathlib import Path
+import stat
+import tempfile
+import unicodedata
 
-from . import accepted_prefix, contracts, originals, shared_input_views as views
+from scidiscovery.archive_io import fsync_directory
+
+from . import accepted_prefix, atomic_files, contracts, originals, shared_input_views as views
 from .access_plan import HistoryScope
 
 
@@ -50,3 +57,119 @@ def history_nodes(sources, plan, *, context=None):
             raise ValueError('History tip changed')
         nodes.append(views.InputBinding(work / 'inputs/history' / relative, path.parent, 'history_node'))
     return tuple(nodes)
+
+
+def _source_id(path):
+    """Retain identity, including the generation of an ordinary file."""
+    info = views._exact(path).lstat()
+    if stat.S_ISDIR(info.st_mode):
+        return [info.st_dev, info.st_ino]
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('Input source must be an ordinary file or directory')
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
+
+def _layout(work, entries):
+    """Validate the complete logical tree before touching the workspace."""
+    base = work / 'inputs'
+    dirs = {base}
+    leaves = {}
+    names = {}
+    for entry in entries:
+        path, source = entry.destination, entry.source
+        if (not path.is_relative_to(base) or path == base or '..' in path.parts
+                or path in leaves or (source != path and
+                (source.is_relative_to(work) or work.is_relative_to(source)))):
+            raise ValueError('Invalid or overlapping input binding')
+        if source == path:
+            contracts.regular(views._exact(source))
+        leaves[path] = source
+        dirs.update(p for p in path.parents if p.is_relative_to(base))
+    if dirs.intersection(leaves):
+        raise ValueError('Input link cannot contain other bindings')
+    for path in [*dirs, *leaves]:
+        key = unicodedata.normalize('NFD', str(path)).casefold()
+        if names.setdefault(key, path) != path:
+            raise ValueError('Ambiguous input name on macOS')
+    # build_job reserves an empty artifacts directory for every parent.
+    for parent in tuple(dirs):
+        if parent.parent == base / 'parents' and parent.name.isdecimal():
+            reserved = parent / 'artifacts'
+            if reserved.exists() and reserved not in leaves:
+                dirs.add(reserved)
+    return dirs, leaves
+
+
+def _inventory(base, leaves, dirs):
+    """Walk only real directories. Never descend through a registered link."""
+    directories, pending = {}, [base]
+    while pending:
+        parent = pending.pop()
+        directories[str(parent)] = views._identity(parent)
+        for child in parent.iterdir():
+            if child in leaves:
+                continue
+            if child not in dirs or not stat.S_ISDIR(child.lstat().st_mode):
+                raise ValueError('Unregistered workspace input')
+            pending.append(child)
+    return directories
+
+
+def _check_link(path, pin, source):
+    info = path.lstat()
+    if (not stat.S_ISLNK(info.st_mode) or not os.path.samestat(info, pin.lstat())
+            or os.readlink(path) != str(source)):
+        raise ValueError('Registered input link changed')
+
+
+def prepare_links(root, work, entries):
+    """Called under the node owner lease, before launching any untrusted process.
+
+    A private hard link to each symlink pins its inode, not the dataset. An
+    interrupted publication can continue only from the exact same declaration.
+    Once ready, missing links are damage, never an invitation to recreate them.
+    """
+    work = views._exact(work)
+    dirs, leaves = _layout(work, entries)
+    base = work / 'inputs'
+    store = views._exact(views._binding(root, work).parent / 'mac-inputs')
+    manifest = store / 'bindings.json'
+    ready = store / 'ready'
+    sources = {str(path): [str(source), _source_id(source)] for path, source in leaves.items()}
+    if not store.exists():
+        for directory in sorted(dirs, key=lambda p: len(p.parts)):
+            views._exact(directory).mkdir(mode=0o700, exist_ok=True)
+        directories = _inventory(base, leaves, dirs)
+        for path, source in leaves.items():
+            if source != path and os.path.lexists(path):
+                raise ValueError('Input destination already occupied')
+        store.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=store.parent) as temporary:
+            stage = Path(temporary)
+            for i, path in enumerate(sorted(leaves)):
+                if leaves[path] != path:
+                    (stage / str(i)).symlink_to(leaves[path])
+            record = dict(version=1, workspace=views._identity(work), directories=directories, sources=sources)
+            atomic_files.publish_bytes(stage / manifest.name, json.dumps(record, sort_keys=True).encode())
+            stage.rename(store)
+            fsync_directory(store.parent)
+    record = contracts.read(contracts.regular(views._exact(manifest)))
+    if record != dict(version=1, workspace=views._identity(work),
+                      directories=_inventory(base, leaves, dirs), sources=sources):
+        raise ValueError('Input registration differs from the accepted view')
+    published = os.path.lexists(ready)
+    if published:
+        contracts.regular(views._exact(ready))
+    for i, path in enumerate(sorted(leaves)):
+        source = leaves[path]
+        if source == path:
+            continue
+        pin = store / str(i)
+        if not published and not os.path.lexists(path):
+            if os.readlink(pin) != str(source):
+                raise ValueError('Staged input link changed')
+            os.link(pin, path, follow_symlinks=False)
+            fsync_directory(path.parent)
+        _check_link(path, pin, source)
+    if not published:
+        atomic_files.publish_bytes(ready, b'')

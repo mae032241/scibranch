@@ -82,3 +82,91 @@ def test_review_never_inherits_the_branch(history):
     assert mac_input_view.history_nodes(history, preview(history)) == ()
     with pytest.raises(ValueError, match='Formal review'):
         mac_input_view.history_nodes(history, ordinary)
+
+
+@pytest.fixture
+def layout(history):
+    root, work = history['root'], history['work']
+    base = work / 'inputs'
+    (base / 'parents/004/artifacts').mkdir(parents=True)
+    catalogue = base / 'delivery-candidates.json'
+    write(catalogue, {})
+    objective = root / 'global/objective.md'
+    write(objective, 'question')
+    entries = (*mac_input_view.history_nodes(history, preview(history)),
+               views.InputBinding(base / 'global/objective.md', objective, 'material'),
+               views.InputBinding(catalogue, catalogue, 'catalogue'),
+               views.InputBinding(base / 'parents/004/conclusion.json', root / 'conclusion.json', 'material'))
+    write(entries[-1].source, dict(ok=True))
+    return root, work, entries
+
+
+def test_links_keep_existing_files_and_reopen_without_duplicating_data(layout):
+    root, work, entries = layout
+    catalogue = entries[-2].source
+    original = catalogue.stat()
+    mac_input_view.prepare_links(*layout)
+    links = [entry.destination.lstat().st_ino for entry in entries]
+    mac_input_view.prepare_links(root, work, reversed(entries))
+    assert [entry.destination.lstat().st_ino for entry in entries] == links
+    assert original.st_ino == catalogue.stat().st_ino and not catalogue.is_symlink()
+    assert (work / 'inputs/parents/004/artifacts').is_dir()
+    assert all(e.destination.samefile(e.source) for e in entries)
+    assert (work / 'inputs/history/nodes/parent/002/index.json').is_file()
+    assert not (work / 'inputs/history/nodes/branch/006').exists()
+
+
+def test_interrupted_publication_reuses_first_link(layout, monkeypatch):
+    import os
+    link = os.link
+    seen = []
+    def interrupt(pin, path, **kw):
+        if path.is_relative_to(layout[1]):
+            if seen:
+                raise InterruptedError()
+            seen.append(path)
+        link(pin, path, **kw)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'link', interrupt)
+        with pytest.raises(InterruptedError):
+            mac_input_view.prepare_links(*layout)
+    first = seen[0].lstat()
+    mac_input_view.prepare_links(*layout)
+    assert os.path.samestat(first, seen[0].lstat())
+
+
+@pytest.mark.parametrize('damage', ['link', 'directory', 'file', 'missing', 'unregistered', 'foreign'])
+def test_links_fail_closed_on_drift(layout, damage):
+    root, work, entries = layout
+    entry = entries[-1]
+    if damage == 'foreign':
+        entry.destination.symlink_to(entry.source)
+    else:
+        mac_input_view.prepare_links(*layout)
+    if damage in {'link', 'missing'}:
+        entry.destination.unlink()
+        if damage == 'link':
+            entry.destination.symlink_to(entry.source)
+    elif damage == 'directory':
+        parent = entry.destination.parent
+        parent.rename(root / 'old')
+        parent.mkdir()
+    elif damage == 'file':
+        entry.source.rename(root / 'old')
+        write(entry.source, dict(ok=True))
+    elif damage == 'unregistered':
+        (work / 'inputs/secret').symlink_to(root)
+    with pytest.raises((OSError, ValueError, UnsupportedExecution)):
+        mac_input_view.prepare_links(*layout)
+    if damage == 'missing':
+        assert not entry.destination.is_symlink()
+
+
+@pytest.mark.parametrize('paths', [('a','a/b'), ('A/x','a/y'), ('é','e\u0301'), ('../escape','a')])
+def test_invalid_layout_has_no_workspace_effects(layout, paths):
+    root, work, entries = layout
+    before = set(work.rglob('*'))
+    with pytest.raises(ValueError):
+        mac_input_view.prepare_links(root, work, [
+            views.InputBinding(work / 'inputs' / name, entries[-1].source, 'material') for name in paths])
+    assert set(work.rglob('*')) == before
