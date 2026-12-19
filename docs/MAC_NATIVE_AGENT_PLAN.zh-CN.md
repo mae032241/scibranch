@@ -257,3 +257,28 @@ Codex 从工作区 .agents/skills 发现任务技能。启动前，主控按角�
 - .trial/mac-harbor-sdk-fti5b3mh 使用真实 Harbor SDK 与本地 Colima 禁网镜像。验证框架和原生入口绑定同一容器、任务进程清单以及容器、网络和卷清理。可运行 `.venv/bin/python scripts/acceptance/mac_harbor.py` 复测。
 - tests/harbor_execution 的 source 测试通过 476 项，100 项未选。当前会话无法读取 kern.bootsessionuuid，仅测试进程替换了启动 UUID。未调用模型或执行真实评分，18 题的镜像和运行配置仍需单独验收。
 - 真实 Harbor 0.25.0 的合成批次 --plan 已核对。原生模式 .trial/mac-harbor-native-utaou73j/plan.json 和框架模式 .trial/mac-harbor-framework-gu6b37qs/plan.json 各生成一个任务，分别绑定 NativeCodexHarborAgent 和 SciDiscoveryHarborAgent，均未生成 launch.json。框架测试夹具保留旧执行器声明，此结果仅验证计划生成。Mac 运行模板使用 docker_execution:experiment，不能据此推断旧执行器已支持实际提交。
+
+#### Harbor 18 题的 ARM64 镜像
+
+在 scibranch 下运行。以下命令假设同级 arm-audit/upstream 是 terminal-bench-science 的 Git 仓库，能读取 scripts/acceptance/mac_images.json 指定的提交和文件。首次构建使用 --pull-bases，已缓存并按摘要标记基础镜像后可以省略。只重试一项时增加 --task 题名和 --role environment 或 --role tests。
+
+```sh
+export DOCKER_CONTEXT=colima
+out=../arm-audit/rebuild
+mkdir -p "$out"
+export BUILDX_CONFIG="$PWD/$out/buildx"
+.venv/bin/python scripts/acceptance/mac_images.py ../arm-audit/upstream "$out" --pull-bases
+sdk=$(.venv/bin/python -c 'from harbor.environments.docker.docker import DockerEnvironment as D; print(D._EGRESS_CONTROL_SIDECAR_CONTEXT_PATH)')
+probe=$(.venv/bin/python -c 'from harbor.environments.docker.docker import DockerEnvironment as D; print(D._EGRESS_CONTROL_KERNEL_PROBE_IMAGE)')
+docker pull --platform linux/arm64 "$probe"
+docker build --platform linux/arm64 -t scid-local/harbor-sidecar:0.25.0-arm64 "$sdk"
+sidecar=$(docker image inspect --format '{{.Id}}' scid-local/harbor-sidecar:0.25.0-arm64)
+.venv/bin/python scripts/acceptance/mac_harbor.py --sidecar "$sidecar" "$out"/*-environment.json "$out"/*-tests.json
+```
+
+- 每个角色使用固定提交下独立的 Git 目录构建。环境目录与评分目录互不混用。上游文件和 Linux 历史清单保持原样。构建阶段会联网，基础镜像按 linux/arm64 manifest 摘要校验。上游没有锁定的间接依赖和外部下载仍可能变化，批次应使用本次通过验收的完整镜像 ID。
+- 在 Mac 上调用已登录的 CLI。变星题省略独立安装 Codex 与 Claude Code 的层，保留原始 Python 锁文件和数据。仅这项使用 -host-agent 标签。工作镜像在断网状态下检查两个命令均不存在并运行 pip check。
+- CPU 依赖变体使用 -arm64-cpu 标签。PyTorch 使用官方 CPU 索引的 2.5.1 ARM64 wheel，校验 SHA256 和 CPU 张量运算。h5py 3.11.0 和 pymatgen 2024.8.9 从校验过的源码包构建 wheel，独立编译阶段保留编译器，运行阶段检查 HDF5 读写或晶格计算。多阶段任务的输入生成和最终运行镜像继续分离。
+- 构建检查通过才写入角色 JSON。Harbor SDK 另行检查工作镜像上的框架与原生绑定、评分镜像的禁网策略启动与入口脚本语法，以及 Compose 资源清理。验收不运行模型、求解器或实际评分，不能据此断言分数与 Linux 历史结果一致。
+
+2026-12-19 本机验收完成。基准提交为 `f81afac4f11048e77a15dfc8fb1dbfb897fea0ce`。18 份 task.toml 与交接清单的 SHA256 一致，18 个工作镜像和 18 个独立评分镜像都按最终 ID 通过断网检查与 Harbor SDK 验收。已核对 Harbor 0.25.0 的 sidecar 和内核探针。完整本机清单位于 `../arm-audit/inventory.arm64.json`，各角色回执位于 `../arm-audit/verified/`。早期日志包含已被替换的构建尝试，复测使用 verified 中的 ID。未进行真实批量求解和评分。
