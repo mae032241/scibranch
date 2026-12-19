@@ -265,33 +265,53 @@ def test_installed_codex_worker_sandbox(worker, tmp_path):
     published = work/'work/execution-results/published'
     published.write_text('published')
     node = mac_input_view.history_nodes(facts, plan)[0]
+    # Compare the same file through a direct grant, a plain symlink and the
+    # registered view. Keep the control outside the registered input tree.
+    objective = work/'inputs/global/objective.md'
+    original = objective.resolve(strict=True)
+    control = work/'plain-link'
+    control.symlink_to(original)
     script = r'''
-set -eu
+set -u
+failed=0
+check() {
+    label=$1
+    shift
+    if "$@"; then echo "PASS $label" >&2
+    else echo "FAIL $label" >&2; failed=1; fi
+}
 deny() {
-    if message=$("$@" 2>&1); then echo "unexpected success: $*" >&2; exit 1; fi
+    if message=$("$@" 2>&1); then echo "unexpected success: $*" >&2; return 1; fi
     case "$message" in
         *"Operation not permitted"*|*"Permission denied"*|*"Read-only file system"*) ;;
-        *) echo "unexpected failure: $message" >&2; exit 1 ;;
+        *) echo "unexpected failure: $message" >&2; return 1 ;;
     esac
 }
-grep -q 'Test a revised' inputs/global/objective.md
-cmp inputs/parents/001/conclusion.json "$1/scientific-original.json"
-test -s inputs/history/breadth-table.json
-test "$(cat work/execution-results/published)" = published
-test "$(cat work/budget-status.json)" = budget
-for slot in work code artifacts experiments; do echo written > "$slot/result"; done
-deny cat "$2"
-deny rm inputs/parents/001/conclusion.json
-deny mv inputs/history inputs/replaced
-deny sh -c 'echo changed > work/budget-status.json'
-deny sh -c 'echo changed > work/science-resume.json'
-deny sh -c 'echo changed > work/execution-results/published'
-deny sh -c 'echo changed > inputs/global/objective.md'
+check original grep -q 'Test a revised' "$3"
+check plain-link grep -q 'Test a revised' plain-link
+check registered-link grep -q 'Test a revised' inputs/global/objective.md
+check parent cat inputs/parents/001/conclusion.json >/dev/null
+check history cmp inputs/parents/001/conclusion.json "$1/scientific-original.json"
+check index test -s inputs/history/breadth-table.json
+check publication grep -qx published work/execution-results/published
+check budget grep -qx budget work/budget-status.json
+for slot in work code artifacts experiments; do
+    check "$slot-write" sh -c 'echo written > "$1/result"' probe "$slot"
+done
+check private deny cat "$2"
+check unlink deny rm inputs/parents/001/conclusion.json
+check rename deny mv inputs/history inputs/replaced
+check budget-protected deny sh -c 'echo changed > work/budget-status.json'
+check absent-protected deny sh -c 'echo changed > work/science-resume.json'
+check publication-protected deny sh -c 'echo changed > work/execution-results/published'
+check input-protected deny sh -c 'echo changed > inputs/global/objective.md'
+exit "$failed"
 '''
     result = subprocess.run([launch['binary'], *launch['flags'], 'sandbox', '-P',
         native_app_server.NATIVE_PROFILE, '-C', work, '--', '/bin/sh', '-c', script, 'probe',
-        node.destination, private], cwd=work, env=env, capture_output=True, text=True, timeout=20)
-    assert result.returncode == 0, result.stderr[-1500:]
+        node.destination, private, original], cwd=work, env=env, capture_output=True, text=True, timeout=20)
+    control.unlink()
+    assert result.returncode == 0, result.stderr[-3500:]
     assert hint.read_text() == 'budget' and published.read_text() == 'published'
     assert not (work/'work/science-resume.json').exists()
     assert all((slot/'result').read_text() == 'written\n' for slot in plan.write_slots)
