@@ -100,3 +100,38 @@ def test_reacquire_sources_across_crash_before_ready(worker, monkeypatch):
     parent.write_bytes(body)
     with pytest.raises(ValueError, match='link changed'):
         views.load_source_facts(root, job, work)
+
+
+def test_codex_rules_follow_prepared_worker_view(worker):
+    from scidiscovery.research_loop import mac_codex, native_app_server
+    from pathlib import Path
+    facts, plan = worker
+    work = facts['work']
+    binary = Path(sys.executable).resolve()
+    options = dict(workspace='workspace-write', network=False, web='disabled')
+    flags = mac_codex.prepare(facts, code_mounts=[], options=options, executable=binary)
+    config = native_app_server.tomllib.loads('\n'.join(flags[1::2]))
+    policy = config['permissions'][config['default_permissions']]
+    assert policy['network'] == {'enabled': False}
+    rules = policy['filesystem']
+    assert rules[str(work/'work')] == 'write'
+    assert rules[str(work/'code')] == 'write'
+    assert rules[str(work/'work/budget-status.json')] == 'read'
+    assert rules[str(work/'work/execution-results')] == 'read'
+    assert rules[str(work/'.git')] == 'deny'
+    assert rules[str(work/'work/.native-metadata-0.json')] == 'read'
+    assert rules[str(work/'work/.turn-input')] == 'read'
+    assert str(plan.history.root) not in rules and str(facts['root']) not in rules
+    assert rules[str(facts['material_paths']['inputs/global/objective.md'])] == 'read'
+    assert not any('native-evidence' in path for path in rules)
+    assert flags == mac_codex.prepare(facts, code_mounts=[], options=options, executable=binary)
+
+
+def test_codex_rejects_writable_alias(worker):
+    from scidiscovery.research_loop import mac_codex
+    from pathlib import Path
+    facts, plan = worker
+    (facts['work'] / 'artifacts/alias').hardlink_to(facts['material_paths']['inputs/global/objective.md'])
+    with pytest.raises(ValueError, match='hard link'):
+        mac_codex.prepare(facts, code_mounts=[], executable=Path(sys.executable).resolve(),
+            options=dict(workspace='workspace-write', web='disabled', network=False))
