@@ -1024,17 +1024,31 @@ def _metadata_request(argv, work, env, *, method, params, timeout, pass_fds=(), 
         raise ValueError('Native hook inventory timed out or ended early; stderr='
             +stderr_tail.decode('utf-8',errors='replace'))
     finally:
-        if process.stdin is not None:
-            process.stdin.close()
-        if process.poll() is None:
-            os.killpg(process.pid, signal.SIGTERM)
         try:
-            process.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait(timeout=1)
-        process.stdout.close()
-        process.stderr.close()
+            try:
+                process.stdin.close()
+            except BrokenPipeError:
+                pass  # The server exited before reading the last request.
+            for number in (signal.SIGTERM, signal.SIGKILL):
+                if process.poll() is not None:
+                    break
+                try:
+                    os.killpg(process.pid, number)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    # Darwin may deny a signal to a zombie-only group.
+                    if sys.platform != 'darwin' or process.poll() is None:
+                        raise
+                try:
+                    process.wait(timeout=1)
+                    break
+                except subprocess.TimeoutExpired:
+                    if number == signal.SIGKILL:
+                        raise
+        finally:
+            process.stdout.close()
+            process.stderr.close()
 
 
 def main(argv=None):

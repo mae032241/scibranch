@@ -49,6 +49,33 @@ time.sleep(20)
             os.kill(int(ready.read_text()), 0)
 
 
+def test_late_cleanup_requires_pipe_eof(tmp_path, monkeypatch):
+    from itertools import count
+    from types import SimpleNamespace
+
+    prompt = tmp_path/'prompt'
+    prompt.write_text('')
+    args = SimpleNamespace(cwd=tmp_path, stdin=prompt, stdout=tmp_path/'out', stderr=tmp_path/'err',
+        meter=None, token_target=None, deadline_epoch=None, receipt=tmp_path/'terminal.json')
+    # The leader exited, but a peer outside the observed group retained stdout.
+    read_fd, write_fd = os.pipe()
+    err_read, err_write = os.pipe()
+    os.close(err_write)
+    with os.fdopen(write_fd, 'wb'), os.fdopen(read_fd, 'rb') as stdout, os.fdopen(err_read, 'rb') as stderr:
+        process = SimpleNamespace(returncode=7, poll=lambda: 7, stdout=stdout, stderr=stderr)
+        children = SimpleNamespace(observe=lambda: None, stop=lambda child, number: True)
+        monkeypatch.setattr(process_guard, 'host_children', lambda: children)
+        monkeypatch.setattr(signal, 'signal', lambda *args: None)
+        monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: process)
+        monkeypatch.setattr(process_guard, 'time', SimpleNamespace(time=time.time,
+            monotonic=count(0, 3).__next__, sleep=lambda seconds: None))
+        assert process_guard.supervise(args, ['unused']) == 124
+        assert stdout.closed
+    record = json.loads(args.receipt.read_text())
+    assert record['returncode'] == 7 and record['reason'] == 'exited'
+    assert record['cleanup_confirmed'] is False
+
+
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin process ownership')
 @pytest.mark.parametrize('fault', ['none', 'denied', 'overflow'])
 def test_reparented_peer_descendants_are_retained_before_signalling(monkeypatch, fault):

@@ -12,6 +12,58 @@ import pytest
 from scidiscovery.research_loop import backends, budget_notice as notice, contracts as c, native
 
 
+@pytest.mark.parametrize('fault', ['gone', 'zombie', 'zombie_after_timeout', 'live_denial'])
+def test_metadata_cleanup_preserves_fast_exit_and_closes_pipes(tmp_path, monkeypatch, fault):
+    from io import BytesIO
+    from types import SimpleNamespace
+    import signal
+    import subprocess
+
+    def pipe(data):
+        reader, writer = os.pipe()
+        with os.fdopen(writer, 'wb') as stream:
+            stream.write(data)
+        return os.fdopen(reader, 'rb')
+
+    process = SimpleNamespace(pid=42, returncode=None, stdin=BytesIO(), stderr=pipe(b''),
+        stdout=pipe(b'{"id":1,"result":{}}\n{"id":2,"result":{"hooks":[]}}\n'))
+    sent = []
+
+    def killpg(pid, number):
+        assert pid == process.pid
+        sent.append(number)
+        if fault == 'zombie_after_timeout' and number == signal.SIGTERM:
+            return
+        if fault != 'live_denial':
+            process.exited = True
+        if fault == 'gone':
+            raise ProcessLookupError
+        raise PermissionError('group denied')
+
+    def poll():
+        if process.exited:
+            process.returncode = 0
+        return process.returncode
+
+    def wait(timeout):
+        if not process.exited:
+            raise subprocess.TimeoutExpired('test', timeout)
+        return poll()
+
+    process.exited, process.poll, process.wait = False, poll, wait
+    monkeypatch.setattr(notice, 'sys', SimpleNamespace(platform='darwin'))
+    monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: process)
+    monkeypatch.setattr(os, 'killpg', killpg)
+    if fault == 'live_denial':
+        with pytest.raises(PermissionError, match='group denied'):
+            notice.list_hooks(['unused'], tmp_path, {})
+    else:
+        assert notice.list_hooks(['unused'], tmp_path, {}) == {'hooks': []}
+        assert process.returncode == 0
+    assert sent == ([signal.SIGTERM, signal.SIGKILL] if fault == 'zombie_after_timeout' else [signal.SIGTERM])
+    assert process.stdin.closed and process.stdout.closed and process.stderr.closed
+
+
 def published(*, role='A', dimension=None, shared=False, target=True, near=False, shared_risk=False, expired=False, intent=None, **options):
     dimension=dimension or ('time' if expired else 'token')
     value=dict(scope=notice.SCOPE,updated_at_unix=123.,inflight_usage_unknown=True,

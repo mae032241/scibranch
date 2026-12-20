@@ -489,8 +489,10 @@ print("fake SSH code-only extraction: pass")
     ("exit", 37), ("timeout", 124), ("binding", 1),
     ("not-executable", 126), ("missing-interpreter", 127),
     ("SIGHUP", 129), ("SIGTERM", 143), ("SIGINT", 130),
+    ("timeout_ESRCH", 124), ("SIGTERM_EPERM", 143),
 ])
 def test_ssh_runner_failure_preserves_status_and_cleans_up(tmp_path, failure, expected_status):
+    failure, _, cleanup_error = failure.partition("_")
     project_root = Path(__file__).resolve().parents[2]
     scratch = tmp_path / "temporary files"
     scratch.mkdir()
@@ -504,6 +506,7 @@ def test_ssh_runner_failure_preserves_status_and_cleans_up(tmp_path, failure, ex
         script = f"#!{tmp_path}/missing-interpreter\n"
     elif failure.startswith("SIG"):
         script = "#!/bin/sh\nexec sleep 15\n"
+    if failure.startswith("SIG") or cleanup_error:
         # Interrupt the supervisor after exec succeeds but before Popen returns.
         # A second interruption must not prevent the group from being killed.
         (tmp_path / "sitecustomize.py").write_text("""
@@ -515,15 +518,25 @@ import sys
 class InterruptOnLaunch(subprocess.Popen):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        if self.args[0] == os.environ["TEST_FAKE_SSH"]:
+        if self.args[0] == os.environ["TEST_FAKE_SSH"] and os.environ["TEST_INTERRUPT"]:
             print("ssh-called", file=sys.stderr)
             os.kill(os.getpid(), getattr(signal, os.environ["TEST_INTERRUPT"]))
+
+    def wait(self, timeout=None):
+        result = super().wait(timeout)
+        if self.args[0] == os.environ["TEST_FAKE_SSH"]:
+            print("ssh-reaped", file=sys.stderr)
+        return result
 
 kill_group = os.killpg
 def interrupt_cleanup(pid, signum):
     os.kill(os.getpid(), signal.SIGINT)
     kill_group(pid, signum)
     print("group-killed", file=sys.stderr)
+    if os.environ["TEST_CLEANUP_ERROR"] == "ESRCH":
+        raise ProcessLookupError
+    if os.environ["TEST_CLEANUP_ERROR"] == "EPERM":
+        raise PermissionError
 
 subprocess.Popen = InterruptOnLaunch
 os.killpg = interrupt_cleanup
@@ -531,7 +544,8 @@ os.killpg = interrupt_cleanup
         environment = {
             "PYTHONPATH": str(tmp_path),
             "TEST_FAKE_SSH": str(fake_ssh),
-            "TEST_INTERRUPT": failure,
+            "TEST_INTERRUPT": failure if failure.startswith("SIG") else "",
+            "TEST_CLEANUP_ERROR": cleanup_error,
         }
     fake_ssh.write_text(script, encoding="utf-8")
     fake_ssh.chmod(0o640 if failure == "not-executable" else 0o750)
@@ -561,8 +575,9 @@ os.killpg = interrupt_cleanup
     assert completed.returncode == expected_status, completed.stderr
     started = failure not in {"binding", "not-executable", "missing-interpreter"}
     assert completed.stderr.count("ssh-called") == int(started)
-    if failure.startswith("SIG"):
+    if failure.startswith("SIG") or cleanup_error:
         assert "group-killed" in completed.stderr
+        assert "ssh-reaped" in completed.stderr
     if expected_status in (126, 127):
         assert "Cannot start SSH" in completed.stderr
     if failure == "binding":

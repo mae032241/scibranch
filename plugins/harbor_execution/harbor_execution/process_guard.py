@@ -386,9 +386,13 @@ def supervise(args, argv):
             while time.monotonic() < until:
                 returncode = poll_session(child, signal.SIGKILL)
                 if children.stop(child, signal.SIGKILL):
-                    cleanup = True
+                    # An unobserved detached writer may still own a pipe.
+                    # Closing our read ends is not evidence of EOF.
+                    cleanup = not selector.get_map()
                     break
                 time.sleep(.04)
+            for key in selector.get_map().values():
+                key.fileobj.close()
     except BaseException as error:
         reason = "supervisor_error"
         if child is not None:

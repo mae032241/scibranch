@@ -201,6 +201,23 @@ def interrupted(signum, frame):
         interruptible = False
         raise SystemExit(128 + pending_signal)
 
+def stop_ssh(process):
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError as error:
+        # A lone Darwin zombie can deny group signals. If SSH is
+        # still live, report the denial and stop the child directly.
+        if process.poll() is None:
+            print(f"Cannot stop SSH group: {error}", file=sys.stderr)
+            try:
+                process.kill()
+            except PermissionError as denied:
+                print(f"Cannot stop SSH: {denied}", file=sys.stderr)
+                return
+    process.wait()
+
 def add_member(archive, name, mode, data=None):
     member = tarfile.TarInfo(name)
     member.uid = member.gid = member.mtime = 0
@@ -248,8 +265,7 @@ with tempfile.TemporaryFile() as payload:
     finally:
         interruptible = False
         if process.returncode is None:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+            stop_ssh(process)
     raise SystemExit(status if status >= 0 else 128 - status)
 PY
 }
