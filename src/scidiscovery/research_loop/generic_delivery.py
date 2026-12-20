@@ -194,7 +194,13 @@ def _darwin_leaf(request):
     paths = {name: Path(row['path']) for name, row in request['object_refs'].items()}
     if any(path.is_relative_to(target) for path in (*paths.values(), protocol)):
         raise ValueError('Delivery target overlaps a selected original')
-    _restrict_darwin([*paths.values(), protocol], target, promote=request['phase'] == 'promote')
+    # Seatbelt setup still precedes any effect, even after execve. Once the
+    # protocol runs, a permission error can follow a write to the target.
+    try:
+        _restrict_darwin([*paths.values(), protocol], target, promote=request['phase'] == 'promote')
+    except OSError:
+        traceback.print_exc(file=sys.stderr)
+        return unstarted_result(request)
     _guard(request, protocol)
     return leaf(request, paths=paths, target=target)
 
@@ -273,10 +279,9 @@ def isolate(request, adapter):
 
 
 def isolated_entry(request, adapter):
-    """Only failures before the namespace exec are known to precede any effect.
+    """Report pre-exec failures here. The Darwin leaf owns Seatbelt setup.
 
-    Once exec succeeds this process no longer owns error handling: a failed
-    namespace or leaf remains uncertain to its caller. Arbitrary host details
+    A failed namespace or missing leaf reply remains uncertain. Host details
     stay in stderr; the delivery owner cleans that retained stream and binds
     its diagnostic to this operation's leaf record.
     """

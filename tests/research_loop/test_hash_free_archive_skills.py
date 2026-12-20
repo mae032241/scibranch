@@ -24,6 +24,34 @@ def frozen(path, payload=b'scientific original'):
     return path
 
 
+def test_failed_archive_replace_owns_only_its_temporary_file(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import atomic_files
+    path = tmp_path / 'owner.json'
+    files.durable_json(path, {'value': 1})
+    foreign = tmp_path / 'owner.json.tmp'
+    foreign.write_bytes(b'keep')
+    def fail(fd):
+        raise OSError('media error')
+    monkeypatch.setattr(atomic_files, 'sync_durable', fail)
+    with pytest.raises(OSError, match='media error'):
+        files.durable_json(path, {'value': 2})
+    assert path.read_bytes() == files.canonical({'value': 1})
+    assert foreign.read_bytes() == b'keep'
+    assert set(tmp_path.iterdir()) == {path, foreign}
+
+
+def test_link_rollback_retains_both_failures(tmp_path, monkeypatch):
+    source = frozen(tmp_path / 'source')
+    target = tmp_path / 'linked'
+    def fail(directory):
+        raise OSError('publish' if target.exists() else 'rollback')
+    monkeypatch.setattr(files, 'fsync_directory', fail)
+    with pytest.raises(OSError, match='publish') as error:
+        files.link_original(source, target, dict(mode=0o400, size_bytes=source.stat().st_size))
+    assert str(error.value.__cause__) == 'rollback'
+    assert source.is_file() and not target.exists()
+
+
 def test_link_requires_exact_inode_and_copy_rejects_equal_size_collision(tmp_path):
     source = frozen(tmp_path / 'source')
     target = frozen(tmp_path / 'foreign', source.read_bytes())

@@ -70,19 +70,10 @@ def fsync_directory(path):
 
 
 def durable_json(path, value):
+    from .research_loop.atomic_files import replace_bytes
     check_path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temporary = path.with_name(path.name + ".tmp")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    try:
-        with os.fdopen(descriptor, "wb", closefd=False) as stream:
-            stream.write(canonical(value))
-            stream.flush()
-            sync_durable(descriptor)
-    finally:
-        os.close(descriptor)
-    os.replace(temporary, path)
-    fsync_directory(path.parent)
+    replace_bytes(path, canonical(value))
 
 
 def link_original(source, destination, entry, *, context=None):
@@ -111,10 +102,13 @@ def link_original(source, destination, entry, *, context=None):
         if any(after[k] != original[k] for k in ('size_bytes', 'mode')) or after['source_stat'][:3] != original['source_stat'][:3]:
             raise ArchiveError('Shared original changed during publication')
         fsync_directory(destination.parent)
-    except BaseException:
+    except BaseException as failure:
         if created:
-            destination.unlink(missing_ok=True)
-            fsync_directory(destination.parent)
+            try:
+                destination.unlink(missing_ok=True)
+                fsync_directory(destination.parent)
+            except OSError as rollback:
+                raise failure from rollback
         raise
 
 

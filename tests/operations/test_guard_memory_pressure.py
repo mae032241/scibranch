@@ -286,6 +286,12 @@ def test_darwin_missing_owned_row_requires_positive_exit_evidence(monkeypatch, s
 
     monkeypatch.setattr(sampler, '_boot_id', lambda: 'test')
     monkeypatch.setattr(sampler, '_process_record', record)
+    monkeypatch.setattr(sampler, '_process_table', lambda: dict(table))
+    if state == 'denied':
+        with pytest.raises(PermissionError, match='cannot inspect peer'):
+            sampler._observed_members({owner})
+    else:
+        assert sampler._observed_members({owner}) == ({owner, child} if state in ('zombie', 'live') else set())
     if state == 'zombie':
         assert sampler._tree_sample(table, {owner}) == ({owner, child}, 17)
     elif state in ('gone', 'reused'):

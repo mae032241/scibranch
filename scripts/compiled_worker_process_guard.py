@@ -146,7 +146,10 @@ def _descendant_rss_kib(owned: set[ProcessIdentity], *, diagnostic: dict | None 
 
 def _observed_members(owned: set[ProcessIdentity]) -> set[ProcessIdentity]:
     """Reaping and cleanup must still work when memory inspection is denied."""
-    return _tree_members(_process_table(), owned)
+    table = _process_table()
+    if sys.platform == "darwin":
+        _restore_owned_rows(table, owned, sampling=False)
+    return _tree_members(table, owned)
 
 
 def _linked_member(owner, member):
@@ -196,21 +199,23 @@ def _tree_members(table, owned):
     return {table[pid].identity for pid in descendants}
 
 
+def _restore_owned_rows(table, owned, *, sampling):
+    # Keep a confirmed zombie as an anchor for children still in the table.
+    # A missing live row is not evidence of zero RSS, but can anchor cleanup.
+    for identity in tuple(owned):
+        if identity.pid in table:
+            continue
+        row = _process_record(identity.pid, _boot_id())
+        if row is None or row.identity != identity:
+            continue
+        if sampling and row.resident_kib != 0:
+            raise PermissionError(f"Darwin process snapshot excludes an owned process (pid={identity.pid})")
+        table[identity.pid] = row
+
+
 def _tree_sample(table, owned, diagnostic=None):
-    # A filtered process list must not silently turn a live owned task into
-    # zero RSS. Cleanup still uses the independent identity-only path.
     if sys.platform == "darwin":
-        for identity in owned:
-            if identity.pid in table:
-                continue
-            row = _process_record(identity.pid, _boot_id())
-            if row is None or row.identity != identity:
-                continue
-            # Only _darwin_record's confirmed zombie has known zero RSS.
-            # Keep its identity as an anchor for children still in the table.
-            if row.resident_kib != 0:
-                raise PermissionError(f"Darwin process snapshot excludes an owned process (pid={identity.pid})")
-            table[identity.pid] = row
+        _restore_owned_rows(table, owned, sampling=True)
     members = _tree_members(table, owned)
     samples = []
     for identity in members:

@@ -168,14 +168,14 @@ def _exclusive_socket_lock(socket_path: Path) -> Iterator[None]:
 
 def _prepare_socket_path(socket_path: Path) -> None:
     try:
-        mode = socket_path.lstat().st_mode
+        original = socket_path.lstat()
     except FileNotFoundError:
         return
-    if not stat.S_ISSOCK(mode):
+    if not stat.S_ISSOCK(original.st_mode):
         raise RuntimeError("daemon socket path exists and is not a socket")
     if _socket_is_live(socket_path):
         raise RuntimeError(f"daemon is already listening on {socket_path}")
-    socket_path.unlink()
+    _unlink_owned_socket(socket_path, (original.st_dev, original.st_ino))
 
 
 def _socket_is_live(socket_path: Path) -> bool:
@@ -186,10 +186,13 @@ def _socket_is_live(socket_path: Path) -> bool:
                 probe.connect(address)
             except OSError as exc:
                 # A missing temporary alias says nothing about the listener.
-                if exc.errno == errno.ECONNREFUSED or (
-                    exc.errno == errno.ENOENT and address == str(socket_path)
-                ):
+                if exc.errno == errno.ECONNREFUSED:
                     return False
+                if exc.errno == errno.ENOENT:
+                    try:
+                        socket_path.lstat()
+                    except FileNotFoundError:
+                        return False
                 raise RuntimeError(
                     f"cannot safely determine socket ownership: {socket_path}"
                 ) from exc

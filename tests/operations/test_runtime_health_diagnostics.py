@@ -69,6 +69,15 @@ def test_darwin_short_address_is_private_and_removed_on_error(tmp_path):
 
     path = tmp_path / ("x" * 108) / "control.sock"
     path.parent.mkdir()
+    assert not transport._socket_is_live(path)
+    path.touch()
+    def missing_alias(*args):
+        raise FileNotFoundError(errno.ENOENT, 'lost alias')
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(transport.socket.socket, 'connect', missing_alias)
+        with pytest.raises(RuntimeError, match='cannot safely determine'):
+            transport._socket_is_live(path)
+    assert path.is_file()
     with pytest.raises(ConnectionRefusedError):
         with transport._socket_address(path) as address:
             alias = Path(address).parent

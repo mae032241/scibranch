@@ -220,8 +220,30 @@ def test_real_probe_keeps_site_disabling_flag():
 
 
 @pytest.mark.process_e2e
+def test_probe_keeps_leader_until_group_cleanup(monkeypatch):
+    import os
+    import signal
+    from types import SimpleNamespace
+    from scidiscovery.plugin_runtime import collection
+    send = os.killpg
+    signals = []
+    def check_owner(pid, number):
+        assert collection._exited(SimpleNamespace(pid=pid), True)
+        signals.append(number)
+        return send(pid, number)
+    monkeypatch.setattr(os, 'killpg', check_owner)
+    monkeypatch.setattr(p, '_SCRIPT', 'raise SystemExit(7)')
+    with pytest.raises(PluginConfigurationError) as caught:
+        p._probe([sys.executable, '-I', '-B'], {'phase':'environment'},
+                 deadline=time.monotonic()+3, plugin_id='local_execution')
+    assert caught.value.code == 'python_probe_failed'
+    assert signals == [signal.SIGKILL]
+
+
+@pytest.mark.process_e2e
 @pytest.mark.parametrize('script,code', [
     ('import time; time.sleep(10)', 'python_probe_timeout'),
+    ('import os,time; os.close(1); os.close(2); time.sleep(10)', 'python_probe_timeout'),
     ('import sys; sys.stdout.write("x"*40000)', 'python_probe_output_limit'),
     ('import sys; sys.stderr.write("private-secret"*4000)', 'python_probe_output_limit'),
     ('raise RuntimeError("private-secret")', 'python_probe_failed'),

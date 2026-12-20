@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import re
 import selectors
-import signal
 import subprocess
 import time
 import tokenize
@@ -146,6 +145,7 @@ def is_cellar_library(path):
 
 def _probe(prefix, request, *, deadline, plugin_id):
     """Bound both pipes and lifetime, and stop the probe's entire process group."""
+    from scidiscovery.plugin_runtime.collection import _close_session, _exited
     process = None
     try:
         process = subprocess.Popen([*prefix, '-c', _SCRIPT, json.dumps(request)],
@@ -170,19 +170,15 @@ def _probe(prefix, request, *, deadline, plugin_id):
                         raise _error('python_probe_output_limit', '实验 Python 依赖预检输出超过限制。', plugin_id=plugin_id)
                     else:
                         output[key.fileobj].extend(chunk)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise _error('python_probe_timeout', '实验 Python 依赖预检超时。', plugin_id=plugin_id)
-        try:
-            returncode = process.wait(timeout=remaining)
-        except subprocess.TimeoutExpired:
-            raise _error('python_probe_timeout', '实验 Python 依赖预检超时。', plugin_id=plugin_id) from None
-        if returncode:
-            raise _error('python_probe_failed', '实验 Python 未能完成依赖预检。', plugin_id=plugin_id)
-        try:
-            return json.loads(output[process.stdout])
-        except (UnicodeError, ValueError):
-            raise _error('python_probe_invalid', '实验 Python 依赖预检没有返回有效结果。', plugin_id=plugin_id) from None
+        # A probe can close both streams before exiting. Preserve its waitable
+        # identity until cleanup so the group number cannot be recycled.
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _error('python_probe_timeout', '实验 Python 依赖预检超时。', plugin_id=plugin_id)
+            if _exited(process, True):
+                break
+            time.sleep(min(remaining, .01))
     except (OSError, ValueError) as error:
         if isinstance(error, PluginConfigurationError):
             raise
@@ -191,16 +187,19 @@ def _probe(prefix, request, *, deadline, plugin_id):
     finally:
         if process is not None:
             try:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                _close_session(process)
                 process.wait(timeout=1)
             except (OSError, subprocess.TimeoutExpired):
                 raise _error('python_probe_cleanup_failed', '实验 Python 依赖预检进程清理未能确认。', plugin_id=plugin_id) from None
             finally:
                 process.stdout.close()
                 process.stderr.close()
+    if process.returncode:
+        raise _error('python_probe_failed', '实验 Python 未能完成依赖预检。', plugin_id=plugin_id)
+    try:
+        return json.loads(output[process.stdout])
+    except (UnicodeError, ValueError):
+        raise _error('python_probe_invalid', '实验 Python 依赖预检没有返回有效结果。', plugin_id=plugin_id) from None
 
 
 def check_python_requirements(configuration, *, plugin_id, allow_script=False):

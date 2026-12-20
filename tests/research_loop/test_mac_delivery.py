@@ -59,19 +59,42 @@ def test_seatbelt_grants_are_parameterized_and_limited_to_selected_paths(tmp_pat
         b'(allow file-write* (subpath (param "' + names[os.fsencode(target)] + b'")))']
 
 
-def test_seatbelt_refusal_prevents_protocol_execution(tmp_path, monkeypatch):
+@pytest.mark.parametrize('phase,status', [('promote', 'failed'), ('confirm', 'unknown')])
+def test_seatbelt_refusal_prevents_protocol_execution(tmp_path, monkeypatch, capsys, phase, status):
     _, request = _request(tmp_path)
+    request['phase'] = phase
 
     def refuse(files, target, *, promote):
         assert set(files) == {Path(protocol.__file__).resolve(), tmp_path / 'original'}
-        assert target == Path(request['target']['directory']) and promote
+        assert target == Path(request['target']['directory']) and promote == (phase == 'promote')
         raise PermissionError('Seatbelt unavailable')
 
     monkeypatch.setattr(adapter, '_restrict_darwin', refuse)
     monkeypatch.setattr(adapter.runpy, 'run_path', lambda *_: pytest.fail('protocol executed'))
-    with pytest.raises(PermissionError, match='Seatbelt unavailable'):
-        adapter._darwin_leaf(request)
+    assert adapter._darwin_leaf(request) == dict(operation_id=request['operation_id'],
+        candidate_id=request['candidate_id'], artifact_ref=request['artifact_ref'],
+        status=status, note=adapter.PREFLIGHT_FAILED)
+    assert 'PermissionError: Seatbelt unavailable' in capsys.readouterr().err
     assert not list(Path(request['target']['directory']).iterdir())
+
+
+def test_darwin_permission_error_after_publication_leaves_original_for_confirmation(tmp_path, monkeypatch):
+    _, request = _request(tmp_path)
+    monkeypatch.setattr(adapter, '_restrict_darwin', lambda *args, **kwargs: None)
+    rename = os.rename
+    publications = []
+
+    def interrupted(source, destination):
+        rename(source, destination)
+        publications.append(destination)
+        raise PermissionError('reply lost after publication')
+
+    monkeypatch.setattr(os, 'rename', interrupted)
+    with pytest.raises(PermissionError, match='reply lost after publication'):
+        adapter._darwin_leaf(request)
+    result = adapter._darwin_leaf(dict(request, phase='confirm'))
+    assert result['status'] == 'confirmed' and result['operation_id'] == request['operation_id']
+    assert publications == [Path(request['target']['directory']) / request['operation_id']]
 
 
 def test_probe_fails_if_outside_metadata_is_visible(monkeypatch):
