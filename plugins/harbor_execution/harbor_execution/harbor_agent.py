@@ -1159,6 +1159,7 @@ class SciDiscoveryHarborAgent(BaseAgent):
             with run_log.open("ab") as stream:
                 self._runner = await asyncio.create_subprocess_exec(sys.executable, "-B",
                     str(Path(__file__).with_name("host_runner.py")), *deadline_argv,
+                    *(["--combined-log"] if sys.platform == "darwin" else []),
                     "--receipt", str(receipt), "--", *self.scid_argv, "run", "--root", str(root),
                     stdin=asyncio.subprocess.DEVNULL, stdout=stream, stderr=stream, env=self._host_env)
                 waiter = asyncio.create_task(self._runner.wait())

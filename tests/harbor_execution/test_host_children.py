@@ -24,6 +24,8 @@ def test_host_supervisor(tmp_path, runner, mode):
         (tmp_path/'prompt').write_text('')
         args.extend(['--cwd', str(tmp_path), '--stdin', str(tmp_path/'prompt'),
                      '--stdout', str(tmp_path/'out'), '--stderr', str(tmp_path/'err')])
+    elif sys.platform == 'darwin':
+        args.append('--combined-log')
     if mode == 'deadline':
         args.extend(['--deadline-epoch', str(time.time()+2)])
     program = 'raise SystemExit(7)' if mode == 'exit' else """
@@ -47,6 +49,41 @@ time.sleep(20)
     if mode != 'exit':
         with pytest.raises(ProcessLookupError):
             os.kill(int(ready.read_text()), 0)
+
+
+@pytest.mark.process_e2e
+def test_combined_log_drains_both_streams_before_receipt(tmp_path):
+    receipt = tmp_path/'terminal.json'
+    program = "import os; os.write(1, b'x' * 262144); os.write(2, b'last'); raise SystemExit(7)"
+    with (tmp_path/'run.log').open('ab') as log:
+        result = subprocess.run([sys.executable, str(Path(process_guard.__file__).with_name('host_runner.py')),
+            '--receipt', str(receipt), '--combined-log', '--', sys.executable, '-c', program],
+            stdout=log, stderr=log, timeout=14)
+    assert result.returncode == 7
+    assert (tmp_path/'run.log').read_bytes() == b'x' * 262144 + b'last'
+    assert json.loads(receipt.read_text())['cleanup_confirmed'] is True
+
+
+def test_combined_log_open_after_group_exit_prevents_confirmation(tmp_path, monkeypatch):
+    from itertools import count
+    from types import SimpleNamespace
+    from harbor_execution import host_runner
+
+    receipt = tmp_path/'terminal.json'
+    reader, writer = os.pipe()
+    with os.fdopen(writer, 'wb'), os.fdopen(reader, 'rb') as stream:
+        process = SimpleNamespace(returncode=0, stdout=stream)
+        monkeypatch.setattr(subprocess, 'Popen', lambda *a, **kw: process)
+        monkeypatch.setattr(signal, 'signal', lambda *a: None)
+        monkeypatch.setattr(host_runner, 'session_exited', lambda child: True)
+        monkeypatch.setattr(host_runner, 'poll_session', lambda child, number: 0)
+        monkeypatch.setattr(host_runner, 'host_children', lambda: SimpleNamespace(
+            observe=lambda: None, stop=lambda child, number: True))
+        monkeypatch.setattr(host_runner, 'time', SimpleNamespace(time=time.time, monotonic=count(0, 3).__next__))
+        assert host_runner.supervise(['unused'], None, receipt, combined_log=True) == 124
+        assert stream.closed
+    record = json.loads(receipt.read_text())
+    assert record['returncode'] == 0 and not record['cleanup_confirmed']
 
 
 def test_late_cleanup_requires_pipe_eof(tmp_path, monkeypatch):

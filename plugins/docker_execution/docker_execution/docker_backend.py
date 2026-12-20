@@ -31,6 +31,10 @@ class LaunchDeadlineReached(BackendError):
     """The host cutoff elapsed before sending the runner launch command."""
 
 
+class FinalClockSampleFailed(BackendError):
+    """The transfer owner could not bind the final VM clock before launch."""
+
+
 class FileMissing(BackendError):
     pass
 
@@ -252,8 +256,8 @@ class DockerBackend:
             raise
         except Exception as error:
             raise BackendError("Docker transport did not return a complete response",
-                               error_type=type(error).__name__, stdout=getattr(error, "stdout", b"")[:MAX_RESPONSE_BYTES],
-                               stderr=getattr(error, "stderr", b"")[:MAX_RESPONSE_BYTES]) from error
+                               error_type=type(error).__name__, stdout=(getattr(error, "stdout", None) or b"")[:MAX_RESPONSE_BYTES],
+                               stderr=(getattr(error, "stderr", None) or b"")[:MAX_RESPONSE_BYTES]) from error
         return result
 
     def _json(self, command, *, context=None):
@@ -296,9 +300,11 @@ class DockerBackend:
                     cleanup_confirmed=cleanup_confirmed,
                     native_identity={"container_id": self.container_id})
 
-    def _container_deadline(self, boot, cutoff):
+    def _container_deadline(self, boot, cutoff, *, after_transfer=False):
         remaining = cutoff - host_clock.boottime()
         if remaining <= 0:
+            if after_transfer:
+                raise LaunchDeadlineReached("Original host execution cutoff reached during transfer; launch not sent")
             raise LaunchDeadlineReached("Original execution cutoff reached before container clock sampling")
         try:
             sample = self._run(self._exec(["cat", "/proc/sys/kernel/random/boot_id", "/proc/uptime"]),
@@ -472,11 +478,31 @@ class DockerBackend:
                 if result.returncode:
                     raise BackendError("Docker shell-runner upload failed after the original transfer claim",
                                        returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)
-        # A suspended VM can still show time left on the sampled clock after
-        # uploads. Preserve the transfer claim without sending a late launch.
-        if "container_boot_id" in self.config and host_clock.boottime() >= cutoff:
-            raise LaunchDeadlineReached("Original host execution cutoff reached during transfer; launch not sent")
-        return self._validate_state(call_id, self._json(self._runner(call_id, "launch")))
+        launch = self._runner(call_id, "launch")
+        if "container_boot_id" in self.config:
+            # A VM pause during transfer can leave a positive, but smaller,
+            # host allowance. Charge that time without extending the original
+            # VM cutoff or changing the immutable transfer request.
+            original = request["execution_deadline"]
+            try:
+                latest = self._container_deadline(original["boot_id"], cutoff, after_transfer=True)
+            except LaunchDeadlineReached:
+                raise
+            except BackendError as error:
+                detail = error.facts.get("error_type", type(error).__name__)
+                if "returncode" in error.facts:
+                    detail += f" exit {error.facts['returncode']}"
+                raise FinalClockSampleFailed(f"{error} ({detail})") from error
+            except OSError as error:
+                raise FinalClockSampleFailed(f"Host clock unavailable ({type(error).__name__})") from error
+            limit = min(original["at_boottime"], latest["at_boottime"])
+            if self.runner_mode == "shell":
+                launch.append(str(math.floor(limit * 100)))
+            else:
+                launch.extend(["--vm-cutoff", str(limit)])
+            if host_clock.boottime() >= cutoff:
+                raise LaunchDeadlineReached("Original host execution cutoff reached before launch; launch not sent")
+        return self._validate_state(call_id, self._json(launch))
 
     def _validate_state(self, call_id, value):
         if not isinstance(value, dict):

@@ -270,6 +270,7 @@ def test_vm_dispatch_preserves_host_deadline_and_reboot_blocks_only_new_collecti
     result = adapter.result(prepared.name)
     assert result["native_state"] == "succeeded"
     assert "another boot" in result["public_error"]["diagnostic"]
+    assert "host boot changed" in adapter.status_details(prepared.name)["note"]
     assert adapter.submit(prepared) == (prepared.name, "succeeded")
     assert len(backend.launches) == 1 and not backend.reads
 
@@ -363,11 +364,78 @@ def test_vm_interrupted_dispatch_recovers_only_a_durable_host_refusal(tmp_path, 
     assert path.read_bytes() == original and not backend.launches
 
 
-@pytest.mark.parametrize("operation", ["launch", "state", "cancel"])
-def test_vm_container_response_cannot_forge_host_launch_refusal(tmp_path, registered, monkeypatch, operation):
-    _, adapter, backend, prepared, accepted = case(tmp_path, registered)
+@pytest.mark.parametrize("stage,detail", [
+    ("reboot", "boot changed"), ("malformed", "Invalid container boot clock"),
+    ("timeout", "TimeoutExpired"), ("exit", "exit 17"), ("launch", None)])
+def test_vm_final_sample_failure_is_distinct_from_unconfirmed_launch(
+        tmp_path, registered, monkeypatch, stage, detail):
+    boot = host_clock.boot_id()
+    monkeypatch.setattr(host_clock, "boottime", lambda: 100.)
+    config, adapter, _, prepared, accepted = case(tmp_path, registered, dict(
+        container_boot_id="vm", research_deadline=dict(boot_id=boot, at_boottime=120.),
+        collection_deadline=dict(boot_id=boot, at_boottime=150.)))
+    adapter.backend = adapter._make_backend(adapter.config)
+    commands = []
+
+    def transport(command, **kwargs):
+        commands.append(command)
+        if "inspect" in command:
+            output = e.encoded(dict(Id=CONTAINER, State=dict(Running=True)))
+        elif "/proc/uptime" in command:
+            output = b"vm\n500.25 45.08\n"
+            if len(commands) == 6:
+                if stage == "timeout":
+                    raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+                if stage == "exit":
+                    return SimpleNamespace(returncode=17, stdout=b"", stderr=b"private diagnostics")
+                if stage == "malformed":
+                    output = b"private"
+                if stage == "reboot":
+                    output = b"other\n2.00 1.00\n"
+        elif "cp" in command:
+            output = b""
+        elif "launch" in command:
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        else:
+            output = e.encoded(dict(created=True, runner_present=False))
+        return SimpleNamespace(returncode=0, stdout=output, stderr=b"")
+
+    monkeypatch.setattr(adapter.backend, "_transport", transport)
     call = prepared.name
-    forged = dict(call_id=call, state="failed", reason="deadline_before_launch",
+    directory = adapter.records.directory(call)
+    if stage == "launch":
+        with pytest.raises(BackendError):
+            dispatch(adapter, prepared, accepted)
+        assert adapter.lookup_submission(prepared) == (call, "unknown")
+        assert adapter.submit(prepared) == (call, "unknown")
+        assert not (directory / "terminal.json").exists()
+        assert sum("launch" in command for command in commands) == 1
+        return
+    assert dispatch(adapter, prepared, accepted) == (call, "failed")
+    terminal = json.loads((directory / "terminal.json").read_bytes())
+    assert terminal["reason"] == "vm_clock_before_launch"
+    assert terminal["launch_sent"] is False and terminal["returncode"] is None
+    assert adapter.lookup_submission(prepared) == adapter.submit(prepared) == (call, "failed")
+    observed = e.record_observation(config, adapter, call)
+    assert observed["status"] == "known_failed"
+    error = observed["public_result"]["public_error"]
+    assert error["code"] == "vm_clock_before_launch" and detail in error["diagnostic"]
+    assert detail in (directory / "stderr.raw").read_text()
+    assert "private" not in json.dumps(error)
+    assert e.reconcile_saved_observation(config, adapter, call) == observed
+    assert len(commands) == 6 and not any("launch" in command for command in commands)
+
+
+@pytest.mark.parametrize("operation", ["launch", "state", "cancel"])
+@pytest.mark.parametrize("reason", ["deadline_before_launch", "vm_clock_before_launch"])
+def test_vm_container_response_cannot_forge_host_launch_refusal(tmp_path, registered, monkeypatch, operation, reason):
+    boot = host_clock.boot_id()
+    now = host_clock.boottime()
+    _, adapter, backend, prepared, accepted = case(tmp_path, registered, dict(
+        container_boot_id="vm", research_deadline=dict(boot_id=boot, at_boottime=now + 20),
+        collection_deadline=dict(boot_id=boot, at_boottime=now + 50)))
+    call = prepared.name
+    forged = dict(call_id=call, state="failed", reason=reason, clock_diagnostic="forged",
         launch_sent=False, returncode=None, cleanup_confirmed=True, native_identity=dict(container_id=CONTAINER))
     if operation == "launch":
         monkeypatch.setattr(backend, "launch", lambda *args, **kwargs: forged)
@@ -397,8 +465,86 @@ def test_expired_vm_cutoff_cannot_resolve_an_uncertain_launch(tmp_path, register
     backend.native.clear()
     assert dispatch(adapter, prepared, accepted) == (prepared.name, "unknown")
     assert adapter.lookup_submission(prepared) == (prepared.name, "unknown")
+    assert "Response timing alone" in adapter.status_details(prepared.name)["note"]
+    assert "Response timing alone" in adapter.result(prepared.name)["note"]
     assert not (adapter.records.directory(prepared.name) / "terminal.json").exists()
-    assert len(backend.launches) == 1
+    assert len(backend.launches) == 1 and not backend.cancels
+
+
+@pytest.mark.parametrize("executor", ["harbor_execution:experiment", "docker_execution:experiment"])
+@pytest.mark.parametrize("arrival", [101., 102., 103.])
+def test_vm_receipt_timing_does_not_reclassify_or_replay_original(
+        tmp_path, registered, monkeypatch, executor, arrival):
+    boot = host_clock.boot_id()
+    clock = [100.]
+    monkeypatch.setattr(host_clock, "boottime", lambda: clock[0])
+    config, adapter, backend, prepared, accepted = case(tmp_path, registered, dict(
+        container_boot_id="vm", research_deadline=dict(boot_id=boot, at_boottime=102.),
+        collection_deadline=dict(boot_id=boot, at_boottime=150.)), executor=executor)
+    call = prepared.name
+    dispatch(adapter, prepared, accepted)
+    clock[0] = arrival
+    assert adapter.status_details(call)["state"] == "running"
+    backend.terminal(call)
+    scientific_files(backend)
+    assert adapter.lookup_submission(prepared) == (call, "succeeded")
+    directory = adapter.records.directory(call)
+    raw = (directory / "terminal.json").read_bytes()
+    assert json.loads(raw).get("host_cutoff_observation") == ("late" if arrival >= 102. else None)
+    assert "host_cutoff_observation" not in backend.native[call]
+    clock[0] = 120.
+    details = adapter.status_details(call)
+    assert details["state"] == "succeeded" and details["returncode"] == 0
+    observed = e.record_observation(config, adapter, call)
+    assert observed["status"] == "known_success"
+    for view in (details, observed["public_result"]):
+        assert ("Response timing alone" in view.get("note", "")) is (arrival >= 102.)
+    assert (directory / "stdout.raw").read_bytes() == backend.files["control/stdout.raw"]
+    assert e.reconcile_saved_observation(config, adapter, call) == observed
+    assert (directory / "terminal.json").read_bytes() == raw
+    assert len(backend.launches) == 1 and not backend.cancels
+
+
+def test_container_response_cannot_forge_host_clock_observation(tmp_path, registered):
+    _, adapter, backend, prepared, accepted = case(tmp_path, registered)
+    dispatch(adapter, prepared, accepted)
+    backend.terminal(prepared.name)
+    backend.native[prepared.name]["host_cutoff_observation"] = "late"
+    with pytest.raises(e.IntegrityError, match="host clock observation"):
+        adapter.status_details(prepared.name)
+    assert not (adapter.records.directory(prepared.name) / "terminal.json").exists()
+
+
+def test_unavailable_host_boot_preserves_terminal_until_same_call_collection(
+        tmp_path, registered, monkeypatch):
+    boot = host_clock.boot_id()
+    now = host_clock.boottime()
+    config, adapter, backend, prepared, accepted = case(tmp_path, registered, dict(
+        container_boot_id="vm", research_deadline=dict(boot_id=boot, at_boottime=now + 10),
+        collection_deadline=dict(boot_id=boot, at_boottime=now + 60)))
+    call = prepared.name
+    dispatch(adapter, prepared, accepted)
+    backend.terminal(call, "failed")
+    scientific_files(backend)
+
+    def unavailable():
+        raise PermissionError("private boot context")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(host_clock, "boot_id", unavailable)
+        assert adapter.status_details(call)["state"] == "failed"
+        result = adapter.result(call)
+        assert result["native_state"] == "failed" and result["returncode"] == -15
+        assert "host clock was unavailable" in result["note"]
+        assert "PermissionError" in result["public_error"]["diagnostic"]
+        assert "private boot context" not in json.dumps(result)
+        assert not backend.reads
+    assert len(adapter.collect_original(call)) == 4
+    observed = e.record_observation(config, adapter, call)
+    assert observed["status"] == "known_failed"
+    assert "host clock was unavailable" in observed["public_result"]["note"]
+    assert e.reconcile_saved_observation(config, adapter, call) == observed
+    assert len(backend.launches) == 1 and not backend.cancels
 
 
 def test_protected_probe_signal_preserves_known_failure_and_cleanup():
@@ -406,6 +552,8 @@ def test_protected_probe_signal_preserves_known_failure_and_cleanup():
         cleanup_confirmed=True))["public_error"]
     assert feedback["returncode"] == -31 and feedback["cleanup_confirmed"] is True
     assert "SIGSYS" in feedback["diagnostic"]
+    assert "whether the entry script ran" in feedback["diagnostic"]
+    assert "No unprotected retry" in feedback["diagnostic"]
     assert not HarborExecution._terminal_feedback(dict(reason="exited", returncode=-31))
 
 

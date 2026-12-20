@@ -22,7 +22,8 @@ from scidiscovery.research_loop.experiment_client import frozen_code_directory_c
 from scidiscovery.research_loop.local_experiments import LocalExecution, RESULT_SCHEMA, artifact_directory
 
 from .config import configure, validate
-from .docker_backend import BackendError, DockerBackend, FileMissing, FileInvalid, LaunchDeadlineReached
+from .docker_backend import (BackendError, DockerBackend, FileMissing, FileInvalid,
+    FinalClockSampleFailed, LaunchDeadlineReached)
 from .runner import validate_review_probe_candidate
 
 
@@ -32,7 +33,19 @@ _RESULT_DECLARATION_BYTES = e.MAX_BYTES
 _TERMINAL = frozenset({"succeeded", "failed", "cancelled"})
 _STATES = _TERMINAL | {"submitted", "running", "cancelling", "unknown"}
 _LAUNCH_CUTOFF = "deadline_before_launch"
+_CLOCK_FAILURE = "vm_clock_before_launch"
+_HOST_REFUSALS = (_LAUNCH_CUTOFF, _CLOCK_FAILURE)
 _LAUNCH_DIAGNOSTIC = "Host dispatch deadline reached before sending the runner launch command. No experiment process started."
+_VM_TIMING_NOTES = {
+    "late": "The host observed this VM response at or after its execution cutoff. Response timing alone cannot establish when execution stopped.",
+    "boot_changed": "The host boot changed. This VM response cannot be timed against the original host cutoff.",
+    "unavailable": "The host clock was unavailable when observing this VM response. Execution timing remains unconfirmed.",
+}
+
+
+def _timed_note(native, note):
+    observation = native.get("host_cutoff_observation")
+    return note if observation is None else (note + " " + _VM_TIMING_NOTES[observation]).strip()
 
 
 class CollectionBootChanged(TimeoutError):
@@ -304,6 +317,11 @@ class DockerExecution:
             raise e.IntegrityError("Original native terminal binding changed")
         if "host_refused_at_boottime" in intent and value.get("reason") != _LAUNCH_CUTOFF:
             raise e.IntegrityError("Native terminal contradicts the original host dispatch refusal")
+        if "host_cutoff_observation" in value and ("container_boot_id" not in self.config
+                or "execution_deadline" not in intent or "launch_sent" in value
+                or not isinstance(value["host_cutoff_observation"], str)
+                or value["host_cutoff_observation"] not in _VM_TIMING_NOTES):
+            raise e.IntegrityError("Invalid original VM cutoff observation")
 
     def _refresh_native(self, facts):
         """Refresh only at a state/submission writer boundary, never acceptance."""
@@ -326,24 +344,45 @@ class DockerExecution:
             raise e.IntegrityError("Original native container identity changed")
         if value["state"] in _TERMINAL and (value.get("cleanup_confirmed") is not True or not identity):
             raise e.IntegrityError("Native terminal lacks confirmed original writer shutdown")
-        if value.get("reason") == _LAUNCH_CUTOFF and (
+        if value.get("reason") in _HOST_REFUSALS and (
                 value["state"] != "failed" or value.get("launch_sent") is not False
                 or value.get("returncode") is not None or value.get("started_at") is not None
                 or identity != dict(container_id=self.config["container_id"])):
             raise e.IntegrityError("Original host launch refusal contradicts native execution facts")
+        if value.get("reason") == _CLOCK_FAILURE and ("container_boot_id" not in self.config
+                or not isinstance(value.get("clock_diagnostic"), str) or not value["clock_diagnostic"]):
+            raise e.IntegrityError("Invalid original host clock refusal")
 
     def _retain_native(self, facts, value):
         self._validate_native(value, facts.accepted["call_id"])
-        if value.get("reason") == _LAUNCH_CUTOFF or "launch_sent" in value:
+        if value.get("reason") in _HOST_REFUSALS or "launch_sent" in value:
             raise e.IntegrityError("Container response cannot assert a host launch refusal")
+        if "host_cutoff_observation" in value:
+            raise e.IntegrityError("Container response cannot assert a host clock observation")
+        bound = facts.intent.get("execution_deadline")
+        if "container_boot_id" in self.config and bound is not None:
+            # Observe receipt time, never infer exit time from transport delay
+            # or compare UTC timestamps from two different kernels.
+            try:
+                if host_clock.boot_id() != bound["boot_id"]:
+                    value = dict(value, host_cutoff_observation="boot_changed")
+                elif host_clock.boottime() >= bound["at_boottime"]:
+                    value = dict(value, host_cutoff_observation="late")
+            except OSError:
+                value = dict(value, host_cutoff_observation="unavailable")
         if value["state"] not in _TERMINAL:
             return value
         return self._publish_terminal(facts, value)
 
-    def _refuse_launch(self, facts):
-        return self._publish_terminal(facts, dict(call_id=facts.accepted["call_id"], state="failed",
+    def _refuse_launch(self, facts, clock_error=None):
+        terminal = dict(call_id=facts.accepted["call_id"], state="failed",
             reason=_LAUNCH_CUTOFF, launch_sent=False, returncode=None, cleanup_confirmed=True,
-            native_identity=dict(container_id=self.config["container_id"])))
+            native_identity=dict(container_id=self.config["container_id"]))
+        if clock_error is not None:
+            terminal.update(reason=_CLOCK_FAILURE, clock_diagnostic=e._diagnostic(clock_error,
+                "Final VM clock check failed before launch. No experiment process started.",
+                config=self.config, detail=True))
+        return self._publish_terminal(facts, terminal)
 
     def _publish_terminal(self, facts, value):
         accepted = facts.accepted
@@ -379,11 +418,15 @@ class DockerExecution:
         reason = native.get("reason")
         if reason == "probe_sigsys":
             code = "probe_sigsys"
-            diagnostic = ("The protected probe received SIGSYS. Check the native Linux syscall ABI and "
-                "seccomp support, especially for emulated amd64. No unprotected retry was attempted.")
+            diagnostic = ("The protected probe process received SIGSYS. This signal alone does not establish "
+                "the cause or whether the entry script ran. Check the Linux syscall ABI and seccomp support "
+                "on the original runtime, especially for emulated amd64. No unprotected retry was attempted.")
         elif reason == _LAUNCH_CUTOFF:
             code = "execution_time_limit"
             diagnostic = _LAUNCH_DIAGNOSTIC
+        elif reason == _CLOCK_FAILURE:
+            code = _CLOCK_FAILURE
+            diagnostic = native["clock_diagnostic"]
         elif reason == "timeout":
             code = "execution_time_limit"
             diagnostic = "The original experiment reached its execution deadline. Available outputs remain retained; query or collect this same call without relaunching it."
@@ -498,6 +541,8 @@ class DockerExecution:
                 # Only the first dispatch owner can attest that launch was
                 # never sent. A missing response or runner cannot prove this.
                 state = self._refuse_launch(facts)["state"]
+            except FinalClockSampleFailed as error:
+                state = self._refuse_launch(facts, error)["state"]
             else:
                 state = self._retain_native(facts, value)["state"]
             return self.records.bind_external(submission.name, submission.name, state)
@@ -530,6 +575,8 @@ class DockerExecution:
             diagnostic = self._collection_feedback(accepted)
             if diagnostic is not None and not (self.records.directory(call_id) / "completed.json").exists():
                 result["note"] = diagnostic["note"]
+        if "host_cutoff_observation" in native:
+            result["note"] = _timed_note(native, result.get("note", ""))
         return result
 
     @e.record_effect
@@ -563,7 +610,11 @@ class DockerExecution:
         deadline = self.config.get("collection_deadline")
         if deadline is None:
             return time.time, self.config.get("deadline_epoch")
-        if host_clock.boot_id() != deadline["boot_id"]:
+        try:
+            boot = host_clock.boot_id()
+        except OSError as error:
+            raise BackendError("Original collection boot identity unavailable (" + type(error).__name__ + ")") from error
+        if boot != deadline["boot_id"]:
             raise CollectionBootChanged("Original trial collection clock belongs to another boot")
         return host_clock.boottime, deadline["at_boottime"]
 
@@ -614,12 +665,13 @@ class DockerExecution:
         context = storage.Deadline(seconds)
         inventory = storage.Inventory(self.config.get("storage_policy"), context=context)
         retained = {}
-        refused = native.get("reason") == _LAUNCH_CUTOFF
+        refused = native.get("reason") in _HOST_REFUSALS
         if refused:
+            diagnostic = native["clock_diagnostic"] if native["reason"] == _CLOCK_FAILURE else _LAUNCH_DIAGNOSTIC
             # The local projection protocol retains both streams. Only the
             # host dispatcher produced a diagnostic; no runner logs exist.
             logs = []
-            for name, data in (("stdout", b""), ("stderr", (_LAUNCH_DIAGNOSTIC + "\n").encode())):
+            for name, data in (("stdout", b""), ("stderr", (diagnostic + "\n").encode())):
                 self._collection_remaining(context, total_deadline)
                 inventory.entry()
                 inventory.file(len(data))
@@ -728,9 +780,10 @@ class DockerExecution:
             returncode=native.get("returncode"), outputs=outputs, result=result, proofs=proofs,
             note="Observed original task-container execution and declared results; scientific validity remains unqualified.")
         if refused:
-            completed["note"] = _LAUNCH_DIAGNOSTIC + " The retained streams are from the host dispatcher."
+            completed["note"] = diagnostic + " The retained streams are from the host dispatcher."
         elif debug_probe:
             completed["note"] = "Observed original debug-probe execution; only stdout and stderr are retained."
+        completed["note"] = _timed_note(native, completed["note"])
         if "timeout_seconds" in accepted:
             completed["timeout_seconds"] = accepted["timeout_seconds"]
         if "reason" in native:
@@ -798,13 +851,14 @@ class DockerExecution:
         native = self._native(facts)
         if native["state"] not in _TERMINAL:
             return dict(call_id=call_id, status="unknown", native_state=native["state"],
-                note="Original execution has no confirmed terminal returncode and descendant-cleanup receipt; reconcile this same call without relaunch."
-                    + (" Native observation: " + redact(native["reason"])[:240] if isinstance(native.get("reason"),str) else ""))
+                note=_timed_note(native,
+                    "Original execution has no confirmed terminal returncode and descendant-cleanup receipt; reconcile this same call without relaunch."
+                    + (" Native observation: " + redact(native["reason"])[:240] if isinstance(native.get("reason"),str) else "")))
         facts = replace(facts, terminal=native)
         diagnostic = self._collection_feedback(accepted)
         if diagnostic is not None and not retry_collection:
             return dict(call_id=call_id, status="unknown", native_state=native["state"],
-                returncode=native.get("returncode"), note=diagnostic["note"],
+                returncode=native.get("returncode"), note=_timed_note(native, diagnostic["note"]),
                 **(dict(public_error=diagnostic["public_error"]) if "public_error" in diagnostic else {}))
         # A native terminal marker alone cannot finish collection while another
         # host writer owns file transfer and publication.
@@ -831,12 +885,12 @@ class DockerExecution:
                     atomic_json(self.records.directory(call_id) / self._record_name("collection-diagnostic.json"),
                         dict(call_id=call_id, scope=accepted["scope"], code=code, note=note, public_error=public_error))
                     return dict(call_id=call_id, status="unknown", native_state=native["state"],
-                        returncode=native.get("returncode"), note=note, public_error=public_error)
+                        returncode=native.get("returncode"), note=_timed_note(native, note), public_error=public_error)
         except BlockingIOError as error:
             note = e._diagnostic(error, "Original output collection still owns its writer lease; retry this exact call",
                 config=self.config, detail=True)
             return dict(call_id=call_id, status="unknown", native_state=native["state"],
-                returncode=native.get("returncode"), note=note,
+                returncode=native.get("returncode"), note=_timed_note(native, note),
                 public_error=dict(code=type(error).__name__, diagnostic=note, terminal_observed=True))
 
     @e.record_effect

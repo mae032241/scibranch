@@ -207,6 +207,10 @@ acquire_execution_slot() {
 if [[ -n ${execution_boot_id-} ]]; then
   clock_deadline=$((${execution_deadline_seconds:-$deadline_seconds} * 100))
   clock_deadline=${execution_deadline_centiseconds:-$clock_deadline}
+  if [[ ( "$operation" == supervise || "$operation" == execute ) && -n ${3-} ]]; then
+    [[ "$3" =~ ^[0-9]+$ ]] || exit 5
+    if (( $3 < clock_deadline )); then clock_deadline=$3; fi
+  fi
 else
   clock_deadline=${deadline_centiseconds:-$((deadline_seconds * 100))}
 fi
@@ -249,7 +253,11 @@ case "$operation" in
   execute)
     # This operation runs inside the original finite science process group,
     # after the execution slot is acquired, with its deadline and cancellation.
-    project_workspace || { printf '%s\n' 'Workspace projection failed.' >&2; exit 1; }
+    if [[ -n ${workspace_projection_source-} ]]; then
+      project_workspace || { printf '%s\n' 'Workspace projection failed.' >&2; exit 1; }
+    fi
+    refresh_remaining
+    (( remaining > 0 )) || exit 124
     exec "${science_argv[@]}" ;;
   status|cancel) report_call ;;
   launch)
@@ -260,7 +268,7 @@ case "$operation" in
     # A durable one-time claim survives any uncertain Docker reply. Neither
     # status nor an existing claim can start another scientific process.
     if mkdir "$control/launched" 2>/dev/null; then
-      setsid /bin/bash "$0" supervise "$root" </dev/null >/dev/null 2>&1 &
+      setsid /bin/bash "$0" supervise "$root" "${3-}" </dev/null >/dev/null 2>&1 &
     fi
     for ((i=0; i<40; i++)); do
       [[ -f "$control/supervisor.pid" || -f "$control/terminal.json" || -f "$control/unresolved.json" ]] && break
@@ -311,8 +319,8 @@ case "$operation" in
       # setsid gives this original command its own process group.
       printf -v remaining_seconds '%d.%02d' "$((remaining / 100))" "$((remaining % 100))"
       command_argv=("${science_argv[@]}")
-      if [[ -n ${workspace_projection_source-} ]]; then
-        command_argv=(/bin/bash "$control/runner.sh" execute "$root")
+      if [[ -n ${workspace_projection_source-} || -n ${3-} ]]; then
+        command_argv=(/bin/bash "$control/runner.sh" execute "$root" "$clock_deadline")
       fi
       setsid timeout --signal=TERM --kill-after=1s "${remaining_seconds}s" "${command_argv[@]}" \
         > "$control/stdout.pipe" 2> "$control/stderr.pipe" & science=$!
@@ -705,14 +713,19 @@ def _restrict_review_probe_metadata():
         raise OSError(ctypes.get_errno(), "review probe metadata protection unavailable")
 
 
-def _execution_clock(request):
+def _execution_clock(request, vm_cutoff=None):
     """Bind the native clock once; an unmatched host boot grants no execution."""
     bound = request.get("execution_deadline")
     if bound is None:
         return time.time, request["deadline_epoch"]
     if Path("/proc/sys/kernel/random/boot_id").read_text().strip() != bound["boot_id"]:
         raise ValueError("Original research cutoff belongs to another native boot; no execution was started")
-    return lambda: time.clock_gettime(time.CLOCK_BOOTTIME), bound["at_boottime"]
+    deadline = bound["at_boottime"]
+    if vm_cutoff is not None:
+        if not math.isfinite(vm_cutoff) or vm_cutoff <= 0:
+            raise ValueError("invalid VM launch cutoff")
+        deadline = min(deadline, vm_cutoff)
+    return lambda: time.clock_gettime(time.CLOCK_BOOTTIME), deadline
 
 
 def prepare(call_root, request):
@@ -789,19 +802,24 @@ def status(call_root):
     return base
 
 
-def launch(call_root):
+def launch(call_root, vm_cutoff=None):
     control = Path(call_root) / "control"
     request = read_json(control / "request.json")
     validate_request(request)
-    _execution_clock(request)  # No launch claim or process on a different boot.
+    _, deadline = _execution_clock(request, vm_cutoff)  # No claim on a different boot.
     fd = os.open(control / "launch.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         # A query never takes this lock. Only exact-call launchers serialize.
         fcntl.flock(fd, fcntl.LOCK_EX)
         if not (control / "launch.json").exists():
-            atomic_json(control / "launch.json", dict(call_id=request["call_id"], claimed_at=time.time()))
+            claim = dict(call_id=request["call_id"], claimed_at=time.time())
+            arguments = []
+            if vm_cutoff is not None:
+                claim["vm_cutoff"] = deadline
+                arguments = ["--vm-cutoff", str(deadline)]
+            atomic_json(control / "launch.json", claim)
             subprocess.Popen([sys.executable, "-B", str(Path(__file__).absolute()),
-                              "_supervise", "--call-root", str(call_root)],
+                              "_supervise", "--call-root", str(call_root), *arguments],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
         # Native startup is bounded and does not hold a host Docker client open
@@ -879,15 +897,19 @@ def _reap_adopted():
             return
 
 
-def _execute(call_root):
+def _execute(call_root, timeout_fd, vm_cutoff=None):
+    # Only the bootstrap can report a missed gate. Authored code can also
+    # exit 124 but never inherits this descriptor across exec.
+    os.set_inheritable(timeout_fd, False)
     control = Path(call_root) / "control"
     request = read_json(control / "request.json")
-    clock, deadline = _execution_clock(request)
+    clock, deadline = _execution_clock(request, vm_cutoff)
     deadline_monotonic = time.monotonic() + max(0., deadline - clock())
     # No authored instruction executes before its exact PID/start identity is
     # durable and the supervisor releases this bounded gate.
     while not (control / "execute.json").exists():
         if clock() >= deadline or time.monotonic() >= deadline_monotonic:
+            os.write(timeout_fd, b"T")
             return 124
         time.sleep(.01)
     gate = read_json(control / "execute.json")
@@ -898,12 +920,21 @@ def _execute(call_root):
     os.close(fd)
     os.chdir(Path(call_root) / "work")
     if "review_probe_candidate" in request:
-        verify_review_probe_candidate(call_root, "candidate", request["review_probe_candidate"],
-            deadline_monotonic=deadline_monotonic)
+        try:
+            verify_review_probe_candidate(call_root, "candidate", request["review_probe_candidate"],
+                deadline_monotonic=deadline_monotonic)
+        except TimeoutError:
+            if time.monotonic() < deadline_monotonic:
+                raise
+            os.write(timeout_fd, b"T")
+            return 124
     if "workspace_projection" in request:
         project_workspace(Path(call_root) / "work", request["workspace_projection"])
     if "review_probe_candidate" in request or request.get("extract_probe") is True:
         _restrict_review_probe_writes(Path(call_root) / "work")
+    if clock() >= deadline or time.monotonic() >= deadline_monotonic:
+        os.write(timeout_fd, b"T")
+        return 124
     argv = request["python_argv"] + [entry] + request["arguments"]
     os.execv(argv[0], argv)
 
@@ -939,13 +970,13 @@ def _acquire_execution_slot(call_root, request, clock, deadline, deadline_monoto
         raise
 
 
-def supervise(call_root):
+def supervise(call_root, vm_cutoff=None):
     control = Path(call_root) / "control"
     request = read_json(control / "request.json")
     validate_request(request)
     started = time.time()
     started_monotonic = time.monotonic()
-    clock, deadline = _execution_clock(request)
+    clock, deadline = _execution_clock(request, vm_cutoff)
     deadline_monotonic = time.monotonic() + max(0., deadline - clock())
     identity = dict(call_id=request["call_id"], container_id=request.get("container_id"),
                     started_at=started, supervisor=process_identity(os.getpid()))
@@ -957,6 +988,7 @@ def supervise(call_root):
     reason, cleanup_confirmed, returncode = "runner_error", False, None
     cleanup_started = None
     execution_lock = None
+    timeout_reader = None
     try:
         _subreaper()
         atomic_json(control / "identity.json", identity)
@@ -972,11 +1004,17 @@ def supervise(call_root):
         elif clock() >= deadline or time.monotonic() >= deadline_monotonic:
             reason, cleanup_confirmed = "timeout", True
         else:
-            child = subprocess.Popen([sys.executable, "-B", str(Path(__file__).absolute()),
-                                      "_execute", "--call-root", str(call_root)],
-                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                     cwd=Path(call_root) / "work", start_new_session=True, close_fds=True,
-                                     pass_fds=(execution_lock,))
+            arguments = [] if vm_cutoff is None else ["--vm-cutoff", str(deadline)]
+            timeout_reader, timeout_writer = os.pipe()
+            try:
+                child = subprocess.Popen([sys.executable, "-B", str(Path(__file__).absolute()),
+                                          "_execute", "--call-root", str(call_root),
+                                          "--timeout-fd", str(timeout_writer), *arguments],
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                         cwd=Path(call_root) / "work", start_new_session=True, close_fds=True,
+                                         pass_fds=(execution_lock, timeout_writer))
+            finally:
+                os.close(timeout_writer)
             identity["science"] = process_identity(child.pid)
             atomic_json(control / "identity.json", identity)
             atomic_json(control / "execute.json", dict(call_id=request["call_id"]))
@@ -1018,6 +1056,8 @@ def supervise(call_root):
                     sizes[name] += len(raw)
                 if cleanup_confirmed and not selector.get_map():
                     break
+            if reason == "exited" and returncode == 124 and os.read(timeout_reader, 1) == b"T":
+                reason = "timeout"
     except BaseException:
         # Retain unknown cleanup on an internal failure. The exact Harbor
         # owner can quarantine/stop the original container; never fake exit 0.
@@ -1041,6 +1081,8 @@ def supervise(call_root):
         reason = "runner_error"
     finally:
         selector.close()
+        if timeout_reader is not None:
+            os.close(timeout_reader)
         for name in ("stdout", "stderr"):
             stream = getattr(child, name, None)
             if stream is not None:
@@ -1095,14 +1137,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("operation", choices=("launch", "status", "cancel", "read-file", "_supervise", "_execute"))
     parser.add_argument("--call-root", required=True)
+    parser.add_argument("--vm-cutoff", type=float)
+    parser.add_argument("--timeout-fd", type=int)
     parser.add_argument("--relative")
     parser.add_argument("--max-bytes", type=int)
     args = parser.parse_args(argv)
     try:
         if args.operation == "_supervise":
-            return supervise(args.call_root)
+            return supervise(args.call_root, args.vm_cutoff)
         if args.operation == "_execute":
-            return _execute(args.call_root)
+            return _execute(args.call_root, args.timeout_fd, args.vm_cutoff)
         if args.operation == "read-file":
             try:
                 return stream_file(args.call_root, args.relative, args.max_bytes)
@@ -1112,7 +1156,10 @@ def main(argv=None):
                 if error.errno in (errno.ELOOP, errno.ENOTDIR):
                     return 5
                 raise
-        value = {"launch": launch, "status": status, "cancel": cancel}[args.operation](args.call_root)
+        if args.operation == "launch":
+            value = launch(args.call_root, args.vm_cutoff)
+        else:
+            value = {"status": status, "cancel": cancel}[args.operation](args.call_root)
         print(json.dumps(value, allow_nan=False, sort_keys=True))
         return 0
     except FileNotFoundError:

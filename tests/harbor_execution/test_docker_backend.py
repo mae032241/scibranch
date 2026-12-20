@@ -132,13 +132,15 @@ def test_launch_keeps_earliest_original_dispatch_host_and_research_cutoffs(
 
 
 @pytest.mark.parametrize("runner_mode", ["python", "shell"])
-def test_vm_cutoff_charges_clock_transport_and_uses_only_container_boot(tmp_path, monkeypatch, runner_mode):
+@pytest.mark.parametrize("uptime,limit", [("500.50", 501.0), ("502.00", 501.5)])
+def test_vm_cutoff_charges_clock_transport_and_uses_only_container_boot(
+        tmp_path, monkeypatch, runner_mode, uptime, limit):
     monkeypatch.setattr(host_clock, "boot_id", lambda: "host")
-    times = iter([100., 100.25, 101., 101.99])
+    times = iter([100., 100.25, 101., 101.25, 101.5, 101.99])
     monkeypatch.setattr(host_clock, "boottime", lambda: next(times))
     transport = FakeTransport([{"Id": CONTAINER, "State": {"Running": True}},
         (0, b"vm\n500.50 998.72\n", b""), {"created": True},
-        (0, b"", b""), (0, b"", b""), _state()])
+        (0, b"", b""), (0, b"", b""), (0, f"vm\n{uptime} 998.72\n".encode(), b""), _state()])
     monkeypatch.setattr(module, "run_bounded", transport)
     backend = module.DockerBackend(_config(runner_mode=runner_mode, container_boot_id="vm",
         research_deadline=dict(boot_id="host", at_boottime=102.),
@@ -151,9 +153,36 @@ def test_vm_cutoff_charges_clock_transport_and_uses_only_container_boot(tmp_path
     prepare = transport.commands[2][0]
     request = next(json.loads(part) for part in prepare if part.startswith('{"call_id":'))
     assert request["execution_deadline"] == dict(boot_id="vm", at_boottime=501.5)
+    assert transport.commands[-2][0] == probe
+    assert transport.commands[-2][1]["timeout"] == .75
+    launch = transport.commands[-1][0]
     if runner_mode == "shell":
         assert prepare[-1] == "vm"
         assert "execution_deadline_centiseconds=50150" in prepare[-2]
+        assert launch[-1] == str(int(limit * 100))
+    else:
+        assert launch[-2:] == ["--vm-cutoff", str(limit)]
+
+
+@pytest.mark.parametrize("sample,reason", [
+    (b"rebooted\n80.00 4.20", "boot changed"),
+    (b"vm\n500.50 998.72", "cutoff reached during container clock sampling")])
+def test_vm_pause_or_reboot_during_final_sample_preserves_claim_without_launch(
+        tmp_path, monkeypatch, sample, reason):
+    monkeypatch.setattr(host_clock, "boot_id", lambda: "host")
+    times = iter([100., 100., 101., 101.25, 102.])
+    monkeypatch.setattr(host_clock, "boottime", lambda: next(times))
+    transport = FakeTransport([{"Id": CONTAINER, "State": {"Running": True}},
+        (0, b"vm\n500.50 998.72\n", b""), {"created": True},
+        (0, b"", b""), (0, b"", b""), (0, sample, b"")])
+    monkeypatch.setattr(module, "run_bounded", transport)
+    backend = module.DockerBackend(_config(container_boot_id="vm",
+        research_deadline=dict(boot_id="host", at_boottime=102.),
+        collection_deadline=dict(boot_id="host", at_boottime=150.)))
+    with pytest.raises(module.BackendError, match=reason):
+        backend.launch("call-1", tmp_path, "entry.py", [], deadline_epoch=time.time() + 30)
+    assert sum("cp" in cmd for cmd, _ in transport.commands) == 2
+    assert not any("launch" in cmd for cmd, _ in transport.commands)
 
 
 @pytest.mark.parametrize("runner_mode", ["python", "shell"])
@@ -513,6 +542,65 @@ def _native_terminal(invoke):
             return state
         time.sleep(.03)
     pytest.fail("native supervisor did not finish its original bounded call")
+
+
+def _vm_launch(tmp_path, runner_mode, *, stage):
+    from docker_execution import runner
+
+    invoke, root, marker, request = _native_queue_call(tmp_path, runner_mode)
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    now = time.clock_gettime(time.CLOCK_BOOTTIME)
+    request["execution_deadline"] = dict(boot_id=boot, at_boottime=now + 30)
+    path = root / "control/request.json"
+    runner.atomic_json(path, request)
+    if runner_mode == "shell":
+        with (root / "control/request.sh").open("a") as settings:
+            settings.write(f"execution_boot_id={boot}\nexecution_deadline_centiseconds={int((now + 30) * 100)}\n")
+            if stage == "entry":
+                settings.write('if [[ "$operation" == execute ]]; then execution_deadline_centiseconds=1; fi\n')
+    backend = module.DockerBackend(_config(container_root=str(tmp_path),
+        python_argv=[sys.executable], runner_mode=runner_mode))
+    if runner_mode == "python":
+        source = Path(runner.__file__).read_text()
+        if stage == "entry":
+            # Force the child clock past the deadline after the supervisor
+            # releases its gate. The supervisor clock still has ample time.
+            gate = '    gate = read_json(control / "execute.json")'
+            assert source.count(gate) == 1
+            source = source.replace(gate, gate + "\n    deadline = 0.")
+        (root / "control/runner.py").write_text(source)
+        if stage == "author":
+            with (root / "code/entry.py").open("a") as script:
+                script.write("raise SystemExit(124)\n")
+    limit = now - .01 if stage == "launch" else now + 8
+    option = [str(int(limit * 100))] if runner_mode == "shell" else ["--vm-cutoff", str(limit)]
+    command = backend._runner("call-1", "launch", *option)
+    try:
+        subprocess.run(command[command.index(CONTAINER) + 1:], check=True, timeout=4, capture_output=True)
+        terminal = _native_terminal(invoke)
+        assert terminal["state"] == "failed" and terminal["cleanup_confirmed"] is True
+        assert marker.exists() is (stage == "author")
+        assert runner.read_json(path) == request
+        return terminal
+    finally:
+        invoke("cancel")
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux task-container BOOTTIME")
+@pytest.mark.parametrize("runner_mode", ["python", "shell"])
+def test_native_vm_launch_enforces_tighter_limit_without_changing_request(tmp_path, runner_mode):
+    terminal = _vm_launch(tmp_path, runner_mode, stage="launch")
+    assert terminal["reason"] == "timeout"
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux task-container BOOTTIME")
+@pytest.mark.parametrize("runner_mode,stage", [("python", "entry"), ("shell", "entry"), ("python", "author")])
+def test_vm_guard_at_exec_boundary(tmp_path, runner_mode, stage):
+    terminal = _vm_launch(tmp_path, runner_mode, stage=stage)
+    assert terminal["returncode"] == 124
+    assert terminal["reason"] == ("exited" if stage == "author" else "timeout")
 
 
 @pytest.mark.process_e2e
