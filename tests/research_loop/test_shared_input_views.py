@@ -869,6 +869,28 @@ def test_input_plan_preserves_selection_without_mount_or_host_aliases(layout, pa
         assert mounted['mappings'][str(row.destination)] == row.source
 
 
+def test_projected_parent_original_is_current_but_history_stays_navigation():
+    direct = dict(path='inputs/parents/001/conclusion.json')
+    raw = dict(path='inputs/parents/001/scientific-original.json', kind='scientific_original')
+    older = dict(raw, path='inputs/history/nodes/002/scientific-original.json')
+    job = dict(direct_refs=[direct], history=dict(inputs=[raw, older]))
+    assert list(views._input_rows(job)) == [(direct, False), (raw, False), (older, True)]
+
+
+@pytest.mark.parametrize('private', [True, False])
+def test_current_parent_original_keeps_private_canonical_protection(layout, private):
+    root, work, source, alias, canonical = layout
+    job = history_job(root)
+    logical = 'inputs/parents/001/scientific-original.json'
+    job['history']['inputs'] = [dict(path=logical, source=str(canonical),
+        size_bytes=canonical.stat().st_size, kind='scientific_original')]
+    facts = views.load_source_facts(root, job, work)
+    mounted = views.load_mount_facts(root, job, work, source_facts=facts, private=private)
+    assert mounted['mappings'][str(work / logical)] == canonical
+    assert (str(canonical) in mounted['mappings']) is private
+    assert mounted['mappings'][str(alias)] == alias
+
+
 def test_input_plan_refuses_conflicting_or_escaping_entries(layout):
     root, work, source, *_ = layout
     facts = views.load_source_facts(root, history_job(root), work)

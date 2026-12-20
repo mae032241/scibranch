@@ -756,6 +756,10 @@ def _input_rows(job):
         *job.get('direct_refs', []), *job.get('direct_materials', []),
         *job.get('history', {}).get('execution_recovery_materials', []),
         *[item['material'] for item in job.get('selected_inputs', [])]]}
+    # A projected parent's raw original is selected alongside conclusion.json,
+    # even though its descriptor is carried in the history list.
+    current.update(row['path'] for row in history.values()
+                   if row.get('kind') == 'scientific_original' and row['path'].startswith('inputs/parents/'))
     # The previous assessment is stored alongside history navigation, but
     # the handoff selects its exact original, including across a fork.
     previous = job.get('assessment_handoff', {}).get('previous_a')
@@ -782,6 +786,7 @@ def load_source_facts(root, job, work, *, target_work=None, native=None, input_p
     # mount. Navigation pages keep their existing non-original path semantics.
     from . import originals
     projections = set()
+    parent_originals = {}
     darwin_parents = sys.platform == 'darwin' and job.get('direct_refs')
     if darwin_parents:
         from . import accepted_budget, contracts as c, mac_input_view
@@ -796,14 +801,22 @@ def load_source_facts(root, job, work, *, target_work=None, native=None, input_p
         for row in job['direct_refs']:
             name = originals.relative(row['path'])
             step = int(Path(name).parts[2])
-            source, projected = originals.load_parent_display(task, job, row, producer=producers.get(step), context=context)
+            source, original = originals.load_parent_display(task, job, row, producer=producers.get(step), context=context)
             if native['intent'].get('author_context_version') != 1:
                 mac_input_view.verify_material(root, work, work / name, source, preparing=True)
             material_paths[name] = source
-            if projected:
+            if original is not None:
                 projections.add(work / name)
+                parent_originals[str(Path(name).with_name('scientific-original.json'))] = original
     for row, historical in _input_rows(job):
         if row['path'] in material_paths or historical:continue
+        if row['path'] in parent_originals:
+            raw, proof = parent_originals[row['path']]
+            if (row.get('source') not in (str(raw), proof['path'])
+                    or row.get('size_bytes') != proof['size_bytes']):
+                raise ValueError('Parent original differs from its accepted original')
+            material_paths[row['path']] = raw
+            continue
         material_paths[row['path']]=originals.material_path(root,
             dict(row,source=row.get('source',str(work/originals.relative(row['path'])))))
     author = None
@@ -1208,12 +1221,14 @@ def _load_mount_facts(root, job, work, *, target_work=None, mounts=(), private=F
     plan = input_plan_from_facts(sources, code_mounts=code_mounts)
     declared = {str(entry.destination): entry.source for entry in plan}
     mappings.update(declared)
-    historical_sources = {entry.source for entry in plan if entry.historical}
     protected_sources.extend(entry.source for entry in plan if not entry.historical)
     if private:
-        # The full-host view exposes canonical aliases too. Mount the saved
-        # history paths readonly without reopening their old inode proofs.
-        for source in sorted(historical_sources, key=str):
+        # A projected parent's original needs both workspace hardlink protection
+        # and the canonical read-only binding it had as a history entry.
+        canonical = {entry.source for entry in plan if entry.historical or (
+            entry.kind == 'material' and entry.destination.name == 'scientific-original.json'
+            and entry.destination.parent.parent == target / 'inputs/parents')}
+        for source in sorted(canonical, key=str):
             mappings[str(source)] = source
     # Trusted launchers already verify exact accepted source identities. Their
     # explicit file mappings take priority at this same final overlay seam.

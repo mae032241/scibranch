@@ -253,6 +253,9 @@ def _retire_shm(directory, name, *, unlink):
 def discard_unreleased_marker(directory, accepted):
     """Under the original writer lease, retire only a legacy pre-launch marker."""
     from . import experiments
+    pending = directory / SHM_PENDING
+    if not os.path.lexists(pending):
+        return  # Another writer retired it before we acquired the lease.
     # Older launchers created empty log sinks before the marker. They could
     # not release stdin before durable process publication. Recheck under
     # the lease, distinguishing missing receipts from unreadable ones.
@@ -272,7 +275,6 @@ def discard_unreleased_marker(directory, accepted):
         experiments.read(path, limit=0)
         if not path.stat().st_mode & 0o200:
             raise experiments.IntegrityError('Local output already sealed')
-    pending = directory / SHM_PENDING
     if not re.fullmatch(rb'scid-[0-9a-f]{24}', experiments.read(pending, limit=29)):
         raise experiments.IntegrityError('Invalid unreleased shared memory marker')
     # No process binding exists. Never use this name to unlink an OS object.

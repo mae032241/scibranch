@@ -1,4 +1,5 @@
 """Local Harbor supervisors. No task images, account or model required."""
+import errno
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,25 @@ import time
 import pytest
 
 from harbor_execution import process_guard
+
+
+@pytest.mark.parametrize('reported_errno', [errno.EINVAL, None])
+def test_subreaper_refusal_never_inherits_stale_errno(monkeypatch, reported_errno):
+    from types import SimpleNamespace
+
+    def refuse(*args):
+        if reported_errno is not None:
+            process_guard.ctypes.set_errno(reported_errno)
+        return -1
+
+    monkeypatch.setattr(process_guard.ctypes, 'CDLL', lambda *a, **kw: SimpleNamespace(prctl=refuse))
+    previous = process_guard.ctypes.set_errno(errno.EPERM)
+    try:
+        with pytest.raises(OSError, match='native descendant ownership unavailable') as error:
+            process_guard.subreaper()
+        assert error.value.errno == reported_errno
+    finally:
+        process_guard.ctypes.set_errno(previous)
 
 
 def test_subreaper_requires_no_waitable_children_after_empty_snapshot(monkeypatch):
@@ -393,11 +413,15 @@ def test_reparented_peer_descendants_are_retained_before_signalling(monkeypatch,
     assert tracker.stop(leader, signal.SIGKILL)
 
 
-@pytest.mark.parametrize('runner', ['host_runner', 'process_guard'])
+@pytest.mark.parametrize('runner,phase', [
+    ('host_runner', 'observe'), ('process_guard', 'observe'),
+    ('process_guard', 'stdout'), ('process_guard', 'stderr'),
+])
 @pytest.mark.parametrize('wait_timeout', [False, True])
-def test_host_supervisor_fault_stops_group_and_retained_children(tmp_path, monkeypatch, runner, wait_timeout):
+def test_host_supervisor_fault_stops_group_and_retained_children(tmp_path, monkeypatch, runner, phase, wait_timeout):
     from harbor_execution import host_runner
     from types import SimpleNamespace
+    from unittest.mock import Mock
     events = []
     process = SimpleNamespace(pid=42, returncode=None)
     def wait(timeout):
@@ -409,8 +433,11 @@ def test_host_supervisor_fault_stops_group_and_retained_children(tmp_path, monke
     process.wait = wait
     process.poll = lambda: process.returncode
     process.kill = lambda: events.append('leader-only')
-    def fail():
-        raise RuntimeError('original observation failed')
+    def fail(stage='observe'):
+        raise RuntimeError(f'original {stage} failed')
+    def register(stream, events, name):
+        if name == phase:
+            fail(name)
     def stop(child, number):
         events.append(('peers', number))
         return True
@@ -423,7 +450,7 @@ def test_host_supervisor_fault_stops_group_and_retained_children(tmp_path, monke
     monkeypatch.setattr(host_runner.subprocess, 'Popen', lambda *a, **kw: process)
     monkeypatch.setattr(os, 'killpg', lambda pid, number: events.append(('group', pid, number)))
     receipt = tmp_path/'terminal.json'
-    with pytest.raises(RuntimeError, match='original observation failed'):
+    with pytest.raises(RuntimeError, match=f'original {phase} failed'):
         if runner == 'host_runner':
             host_runner.supervise(['unused'], None, receipt)
         else:
@@ -431,11 +458,14 @@ def test_host_supervisor_fault_stops_group_and_retained_children(tmp_path, monke
             prompt.write_text('')
             args = SimpleNamespace(cwd=tmp_path, stdin=prompt, stdout=tmp_path/'out', stderr=tmp_path/'err',
                 meter=None, token_target=None, deadline_epoch=None, receipt=receipt)
-            process.stdout = process.stderr = SimpleNamespace(fileno=lambda: 10)
+            process.stdout, process.stderr = Mock(), Mock()
             monkeypatch.setattr(os, 'set_blocking', lambda *args: None)
             monkeypatch.setattr(process_guard.selectors, 'DefaultSelector',
-                lambda: SimpleNamespace(register=lambda *args: None, get_map=dict, close=lambda: None))
+                lambda: SimpleNamespace(register=register, get_map=dict, close=lambda: None))
             process_guard.supervise(args, ['unused'])
+    if runner == 'process_guard':
+        process.stdout.close.assert_called_once_with()
+        process.stderr.close.assert_called_once_with()
     assert events.index(('group', 42, signal.SIGKILL)) < events.index('wait')
     assert ('peers', signal.SIGKILL) in events
     record = json.loads(receipt.read_text())

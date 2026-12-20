@@ -30,6 +30,23 @@ def test_host_git_uses_only_fixed_search_paths(monkeypatch, platform):
     assert paths == [expected]
 
 
+@pytest.mark.parametrize('failure', ['missing', 'timeout', 'empty', 'relative'])
+def test_mac_git_shim_rejects_unusable_selection(monkeypatch, failure):
+    monkeypatch.setattr(host_git, 'sys', SimpleNamespace(platform='darwin'))
+    monkeypatch.setattr(shutil, 'which', lambda *a, **kw: '/usr/bin/git')
+    monkeypatch.setattr(os, 'access', lambda path, mode: not os.path.isabs(path))
+
+    def select(argv, **kwargs):
+        if failure == 'missing':
+            raise FileNotFoundError
+        if failure == 'timeout':
+            raise host_git.subprocess.TimeoutExpired(argv, 5)
+        return SimpleNamespace(returncode=0, stdout=b'' if failure == 'empty' else b'tools\n')
+
+    monkeypatch.setattr(host_git.subprocess, 'run', select)
+    assert host_git.executable() is None
+
+
 @pytest.mark.parametrize('installed', [False, True])
 def test_mac_git_shim_requires_selected_developer_tools(monkeypatch, installed):
     monkeypatch.setattr(host_git, 'sys', SimpleNamespace(platform='darwin'))

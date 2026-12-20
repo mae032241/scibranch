@@ -447,6 +447,11 @@ def test_local_shm_watchdog_needs_stopped_owner(local_case, monkeypatch, tmp_pat
     assert removed == ['/' + name]
 
 
+def test_unreleased_marker_already_retired_when_writer_lease_acquired(tmp_path):
+    # A concurrent writer retired the marker before cleanup took the lease.
+    mac_command.discard_unreleased_marker(tmp_path, {})
+
+
 @pytest.mark.parametrize('conflict', [None, 'lookup', 'wrong_handle', 'sealed', 'output', 'marker', 'terminal', 'unreadable_process'])
 def test_local_shm_legacy_unreleased_marker_requires_writer_lease(local_case, monkeypatch, tmp_path, conflict):
     import _posixshmem

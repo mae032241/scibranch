@@ -300,12 +300,22 @@ def test_shell_one_second_per_call_cap_preserves_available_output_and_early_exit
 @pytest.mark.process_e2e
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux Bash and GNU timeout")
 @pytest.mark.parametrize("transport", ["docker", "harbor"])
-@pytest.mark.parametrize("code", [124, 125, 137])
-def test_shell_early_timeout_like_exit_preserves_status_and_stderr(tmp_path, transport, code):
+@pytest.mark.parametrize("code,marker", [
+    (124, None), (125, None), (137, None),
+    (125, "0"), (125, '0,"reason":"timeout"'), (125, r"124\n"), (125, r"137\0"),
+    (124, "fifo"), (137, "directory"), (125, "124"),
+], ids=["124", "125", "137", "zero", "json", "newline", "nul", "fifo", "directory", "forged"])
+def test_shell_early_timeout_like_exit_preserves_status_and_stderr(tmp_path, transport, code, marker):
+    control = tmp_path / ("control" if transport == "docker" else "call")
     command = f"printf 'timeout: sending signal TERM' >&2; exit {code}"
+    path = shlex.quote(str(control / "command.exit"))
+    if marker in ("fifo", "directory"):
+        create = "mkfifo" if marker == "fifo" else "mkdir"
+        command = f"{create} {path} || exit 1; " + command
+    elif marker is not None:
+        command = f"printf '%b' {shlex.quote(marker)} > {path}; " + command
     deadline = int(time.time()) + 30
     if transport == "docker":
-        control = tmp_path / "control"
         control.mkdir()
         (tmp_path / "work").mkdir()
         script = control / "runner.sh"
@@ -317,7 +327,6 @@ def test_shell_early_timeout_like_exit_preserves_status_and_stderr(tmp_path, tra
         args = [str(script), "supervise", str(tmp_path)]
     else:
         script = Path(__file__).resolve().parents[2] / "plugins/harbor_execution/harbor_execution/shell_command.sh"
-        control = tmp_path / "call"
         receipt = tmp_path / "call.json"
         args = [str(script), command, "10", str(deadline), str(receipt), "a" * 32]
     startup = tmp_path / "startup"
@@ -326,6 +335,8 @@ def test_shell_early_timeout_like_exit_preserves_status_and_stderr(tmp_path, tra
                    env=dict(os.environ, BASH_ENV=str(startup)))
     result = json.loads(receipt.read_text())
     assert result["reason"] == "exited" and result["returncode"] == code
+    if transport == "docker":
+        assert result["state"] == "failed"
     assert result["cleanup_confirmed"] is True
     assert (control / "stderr.raw").read_bytes() == b"startuptimeout: sending signal TERM"
 

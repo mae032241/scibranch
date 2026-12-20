@@ -77,6 +77,13 @@ printf 'distributions=%s\\n' "$SELECTED_PLUGIN_DISTRIBUTIONS"
 
 
 @pytest.mark.process_e2e
+def test_thin_installer_reports_unset_host_type(thin_shell):
+    result = thin_shell("unset OSTYPE\nrequire_sources")
+    assert result.returncode == 1
+    assert "unsupported thin deployment host: unknown" in result.stderr
+
+
+@pytest.mark.process_e2e
 def test_thin_system_bash_reinstall_status_rejects_redirected_parent(tmp_path, thin_shell):
     parent = tmp_path / "redirect"
     parent.symlink_to(tmp_path, target_is_directory=True)

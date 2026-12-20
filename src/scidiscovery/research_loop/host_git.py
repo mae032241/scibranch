@@ -16,9 +16,13 @@ def executable() -> str | None:
             and not os.access('/Library/Developer/CommandLineTools/usr/bin/git', os.X_OK)):
         # The system shim may open an installation dialog. Full Xcode may
         # also provide Git when standalone command line tools are absent.
-        selected = subprocess.run(['/usr/bin/xcode-select', '--print-path'],
-                                  env={'PATH': os.defpath}, capture_output=True, timeout=5)
-        if selected.returncode or not os.access(
-                os.path.join(os.fsdecode(selected.stdout).strip(), 'usr/bin/git'), os.X_OK):
+        try:
+            selected = subprocess.run(['/usr/bin/xcode-select', '--print-path'],
+                                      env={'PATH': os.defpath}, capture_output=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        developer = os.fsdecode(selected.stdout).strip()
+        if selected.returncode or not os.path.isabs(developer) or not os.access(
+                os.path.join(developer, 'usr/bin/git'), os.X_OK):
             return None
     return git

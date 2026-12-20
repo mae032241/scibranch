@@ -291,10 +291,26 @@ def test_parent_conclusion_keeps_selected_projection_and_owner(scene, tmp_path, 
     job, policy, _, inputs = native._load_published_native_task(root, 4, material_sources=producers)
     with monkeypatch.context() as patch:
         counts = _reads(patch, {root / 'jobs/004.json', root / accepted_budget.HEAD, raw})
+        material_path = originals.material_path
+
+        def resolve_once(root, row):
+            assert row['path'] != 'inputs/parents/003/scientific-original.json'
+            return material_path(root, row)
+
+        patch.setattr(originals, 'material_path', resolve_once)
         facts = views.load_source_facts(root, job, work, policy=policy, input_policy=inputs, material_sources=producers)
     assert counts == {raw: 1}
     assert facts['material_paths'][name].read_bytes() == before
     alias = path.with_name('scientific-original.json')
+    if projected:
+        logical = alias.relative_to(work).as_posix()
+        assert facts['material_paths'][logical] == raw
+        original = next(row for row in job['history']['inputs'] if row['path'] == logical)
+        for key, changed in [('source', str(tmp_path / 'other')), ('size_bytes', original['size_bytes'] + 1)]:
+            with monkeypatch.context() as patch:
+                patch.setitem(original, key, changed)
+                with pytest.raises(ValueError, match='Parent original differs'):
+                    views.load_source_facts(root, job, work, policy=policy, input_policy=inputs, material_sources=producers)
     public = accepted_prefix.visibility(root, job['history']['prefix'])
     with mac_input_view.task_view(facts, code_mounts=[], options=dict(workspace='workspace-write')):
         assert path.read_bytes() == before
@@ -399,6 +415,9 @@ def test_scientific_original_uses_exact_public_history_alias(worker, group, chan
     logical = f'inputs/{group}/001/scientific-original.json'
     facts['job']['history']['inputs'].append(dict(path=logical, kind='scientific_original',
         source=str(source), size_bytes=source.stat().st_size))
+    facts = views.load_source_facts(facts['root'], facts['job'], facts['work'])
+    if group == 'parents':
+        assert facts['material_paths'][logical] == source
     plan = access_plan.preview(facts, workspace='workspace-write', code_mounts=[])
     if changed:
         with pytest.raises(ValueError, match='accepted original'):

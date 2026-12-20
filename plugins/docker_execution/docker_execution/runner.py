@@ -310,6 +310,10 @@ case "$operation" in
     fi
     if [[ "$reason" == exited && "$clean" == true ]]; then
       cd "$root/work" || exit 2
+      # Give the supervisor and wrapper separate offsets on one unlinked
+      # file. The command cannot replace the exit record with a path or FIFO.
+      exec 8> "$control/command.exit" 7< "$control/command.exit" || exit 2
+      rm -- "$control/command.exit" || exit 2
       mkfifo "$control/stdout.pipe" "$control/stderr.pipe" || exit 2
       # Close the slot before opening a FIFO, which can block before cat execs.
       # Only the finite scientific group may retain it after supervisor loss.
@@ -326,14 +330,13 @@ case "$operation" in
       # group through TERM so --kill-after still covers a stubborn command.
       setsid timeout --signal=TERM --kill-after=1s "${remaining_seconds}s" /bin/bash -p -c '
         trap : TERM
-        result=$1; shift
-        "$@"; rc=$?
+        "$@" 7<&- 8>&-; rc=$?
         if ((rc == 124 || rc == 137)); then
-          printf "%s" "$rc" > "$result"
+          printf "%s\n" "$rc" >&8
           exit 125
         fi
         exit "$rc"
-      ' _ "$control/command.exit" "${command_argv[@]}" \
+      ' _ "${command_argv[@]}" \
         > "$control/stdout.pipe" 2> "$control/stderr.pipe" & science=$!
       while kill -0 "$science" 2>/dev/null; do
         if [[ -f "$control/cancel" ]]; then
@@ -358,7 +361,9 @@ case "$operation" in
       if [[ "$reason" == exited ]]; then
         if [[ "$code" == 124 || "$code" == 137 ]]; then reason=timeout
         elif [[ -f "$control/execute.timeout" ]]; then reason=timeout; code=124
-        elif [[ "$code" == 125 && -s "$control/command.exit" ]]; then code=$(< "$control/command.exit"); fi
+        elif [[ "$code" == 125 ]] && IFS= read -r native_code <&7; then
+          case "$native_code" in 124|137) code=$native_code ;; esac
+        fi
       fi
       until=$(( $(elapsed_now) + 3 ))
       while kill -0 "$out_reader" 2>/dev/null || kill -0 "$err_reader" 2>/dev/null; do

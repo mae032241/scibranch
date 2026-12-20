@@ -53,8 +53,9 @@ def process_matches(expected):
 
 def subreaper():
     libc = ctypes.CDLL(None, use_errno=True)
+    ctypes.set_errno(0)
     if libc.prctl(36, 1, 0, 0, 0) != 0:
-        raise OSError(ctypes.get_errno(), "native descendant ownership unavailable")
+        raise OSError(ctypes.get_errno() or None, "native descendant ownership unavailable")
 
 
 def owned_descendants():
@@ -415,9 +416,11 @@ def supervise(args, argv):
         raise
     finally:
         if selector is not None:
-            for key in selector.get_map().values():
-                key.fileobj.close()
             selector.close()
+        if child is not None:
+            # Popen owns both pipes even if selector registration failed.
+            child.stdout.close()
+            child.stderr.close()
         for stream in streams.values():
             stream.flush()
             os.fsync(stream.fileno())

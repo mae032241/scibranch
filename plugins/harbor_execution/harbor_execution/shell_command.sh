@@ -40,6 +40,10 @@ fi
 cap_floor=${timeout_seconds%%.*}
 if (( remaining < cap_floor + 1 )); then timeout_seconds=$remaining; fi
 
+# Give the supervisor and wrapper separate offsets on one unlinked
+# file. The command cannot replace the exit record with a path or FIFO.
+exec 8> "$call_root/command.exit" 7< "$call_root/command.exit" || exit 2
+rm -- "$call_root/command.exit" || exit 2
 mkfifo -- "$call_root/stdout.pipe" "$call_root/stderr.pipe" || exit 2
 drain() {
     exec 9< "$1"
@@ -55,13 +59,13 @@ stderr_reader=$!
 # Wait through TERM to keep the original kill-after watchdog alive.
 setsid timeout --signal=TERM --kill-after=1s "${timeout_seconds}s" /bin/bash -p -c '
     trap : TERM
-    /bin/bash -c "$1"; rc=$?
+    /bin/bash -c "$1" 7<&- 8>&-; rc=$?
     if ((rc == 124 || rc == 137)); then
-        printf "%s" "$rc" > "$2"
+        printf "%s\n" "$rc" >&8
         exit 125
     fi
     exit "$rc"
-' _ "$command_text" "$call_root/command.exit" > "$call_root/stdout.pipe" 2> "$call_root/stderr.pipe" &
+' _ "$command_text" > "$call_root/stdout.pipe" 2> "$call_root/stderr.pipe" &
 science_pid=$!
 wait "$science_pid"
 returncode=$?
@@ -69,8 +73,8 @@ if [[ "$cancelled" == true ]]; then
     reason=cancelled
 elif (( returncode == 124 || returncode == 137 )); then
     reason=timeout
-elif [[ "$returncode" == 125 && -s "$call_root/command.exit" ]]; then
-    returncode=$(< "$call_root/command.exit")
+elif [[ "$returncode" == 125 ]] && IFS= read -r native_code <&7; then
+    case "$native_code" in 124|137) returncode=$native_code ;; esac
 fi
 # Kill any surviving members of this original command's process group.
 kill -TERM -- "-$science_pid" 2>/dev/null || true

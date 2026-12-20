@@ -428,7 +428,7 @@ def _fork_global_input(source, job, binding, *, context=None):
 
 
 def load_parent_display(task, job, ref, *, producer, context):
-    """Select the sealed raw conclusion or the exact public bytes for this task."""
+    """Return the selected display and, for a projection, its bound raw original."""
     from . import contracts as c
     step = int(PurePosixPath(ref['path']).parts[2])
     if producer is None:
@@ -446,12 +446,12 @@ def load_parent_display(task, job, ref, *, producer, context):
         c._verify_raw_binding(seal, raw, raw_sha256=evidence['raw_sha256'])
     _, public = c._parent_public(job, ref, source=dict(payload=original))
     if public == original:
-        return _check_identity(raw, ref, context=context), False
+        return _check_identity(raw, ref, context=context), None
     publisher = _fork_input_owner(task, job, ref, 'direct_refs')
     projection = files.check_path(publisher.logical_workspace / relative(ref['path']))
     if c.regular(projection, limit=ref['size_bytes']).read_bytes() != c.json_bytes(public):
         raise ValueError('Selected public scientific projection changed')
-    return _check_identity(projection, ref, context=context), True
+    return _check_identity(projection, ref, context=context), (raw, seal['raw_ref'])
 
 
 def _logical_input(root, path, *, source=None, context=None, verify_display=None):
