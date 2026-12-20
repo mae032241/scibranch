@@ -173,7 +173,13 @@ def test_cached_unknown_keeps_same_calls_and_consumed_budget(terminal_code,fragm
     assert case.ledger.get(case.step,'S001')==case.original_row
 
 
-def test_bridge_publish_syncs_file_then_replace_then_parent(tmp_path, monkeypatch):
+@pytest.mark.parametrize('name,expected', [
+    ('submit.json', ['file_sync', 'replace', 'directory_sync']),
+    ('response.json', ['replace']),
+    ('observation-request.json', ['replace']),
+    ('observation-response.json', ['replace']),
+])
+def test_bridge_publish_syncs_only_durable_submission(tmp_path, monkeypatch, name, expected):
     import os
     import stat
     events = []
@@ -186,10 +192,13 @@ def test_bridge_publish_syncs_file_then_replace_then_parent(tmp_path, monkeypatc
         replace(source, destination)
     monkeypatch.setattr(bridge.os, 'fsync', sync)
     monkeypatch.setattr(bridge.os, 'replace', publish)
-    destination = tmp_path / 'response.json'
-    bridge._publish(destination, b'{"status":"unknown"}\n')
-    assert destination.read_bytes() == b'{"status":"unknown"}\n'
-    assert events == ['file_sync', 'replace', 'directory_sync']
+    destination = tmp_path / name
+    destination.write_bytes(b'previous generation')
+    with destination.open('rb') as previous:
+        bridge._publish(destination, b'{"status":"unknown"}\n')
+        assert previous.read() == b'previous generation'
+        assert destination.read_bytes() == b'{"status":"unknown"}\n'
+    assert events == expected
 
 
 @pytest.mark.parametrize('receipt', ['missing', 'unknown', 'different_process'])

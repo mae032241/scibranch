@@ -184,6 +184,7 @@ jobs:
             tests/research_loop/test_native_app_server.py::test_oversized_inventory_reports_specific_pre_submission_failure \
             tests/research_loop/test_native_app_server.py::test_late_oversized_inventory_does_not_replay_submitted_turn \
             tests/research_loop/test_replay_reservation.py \
+            tests/research_loop/test_git_bridge_cache.py::test_bridge_publish_syncs_only_durable_submission \
             tests/research_loop/test_worker_bridge_readiness.py::test_serve_reaps_bridge_before_checking_cleanup \
             tests/research_loop/test_execution_recovery_reliability.py::test_mac_bridge_restart_preserves_pending_and_confirms_shutdown \
             tests/research_loop/test_submission_ledger_fault_windows.py::test_fw5_memo_and_research_declare_interrupted_after_publication \
