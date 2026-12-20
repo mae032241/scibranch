@@ -159,6 +159,8 @@ def fake_codex(tmp_path, monkeypatch):
     """Transport fixture only; its argv does not attest native enforcement."""
     import os
     directory = tmp_path / 'bin'; directory.mkdir()
+    # /usr/bin/python3 on macOS is a toolchain launcher that injects SDK paths.
+    (directory / 'python3').symlink_to(sys.executable)
     log = tmp_path / 'codex-calls.jsonl'
     launcher = directory / 'codex'
     launcher.write_text('''#!/usr/bin/env python3
@@ -259,6 +261,16 @@ def test_cleanup_failure_keeps_translation_error_and_releases_pipes(services, fa
 @pytest.mark.process_e2e
 def test_standard_codex_actual_argv_explicit_start_and_durable_cache(services, fake_codex, monkeypatch):
     from pathlib import Path
+    # Check the exact boundary before interpreter startup adds locale or
+    # platform variables. Still run the actual child and check private keys there.
+    popen = translation.subprocess.Popen
+    launched = []
+
+    def record_launch(*args, **kwargs):
+        launched.append(set(kwargs['env']))
+        return popen(*args, **kwargs)
+
+    monkeypatch.setattr(translation.subprocess, 'Popen', record_launch)
     for key in ('PYTHONPATH', 'GIT_DIR', 'SSH_AUTH_SOCK', 'SCID_PRIVATE_CONTEXT', 'CUSTOM_APP_SECRET'):
         monkeypatch.setenv(key, 'private fixture value must not reach translation')
     service = services(config=dict(model='reading-model', reasoning_effort='low', service_tier='priority'))
@@ -277,7 +289,8 @@ def test_standard_codex_actual_argv_explicit_start_and_durable_cache(services, f
     assert 'features.shell_tool=false' in configs and 'tools.view_image=false' in configs
     assert 'shell_environment_policy.inherit="none"' in configs
     assert not {'PYTHONPATH', 'GIT_DIR', 'SSH_AUTH_SOCK', 'SCID_PRIVATE_CONTEXT', 'CUSTOM_APP_SECRET'} & set(invocation['environment_keys'])
-    assert set(invocation['environment_keys']) <= set(backends.Codex.READONLY_ENVIRONMENT_KEYS) | {'LC_CTYPE'}
+    keys, = launched
+    assert keys <= set(backends.Codex.READONLY_ENVIRONMENT_KEYS)
     sandbox = next(value for value in configs if value.startswith('sandbox_workspace_write='))
     assert '"network_access"=false' in sandbox and '"writable_roots"=[]' in sandbox
     assert configs.count('developer_instructions=' + json.dumps(translation._INSTRUCTION)) == 1

@@ -93,7 +93,10 @@ def test_thin_system_bash_owns_lock_until_shell_exit(thin_shell):
     result = thin_shell("""
 mkdir "$CLI_ROOT"
 thin_deployment_lock
+# Keep the lock owner alive. Bash can exec the last command of -c in place,
+# closing the only locked descriptor when the contender reopens fd 9.
 "$BASH" "$SOURCE_ROOT/deploy/install.sh" uninstall
+echo "unexpected concurrent uninstall"
 """)
     assert result.returncode == 1
     assert "another thin deployment owns these command paths" in result.stderr
