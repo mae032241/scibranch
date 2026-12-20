@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from . import host_clock
@@ -501,7 +502,13 @@ def start(root, step, attempt=0):
     job=_contracts.read(_contracts.regular(Path(root)/'jobs'/f'{step:03d}.json'))
     require_current(root,job)
     _contracts.require_task_view_version(job)
-    return _spawn(root, step, 'runner', attempt)
+    runner = _spawn(root, step, 'runner', attempt)
+    if sys.platform == 'darwin':
+        # Callers follow durable receipts and may never launch another child.
+        # An unreaped runner alone can keep killpg(pgid, 0) at EPERM indefinitely.
+        # Wait only on our own handle, without tying the runner to controller exit.
+        threading.Thread(target=runner.wait, daemon=True).start()
+    return runner
 
 
 @owner_effect

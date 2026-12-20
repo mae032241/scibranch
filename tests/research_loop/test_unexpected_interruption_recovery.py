@@ -336,6 +336,29 @@ def test_running_primary_keeps_pause_and_immediate_interrupt_controls(tmp_path,m
     if state=='active':assert '/control/pause' in markup
 
 
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin unreaped group leader')
+def test_runner_launch_reaps_its_own_child_without_blocking_dispatch(tmp_path, monkeypatch):
+    root, _, _ = accepted_scene(tmp_path, monkeypatch)
+    waiting = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    class Runner:
+        def wait(self):
+            waiting.set()
+            if release.wait(3):
+                finished.set()
+
+    child = Runner()
+    monkeypatch.setattr(runtime, '_spawn', lambda *args: child)
+    try:
+        assert runtime.start(root, 1) is child
+        assert waiting.wait(1) and not finished.is_set()
+    finally:
+        release.set()
+    assert finished.wait(1)
+
+
 @pytest.mark.process_e2e
 @pytest.mark.parametrize('spawn_gap',[False,True])
 def test_same_boot_runner_loss_without_outcome_or_billing_recovers_and_seals(tmp_path,monkeypatch,spawn_gap):
@@ -383,8 +406,10 @@ else:
         with pytest.raises((RuntimeError,ValueError)):native.execute_native(root,1)
         thread.join(3);assert not thread.is_alive() and not errors
         until=time.monotonic()+5
-        while runtime.probe_interruption(record,binding,current_boot=budget.clock_stamp()['boot_id'])['status']!='stopped':
-            assert time.monotonic()<until
+        while True:
+            probe=runtime.probe_interruption(record,binding,current_boot=budget.clock_stamp()['boot_id'])
+            if probe['status']=='stopped':break
+            assert time.monotonic()<until, probe
             time.sleep(.05)
         assert not (record/'native-outcome.json').exists() and not (record/'usage.json').exists()
         originals={path:path.read_bytes() for path in (record/'native-intent.json',record/'runner-process.json',
