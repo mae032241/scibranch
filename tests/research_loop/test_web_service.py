@@ -27,6 +27,20 @@ def service(tmp_path, monkeypatch):
     web_service.stop(state_dir=state)
 
 
+def test_loopback_bind_needs_no_host_lookup(monkeypatch):
+    from socketserver import TCPServer
+    from scidiscovery.research_loop import instance_ui
+
+    def bind(server):
+        server.server_address = ('127.0.0.1', 49281)
+
+    monkeypatch.setattr(TCPServer, 'server_bind', bind)
+    monkeypatch.setattr(socket, 'getfqdn', lambda *_: pytest.fail('unexpected host lookup'))
+    server = object.__new__(instance_ui.ThreadingHTTPServer)
+    server.server_bind()
+    assert (server.server_name, server.server_port) == ('127.0.0.1', 49281)
+
+
 def test_missing_identity_reports_start_failure_and_restores_handlers(tmp_path, monkeypatch):
     import json
     old = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGINT)}

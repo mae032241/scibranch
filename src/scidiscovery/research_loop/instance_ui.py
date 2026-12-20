@@ -4,7 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import copy
 import fcntl
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as _ThreadingHTTPServer
 import html
 from html.parser import HTMLParser
 import hmac
@@ -15,6 +15,7 @@ from pathlib import Path
 import secrets
 import shlex
 import shutil
+from socketserver import TCPServer
 import threading
 import tempfile
 import time
@@ -37,6 +38,15 @@ from . import protocol, workspace_catalog
 
 
 _ENTRY_SCRIPT = "location.replace('./');"
+
+
+class ThreadingHTTPServer(_ThreadingHTTPServer):
+    """The UI advertises only its numeric loopback address."""
+
+    def server_bind(self):
+        # HTTPServer's reverse lookup can block the startup handshake.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 @contextmanager
