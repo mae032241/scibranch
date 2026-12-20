@@ -38,6 +38,18 @@ class AccessPlan:
     live_readonly: tuple[Path, ...]
 
 
+def retained_script(work, entry, wake_sources):
+    """An Author's script can itself be a prior retained scientific output."""
+    retained = work / 'work/retained-experiments'
+    if (entry.kind != 'author' or entry.source not in wake_sources or not entry.source.is_relative_to(retained)
+            or not entry.destination.is_relative_to(retained)):
+        return False
+    source = entry.source.relative_to(retained).parts
+    destination = entry.destination.relative_to(retained).parts
+    return (len(source) >= 3 and source[1] == 'outputs' and '..' not in source
+            and len(destination) == 2 and destination[1] == source[-1])
+
+
 def preview(sources, *, code_mounts, workspace):
     """Plan a native workspace without expanding partial selections or editing the tree."""
     from .experiments import UnsupportedExecution
@@ -65,6 +77,7 @@ def preview(sources, *, code_mounts, workspace):
     protected = tuple(work / name for name in (*CONTROL_FILES, 'work/budget-status.json', 'inputs'))
     inputs = []
     history = None
+    wake_sources = {source for source, _ in sources['wake']}
     for entry in views.input_plan_from_facts(sources, code_mounts=code_mounts):
         if target != work:
             if not entry.destination.is_relative_to(target) or '..' in entry.destination.parts:
@@ -80,7 +93,7 @@ def preview(sources, *, code_mounts, workspace):
         # tree is read-only even when the enclosing work slot is writable.
         in_place = (entry.kind == 'author' and entry.source == entry.destination
                     and entry.source.is_relative_to(work / 'work/retained-experiments'))
-        if not in_place and not views.local_wake_binding(work, entry) and any(
+        if not in_place and not retained_script(work, entry, wake_sources) and not views.local_wake_binding(work, entry) and any(
                 entry.source.is_relative_to(slot) or slot.is_relative_to(entry.source) for slot in slots):
             raise UnsupportedExecution('Input source overlaps a requested write slot')
         if entry.kind == 'author' and entry.destination == work / 'science-task.json':

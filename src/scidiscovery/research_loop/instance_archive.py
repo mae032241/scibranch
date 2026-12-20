@@ -126,6 +126,21 @@ def _inventory(root, *, head, context=None, inventory=None):
             yield dict(path=name, kind='excluded', reason=reason)
             return
         info = path.lstat()
+        if path.parent == work and stat.S_ISDIR(info.st_mode) and re.fullmatch(r'project-scratch-[0-9]{3,}', path.name):
+            from . import accepted_budget, mac_project
+            attempt = int(path.name.rsplit('-', 1)[1])
+            if path == mac_project.scratch_root(work, attempt):
+                native = root / 'native-evidence' / work.name
+                if attempt:
+                    native = native / 'continuations' / f'{attempt:03d}'
+                accepted = accepted_budget.native_attempt(root, int(work.name), native, head=head)
+                if accepted is not None and accepted['intent'].get('attempt', 0) == attempt:
+                    try:
+                        if mac_project.registered_scratch(root, work, path):
+                            yield dict(path=name, kind='excluded', reason='verified_project_attempt_scratch')
+                            return
+                    except (ValueError, OSError) as error:
+                        raise files.ArchiveError('Invalid project scratch registration: ' + name) from error
         if pending and str(path) in pending:
             if not stat.S_ISLNK(info.st_mode) or not mac_input_view._logical_input(work, path):
                 raise files.ArchiveError('Registered input link replaced or misplaced: ' + name)
@@ -165,9 +180,9 @@ def _inventory(root, *, head, context=None, inventory=None):
             if (sys.platform == 'darwin' and len(parts) == 3 and parts[:2] == ('project', 'nodes')
                     and canonical_native_attempt(Path(parts[2])) and head.row('job/' + parts[2]) is not None):
                 try:
+                    work = path
                     record = mac_input_view.active_registration(root, path)
                     if record is not None:
-                        work = path
                         pending = set(record['links'])
                 except (KeyError, TypeError, ValueError, OSError) as error:
                     raise files.ArchiveError('Invalid workspace input registration: ' + name) from error

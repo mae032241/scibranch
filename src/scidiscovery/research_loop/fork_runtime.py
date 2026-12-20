@@ -445,11 +445,16 @@ def _load_selected_job_facts(root, work, job, *, base, policy, head, selected, p
         original = originals.resolve_ref(source, dict(path=logical, size_bytes=ref['size_bytes']))
         if registration is not None:
             registration(ref, original)
-    for ref in [*job.get('direct_refs',[]),
-            *job.get('history',{}).get('execution_recovery_materials',[])]:
+    for ref in job.get('direct_refs', []):
         original = originals.resolve_ref(source,dict(ref,path=f'project/nodes/{source.step:03d}/'+ref['path']))
         if registration is not None:
-            registration(ref, original, parent=ref in job['direct_refs'])
+            registration(ref, original, parent=True)
+    for ref in job.get('history', {}).get('execution_recovery_materials', []):
+        # Recovery outputs can belong to an earlier fork origin. Select the
+        # same declared material as the input view, even for private omissions.
+        original = originals.material_path(root, ref)
+        if registration is not None:
+            registration(ref, original)
     materials = handoff_state.material_paths(root, job, sources=facts['sources'])
     if registration is not None:
         for ref in job['direct_materials']:

@@ -1,6 +1,7 @@
 """Small real producers and consumers for direct originals; no native processes."""
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
@@ -96,6 +97,36 @@ def test_generated_inline_objective_is_published_once(tmp_path,monkeypatch):
     assert originals.resolve_root_ref(root,dict(row,path=row['source']))==original
     assert original.read_bytes()==payload and writes==[original]
     assert not (c.workspace(root,1)/row['path']).exists()
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin Author input registration')
+def test_author_parent_reference_checks_display_but_returns_original(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import access_plan, author_closeout, mac_input_view
+    root, _ = direct_instance(tmp_path)
+    stopped_seals(monkeypatch)
+    _, _, previous = finish(root, 1, 'H', [], action='experiment')
+    job = c.build_job(root, 2, 'W', [1])
+    work = c.workspace(root, 2)
+    proof = author_closeout.science_context(root, job, c.host_record(work))
+    facts = shared_input_views.load_source_facts(root, job, work)
+    facts['author'] = author_closeout.load_science_context_facts(root, job, proof)
+    plan = access_plan.preview(facts, workspace='workspace-write', code_mounts=[])
+    mac_input_view.prepare(facts, plan)
+    parent = job['direct_refs'][0]
+    logical = work / parent['path']
+    original = previous / 'science-output.json'
+    alias = dict(parent, path=str(logical))
+    assert not logical.samefile(original)
+    assert originals.resolve_root_ref(root, alias) == original
+    saved = work / 'saved-display'
+    logical.rename(saved)
+    logical.symlink_to(original)
+    with pytest.raises(ValueError, match='link changed'):
+        originals.resolve_root_ref(root, alias)
+    logical.unlink()
+    saved.rename(logical)
+    mac_input_view.retire(root, work)
+    assert originals.resolve_root_ref(root, alias) == original
 
 
 def test_selected_material_rejects_same_size_replacement_from_private_seal(tmp_path,monkeypatch):

@@ -159,7 +159,8 @@ def _arguments(arguments, work, config=None):
             logical = (sys.platform == 'darwin' and config is not None
                        and (path.is_relative_to(work / 'inputs') or
                             option != '--implementation' and shared_input_views.wake_output(work, path))
-                       and option in {'--script', '--payload', '--implementation', '--scientific-files', '--research'})
+                       and option in {'--script', '--payload', '--implementation', '--scientific-files',
+                                      '--research', '--note-file'})
             if sys.platform == 'darwin' and option in {'--output', '--to'} and any(
                     path.is_relative_to(work / 'work' / name) for name in shared_input_views.DYNAMIC_ROOTS):
                 raise CallerError('Choose a writable output outside the retained scientific inputs.')

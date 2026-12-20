@@ -181,6 +181,35 @@ def test_cold_history_recovery_preserves_published_entity_pages(scene, monkeypat
     assert not (store / 'entities/candidate/key-internal').exists()
 
 
+def test_cold_fork_recovery_uses_child_seed_for_inherited_tip(worker, tmp_path):
+    from scidiscovery.research_loop import accepted_budget, controller, execution_recovery, fork_service
+    facts, _ = worker
+    parent = facts['root']
+    with controller._writer(parent):
+        pass
+    child = tmp_path / 'child'
+    limits = dict(max_tokens=1000, max_seconds=60, max_steps=4)
+    preview = fork_service.preview(parent, 2, child, budget=limits)
+    fork_service.create(parent, 2, child, budget=limits, expected_preview_id=preview['preview_id'],
+                        operation_id='mac-fork-recovery')
+    state = accepted_budget.read(child)
+    prefix = state['prefix']
+    assert prefix['tip']['origin_identity'] != prefix['branch']
+    member = accepted_prefix.member(child, prefix, 1)
+    expected = (accepted_prefix.visibility(child, prefix) / 'breadth-table.json').read_bytes()
+    with controller._writer(child):
+        ref = dict(path=f'{execution_recovery.DIRECTORY}/001/fixture-original/000001.json')
+        execution_recovery._publish_fact(child, state, 1, 'fixture-original', ref, dict(row=None))
+    snapshot = accepted_budget.read(child)['search_ref']
+    assert snapshot['path'].startswith(execution_recovery.DIRECTORY)
+    store = child / 'restored'
+    mac_input_view._restore_indexes(child, store, prefix, [member], snapshot, None)
+    assert (store / 'breadth-table.json').read_bytes() == expected
+    (child / snapshot['path']).unlink()
+    with pytest.raises((FileNotFoundError, ValueError)):
+        mac_input_view._restore_indexes(child, child / 'missing', prefix, [member], snapshot, None)
+
+
 def test_history_indexes_accept_cross_volume_originals(worker, monkeypatch):
     import errno
     import os
@@ -206,7 +235,7 @@ def test_history_indexes_accept_cross_volume_originals(worker, monkeypatch):
 def test_parent_conclusion_keeps_selected_projection_and_owner(scene, tmp_path, monkeypatch, fork, projected):
     import json
     import os
-    from scidiscovery.research_loop import accepted_budget, controller, fork_runtime, fork_service, native, originals
+    from scidiscovery.research_loop import accepted_budget, author_closeout, controller, fork_runtime, fork_service, native, originals
     from test_candidate_response_contract import response
     from test_history_handoff import source
     from test_mount_fact_consumers import _reads
@@ -245,8 +274,12 @@ def test_parent_conclusion_keeps_selected_projection_and_owner(scene, tmp_path, 
         facts = views.load_source_facts(root, job, work, policy=policy, input_policy=inputs, material_sources=producers)
     assert counts == {raw: 1}
     assert facts['material_paths'][name].read_bytes() == before
+    alias = path.with_name('scientific-original.json')
+    public = accepted_prefix.visibility(root, job['history']['prefix'])
     with mac_input_view.task_view(facts, code_mounts=[], options=dict(workspace='workspace-write')):
         assert path.read_bytes() == before
+        if projected:
+            assert alias.samefile(raw) and alias.resolve().is_relative_to(public)
         assert originals.resolve_root_ref(root, dict(path=str(path))).read_bytes() == before
         assert views.load_source_facts(root, job, work)['material_paths'][name].read_bytes() == before
         c._validate_inputs(root, work, job)
@@ -261,6 +294,16 @@ def test_parent_conclusion_keeps_selected_projection_and_owner(scene, tmp_path, 
     mac_input_view.retire(root, work)
     assert expected.read_bytes() == before and not path.is_symlink()
     if projected:
+        proof = author_closeout.science_context(root, job, c.host_record(work))
+        facts['author'] = author_closeout.load_science_context_facts(root, job, proof)
+        with mac_input_view.task_view(facts, code_mounts=[], options=dict(workspace='workspace-write')) as (_, targets):
+            assert path.read_bytes() == before and path.is_symlink() is fork
+            assert alias.samefile(raw) and alias.resolve().is_relative_to(public)
+            assert raw not in targets
+            assert originals.resolve_root_ref(root, dict(path=str(path))) == expected
+            c._validate_inputs(root, work, job)
+        mac_input_view.retire(root, work)
+        assert expected.read_bytes() == before
         expected.chmod(0o600)
         for altered in (before.replace(b'Bounded comparison', b'Changed comparison'),
                         before.replace(b'    "omitted_count": 0', b'"omitted_count": false')):
@@ -924,6 +967,103 @@ def review_inputs(tmp_path):
     return views.load_source_facts(root, job, work)
 
 
+@pytest.mark.parametrize('phase', ['manifest', 'directory', 'link', 'ready'])
+def test_interrupted_layout_can_change_before_launch(tmp_path, monkeypatch, phase):
+    work = tmp_path / 'node'
+    work.mkdir()
+    retained = views.dynamic_root(tmp_path, work, 'retained-experiments')
+    results = work / 'work/execution-results'
+    source = tmp_path / 'original'
+    source.write_text('original')
+    scratch = work / 'project-scratch-000/code'
+    scratch.mkdir(parents=True)
+    entries = [views.InputBinding(work / 'inputs/project/code', scratch, 'project_slot'),
+               views.InputBinding(retained / 'old/entry', source, 'author'),
+               views.InputBinding(results / 'old/outputs/data', source, 'wake')]
+    store = views._binding(tmp_path, work).parent / 'mac-inputs'
+    publish = mac_input_view.atomic_files.publish_bytes
+    move = mac_input_view.atomic_files.rename_exclusive
+
+    def interrupt_publication(path, *args, **kwargs):
+        if ((phase == 'manifest' and path.name == 'bindings.json')
+                or (phase == 'ready' and path == store / 'ready')):
+            raise InterruptedError
+        publish(path, *args, **kwargs)
+
+    def interrupt_move(stage, path):
+        move(stage, path)
+        if ((phase == 'directory' and path == results / 'old')
+                or (phase == 'link' and path == entries[0].destination)):
+            raise InterruptedError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mac_input_view.atomic_files, 'publish_bytes', interrupt_publication)
+        patch.setattr(mac_input_view.atomic_files, 'rename_exclusive', interrupt_move)
+        with pytest.raises(InterruptedError):
+            mac_input_view.prepare_links(tmp_path, work, entries)
+    if phase == 'manifest':
+        assert not store.exists() and not (work / 'inputs/project').exists()
+    else:
+        with pytest.raises(ValueError, match='Inactive'):
+            mac_input_view.active_registration(tmp_path, work)
+    next_scratch = work / 'project-scratch-001/code'
+    next_scratch.mkdir(parents=True)
+    next_entry = views.InputBinding(entries[0].destination, next_scratch, 'project_slot')
+    mac_input_view.prepare_links(tmp_path, work, [next_entry], attempt=1)
+    assert next_entry.destination.samefile(next_scratch) and scratch.is_dir()
+    assert not (retained / 'old').exists() and not (results / 'old').exists()
+    mac_input_view.retire(tmp_path, work)
+    assert not next_entry.destination.parent.exists()
+    assert views.dynamic_root(tmp_path, work, 'retained-experiments') == retained
+    assert source.read_text() == 'original'
+
+
+@pytest.mark.parametrize('damage', [None, 'linked-marker', 'other', 'nonempty', 'link', 'directory', 'hardlink'])
+def test_incomplete_publication_accepts_only_marker_temporary_files(tmp_path, monkeypatch, damage):
+    import tempfile
+    work = tmp_path / 'node'
+    work.mkdir()
+    source = tmp_path / 'original'
+    source.touch()
+    entry = views.InputBinding(work / 'inputs/old/data', source, 'material')
+    store = views._binding(tmp_path, work).parent / 'mac-inputs'
+    publish = mac_input_view.atomic_files.publish_bytes
+
+    def interrupt(path, *args, **kwargs):
+        if path == store / 'ready':
+            with tempfile.NamedTemporaryFile(dir=store, prefix='.scid-', suffix='.partial', delete=False):
+                raise InterruptedError
+        publish(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mac_input_view.atomic_files, 'publish_bytes', interrupt)
+        with pytest.raises(InterruptedError):
+            mac_input_view.prepare_links(tmp_path, work, [entry])
+    temporary, = store.glob('.scid-*.partial')
+    if damage == 'linked-marker':
+        (store / 'retiring').hardlink_to(temporary)
+    elif damage:
+        temporary.unlink()
+        if damage == 'other':
+            temporary = store / 'unrelated.partial'
+            temporary.touch()
+        elif damage == 'nonempty':
+            temporary.write_bytes(b'other')
+        elif damage == 'link':
+            temporary.symlink_to(source)
+        elif damage == 'directory':
+            temporary.mkdir()
+        else:
+            temporary.hardlink_to(source)
+        with pytest.raises(ValueError, match='Unexpected staged input'):
+            mac_input_view.retire(tmp_path, work)
+        assert temporary.exists() and entry.destination.is_symlink()
+        return
+    mac_input_view.prepare_links(tmp_path, work, [])
+    assert not entry.destination.parent.exists() and source.exists()
+    mac_input_view.retire(tmp_path, work)
+
+
 def test_retire_resumes_pruning_only_created_input_directories(tmp_path, monkeypatch):
     work = tmp_path / 'node'
     base = work / 'inputs'
@@ -1096,6 +1236,10 @@ def test_codex_skill_scope(skill_inputs, tmp_path, monkeypatch):
     from scidiscovery.research_loop import budget_notice, mac_codex
     from scidiscovery.research_loop.experiments import UnsupportedExecution
     facts, library = skill_inputs
+    plan = access_plan.preview(facts, code_mounts=[], workspace='workspace-write')
+    options = dict(workspace='workspace-write', sandbox_workspace_write=dict(writable_roots=[library / 'beta']))
+    with pytest.raises(UnsupportedExecution, match='protected location'):
+        mac_input_view.additional_writes(plan, facts, (library / 'alpha',), options, None)
     home = tmp_path/'home'
     skills = mac_codex._selected_skills(facts, home, None)
     assert [row['path'] for row in skills] == [str(library/'alpha/SKILL.md')]
@@ -1337,8 +1481,8 @@ def test_wake_outputs_share_registration_and_retire_without_removing_results(wor
     assert not (work / logical).is_symlink() and result.is_file() and output.read_bytes() == b'42'
 
 
-@pytest.mark.parametrize('in_place', [False, True])
-def test_author_permit_keeps_retained_originals_read_only(worker, monkeypatch, in_place):
+@pytest.mark.parametrize('in_place,wake_script', [(False, False), (True, False), (True, True)])
+def test_author_permit_keeps_retained_originals_read_only(worker, monkeypatch, in_place, wake_script):
     from pathlib import Path
     from scidiscovery.research_loop import author_closeout, experiments, mac_codex, native_app_server
 
@@ -1348,9 +1492,12 @@ def test_author_permit_keeps_retained_originals_read_only(worker, monkeypatch, i
     call = '0001-call'
     directory = record / 'calls' / call
     directory.mkdir(parents=True)
-    source = directory / 'source.py'
-    source.write_text('pass')
     retained = views.dynamic_root(root, work, 'retained-experiments')
+    source = (retained / 'earlier/outputs/nested/source.py' if wake_script else directory / 'source.py')
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text('pass')
+    if wake_script:
+        facts['wake'] = [(source, Path('work/execution-results/earlier/outputs/nested/source.py'))]
     logical = retained / call / 'outputs/answer'
     output = logical if in_place else directory / 'answer'
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -1401,6 +1548,7 @@ def test_author_retained_code_export_does_not_admit_other_writable_sources(worke
     mac_input_view.retire(root, work)
     assert export.is_dir() and not (work / relative).is_symlink()
     for source, destination in [('work/draft', 'work/draft'),
+                                ('work/retained-experiments/a/outputs/x', 'work/retained-experiments/b/x'),
                                 ('work/retained-experiments/a/outputs/x', 'work/retained-experiments/b/outputs/x')]:
         display = dict(path=(directory / destination).relative_to(root).as_posix())
         facts['author']['entries'] = [dict(item=dict(kind='source', display=display), source=work / source)]

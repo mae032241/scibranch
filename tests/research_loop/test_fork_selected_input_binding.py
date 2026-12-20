@@ -1,10 +1,95 @@
 """Exact inherited generated inputs retain their declared physical originals."""
+import sys
+
 import pytest
 
 from execution_fixtures import execution_registry
 from accepted_task_fixtures import retain_accepted_task
+from test_history_handoff import scene
 
 from scidiscovery.research_loop import contracts as c, experiments, fork_sources, originals
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin wake owner selection')
+def test_inherited_wake_uses_frozen_source_without_a_local_job(scene, tmp_path):
+    root = tmp_path / 'producer'
+    identity = dict(goal_id='wake-producer', settings_ref=dict(path=str(root / 'settings.json')))
+    controls = retain_accepted_task(root, scene / originals.FORK_DIRECTORY, identity,
+        dict(step=3, role='W', history={}))
+    path = 'project/nodes/003/work/execution-results/call/outputs/answer'
+    actual = root / path
+    actual.parent.mkdir(parents=True)
+    actual.write_bytes(b'42')
+    closure = fork_sources._Closure()
+    closure.science_ref(originals.NodeSource(identity, 3, str(root), root), experiments.proof(actual))
+    c.write(scene / originals.MANIFEST, dict(version=2, kind='scientific_fork',
+        entries=[*controls, *closure.entries.values()], origins=closure.origins,
+        prefix_entries=[dict(step=3, origin_identity=identity)]))
+    assert originals.resolve_root_ref(scene, dict(path=path, size_bytes=2)) == actual
+    with pytest.raises(ValueError, match='frozen binding'):
+        originals.resolve_root_ref(scene, dict(path=path, size_bytes=3))
+    other = scene / path.replace('/003/', '/other/')
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b'ordinary')
+    assert originals.resolve_root_ref(scene, dict(path=str(other))) == other
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin Author input registration')
+def test_nested_author_recovery_checks_ancestor_material_and_private_omission(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import access_plan, execution_authority, fork_runtime, mac_input_view
+    from scidiscovery.research_loop import shared_input_views as views
+
+    root = tmp_path / 'child'
+    work = c.workspace(root, 3)
+    work.mkdir(parents=True)
+    producer = tmp_path / 'producer'
+    parent = tmp_path / 'parent'
+    identity = dict(goal_id='producer', settings_ref=dict(path=str(producer / 'settings.json')))
+    selected = dict(goal_id='parent', settings_ref=dict(path=str(parent / 'settings.json')))
+    closure = fork_sources._Closure()
+    owner = originals.NodeSource(identity, 1, str(producer), producer)
+    rows = []
+    for name in ('answer', 'originals/private'):
+        source = producer / 'host-history' / name
+        c.write(source, dict(name=name))
+        row = dict(path='inputs/recovered/001/call/' + name, source=str(source),
+                   size_bytes=source.stat().st_size)
+        rows.append(row)
+        closure.science_ref(owner, row)
+    # The first object also has a declared control role, so this fork
+    # transported it. The omitted one is still a direct scientific locator.
+    closure.add(owner, 'host-history/answer')
+    entry = closure.entry(identity, 'host-history/answer')
+    retained = root / originals.FORK_DIRECTORY / entry['storage_path']
+    retained.parent.mkdir(parents=True)
+    retained.write_bytes((producer / entry['path']).read_bytes())
+    entry['content_sha256'] = originals._content_digest(retained)
+    closure.origins['parent'] = dict(identity=selected, original_root=str(parent))
+    c.write(root / originals.MANIFEST, dict(version=2, kind='scientific_fork',
+        entries=list(closure.entries.values()), origins=closure.origins))
+    job = dict(step=3, role='W', history=dict(prefix={}, execution_recovery_materials=rows),
+               direct_refs=[], direct_materials=[])
+    source = originals.for_origin(root, selected, step=3)
+    facts = views.load_source_facts(root, job, work)
+    assert facts['material_paths'][rows[0]['path']] == retained
+    display = root / 'author/science-task.json'
+    c.write(display, {})
+    mac_input_view.prepare_links(root, work, [
+        views.InputBinding(work / access_plan.AUTHOR_TASK, display, 'author'),
+        views.InputBinding(work / rows[0]['path'], retained, 'author')])
+    authority = execution_authority.job_facts(root, job, base={}, policy={}, sources={})
+    monkeypatch.setattr(fork_runtime, '_load_selected_base_facts',
+        lambda *args, **kwargs: (dict(job), dict(sources={}, authority=authority)))
+
+    def validate():
+        fork_runtime._load_selected_job_facts(root, work, job, base={}, policy={}, head={},
+            selected=dict(source=source, job=job))
+
+    validate()
+    assert not (work / rows[1]['path']).exists()
+    (producer / 'host-history/originals/private').unlink()
+    with pytest.raises(FileNotFoundError):
+        validate()
 
 
 @pytest.fixture

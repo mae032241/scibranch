@@ -15,7 +15,8 @@ def _context_projection(path, value, references, source_text):
     from . import candidate_refs,history
     parts=Path(path).parts
     if parts[:2]==('inputs','parents') and parts[-1]=='conclusion.json':
-        return candidate_refs.public_science_fields(value,references)
+        reported = candidate_refs.public_science_fields(value, references)
+        return c.scientific_projection(reported, str(Path(path).parent / 'scientific-original.json'))
     if len(parts)==5 and parts[:3]==('inputs','history','nodes'):
         step=int(parts[3]);part=int(Path(parts[4]).stem)
         text=source_text[step]
@@ -145,6 +146,13 @@ def _context_code(root, job, item, *, controls_only=True, experiment_config=None
     return job['step'], call_id
 
 
+def omit_input(name):
+    """Private recovery controls remain outside the Author's public view."""
+    parts = Path(name).parts
+    return (parts[:3] == ('inputs', 'history', 'recoveries') or
+            parts[:2] == ('inputs', 'recovered') and ('originals' in parts or parts[-1] == 'retirement.json'))
+
+
 def science_context(root, job, record, *, permit=None, attempt=None):
     """A new author reads independent displays; retained task inputs stay frozen."""
     root=Path(root);work=c.workspace(root,job['step']);record=Path(record)
@@ -222,9 +230,7 @@ def science_context(root, job, record, *, permit=None, attempt=None):
             input_rows[name]=dict(path=name,source=str(raw),size_bytes=original['size_bytes'])
     paths.update((item['path'],'source') for item in job['history'].get('execution_recovery_materials',[]))
     for name,kind in sorted(paths.items()):
-        parts=Path(name).parts
-        if (parts[:3]==('inputs','history','recoveries') or parts[:2]==('inputs','recovered')
-                and ('originals' in parts or parts[-1]=='retirement.json')):
+        if omit_input(name):
             continue  # Control originals stay retained; no public inventory link.
         target=public/name
         if kind=='compiler_author':

@@ -4,6 +4,7 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import tempfile
@@ -11,7 +12,7 @@ import tempfile
 from scidiscovery.archive_io import fsync_directory
 
 from . import accepted_prefix, atomic_files, contracts, originals, shared_input_views as views
-from .access_plan import HistoryScope
+from .access_plan import HistoryScope, retained_script
 from .experiments import UnsupportedExecution
 from .mac_paths import collision_key, overlaps_system
 
@@ -99,11 +100,13 @@ def _layout(work, entries, *, attempt=0):
     dirs = {base}
     leaves = {}
     names = {}
+    entries = tuple(entries)
+    wake_sources = {entry.source for entry in entries if views.local_wake_binding(work, entry)}
     for entry in entries:
         path, source = entry.destination, entry.source
         if not _logical_input(work, path) or path in leaves or work.is_relative_to(source):
             raise ValueError('Invalid or overlapping input binding')
-        if source == path or views.local_wake_binding(work, entry):
+        if source == path or views.local_wake_binding(work, entry) or retained_script(work, entry, wake_sources):
             contracts.regular(views._exact(source))
         elif source.is_relative_to(work):
             base_view = work / 'inputs/project'
@@ -163,20 +166,36 @@ def _check_link(path, identity, source):
         raise ValueError('Registered input link changed')
 
 
+def _owned_directory(work, path):
+    # Dynamic roots have their own persistent identity in binding.json.
+    return (work / 'inputs' in path.parents or any(
+        work / 'work' / name in path.parents for name in ('retained-experiments', 'execution-results')))
+
+
 def _created_directories(record, base, directories):
     # Older registrations cannot establish ownership of any directory.
     created = set(map(Path, record.get('created', ())))
-    if not created <= directories or any(base not in p.parents or '..' in p.parts for p in created):
+    if not created <= directories or any(not _owned_directory(base.parent, p) or '..' in p.parts for p in created):
         raise ValueError('Invalid input directory ownership')
     return created
 
 
-def prepare_links(root, work, entries, *, attempt=0, previous_aliases=None):
-    """Called under the node owner lease, before launching any untrusted process.
+def _staged_directories(store, created, identities):
+    for i, directory in enumerate(sorted(created)):
+        staged = store / f'dir-{i}'
+        if os.path.lexists(staged):
+            if (os.path.lexists(directory) or views._identity(staged) != identities[str(directory)]
+                    or any(staged.iterdir())):
+                raise ValueError('Staged input directory changed')
+            yield directory, staged
 
-    Record each staged symlink before moving it into the workspace. An
-    interrupted publication can continue only from the exact same declaration.
-    Once ready, missing links are damage, never an invitation to recreate them.
+
+def prepare_links(root, work, entries, *, attempt=0):
+    """Publish under the node lease, before launching any untrusted process.
+
+    Stage both directory and link identities before moving them. Resume the
+    same declaration or withdraw a verified unfinished layout on an attempt
+    change. A ready view must never be retargeted under live readers.
     """
     work = views._exact(work)
     dirs, leaves = _layout(work, entries, attempt=attempt)
@@ -184,36 +203,32 @@ def prepare_links(root, work, entries, *, attempt=0, previous_aliases=None):
     store = views._exact(views._binding(root, work).parent / 'mac-inputs')
     manifest = store / 'bindings.json'
     ready = store / 'ready'
-    if os.path.lexists(store / 'retiring') and os.path.lexists(ready):
-        retire(root, work)
     sources = {str(path): [str(source), _source_id(source)] for path, source in leaves.items()}
     record = None
-    if previous_aliases and store.exists() and not os.path.lexists(ready):
-        # Only withdraw a pre-upgrade publication before readers could enter.
-        # Every other source and the original identities must still match.
+    if store.exists():
         record = contracts.read(contracts.regular(views._exact(manifest)))
-        old = dict(sources)
-        for path, source in previous_aliases.items():
-            old[str(path)] = [str(source), sources[str(path)][1]]
-        if record['sources'] == old:
-            _retire_links(work, store, record, legacy_indexes=store.parent/'mac-history-v2')
+        if os.path.lexists(store / 'retiring') or (not os.path.lexists(ready) and record['sources'] != sources):
+            _retire_links(work, store, record, legacy_indexes=None)
             record = None
-    if os.path.lexists(store / 'retiring'):
-        raise ValueError('Cannot reopen an incomplete input retirement')
-    if not store.exists():
-        created = []
-        for directory in sorted(dirs, key=lambda p: len(p.parts)):
+    if record is None:
+        created = set()
+        for directory in sorted(dirs):
             if not views._exact(directory).exists():
-                directory.mkdir(mode=0o700)
-                if base in directory.parents:
-                    created.append(str(directory))
-        directories = _inventory(base, leaves, dirs)
+                if _owned_directory(work, directory):
+                    created.add(directory)
+                else:
+                    directory.mkdir(mode=0o700)
+        directories = _inventory(base, leaves, dirs - created)
         for path, source in leaves.items():
             if source != path and os.path.lexists(path):
                 raise ValueError('Input destination already occupied')
         store.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=store.parent) as temporary:
             stage = Path(temporary)
+            for i, directory in enumerate(sorted(created)):
+                staged = stage / f'dir-{i}'
+                staged.mkdir(mode=0o700)
+                directories[str(directory)] = views._identity(staged)
             links = {}
             for i, path in enumerate(sorted(leaves)):
                 if leaves[path] != path:
@@ -221,23 +236,29 @@ def prepare_links(root, work, entries, *, attempt=0, previous_aliases=None):
                     staged.symlink_to(leaves[path])
                     links[str(path)] = _link_id(staged, leaves[path])
             record = dict(version=2, links=links, workspace=views._identity(work), directories=directories,
-                          created=created, sources=sources)
+                          created=sorted(map(str, created)), sources=sources)
             atomic_files.publish_bytes(stage / manifest.name, json.dumps(record, sort_keys=True).encode())
             stage.rename(store)
             fsync_directory(store.parent)
-    if record is None:
-        record = contracts.read(contracts.regular(views._exact(manifest)))
     links = record.get('links', {})
-    if set(links) != {str(p) for p, source in leaves.items() if p != source}:
+    if (set(record) - {'version', 'links', 'workspace', 'directories', 'created', 'sources'}
+            or set(links) != {str(p) for p, source in leaves.items() if p != source}
+            or record.get('version') != 2 or record['workspace'] != views._identity(work)
+            or record['sources'] != sources or set(map(Path, record['directories'])) != dirs):
         raise ValueError('Input registration differs from the accepted view')
-    _created_directories(record, base, dirs)
-    record.pop('created', None)
-    if record != dict(version=2, links=links, workspace=views._identity(work),
-                      directories=_inventory(base, leaves, dirs), sources=sources):
-        raise ValueError('Input registration differs from the accepted view')
+    created = _created_directories(record, base, dirs)
     published = os.path.lexists(ready)
     if published:
         contracts.regular(views._exact(ready))
+    else:
+        for directory, staged in _staged_directories(store, created, record['directories']):
+            if views._identity(directory.parent) != record['directories'][str(directory.parent)]:
+                raise ValueError('Input parent changed before publication')
+            atomic_files.rename_exclusive(staged, directory)
+            fsync_directory(directory.parent)
+            fsync_directory(store)
+    if record['directories'] != _inventory(base, leaves, dirs):
+        raise ValueError('Input registration differs from the accepted view')
     for i, path in enumerate(sorted(leaves)):
         source = leaves[path]
         if source == path:
@@ -338,6 +359,11 @@ def _restore_indexes(root, store, prefix, members, snapshot, context):
         if (event['kind'] != 'scientific_seal' or event['step'] != step or cut['branch'] != origin
                 or cut['count'] != member['ordinal'] or cut['tip']['navigation'] != member['navigation']):
             raise ValueError('History event differs from its accepted member')
+        if member is members[-1] and origin != branch and recovery:
+            # A child starts with its own seed even when its last public
+            # node belongs to an ancestor. Recovery never republishes it.
+            originals.resolve_ref(local, snapshot, context=context)
+            snapshot = dict(path=expected, origin_identity=branch)
         if member is members[-1] and origin == branch:
             published = event['head_updates']['search_ref']
             if recovery:
@@ -431,7 +457,6 @@ def prepare(sources, plan, *, context=None):
                                        snapshot=job['history'].get('breadth_snapshot')))
     # Only expose an already public parent original when its identity matches.
     originals_by_step = {node.source.name: node.source / 'scientific-original.json' for node in nodes}
-    previous_aliases = {}
     for entry in plan.inputs:
         if entry.kind == 'wake':
             if not entry.destination.is_relative_to(work / 'work/execution-results'):
@@ -445,8 +470,13 @@ def prepare(sources, plan, *, context=None):
         relative = entry.destination.relative_to(work / 'inputs')
         conclusion = relative.name == 'conclusion.json' and relative.parts[0] == 'parents'
         raw = relative.name == 'scientific-original.json' and relative.parts[0] in {'parents', 'context'}
-        if entry.kind != 'author' and len(relative.parts) == 3 and (raw or conclusion and relative.parts[1] in originals_by_step):
-            # Only raw inputs alias the public original.
+        if conclusion and entry.kind == 'author':
+            # A projected local parent already occupies the exact logical
+            # name. Never unlink it or substitute a raw original for it.
+            if (entry.destination in sources['projected_parents']
+                    and sources['material_paths'][str(entry.destination.relative_to(work))] == entry.destination):
+                entry = views.InputBinding(entry.destination, entry.destination, entry.kind)
+        elif len(relative.parts) == 3 and (raw or conclusion and relative.parts[1] in originals_by_step):
             if entry.destination in sources['projected_parents']:
                 entries.append(entry)
                 continue
@@ -456,16 +486,13 @@ def prepare(sources, plan, *, context=None):
             public = contracts.regular(views._exact(original))
             if not views._exact(entry.source).samefile(public):
                 raise ValueError('Public conclusion differs from its accepted original')
-            if raw and entry.source != public:
-                previous_aliases[entry.destination] = entry.source
             entry = views.InputBinding(entry.destination, public, entry.kind)
         entries.append(entry)
     if job.get('project') is not None:
         from . import mac_project
         entries.extend(mac_project.agent_entries(sources, writable=job['role'] == 'W' and bool(plan.write_slots),
                                                  context=context))
-    prepare_links(root, work, entries, attempt=sources['native']['intent'].get('attempt', 0),
-                  previous_aliases=previous_aliases)
+    prepare_links(root, work, entries, attempt=sources['native']['intent'].get('attempt', 0))
     return tuple(entries)
 
 
@@ -518,18 +545,17 @@ def verify_material(root, work, path, original, *, preparing=False, require_regi
         contracts.regular(views._exact(store / 'ready'))
     record = contracts.read(contracts.regular(views._exact(store / 'bindings.json')))
     _check_registered_material(record, work, path, original,
-                               pruning=preparing and retiring,
                                allow_missing=preparing and (retiring or not os.path.lexists(store / 'ready')))
 
 
-def _check_registered_material(record, work, path, original, *, allow_missing, pruning=False):
+def _check_registered_material(record, work, path, original, *, allow_missing):
     if record.get('version') != 2 or record['workspace'] != views._identity(work):
         raise ValueError('Input registration belongs to a different workspace')
     parent = path.parent
     while parent != work:
         if not parent.is_relative_to(work) or str(parent) not in record['directories']:
             raise ValueError('Logical input parent changed')
-        pruned = (pruning and work / 'inputs' in parent.parents
+        pruned = (allow_missing and _owned_directory(work, parent)
                   and str(parent) in record.get('created', ()) and not os.path.lexists(parent))
         if not pruned and record['directories'][str(parent)] != views._identity(parent):
             raise ValueError('Logical input parent changed')
@@ -577,26 +603,28 @@ def _retire_links(work, store, record, *, legacy_indexes):
     if started:
         contracts.regular(views._exact(marker))
     incomplete = not os.path.lexists(store / 'ready')
+    staged = set()
+    missing = set()
     if incomplete:
-        # A legacy publication can be interrupted between any two link moves.
-        # Withdraw it under the lease without ever publishing a ready marker.
         table = work / 'inputs/history/breadth-table.json'
-        if (legacy_indexes is None or str(table) not in sources
+        if legacy_indexes is not None and (str(table) not in sources
                 or sources[str(table)][0] != str(legacy_indexes / table.name)):
             raise ValueError('Cannot retire an incomplete input view')
         if set(record['links']) != {name for name, (source, _) in sources.items() if name != source}:
             raise ValueError('Incomplete input registration changed')
-    elif not started:
+        for directory, path in _staged_directories(store, created, record['directories']):
+            missing.add(directory)
+            staged.add(path)
+    else:
         contracts.regular(views._exact(store / 'ready'))
-    observed = _inventory(base, set(paths), directories)
-    expected = record['directories']
     if started:
         # A previous retirement may have removed some empty descendants.
-        expected = {p: value for p, value in expected.items() if p in observed or Path(p) not in created}
+        missing.update(p for p in created if not os.path.lexists(p))
+    observed = _inventory(base, set(paths), directories - missing)
+    expected = {p: value for p, value in record['directories'].items() if Path(p) not in missing}
     if observed != expected:
         raise ValueError('Workspace changed before input retirement')
     links = []
-    staged = set()
     for i, path in enumerate(paths):
         target, identity = sources[str(path)]
         source = Path(target)
@@ -614,8 +642,16 @@ def _retire_links(work, store, record, *, legacy_indexes):
             continue
         _check_link(path, link_id, source)
         links.append((path, link_id, source))
-    if incomplete and set(store.iterdir()) - staged - {store / 'bindings.json', marker}:
-        raise ValueError('Unexpected staged input')
+    markers = {store / 'ready', marker}
+    for extra in set(store.iterdir()) - staged - markers - {store / 'bindings.json'}:
+        # Both zero-byte markers use publish_bytes. A stopped publisher can
+        # leave the temporary name before or just after linking its marker.
+        info = extra.lstat()
+        if (not re.fullmatch(r'\.scid-[a-z0-9_]{8}\.partial', extra.name)
+                or not stat.S_ISREG(info.st_mode) or info.st_size
+                or not (info.st_nlink == 1 or info.st_nlink == 2 and any(
+                    path.exists() and os.path.samestat(info, path.lstat()) for path in markers))):
+            raise ValueError('Unexpected staged input')
     if not started:
         atomic_files.publish_bytes(marker, b'')
     for path, link_id, source in links:
@@ -673,6 +709,8 @@ def additional_writes(plan, sources, targets, options, context, *, codex_home=No
             protected.add(Path(path).expanduser().resolve())
     if job.get('public_root'):
         protected.add(Path(job['public_root']).resolve())
+    if job.get('skill_binding'):
+        protected.add(Path(job['skill_binding']['root']).resolve())
     if job.get('project'):
         protected.add(Path(job['project']['base_root']).resolve())
     extra = tuple(dict.fromkeys(views._exact(path) for path in roots))
@@ -769,6 +807,8 @@ def task_view(sources, *, code_mounts, options, context=None, runtime_targets=()
     plan = replace(plan, protected=protected)
     binding = views._load_dynamic_binding(sources['root'], work)
     for slot in plan.write_slots:
+        if job.get('project') and slot == scratch:
+            continue  # mac_project owns creation and pins only fresh scratch directories.
         views._exact(slot).mkdir(mode=0o700, exist_ok=True)
     entries = prepare(sources, plan, context=context)
     try:
@@ -801,7 +841,7 @@ def _read_targets(work, entries, plan):
 def _registration(root, work, *, preparing_author=False):
     store = views._exact(views._binding(root, work).parent / 'mac-inputs')
     if not store.exists():
-        return None, False, False
+        return None, False
     retiring = os.path.lexists(store / 'retiring')
     if retiring:
         contracts.regular(views._exact(store / 'retiring'))
@@ -813,7 +853,7 @@ def _registration(root, work, *, preparing_author=False):
         raise ValueError('Inactive experiment input view')
     if (not ready or retiring) and not preparing_author:
         raise ValueError('Inactive experiment input view')
-    return record, not ready or retiring, retiring
+    return record, not ready or retiring
 
 
 def active_registration(root, work):
@@ -824,12 +864,12 @@ def active_registration(root, work):
 def input_display_check(root, work, *, preparing_author):
     """Check a live display without substituting it for a scientific original."""
     from .access_plan import AUTHOR_TASK
-    record, incomplete, retiring = _registration(root, work, preparing_author=preparing_author)
+    record, incomplete = _registration(root, work, preparing_author=preparing_author)
     if record is None:
         return None
 
     def check(path, original):
-        _check_registered_material(record, work, path, original, allow_missing=incomplete, pruning=retiring)
+        _check_registered_material(record, work, path, original, allow_missing=incomplete)
 
     task = work / AUTHOR_TASK
     directory = None
@@ -837,15 +877,18 @@ def input_display_check(root, work, *, preparing_author):
         display = Path(record['sources'][str(task)][0])
         check(task, display)
         directory = display.parent
-    elif incomplete:
-        raise ValueError('Incomplete non-Author input view')
 
     def verify(row, original, *, parent=False, sources=None):
         path = work / row['path']
         if directory is not None:
+            from . import author_closeout
+            if author_closeout.omit_input(row['path']):
+                if str(path) in record['sources']:
+                    raise ValueError('Private recovery control in Author input view')
+                return
             # The Author context owner independently checks framework bytes
             # and compiler proofs. Only their registered displays belong here.
-            if parent:
+            if parent and original != path:
                 original = directory / row['path']
             elif sources and Path(row['path']).parts[:2] == ('inputs', 'parents'):
                 producer = sources[int(Path(row['path']).parts[2])]

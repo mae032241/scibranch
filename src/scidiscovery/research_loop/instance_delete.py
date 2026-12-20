@@ -87,17 +87,16 @@ def _quiescence_namespace(parts):
     return False
 
 
-def _check_mounts(root):
-    mounts = _mount_points()
+def _within(path, root):
     if sys.platform == 'darwin':
         from .mac_paths import collision_key, folded
         # The Data volume also remains a mount below /System/Volumes.
-        lexical, alias = folded(root), collision_key(root)
-        mounted = any(folded(path).is_relative_to(lexical) or collision_key(path).is_relative_to(alias)
-                      for path in mounts)
-    else:
-        mounted = any(path.is_relative_to(root) for path in mounts)
-    if mounted:
+        return folded(path).is_relative_to(folded(root)) or collision_key(path).is_relative_to(collision_key(root))
+    return path.is_relative_to(root)
+
+
+def _check_mounts(root):
+    if any(_within(path, root) for path in _mount_points()):
         raise DeleteError('delete_mount_unsafe', 'Delete target contains a mounted tree')
 
 
@@ -425,8 +424,9 @@ def delete_instance(root, *, instance_id, settings_ref, operation_id):
     parent = files.check_path(root.parent)
     if parent.resolve() != parent or not parent.is_dir() or root == parent:
         raise DeleteError('delete_path_unsafe', 'Explicit canonical root parent is required')
-    if any(protected == root or protected.is_relative_to(root)
-           for protected in (Path.cwd(), owner._gate_directory())):
+    tombstone = parent / ('.scid-delete-' + operation_id)
+    if any(_within(protected, target) for protected in (Path.cwd(), owner._gate_directory())
+           for target in (root, tombstone)):
         raise DeleteError('delete_path_unsafe', 'Delete root may not contain working directory or owner gates')
     parent_identity = _identity(parent)
     directory = parent / '.scid-delete-operations'
@@ -438,7 +438,6 @@ def delete_instance(root, *, instance_id, settings_ref, operation_id):
     owner._private_stat(directory.lstat(), directory=True)
     key = operation_id
     path = directory / (key + '.json')
-    tombstone = parent / ('.scid-delete-' + key)
     target_key = 'all-targets'
     request = dict(root=str(root), instance_id=instance_id, settings_ref=settings_ref,
                    operation_id=operation_id)
@@ -456,13 +455,12 @@ def delete_instance(root, *, instance_id, settings_ref, operation_id):
                 raise DeleteError('delete_operation_conflict', 'Reserved delete tombstone already exists')
             _check_mounts(root)
             _verify_instance(root, request)
-            binding = owner._binding(root)
-            if binding is not None:
-                anchor = Path(binding['anchor'])
-                if anchor == root or anchor.is_relative_to(root) or root.is_relative_to(anchor):
-                    raise DeleteError('delete_path_unsafe', 'Delete root must remain separate from its external owner anchor')
             record = dict(version=1, request=request, parent_identity=parent_identity,
-                root_identity=identity, tombstone=str(tombstone), owner_binding=binding, phase='prepared')
+                root_identity=identity, tombstone=str(tombstone), owner_binding=owner._binding(root), phase='prepared')
+        if record['owner_binding'] is not None:
+            anchor = Path(record['owner_binding']['anchor'])
+            if any(_within(anchor, target) or _within(target, anchor) for target in (root, tombstone)):
+                raise DeleteError('delete_path_unsafe', 'Delete root must remain separate from its external owner anchor')
         result = _perform(root, path, record)
         _same(parent, parent_identity)
         return result

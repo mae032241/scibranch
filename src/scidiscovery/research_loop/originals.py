@@ -576,14 +576,18 @@ def resolve_root_ref(root, ref, *, context=None, observed=None):
         # Select through the job even if a registered link was removed or
         # replaced with an ordinary file of the same size.
         parts = PurePosixPath(path).parts
-        if len(parts) >= 5 and parts[3] in {'inputs', 'work'}:
+        if (len(parts) >= 5 and parts[2].isdecimal() and parts[2] == f'{int(parts[2]):03d}'
+                and parts[3] in {'inputs', 'work'}):
             from . import mac_input_view, shared_input_views
             work = root.joinpath(*parts[:3])
             if shared_input_views.wake_output(work, actual):
                 from . import accepted_budget, contracts as c
                 step = int(parts[2])
-                base = c.settings(root)
-                head = accepted_budget.load(root, base=base)
+                head = accepted_budget.read(root)
+                task = node_from_head(root, step, head=head)
+                if task.inherited:
+                    return resolve_ref(task, dict(ref, path=path), context=context)
+                base = head.base
                 job = c.read_accepted_job(root, step, head=head)
                 policy = dict(base=base, head=head, policy=c.settings_for_job(root, job, base=base, head=head))
                 bound = mac_input_view.load_wake_originals(root, job, input_policy=policy).get(actual)
@@ -596,7 +600,16 @@ def resolve_root_ref(root, ref, *, context=None, observed=None):
             if parts[3] == 'inputs' and (parent_display or mac_input_view.registered(root, work)):
                 bound = _logical_input(root, path, context=context)
                 if bound is not None:
-                    mac_input_view.verify_material(root, work, actual, bound, preparing=True)
+                    if parent_display:
+                        # An Author reads a separately registered public display.
+                        # The scientific reference still names the accepted original.
+                        verify = mac_input_view.input_display_check(root, work, preparing_author=True)
+                        if verify is None:
+                            shared_input_views._exact(actual)
+                        else:
+                            verify(dict(path=actual.relative_to(work).as_posix()), bound, parent=True)
+                    else:
+                        mac_input_view.verify_material(root, work, actual, bound, preparing=True)
                     return _check_identity(bound, ref, context=context, observed=observed)
     if not actual.exists():
         bound=_logical_input(root,path,context=context)

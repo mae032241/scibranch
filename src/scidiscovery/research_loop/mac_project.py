@@ -1,8 +1,9 @@
 """A task-local project tree with controlled links to shared data and writable slots."""
 from pathlib import Path
 import shutil
+import stat
 
-from . import project_layout, shared_input_views as views
+from . import atomic_files, contracts, project_layout, shared_input_views as views
 from .experiments import UnsupportedExecution
 from .mac_paths import collision_key
 
@@ -41,10 +42,13 @@ def bindings(project, destination, *, code, scratch, artifacts, context, frozen=
     pending = [Path('.')]
     while pending:
         parent = pending.pop()
-        original = views._exact(base / parent)
         planned = children.get(parent, set())
-        if original.exists():
-            planned.update(p.name for p in original.iterdir() if p.name.casefold() != '.git')
+        try:
+            original = views._exact(base / parent)
+            if original.exists():
+                planned.update(p.name for p in original.iterdir() if p.name.casefold() != '.git')
+        except (OSError, RuntimeError) as error:
+            raise UnsupportedExecution(f'Project overlay parent is unavailable: {parent} ({type(error).__name__})') from error
         if len({collision_key(child) for child in planned}) != len(planned):
             raise UnsupportedExecution('Ambiguous project name on macOS')
         for child in sorted(planned):
@@ -62,7 +66,10 @@ def bindings(project, destination, *, code, scratch, artifacts, context, frozen=
                 if source.is_symlink():
                     # Untracked aliases may only select data already in the base
                     # view. Never grant the whole base or a hidden physical slot.
-                    source = source.resolve(strict=True)
+                    try:
+                        source = source.resolve(strict=True)
+                    except (OSError, RuntimeError) as error:
+                        raise UnsupportedExecution(f'Project link cannot be resolved: {name} ({type(error).__name__})') from error
                     if not source.is_relative_to(base) or source == base:
                         raise UnsupportedExecution('Project link escapes the visible base')
                     key = collision_key(source.relative_to(base))
@@ -78,15 +85,43 @@ def scratch_root(work, attempt):
     return work / f'project-scratch-{attempt:03d}'
 
 
+def _scratch_identity(work, scratch):
+    info = scratch.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise UnsupportedExecution('Project scratch must be an ordinary directory')
+    return dict(workspace=views._identity(work), name=scratch.name,
+                directory=[info.st_dev, info.st_ino, getattr(info, 'st_birthtime_ns', None)])
+
+
+def registered_scratch(root, work, scratch):
+    """An unregistered pre-upgrade directory remains ordinary archive data."""
+    pin = views._exact(views._binding(root, work).parent / (scratch.name + '.json'))
+    if not pin.exists():
+        return False
+    if contracts.read(contracts.regular(pin)) != _scratch_identity(work, scratch):
+        raise UnsupportedExecution('Project scratch directory changed')
+    return True
+
+
 def agent_entries(sources, *, writable, context):
     work, job = sources['work'], sources['job']
     project = job['project']
     base = views._exact(project['base_root'])
-    if (sources['root'].is_relative_to(base) or base.is_relative_to(sources['root'])
-            or Path.home().resolve().is_relative_to(base)):
+    key = collision_key(base)
+    instance = collision_key(sources['root'])
+    if (instance.is_relative_to(key) or key.is_relative_to(instance)
+            or collision_key(Path.home().resolve()).is_relative_to(key)):
         raise UnsupportedExecution('Project overlaps the instance or home directory')
+    scratch = scratch_root(work, sources['native']['intent'].get('attempt', 0))
+    if project['scratch'] and not registered_scratch(sources['root'], work, scratch):
+        # Only pin a directory created by this owner. Even an empty legacy
+        # directory may hold user data after launch and must not be adopted.
+        if not views._exact(scratch).exists():
+            scratch.mkdir(mode=0o700)
+            pin = views._binding(sources['root'], work).parent / (scratch.name + '.json')
+            atomic_files.publish_bytes(pin, contracts.json_bytes(_scratch_identity(work, scratch)))
     return bindings(project, work / 'inputs/project', code=work / 'project' if writable else None,
-                    scratch=scratch_root(work, sources['native']['intent'].get('attempt', 0)),
+                    scratch=scratch,
                     artifacts=work / 'artifacts', context=context)
 
 

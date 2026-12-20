@@ -1,6 +1,7 @@
 """Bridge argument syntax and original-request identity, without solver qualification."""
 import json
 from pathlib import Path
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -102,6 +103,24 @@ def test_equals_experiment_directory_keeps_current_worker_creation_rule(tmp_path
         'run', f'--experiment-dir={tmp_path / "experiments/case=a"}', '--mechanism=12']
     with pytest.raises(e.CallerError):
         bridge._arguments(arguments, tmp_path)
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin registered note inputs')
+@pytest.mark.parametrize('name', ['inputs/global/note', 'work/execution-results/call/outputs/note'])
+def test_note_file_passes_logical_path_to_the_note_owner(tmp_path, name):
+    work = tmp_path / 'work'
+    source = tmp_path / 'original'
+    source.write_text('A retained observation.')
+    logical = work / name
+    logical.parent.mkdir(parents=True)
+    logical.symlink_to(source)
+    args = ['note', '--call-id', 'call', '--note-file', name]
+    assert bridge._arguments(args, work, {}) == [*args[:-1], str(logical)]
+    with pytest.raises(e.CallerError):
+        bridge._arguments(args, work)
+    (work / 'other').symlink_to(source)
+    with pytest.raises(e.CallerError):
+        bridge._arguments(['note', '--note-file=other'], work, {})
 
 
 def test_request_consumption_uses_argparse_equals_semantics():
