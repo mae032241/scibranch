@@ -164,7 +164,7 @@ def _created_directories(record, base, directories):
     return created
 
 
-def prepare_links(root, work, entries, *, attempt=0):
+def prepare_links(root, work, entries, *, attempt=0, previous_aliases=None):
     """Called under the node owner lease, before launching any untrusted process.
 
     Record each staged symlink before moving it into the workspace. An
@@ -175,11 +175,24 @@ def prepare_links(root, work, entries, *, attempt=0):
     dirs, leaves = _layout(work, entries, attempt=attempt)
     base = work / 'inputs'
     store = views._exact(views._binding(root, work).parent / 'mac-inputs')
-    if os.path.lexists(store / 'retiring'):
-        retire(root, work)
     manifest = store / 'bindings.json'
     ready = store / 'ready'
+    if os.path.lexists(store / 'retiring') and os.path.lexists(ready):
+        retire(root, work)
     sources = {str(path): [str(source), _source_id(source)] for path, source in leaves.items()}
+    record = None
+    if previous_aliases and store.exists() and not os.path.lexists(ready):
+        # Only withdraw a pre-upgrade publication before readers could enter.
+        # Every other source and the original identities must still match.
+        record = contracts.read(contracts.regular(views._exact(manifest)))
+        old = dict(sources)
+        for path, source in previous_aliases.items():
+            old[str(path)] = [str(source), sources[str(path)][1]]
+        if record['sources'] == old:
+            _retire_links(work, store, record, legacy_indexes=store.parent/'mac-history-v2')
+            record = None
+    if os.path.lexists(store / 'retiring'):
+        raise ValueError('Cannot reopen an incomplete input retirement')
     if not store.exists():
         created = []
         for directory in sorted(dirs, key=lambda p: len(p.parts)):
@@ -205,7 +218,8 @@ def prepare_links(root, work, entries, *, attempt=0):
             atomic_files.publish_bytes(stage / manifest.name, json.dumps(record, sort_keys=True).encode())
             stage.rename(store)
             fsync_directory(store.parent)
-    record = contracts.read(contracts.regular(views._exact(manifest)))
+    if record is None:
+        record = contracts.read(contracts.regular(views._exact(manifest)))
     links = record.get('links', {})
     if set(links) != {str(p) for p, source in leaves.items() if p != source}:
         raise ValueError('Input registration differs from the accepted view')
@@ -321,6 +335,7 @@ def prepare(sources, plan, *, context=None):
         entries.extend(_frozen_indexes(root, work, accepted_prefix.for_job(job), plan.history.root, context))
     # Only expose an already public parent original when its identity matches.
     originals_by_step = {node.source.name: node.source / 'scientific-original.json' for node in nodes}
+    previous_aliases = {}
     for entry in plan.inputs:
         if entry.kind == 'wake':
             if not entry.destination.is_relative_to(work / 'work/execution-results'):
@@ -332,22 +347,29 @@ def prepare(sources, plan, *, context=None):
             entries.append(entry)
             continue
         relative = entry.destination.relative_to(work / 'inputs')
-        if (entry.kind != 'author' and len(relative.parts) == 3 and relative.parts[0] == 'parents'
-                and relative.name == 'conclusion.json' and relative.parts[1] in originals_by_step):
+        conclusion = relative.name == 'conclusion.json' and relative.parts[0] == 'parents'
+        raw = relative.name == 'scientific-original.json' and relative.parts[0] in {'parents', 'context'}
+        if entry.kind != 'author' and len(relative.parts) == 3 and (raw or conclusion and relative.parts[1] in originals_by_step):
             # Only raw inputs alias the public original.
             if entry.destination in sources['projected_parents']:
                 entries.append(entry)
                 continue
-            public = contracts.regular(views._exact(originals_by_step[relative.parts[1]]))
+            original = originals_by_step.get(relative.parts[1])
+            if original is None:
+                raise ValueError('Missing public history for the accepted original')
+            public = contracts.regular(views._exact(original))
             if not views._exact(entry.source).samefile(public):
                 raise ValueError('Public conclusion differs from its accepted original')
+            if raw and entry.source != public:
+                previous_aliases[entry.destination] = entry.source
             entry = views.InputBinding(entry.destination, public, entry.kind)
         entries.append(entry)
     if job.get('project') is not None:
         from . import mac_project
         entries.extend(mac_project.agent_entries(sources, writable=job['role'] == 'W' and bool(plan.write_slots),
                                                  context=context))
-    prepare_links(root, work, entries, attempt=sources['native']['intent'].get('attempt', 0))
+    prepare_links(root, work, entries, attempt=sources['native']['intent'].get('attempt', 0),
+                  previous_aliases=previous_aliases)
     return tuple(entries)
 
 
@@ -440,6 +462,10 @@ def retire(root, work, *, legacy_indexes=None):
     work = views._exact(work)
     store = views._exact(views._binding(root, work).parent / 'mac-inputs')
     record = contracts.read(contracts.regular(views._exact(store / 'bindings.json')))
+    _retire_links(work, store, record, legacy_indexes=legacy_indexes)
+
+
+def _retire_links(work, store, record, *, legacy_indexes):
     if record.get('version') != 2 or record['workspace'] != views._identity(work):
         raise ValueError('Refusing to retire a different workspace')
     sources = record['sources']

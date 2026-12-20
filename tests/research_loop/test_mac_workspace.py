@@ -230,6 +230,72 @@ def test_online_validation_requires_exact_registered_inputs(request, monkeypatch
     c._validate_inputs(root, work, job)
 
 
+@pytest.mark.parametrize('group', ['context', 'parents'])
+@pytest.mark.parametrize('changed', [False, True])
+def test_scientific_original_uses_exact_public_history_alias(worker, group, changed):
+    facts, _ = worker
+    raw = facts['root'] / 'native-evidence/001/science-output.json'
+    source = raw
+    if changed:
+        source = raw.with_name('copy.json')
+        source.write_bytes(raw.read_bytes())
+    logical = f'inputs/{group}/001/scientific-original.json'
+    facts['job']['history']['inputs'].append(dict(path=logical, kind='scientific_original',
+        source=str(source), size_bytes=source.stat().st_size))
+    plan = access_plan.preview(facts, workspace='workspace-write', code_mounts=[])
+    if changed:
+        with pytest.raises(ValueError, match='accepted original'):
+            mac_input_view.prepare(facts, plan)
+        return
+    work = facts['work']
+    with mac_input_view.task_view(facts, code_mounts=[], options=dict(workspace='workspace-write')) as (_, targets):
+        assert (work/logical).samefile(raw)
+        assert (work/logical).resolve().is_relative_to(plan.history.root)
+        assert not any('native-evidence' in path.parts for path in targets)
+    mac_input_view.retire(facts['root'], work)
+
+
+@pytest.mark.parametrize('state', ['interrupted', 'ready', 'changed'])
+def test_previous_context_publication_requires_original_and_no_readers(worker, monkeypatch, state):
+    facts, _ = worker
+    root, work = facts['root'], facts['work']
+    source = root/'native-evidence/001/science-output.json'
+    path = work/'inputs/context/001/scientific-original.json'
+    facts['job']['history']['inputs'].append(dict(path=str(path.relative_to(work)), kind='scientific_original',
+        source=str(source), size_bytes=source.stat().st_size))
+    plan = access_plan.preview(facts, workspace='workspace-write', code_mounts=[])
+    entries = mac_input_view.prepare(facts, plan)
+    mac_input_view.retire(root, work)
+    old = [views.InputBinding(path, source, entry.kind) if entry.destination == path else entry for entry in entries]
+    if state == 'ready':
+        mac_input_view.prepare_links(root, work, old)
+        with pytest.raises(ValueError, match='registration differs'):
+            mac_input_view.prepare(facts, plan)
+        assert path.readlink() == source
+        mac_input_view.retire(root, work)
+    else:
+        move = mac_input_view.atomic_files.rename_exclusive
+        def interrupt(stage, target):
+            if target == work/'inputs/history/breadth-table.json':
+                raise InterruptedError()
+            move(stage, target)
+        with monkeypatch.context() as patch:
+            patch.setattr(mac_input_view.atomic_files, 'rename_exclusive', interrupt)
+            with pytest.raises(InterruptedError):
+                mac_input_view.prepare_links(root, work, old)
+        assert path.readlink() == source
+        if state == 'changed':
+            path.unlink()
+            path.write_bytes(source.read_bytes())
+            with pytest.raises(ValueError, match='link changed'):
+                mac_input_view.prepare(facts, plan)
+            assert not path.is_symlink() and path.read_bytes() == source.read_bytes()
+            return
+    mac_input_view.prepare(facts, plan)
+    assert path.samefile(source) and path.resolve().is_relative_to(plan.history.root)
+    mac_input_view.retire(root, work)
+
+
 def test_rejects_wrong_public_conclusion(worker):
     facts, plan = worker
     node, = mac_input_view.history_nodes(facts, plan)
@@ -515,6 +581,14 @@ def _check_installed_profile(declaration, work, env):
             timeout.cancel()
 
 
+def _installed_codex_env(home):
+    import os
+    import shutil
+    node = shutil.which('node')
+    path = os.defpath if not node else os.defpath + os.pathsep + str(Path(node).absolute().parent)
+    return dict(HOME=str(home), CODEX_HOME=str(home), PATH=path, LC_ALL='C')
+
+
 @pytest.mark.process_e2e
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Requires native macOS Seatbelt')
 @pytest.mark.parametrize('role', ['W', 'H', 'A', 'E'])
@@ -534,7 +608,7 @@ def test_installed_codex_worker_sandbox(scene, tmp_path, role):
     root = facts['root']
     home = tmp_path/'home'
     home.mkdir()
-    env = dict(HOME=str(home), CODEX_HOME=str(home), PATH='/usr/bin:/bin', LC_ALL='C')
+    env = _installed_codex_env(home)
     backend = backends.Codex(dict(native_launcher_argv=[executable],
         native_options=backends._native_options({})), schema_transport='prompt')
     backend.stage_notice(work)
@@ -888,10 +962,9 @@ done
 echo reviewed > artifacts/report
 '''
     try:
-        subprocess.run([binary, *flags, 'sandbox', '-P', mac_codex.PROFILE, '-C', work, '--',
+        subprocess.run([Path(program).absolute(), *flags, 'sandbox', '-P', mac_codex.PROFILE, '-C', work, '--',
                         '/bin/sh', '-c', script, 'probe', subject, sibling, requester],
-                       cwd=work, env=dict(HOME=str(home), CODEX_HOME=str(home), PATH='/usr/bin:/bin',
-                                          LC_ALL='C'), check=True, timeout=20)
+                       cwd=work, env=_installed_codex_env(home), check=True, timeout=20)
         assert (work/'artifacts/report').read_text() == 'reviewed\n'
     finally:
         mac_input_view.retire(root, work)
@@ -972,7 +1045,7 @@ def test_installed_codex_skill_inventory(skill_inputs, tmp_path):
     launch = mac_codex.launch_facts(backend, facts, home=home, args=args, code_mounts=[], context=context)
     try:
         assert str(library/'alpha') in launch['flags'][1] and str(library/'beta') not in launch['flags'][1]
-        env = dict(HOME=str(home), CODEX_HOME=str(home), PATH='/usr/bin:/bin', LC_ALL='C')
+        env = _installed_codex_env(home)
         # Codex recursively discovers nested manuals. This fixture includes
         # one that would introduce an unselected instruction.
         with pytest.raises(mac_codex.UnsupportedExecution, match='discover'):
