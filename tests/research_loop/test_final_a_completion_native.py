@@ -333,6 +333,12 @@ def test_final_native_unknown_billing_preserves_explicit_exact_submit_and_confir
         assert (root / 'settings.json').read_bytes() == settings
 
 
+def _runner_identity(root):
+    # The stand-in models a detached runner even under a shared pytest session.
+    pid = os.getpid()
+    return dict(runtime.process_identity(pid, execution.identity(root, 2)), pgid=pid, sid=pid)
+
+
 def test_wait_collects_same_original_after_partial_runner_receipt_is_completed(tmp_path, monkeypatch):
     root = instance(tmp_path)
     job, intent = accept(root)
@@ -360,7 +366,7 @@ def test_wait_collects_same_original_after_partial_runner_receipt_is_completed(t
         now[0] += seconds
         pauses.append(seconds)
         if len(pauses) == 1:
-            c.write(receipt, runtime.process_identity(os.getpid(), execution.identity(root, 2)))
+            c.write(receipt, _runner_identity(root))
             runner_alive[0] = True
         elif len(pauses) == 2:
             complete(root, job, intent)
@@ -393,7 +399,7 @@ def test_stale_unknown_probe_rechecks_published_original_before_collecting(tmp_p
     root = instance(tmp_path)
     job, intent = accept(root)
     record = execution.origin(root, 2)
-    identity = runtime.process_identity(os.getpid(), execution.identity(root, 2))
+    identity = _runner_identity(root)
     c.write(record / 'runner-process.json', identity)
     c.write(record / 'native-process.json', identity)
     originals = {path: path.read_bytes() for path in (

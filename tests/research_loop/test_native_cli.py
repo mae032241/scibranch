@@ -267,6 +267,7 @@ def test_real_native_process_completes_without_root_or_loopx(instance):
 
 
 
+@pytest.mark.process_e2e
 @pytest.mark.parametrize('reconnect', [False, True])
 def test_screen_waits_for_original_runner_after_outcome(instance, tmp_path, monkeypatch, reconnect):
     """Hold the real W runner after outcome publication until control observes it."""
@@ -364,6 +365,7 @@ def test_cli_entrypoint_status_is_read_only(instance):
     assert {p: (p).read_bytes() for p in instance.rglob('*') if p.is_file()} == before
 
 
+@pytest.mark.process_e2e
 def test_pause_and_continue_between_nodes(instance, capsys):
     assert main(['pause', '--root', str(instance)]) == 0
     assert controller.run(instance)['status'] == 'paused'
@@ -388,6 +390,7 @@ def test_role_route_is_exact_enum_not_prose(tmp_path):
         contracts.science_payload(path, 'A')
 
 
+@pytest.mark.process_e2e
 def test_native_without_usage_is_not_replayed(instance):
     settings = contracts.read(instance / 'settings.json')
     script = Path(settings['native_launcher_argv'][1])
@@ -399,6 +402,7 @@ def test_native_without_usage_is_not_replayed(instance):
     assert (log).read_bytes() == before
 
 
+@pytest.mark.process_e2e
 def test_next_role_receives_science_without_parent_bindings(instance):
     result = controller.run(instance)
     assert result['status'] == 'finish', json.dumps(result)
