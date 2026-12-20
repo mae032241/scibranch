@@ -2113,9 +2113,49 @@ def test_inventory_uses_same_bound_before_and_during_launch(request_id, trailing
     assert list(rpc.native_lines(io.BytesIO(ordinary))) == []
 
 
-def test_oversized_inventory_reports_specific_pre_submission_failure():
-    import io
-    wire = (json.dumps(dict(id='profile', result={'opaque': 'x' * rpc.MAX_INVENTORY})) + '\n').encode()
+@pytest.mark.parametrize('request_id', rpc.INVENTORY_IDS)
+@pytest.mark.parametrize('trailing_id', [False, True])
+def test_oversized_inventory_reports_specific_pre_submission_failure(tmp_path, request_id, trailing_id):
+    row = dict(id=request_id, result={'opaque': 'x' * (2 * rpc.MAX_INVENTORY)})
+    if trailing_id:
+        row = dict(reversed(list(row.items())))
+        row = {'k' * 257: 0, **row}
+    wire = (json.dumps(row) + '\n').encode()
     with pytest.raises(ValueError) as error:
         list(rpc.native_lines(io.BytesIO(wire)))
-    assert rpc.diagnostic_code(error.value) == 'native_inventory_too_large'
+    events = []
+    transport = rpc.Transport(declaration(tmp_path), emit=events.append, send=None)
+    transport.diagnostic('event_projection', rpc.diagnostic_code(error.value), error=error.value)
+    public = backends.Codex.event(None, events[-1])['transport_diagnostic']
+    assert public['code'] == 'native_inventory_too_large'
+    assert public['original_call_state'] == 'not_submitted'
+    assert public['next_action'] == 'recheck_before_same_task_restart'
+
+
+def test_oversized_ordinary_event_skips_nested_inventory_id_and_preserves_next_frame():
+    row = dict(result=dict(id='profile', opaque='x' * (2 * rpc.MAX_INVENTORY)), id=2)
+    wire = (json.dumps(row) + '\n').encode() + b'{"id":1,"result":{}}\n'
+    assert list(rpc.native_lines(io.BytesIO(wire))) == [dict(id=1, result={})]
+
+
+@pytest.mark.parametrize('reason,code', [
+    ('Native permission profile unavailable', 'native_profile_unavailable'),
+    ('Native permission profile differs from declaration', 'native_profile_mismatch'),
+    ('Native Worker configuration differs from declaration', 'native_worker_config_mismatch'),
+    ('Conflicting native permission declarations', 'native_permission_conflict'),
+    ('Native permission profile response unavailable', 'native_profile_response_unavailable'),
+])
+def test_profile_diagnostics_preserve_unknown_call_without_replay(tmp_path, reason, code):
+    transport, _, events, _ = ready(tmp_path)
+    error = ValueError(reason)
+    transport.diagnostic('rpc_response', rpc.diagnostic_code(error), error=error)
+    public = backends.Codex.event(None, events[-1])['transport_diagnostic']
+    assert public['code'] == code
+    assert public['original_call_state'] == 'unknown'
+    assert public['next_action'] == 'reconcile_original_without_replay'
+
+
+def test_late_oversized_inventory_does_not_replay_submitted_turn(tmp_path, monkeypatch):
+    row = dict(result=dict(opaque='SECRET_NATIVE_BODY' * 8000), id='profile')
+    wire = (json.dumps(row) + '\n').encode()
+    _run_diagnostic_fixture(tmp_path, monkeypatch, wire, 'native_inventory_too_large', 'event_projection')

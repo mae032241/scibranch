@@ -46,6 +46,7 @@ NATIVE_PROFILE = 'scid-native'
 MAX_EVENT = 65536
 MAX_INVENTORY = 131072
 INVENTORY_IDS = ('profile', 'worker-hooks')
+_REPLY_CONTROLS = dict(id=True, method=True)
 MAX_HEADER = 2048
 IDENTITY = re.compile(r'[A-Za-z0-9_-]{1,256}\Z')
 SCOPE = 'codex_app_server_single_agent_v1'
@@ -215,7 +216,8 @@ def _stream_message(stream,prefix,shape,*,optional=False):
                 collected.extend(data)
                 if len(collected)>256:
                     if not optional or strict_item:raise ValueError('Native assistant metadata invalid')
-                    metadata_errors.append(ValueError('Native assistant metadata invalid'))
+                    if shape is not _REPLY_CONTROLS:
+                        metadata_errors.append(ValueError('Native assistant metadata invalid'))
                     collected=None
         while True:
             if not reader.fill():raise ValueError('Native assistant string incomplete')
@@ -295,7 +297,8 @@ def _stream_message(stream,prefix,shape,*,optional=False):
             if reader.peek()==125:reader.pop();return output
             while True:
                 reader.whitespace();key=string(metadata=output is not None)
-                if output is not None:
+                # Oversized frames may have arbitrarily many opaque top-level keys.
+                if output is not None and (selected is not _REPLY_CONTROLS or key in selected):
                     if key in seen:raise ValueError('Native assistant metadata duplicated')
                     seen.add(key)
                 reader.whitespace()
@@ -750,37 +753,35 @@ def native_lines(stream):
         if name in ('turn/started','turn/completed'):
             yield terminal_message(stream,prefix)
             continue
-        # A control may follow a bounded opaque params field. Retain at most
-        # MAX_INVENTORY bytes to find a trailing RPC id. Only config and hook
-        # replies may exceed the regular event limit, including during preflight.
-        selected=True
+        # Buffer at most one byte past the inventory bound. For larger
+        # frames stream only the controls, since the RPC id can come last.
         line=prefix
-        part=prefix
-        while part and not part.endswith(b'\n'):
-            part=stream.readline(65536)
-            if selected:
-                if len(line)+len(part)>MAX_INVENTORY:selected=False;line=b''
-                else:line+=part
-        if not selected and _control_id(controls) in INVENTORY_IDS:
-            raise ValueError('Native permission profile exceeds the metadata limit')
-        if selected:
-            controls=_top_level_controls(line,limit=len(line))
-            if len(line)>MAX_EVENT and (b'"method"' in controls or _control_id(controls) not in INVENTORY_IDS):
-                continue
-            name=_control_method(controls)
-            if name in SERVER_APPROVAL_METHODS:
-                yield dict(method='scidiscovery/approvalRequest',params=dict(requestId=_control_id(controls)))
-                continue
-            if b'"method"' in controls and name not in {'thread/tokenUsage/updated','turn/started',
-                    'turn/completed','error','serverRequest/resolved'}:continue
-            if not selected_line(line):continue
-            if name in ('turn/started','turn/completed'):
-                yield terminal_message(stream,line)
-                continue
-            # The private inventory must retain exact hook commands for comparison.
-            value = json.loads(line) if _control_id(controls) == 'worker-hooks' else metadata_json(line)
-            if not isinstance(value, dict): raise ValueError('Native RPC shape invalid')
-            yield value
+        while not line.endswith(b'\n') and len(line)<=MAX_INVENTORY:
+            part=stream.readline(min(65536,MAX_INVENTORY+1-len(line)))
+            if not part:break
+            line+=part
+        if len(line)>MAX_INVENTORY:
+            reply=_stream_message(stream,line,_REPLY_CONTROLS,optional=True)
+            if isinstance(reply,dict) and 'method' not in reply and reply.get('id') in INVENTORY_IDS:
+                raise ValueError('Native permission profile exceeds the metadata limit')
+            continue
+        controls=_top_level_controls(line,limit=len(line))
+        if len(line)>MAX_EVENT and (b'"method"' in controls or _control_id(controls) not in INVENTORY_IDS):
+            continue
+        name=_control_method(controls)
+        if name in SERVER_APPROVAL_METHODS:
+            yield dict(method='scidiscovery/approvalRequest',params=dict(requestId=_control_id(controls)))
+            continue
+        if b'"method"' in controls and name not in {'thread/tokenUsage/updated','turn/started',
+                'turn/completed','error','serverRequest/resolved'}:continue
+        if not selected_line(line):continue
+        if name in ('turn/started','turn/completed'):
+            yield terminal_message(stream,line)
+            continue
+        # The private inventory must retain exact hook commands for comparison.
+        value = json.loads(line) if _control_id(controls) == 'worker-hooks' else metadata_json(line)
+        if not isinstance(value, dict): raise ValueError('Native RPC shape invalid')
+        yield value
 
 
 class Transport:
@@ -1434,6 +1435,11 @@ def diagnostic_code(error):
         'Native thread launch did not match declaration':'launch_binding_mismatch',
         'Native RPC submission response unavailable':'rpc_response_unavailable',
         'Native metadata scalar invalid':'metadata_scalar_invalid',
+        'Native permission profile unavailable':'native_profile_unavailable',
+        'Native permission profile differs from declaration':'native_profile_mismatch',
+        'Native Worker configuration differs from declaration':'native_worker_config_mismatch',
+        'Conflicting native permission declarations':'native_permission_conflict',
+        'Native permission profile response unavailable':'native_profile_response_unavailable',
         'Native permission profile exceeds the metadata limit':'native_inventory_too_large',
         'Native assistant item incomplete':'assistant_item_incomplete',
         'Native opaque string framing invalid':'opaque_string_framing_invalid',
