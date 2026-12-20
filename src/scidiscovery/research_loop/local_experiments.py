@@ -427,6 +427,8 @@ class LocalExecution:
                             stderr=subprocess.PIPE,start_new_session=True,pass_fds=pass_fds)
                     identity=runtime.process_identity(process.pid,dict(path=str(directory/'accepted.json')), session_child=True)
                     if execution_deadline is not None:identity['execution_deadline']=execution_deadline
+                    if sys.platform == 'darwin' and (binding := getattr(finish, 'mac_shm_binding', None)):
+                        identity['mac_shm_binding'] = binding
                     self.records.publish(call_id,'process.json',identity)
                     with selectors.DefaultSelector() as selector:
                         selector.register(process.stdout,selectors.EVENT_READ);selector.register(process.stderr,selectors.EVENT_READ)
@@ -925,19 +927,37 @@ def cleanup(root,job,*,watchdog=False):
     for directory in records.calls():
         accepted=records.accepted(directory.name)
         if accepted.get('local_observation_version')!=1:raise e.IntegrityError('Local cleanup original differs')
+        pending = False
+        if sys.platform == 'darwin':
+            from . import mac_command
+            pending = os.path.lexists(directory / mac_command.SHM_PENDING)
+        stopped = False
         terminal=directory/'terminal.json'
         if terminal.exists():
             value=json.loads(e.read(terminal))
             if value.get('call_id')!=directory.name or value.get('scope')!=config['scope']:
                 raise e.IntegrityError('Local terminal owner differs')
-            if value.get('cleanup_confirmed') is True:continue
+            stopped = value.get('cleanup_confirmed') is True
+            if stopped and not pending:continue
         process=directory/'process.json'
         if not process.exists():result='cleanup_unknown';continue
         identity=json.loads(e.read(process));key=dict(path=str(directory/'accepted.json'))
         if identity.get('task_ref')!=key or identity.get('pgid')!=identity.get('pid') or identity.get('sid')!=identity.get('pid'):
             raise e.IntegrityError('Local cleanup process binding differs')
-        status=runtime.signal_observed_group(identity) if watchdog else runtime.cleanup_owned_group(identity)
-        if status!='observed_group_cleaned':result='cleanup_unknown'
+        if not stopped:
+            status=runtime.signal_observed_group(identity) if watchdog else runtime.cleanup_owned_group(identity)
+            stopped = status == 'observed_group_cleaned'
+            if pending and watchdog and not stopped:
+                stopped = runtime.bound_group_stopped(identity, key)
+        if not stopped:
+            result='cleanup_unknown'
+        elif pending:
+            # The original bridge may still be finishing the very same call.
+            try:
+                with records.lease('local-writer-'+directory.name+'.lock'):
+                    mac_command.recover_shm(directory, identity)
+            except BlockingIOError:
+                result='cleanup_unknown'
     return result
 
 

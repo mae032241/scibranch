@@ -276,6 +276,7 @@ def prepare_from_facts(root, step, record, work, home, args, *, resume_position,
         if executor is None:
             raise e.UnsupportedExecution('Unsupported macOS executor or interpreter')
         if executor == 'local_execution:command':
+            from importlib.util import find_spec
             from scidiscovery.plugin_configuration import PluginConfigurationError
             from . import python_environment
             options = settings.get('native_options') or {}
@@ -294,6 +295,8 @@ def prepare_from_facts(root, step, record, work, home, args, *, resume_position,
             value['experiment_python'] = experiment_python
             value['experiment_runtime'] = dict(launcher_target=str(target), runtime_files=files)
             value['experiment_local_ipc'] = True
+            # The bridge must be able to retire a leaked name after group cleanup.
+            value['experiment_named_shm'] = find_spec('_posixshmem') is not None
         value['executor'] = executor
         _save_permissions(snapshot, value)
         return list(args), worker_execution_bridge.mac_launcher(

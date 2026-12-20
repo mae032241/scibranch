@@ -1,6 +1,7 @@
 """Darwin Local launch boundaries, without a model or a scientific solver."""
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -94,6 +95,28 @@ def test_ipc_grant_requires_experiment_writable_directory(tmp_path):
         with pytest.raises(experiments.UnsupportedExecution, match='Local IPC'):
             mac_command.command_prefix(read={tmp_path}, write=write, protected=(),
                                        experiment=experiment, ipc_directory=tmp_path)
+    with pytest.raises(experiments.UnsupportedExecution, match='Local IPC'):
+        mac_command.command_prefix(read=(), write=(), protected=(), experiment=True, shm_name='outside')
+
+
+def test_local_shm_requires_new_frozen_grant(local_case, tmp_path):
+    subject, accepted, _, _ = local_case
+    work = Path(accepted['cwd'])
+    attempt = accepted['native_attempt'] = dict(number=0)
+    record = tmp_path / 'native-execution-permissions.json'
+    permissions = dict(executor='local_execution:command', native_attempt=attempt, workspace=str(work),
+                       experiment_local_ipc=True)
+    contracts.write(record, permissions)
+    launch = mac_command.bind_local_python(tmp_path, work, attempt)
+    argv, _, finish = launch(subject.config, accepted, accepted['command'], accepted['cwd'])
+    try:
+        assert not any('SCIBRANCH_SHM_NAME' in arg or 'ipc-posix' in arg for arg in argv)
+    finally:
+        finish(0, True, True)
+    for change in (dict(experiment_named_shm='outside'), dict(experiment_named_shm=True, experiment_local_ipc=False)):
+        contracts.write(record, {**permissions, **change})
+        with pytest.raises(experiments.IntegrityError, match='attempt'):
+            mac_command.bind_local_python(tmp_path, work, attempt)
 
 
 def test_experiment_signal_scope_is_local_only(local_case):
@@ -251,6 +274,81 @@ def _bind_attempt(local_case, monkeypatch, *, network):
     return launch
 
 
+def test_local_shm_scopes_name_and_cleanup_to_one_stopped_call(local_case, monkeypatch):
+    import _posixshmem
+    from scidiscovery.research_loop import host_clock
+    subject, accepted, source, _ = local_case
+    monkeypatch.setattr(host_clock, 'boot_id', lambda: 'next-boot')
+    monkeypatch.setenv('SCIBRANCH_SHM_NAME', 'outside')
+    launch = _bind_attempt(local_case, monkeypatch, network=False)
+    removed = []
+    def unlink(name):
+        removed.append(name)
+        raise PermissionError('cannot retire name')
+    monkeypatch.setattr(_posixshmem, 'shm_unlink', unlink)
+    names = set()
+    for _ in range(2):
+        argv, cwd, finish = launch(subject.config, accepted, accepted['command'], accepted['cwd'])
+        name = next(arg.partition('=')[2] for arg in argv if arg.startswith('SCIBRANCH_SHM_NAME='))
+        assert re.fullmatch('scid-[0-9a-f]{24}', name) and name not in names
+        assert f'-DSHM=/{name}' in argv
+        profile = argv[argv.index('-p') + 1]
+        assert [line for line in profile.splitlines() if 'ipc-posix' in line] == [
+            '(allow ipc-posix-shm* (ipc-posix-name (param "SHM")))']
+        finish(-9, False, False)
+        assert Path(cwd).exists() and len(removed) == len(names)
+        with pytest.raises(PermissionError, match='cannot retire name'):
+            finish(-9, True, False)
+        names.add(name)
+        assert removed[-1] == '/' + name and not Path(cwd).exists()
+        pending = source.parent / mac_command.SHM_PENDING
+        assert pending.read_text() == name and pending.stat().st_mode & 0o777 == 0o400
+        identity = dict(mac_shm_binding=finish.mac_shm_binding, boot_id='prior-boot')
+        with pytest.raises(experiments.IntegrityError, match='shared memory'):
+            mac_command.recover_shm(source.parent, dict(identity, mac_shm_binding='changed'))
+        mac_command.recover_shm(source.parent, identity)
+        assert not pending.exists() and len(removed) == len(names)
+
+
+@pytest.mark.parametrize('terminal', [True, False])
+def test_local_shm_watchdog_needs_stopped_owner(local_case, monkeypatch, tmp_path, terminal, request):
+    import _posixshmem
+    import shutil
+    from scidiscovery.research_loop import configuration_updates, execution, host_clock, protocol, runtime
+    subject, accepted, source, _ = local_case
+    launch = _bind_attempt(local_case, monkeypatch, network=False)
+    _, cwd, finish = launch(subject.config, accepted, accepted['command'], accepted['cwd'])
+    request.addfinalizer(lambda: shutil.rmtree(Path(cwd).parent))
+    directory = source.parent
+    pending = directory / mac_command.SHM_PENDING
+    name = pending.read_text()
+    removed = []
+    monkeypatch.setattr(_posixshmem, 'shm_unlink', removed.append)
+    monkeypatch.setattr(host_clock, 'boot_id', lambda: 'current')
+    config = dict(subject.config, execution_interface=dict(executor='local_execution:command'))
+    contracts.write(tmp_path / 'experiment-config.json', config)
+    monkeypatch.setattr(execution, 'record', lambda *a: tmp_path)
+    monkeypatch.setattr(configuration_updates, 'for_job', lambda *a: {})
+    monkeypatch.setattr(protocol, 'stage_scope', lambda *a: config['scope'])
+    monkeypatch.setattr(experiments, 'load', lambda *a, **kw: None)
+    monkeypatch.setattr(experiments.Records, 'accepted', lambda *a: dict(local_observation_version=1))
+    monkeypatch.setattr(runtime, 'signal_observed_group', lambda *a: 'observed_group_signalled')
+    monkeypatch.setattr(runtime, 'bound_group_stopped', lambda *a: False)
+    contracts.write(directory / 'process.json', dict(task_ref=dict(path=str(directory/'accepted.json')),
+        pid=123, sid=123, pgid=123, boot_id='current', mac_shm_binding=finish.mac_shm_binding))
+    job = dict(step=1, role='W', experiment_mode='local')
+    assert local_experiments.cleanup(tmp_path, job, watchdog=True) == 'cleanup_unknown'
+    assert pending.exists() and not removed
+    if terminal:
+        contracts.write(directory / 'terminal.json', dict(call_id='check', scope=config['scope'], cleanup_confirmed=True))
+    else:
+        monkeypatch.setattr(runtime, 'bound_group_stopped', lambda *a: True)
+    assert local_experiments.cleanup(tmp_path, job, watchdog=True) == 'observed_group_cleaned'
+    assert removed == ['/' + name] and not pending.exists()
+    mac_command.recover_shm(directory, {})
+    assert removed == ['/' + name]
+
+
 def test_local_runtime_binds_launcher_and_literal_dylib(local_case, monkeypatch, tmp_path):
     from scidiscovery.research_loop import python_environment as python
     subject, accepted, _, _ = local_case
@@ -352,19 +450,142 @@ if __name__ == "__main__":
 
 
 @pytest.mark.process_e2e
-def test_local_homebrew_python_stdlib_extensions(local_case, monkeypatch):
-    from pathlib import Path
+def test_local_shared_memory_spawn_and_host_isolation(local_case, monkeypatch):
+    import _posixshmem
+    import secrets
     subject, accepted, source, receipts = local_case
-    for prefix in (Path('/opt/homebrew'), Path('/usr/local')):
-        python = prefix / 'bin/python3'
-        if python.is_file() and python.resolve().is_relative_to(prefix / 'Cellar'):
-            break
+    launch = _bind_attempt(local_case, monkeypatch, network=False)
+    issued = []
+    def observe(*args, **kwargs):
+        command, cwd, finish = launch(*args)
+        issued.append(next(arg.partition('=')[2] for arg in command if arg.startswith('-DSHM=')))
+        return command, cwd, finish
+    monkeypatch.setattr(worker_execution_bridge, 'local_process_launch', observe)
+    source.write_text('''import _posixshmem, multiprocessing, os, sys
+from multiprocessing.shared_memory import SharedMemory
+
+def child():
+    shm = SharedMemory(name=os.environ["SCIBRANCH_SHM_NAME"])
+    try:
+        assert shm.buf[0] == 41
+        shm.buf[0] += 1
+    finally:
+        shm.close()
+
+if __name__ == "__main__":
+    name = os.environ["SCIBRANCH_SHM_NAME"]
+    context = multiprocessing.get_context("spawn")
+    shm = SharedMemory(name=name, create=True, size=1)
+    try:
+        shm.buf[0] = 41
+        process = context.Process(target=child)
+        process.start()
+        process.join(2)
+        assert process.exitcode == 0 and shm.buf[0] == 42
+    finally:
+        shm.close()
+        shm.unlink()
+
+    host = sys.argv[1]
+    for flags in (os.O_RDONLY, os.O_RDWR):
+        try:
+            fd = _posixshmem.shm_open(host, flags, 0o600)
+        except PermissionError:
+            continue
+        os.close(fd)
+        raise AssertionError("host shared memory opened")
+    try:
+        _posixshmem.shm_unlink(host)
+    except PermissionError:
+        pass
     else:
-        pytest.skip('No Homebrew python3 installation')
+        raise AssertionError("host shared memory unlinked")
+    create = os.O_CREAT | os.O_EXCL | os.O_RDWR
+    adjacent = "/" + name + "x"
+    try:
+        fd = _posixshmem.shm_open(adjacent, create, 0o600)
+    except PermissionError:
+        pass
+    else:
+        os.close(fd)
+        _posixshmem.shm_unlink(adjacent)
+        raise AssertionError("shared memory name prefix was authorized")
+    # Simulate a child leaving a name outside the Python resource tracker.
+    os.close(_posixshmem.shm_open("/" + name, create, 0o600))
+''')
+    peer = '/scid-' + secrets.token_hex(12)
+    os.close(_posixshmem.shm_open(peer, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
+    try:
+        accepted['command'].append(peer)
+        subject._execute('check', accepted)
+        terminal = receipts['terminal.json']
+        assert terminal['returncode'] == 0, (source.parent / 'stderr.raw').read_text()
+        assert terminal['cleanup_confirmed'] and terminal['transport_complete']
+        name, = issued
+        with pytest.raises(FileNotFoundError):
+            _posixshmem.shm_unlink(name)
+    finally:
+        _posixshmem.shm_unlink(peer)
+
+
+def _homebrew_python(prefixes=(Path('/opt/homebrew'), Path('/usr/local'))):
+    def installed(path):
+        if not (path.is_absolute() and re.fullmatch(r'python3(?:\.[0-9]+)?', path.name)
+                and path.is_file() and os.access(path, os.X_OK)):
+            return False
+        target = path.resolve(strict=True)
+        return any(target.is_relative_to(cellar := prefix / 'Cellar')
+                   and re.fullmatch(r'python(?:@3(?:\.[0-9]+)?)?', target.relative_to(cellar).parts[0])
+                   for prefix in prefixes)
+
+    if 'SCIBRANCH_TEST_HOMEBREW_PYTHON' in os.environ:
+        path = Path(os.environ['SCIBRANCH_TEST_HOMEBREW_PYTHON'])
+        if not installed(path):
+            pytest.fail('SCIBRANCH_TEST_HOMEBREW_PYTHON must select an executable Homebrew Python')
+        return path
+    for prefix in prefixes:
+        candidates = [prefix / 'bin/python3', *sorted((prefix / 'bin').glob('python3.[0-9]*'))]
+        for formula in sorted((prefix / 'opt').glob('python@3.[0-9]*')):
+            candidates.append(formula / 'bin' / formula.name.replace('@', ''))
+        for path in candidates:
+            if installed(path):
+                return path
+    pytest.skip('No Homebrew Python installation')
+
+
+def test_homebrew_selection_finds_versioned_python_and_requires_explicit_pin(tmp_path, monkeypatch):
+    monkeypatch.delenv('SCIBRANCH_TEST_HOMEBREW_PYTHON', raising=False)
+    target = tmp_path / 'Cellar/python@3.12/3.12.5/bin/python3.12'
+    target.parent.mkdir(parents=True)
+    target.touch(mode=0o755)
+    opt = tmp_path / 'opt/python@3.12'
+    opt.parent.mkdir()
+    opt.symlink_to(target.parents[1])
+    assert _homebrew_python((tmp_path,)) == opt / 'bin/python3.12'
+    linked = tmp_path / 'bin/python3.12'
+    linked.parent.mkdir()
+    linked.symlink_to(target)
+    assert _homebrew_python((tmp_path,)) == linked
+    monkeypatch.setenv('SCIBRANCH_TEST_HOMEBREW_PYTHON', str(opt / 'bin/python3.12'))
+    assert _homebrew_python((tmp_path,)) == opt / 'bin/python3.12'
+    for invalid in (tmp_path / 'missing/python3', Path(sys.executable)):
+        monkeypatch.setenv('SCIBRANCH_TEST_HOMEBREW_PYTHON', str(invalid))
+        with pytest.raises(pytest.fail.Exception, match='SCIBRANCH_TEST_HOMEBREW_PYTHON'):
+            _homebrew_python((tmp_path,))
+
+
+@pytest.mark.process_e2e
+def test_local_homebrew_python_stdlib_extensions(local_case, monkeypatch):
+    subject, accepted, source, receipts = local_case
+    python = _homebrew_python()
     subject.config['run_argv'][0] = accepted['command'][0] = str(python)
     _bind_attempt(local_case, monkeypatch, network=False)
-    source.write_text('''import _decimal, lzma, multiprocessing, sqlite3, ssl
+    source.write_text('''import _decimal, lzma, multiprocessing, os, sqlite3, ssl
+from multiprocessing.shared_memory import SharedMemory
 assert ssl.OPENSSL_VERSION and sqlite3.sqlite_version and lzma.compress(b"42")
+shm = SharedMemory(name=os.environ["SCIBRANCH_SHM_NAME"], create=True, size=1)
+shm.close()
+shm.unlink()
 ''')
     subject._execute('check', accepted)
     terminal = receipts['terminal.json']

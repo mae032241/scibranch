@@ -1,6 +1,9 @@
 """Compile an explicit workspace plan for a non-app-server command on macOS."""
+from contextlib import suppress
+import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 
@@ -30,11 +33,13 @@ _NETWORK = """(allow network-outbound (remote tcp) (remote udp) (literal "/priva
 
 
 def command_prefix(*, read, write, protected, read_files=(), output=None, hidden=(), network=False,
-                   experiment=False, ipc_directory=None):
+                   experiment=False, ipc_directory=None, shm_name=None):
     """Pass paths as parameters, never as Seatbelt language fragments."""
     writable = set(write)
     if ipc_directory is not None and (not experiment or ipc_directory not in writable):
         raise UnsupportedExecution('Local IPC requires a writable experiment directory')
+    if shm_name is not None and ipc_directory is None:
+        raise UnsupportedExecution('Named shared memory requires Local IPC')
     files = {output} if output else set()
     paths = set(read) | set(read_files) | writable | set(protected) | files | set(hidden)
     if any(not path.is_absolute() or path == Path('/') or '..' in path.parts for path in paths):
@@ -42,12 +47,17 @@ def command_prefix(*, read, write, protected, read_files=(), output=None, hidden
     parents = {parent for path in paths for parent in path.parents}
     names = {path: f'P{i}' for i, path in enumerate(sorted(paths | parents))}
     rules = [_BASE]
+    parameters = [f'-D{name}={path}' for path, name in names.items()]
     if experiment:
         # Local subprocess timeouts need to signal children in this sandbox.
         rules.append('(allow signal (target same-sandbox))')
         if ipc_directory is not None:
             # Only filesystem-addressed Unix sockets in this call's private TMPDIR.
             rules.append(f'(allow network* (subpath (param "{names[ipc_directory]}")))')
+            if shm_name is not None:
+                # multiprocessing.shared_memory prepends the slash on POSIX.
+                parameters.append(f'-DSHM=/{shm_name}')
+                rules.append('(allow ipc-posix-shm* (ipc-posix-name (param "SHM")))')
     if network:
         rules.append(_NETWORK)
 
@@ -64,8 +74,7 @@ def command_prefix(*, read, write, protected, read_files=(), output=None, hidden
     add('deny file-write-unlink', writable, 'literal')
     add('deny file-write*', protected)
     add('deny file-read* file-write*', hidden)
-    return ['/usr/bin/sandbox-exec', *(f'-D{name}={path}' for path, name in names.items()),
-            '-p', '\n'.join(rules)]
+    return ['/usr/bin/sandbox-exec', *parameters, '-p', '\n'.join(rules)]
 
 
 def _launcher_files(launcher, executable):
@@ -212,9 +221,40 @@ def bind_local_python(record, work, attempt):
     if (permissions.get('executor') != 'local_execution:command'
             or permissions.get('native_attempt') != attempt or permissions.get('workspace') != str(work)
             or type(permissions.get('experiment_network', False)) is not bool
-            or type(permissions.get('experiment_local_ipc', False)) is not bool):
+            or type(permissions.get('experiment_local_ipc', False)) is not bool
+            or type(permissions.get('experiment_named_shm', False)) is not bool
+            or (permissions.get('experiment_named_shm') and not permissions.get('experiment_local_ipc'))):
         raise experiments.IntegrityError('Local permissions differ from the original native attempt')
     return partial(local_python, permissions=permissions)
+
+
+SHM_PENDING = '.mac-shm-pending'
+
+
+def _shm_binding(directory, name):
+    return hashlib.sha256(os.fsencode(directory) + b'\0' + name.encode('ascii')).hexdigest()
+
+
+def _retire_shm(directory, name, *, unlink):
+    if unlink:
+        import _posixshmem
+        with suppress(FileNotFoundError):
+            _posixshmem.shm_unlink('/' + name)
+    (directory / SHM_PENDING).unlink()
+
+
+def recover_shm(directory, identity):
+    """Called only after the original group stopped, under its writer lease."""
+    from . import experiments, host_clock
+    pending = directory / SHM_PENDING
+    if not os.path.lexists(pending):
+        return
+    raw = experiments.read(pending, limit=29)
+    if (not re.fullmatch(rb'scid-[0-9a-f]{24}', raw)
+            or identity.get('mac_shm_binding') != _shm_binding(directory, raw.decode('ascii'))):
+        raise experiments.IntegrityError('Pending shared memory differs from the original Local process')
+    # A reboot already destroyed the object. Never touch a new boot's namespace.
+    _retire_shm(directory, raw.decode('ascii'), unlink=identity['boot_id'] == host_clock.boot_id())
 
 
 def local_python(config, accepted, command, cwd, *, permissions=None):
@@ -271,6 +311,12 @@ def local_python(config, accepted, command, cwd, *, permissions=None):
     # Darwin's sun_path is 104 bytes. Leave room for multiprocessing's
     # pymp-XXXXXXXX/listener-XXXXXXXX below the private scratch directory.
     ipc = grants.get('experiment_local_ipc') is True
+    shm_name = None
+    if grants.get('experiment_named_shm') is True:
+        import secrets
+        # One exact name per launch. Stay below Darwin's 31-byte limit,
+        # including the leading slash. Never use a caller-supplied name.
+        shm_name = 'scid-' + secrets.token_hex(12)
     view = Path(tempfile.mkdtemp(prefix='scid-local-', dir='/tmp' if ipc else None)).resolve()
     try:
         scratch = view / 'tmp'
@@ -340,12 +386,17 @@ def local_python(config, accepted, command, cwd, *, permissions=None):
         outputs = ({output / 'project' / name for name in project['outputs']} if project else {output})
         prefix = command_prefix(read={view, *read, work / 'inputs', *inputs, *libraries},
                                 read_files=programs, write={*outputs, scratch}, protected=(), experiment=True,
-                                ipc_directory=scratch if ipc else None,
+                                ipc_directory=scratch if ipc else None, shm_name=shm_name,
                                 network=grants.get('experiment_network') is True)
         invocation = [*argv, '-B', '-E', '-s', str(script), *command[len(argv)+1:]]
         argv = ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', f'HOME={scratch}', f'TMPDIR={scratch}',
                 f'XDG_RUNTIME_DIR={scratch}', 'PYTHONDONTWRITEBYTECODE=1', 'LANG=en_US.UTF-8',
+                *([f'SCIBRANCH_SHM_NAME={shm_name}'] if shm_name else []),
                 *prefix, '/bin/bash', '--noprofile', '--norc', '-c', 'umask 077; exec "$@"', 'scid-local', *invocation]
+        if shm_name is not None:
+            from . import atomic_files
+            directory = experiments.Records(frozen).directory(accepted['call_id'])
+            atomic_files.publish_bytes(directory / SHM_PENDING, shm_name.encode('ascii'))
     except BaseException as error:
         try:
             shutil.rmtree(view)
@@ -354,6 +405,14 @@ def local_python(config, accepted, command, cwd, *, permissions=None):
         raise
 
     def finish(returncode, cleanup, complete):
-        if cleanup:
+        if not cleanup:
+            return
+        try:
+            # A terminated resource tracker may leave a named object behind.
+            if shm_name is not None:
+                _retire_shm(directory, shm_name, unlink=returncode is not None)
+        finally:
             shutil.rmtree(view)
+    if shm_name is not None:
+        finish.mac_shm_binding = _shm_binding(directory, shm_name)
     return argv, str(run), finish
