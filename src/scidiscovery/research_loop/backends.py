@@ -1062,15 +1062,10 @@ class Codex(Backend):
             review_probe=review_probe, extract_probe=extract_probe)
 
     def experiment_tool(self):
-        # The macOS profile exposes exp through its own sandboxed shell.
-        if not self.standard:
+        # Darwin's managed bridge runs exp through the task shell. A task
+        # without a bridge (including repair) has no experiment MCP server.
+        if not self.standard or sys.platform == 'darwin':
             return None
-        if sys.platform == 'darwin':
-            from .mac_input_view import remote_executor
-            selected = self.settings.get('execution_config') or {}
-            executor = selected.get('executor')
-            if remote_executor(executor, selected.get('configuration')) or executor == 'local_execution:command':
-                return None
         capability=dict(server='scid_experiment',tool='exp')
         if self._workspace_shell_supported():capability['shell_tool']='shell'
         return capability

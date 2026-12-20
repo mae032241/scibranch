@@ -1963,7 +1963,10 @@ def run_native(root: Path, step: int, attempt=0):
                     args,notice_channel=_budget_notice_launch(backend,args,work,attempt,env,view_facts,view_context,
                         diagnostic=notice_diagnostic)
                     view_context.remaining_seconds()
-                else:args=backend.wrap_launch(args,view_facts)
+                else:
+                    args=backend.wrap_launch(args,view_facts)
+                    if view_enforcement == 'mac_codex_exec':
+                        env['PATH'] = str(Path(args[0]).parent) + os.pathsep + env.get('PATH', os.defpath)
             else:
                 # Registered host preparation/bridge stays in its host view.
                 # Its frozen module owns the final scientific namespace seam.

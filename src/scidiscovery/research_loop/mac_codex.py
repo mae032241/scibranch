@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 
@@ -88,7 +89,7 @@ def profile_command(args, flags, executable):
     return result, native_app_server.invocation(result)['command']
 
 
-def _check_home(home):
+def _check_home(home, *, overrides=None):
     """Accept only understood preference groups. Never relay user values into argv."""
     from .native_app_server import tomllib
     config = views._exact(Path(home) / 'config.toml')
@@ -105,6 +106,11 @@ def _check_home(home):
                  'mcp_servers', 'plugins', 'marketplaces', 'projects', 'service_tier', 'tui', 'notice',
                  'features'}
     features = settings.get('features', {})
+    # The app-server transport has no exec --ignore-user-config switch.
+    if overrides is not None:
+        for key in ('model_reasoning_effort', 'service_tier'):
+            if key in settings and key not in overrides:
+                raise UnsupportedExecution(f'Codex config.toml would set undeclared {key}')
     if (settings.keys() - supported or not isinstance(features, dict)
             or settings.get('sandbox_mode') not in (None, 'workspace-write', 'read-only')
             or features.keys() - {'apps', 'plugins', 'multi_agent', 'fast_mode'}):
@@ -152,6 +158,8 @@ def _check_capacity(command, env):
     limit = os.sysconf('SC_ARG_MAX')
     size = sum(len(os.fsencode(arg)) + 1 for arg in command)
     size += sum(len(os.fsencode(k)) + len(os.fsencode(v)) + 2 for k, v in env.items())
+    # Reserve the path/auxiliary page and the argv/envp pointer tables.
+    size += os.sysconf('SC_PAGESIZE') + (len(command) + len(env) + 2) * struct.calcsize('P')
     if 0 < limit < size:
         raise UnsupportedExecution('Codex arguments and environment exceed the operating system launch limit')
 
@@ -200,7 +208,7 @@ def launch_facts(backend, sources, *, home, args, code_mounts, context):
     if (not declaration['ignore_user_config'] or declaration['cwd'] != str(sources['work'])
             or declaration['sandbox'] != options['workspace']):
         raise UnsupportedExecution('Codex invocation differs from the assigned workspace')
-    _check_home(home)
+    _check_home(home, overrides=None if legacy else declaration['config'])
     program = shutil.which(backend.launcher[0])
     if not program:
         raise UnsupportedExecution('The selected Codex executable is unavailable')
@@ -212,13 +220,20 @@ def launch_facts(backend, sources, *, home, args, code_mounts, context):
                     executable=binary.resolve(strict=True), context=context, home=home)
     if legacy:
         try:
-            from . import turn_input
+            from . import budget_notice, turn_input
             command, inventory = profile_command(args, flags, binary)
             # Retained exec has no hook preflight. Inspect the same CLI and
             # workspace before returning an executable command, even with no
             # requested skills. This RPC starts neither a thread nor a turn.
             env = dict(os.environ, CODEX_HOME=str(home))
+            env['PATH'] = str(binary.parent) + os.pathsep + env.get('PATH', os.defpath)
             env.pop(turn_input.ENV, None)
+            _check_capacity(inventory, env)
+            config = budget_notice.read_config(inventory, sources['work'], env,
+                                               timeout=min(15, context.remaining_seconds()))
+            disabled = _disable_services(config)
+            if disabled:
+                command, inventory = profile_command(args, [*flags, *disabled], binary)
             _check_capacity(command, env)
             _check_skills(inventory, sources['work'], env, skills, min(15, context.remaining_seconds()))
             return dict(enforcement='mac_codex_exec', release_view=mac_input_view.retire,
@@ -248,7 +263,8 @@ def launch(backend, args, work, attempt, env, facts, context, *, diagnostic=None
     """Require the verified hook transport. Never fall through to bare exec."""
     from . import budget_notice, turn_input
     from .backends import _verify_budget_helper
-    _check_home(facts['home'])
+    from . import native_app_server
+    _check_home(facts['home'], overrides=native_app_server.invocation(args)['config'])
     binary = facts['binary']
     env['PATH'] = str(binary.parent) + os.pathsep + env.get('PATH', os.defpath)
     env['CODEX_HOME'] = str(facts['home'])
@@ -266,7 +282,15 @@ def launch(backend, args, work, attempt, env, facts, context, *, diagnostic=None
     inventory[0] = str(binary)
     _check_skills(inventory, work, env, facts['skills'], min(15, context.remaining_seconds()))
     observed = budget_notice.list_hooks(inventory, work, env, timeout=min(15, context.remaining_seconds()))
-    budget_notice.validate_hook_trust(None, observed, hooks, work, owned_config=True)
+    before = None
+    if any(hook['enabled'] and hook['isManaged'] and hook['trustStatus'] == 'managed'
+           for hook in budget_notice.inventory(observed, work).values()):
+        # System policy survives --ignore-user-config. Only admit hooks which
+        # also exist unchanged without this attempt's metadata definitions.
+        baseline = backend.hook_inventory_args(scoped, work)
+        baseline[0] = str(binary)
+        before = budget_notice.list_hooks(baseline, work, env, timeout=min(15, context.remaining_seconds()))
+    budget_notice.validate_hook_trust(before, observed, hooks, work, owned_config=True)
     if observed['data'][0]['warnings']:
         report_preflight(diagnostic, ValueError('Native hook warnings present; exact required definitions and trust qualified'))
     context.remaining_seconds()

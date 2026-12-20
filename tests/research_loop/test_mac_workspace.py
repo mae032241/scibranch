@@ -562,7 +562,14 @@ def test_worker_launch_requires_scoped_rpc_and_trusted_hooks(worker, tmp_path, m
         backend.prepare_launch(args, work, 0, env, launch, context, diagnostic=diagnostics.append)
     assert len(diagnostics) == 1 and diagnostics[0].startswith(b'Budget notice preflight: ValueError: Hook inventory')
     checked = []
+    managed = dict(key='policy', currentHash='sha256:'+'a'*64, enabled=True, isManaged=True,
+                   trustStatus='managed')
+    def policy_inventory(argv, directory, environment, **kwargs):
+        assert 'mcp_servers.foreign.enabled=false' in argv
+        return dict(data=[dict(cwd=str(work), hooks=[managed], warnings=['private warning'], errors=[])])
+    monkeypatch.setattr(budget_notice, 'list_hooks', policy_inventory)
     def trust(before, observed, hooks, directory, *, owned_config):
+        assert before is not observed and before['data'][0]['hooks'] == [managed]
         checked.append((directory, owned_config))
     monkeypatch.setattr(budget_notice, 'validate_hook_trust', trust)
     command, channel = backend.prepare_launch(args, work, 0, env, launch, context, diagnostic=diagnostics.append)

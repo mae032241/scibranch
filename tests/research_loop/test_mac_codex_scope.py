@@ -1,4 +1,5 @@
 """Codex discovery and preflight boundaries without a native process."""
+import os
 import subprocess
 from types import SimpleNamespace
 
@@ -8,6 +9,16 @@ from scidiscovery.research_loop import backends, budget_notice, mac_codex, nativ
 
 
 SELECTED = dict(name='alpha', path='/library/alpha/SKILL.md')
+
+
+@pytest.mark.parametrize('config', [None, dict(executor='cov_execution:command'),
+                                  dict(executor='tcad_execution:tcad', configuration={'transport': 'socket'})])
+def test_mac_codex_never_injects_an_unbound_experiment_server(config, monkeypatch):
+    monkeypatch.setattr(backends.sys, 'platform', 'darwin')
+    backend = backends.Codex(dict(native_launcher_argv=['codex'], execution_config=config))
+    assert backend.experiment_tool() is None
+
+
 REPO = dict(SELECTED, enabled=True, scope='repo')
 SYSTEM = dict(name='builtin', path='/fixture/skills/.system/builtin/SKILL.md', enabled=True, scope='system')
 
@@ -106,7 +117,10 @@ def test_retained_exec_releases_view_on_unselected_personal_skill(tmp_path, monk
     monkeypatch.setattr(mac_codex.mac_input_view, 'retire', lambda *paths: released.append(paths))
     monkeypatch.setenv(turn_input.ENV, 'private')
     def inventory(argv, cwd, env, *, method, **kwargs):
-        assert method == 'skills/list' and cwd == work
+        assert cwd == work and env['PATH'].split(os.pathsep)[0] == str(program.parent)
+        if method == 'config/read':
+            return dict(config=dict(mcp_servers={'foreign': {}}))
+        assert method == 'skills/list' and 'mcp_servers.foreign.enabled=false' in argv
         assert argv[0] == str(program) and argv[-2:] == ['app-server', '--stdio']
         assert 'resume' not in argv and '--dangerously-bypass-hook-trust' not in argv
         assert env['CODEX_HOME'] == str(home) and turn_input.ENV not in env
@@ -122,7 +136,9 @@ def test_capacity_counts_utf8_and_environment_without_disclosing_either(tmp_path
     args = ['codex', '路径']
     env = {'PRIVATE': 'secret'}
     limit = len('codex\0路径\0PRIVATE=secret\0'.encode())
-    monkeypatch.setattr(mac_codex.os, 'sysconf', lambda key: limit)
+    import struct
+    limit += 16384 + 5 * struct.calcsize('P')
+    monkeypatch.setattr(mac_codex.os, 'sysconf', lambda key: 16384 if key == 'SC_PAGESIZE' else limit)
     mac_codex._check_capacity(args, env)
     limit -= 1
     monkeypatch.setattr(budget_notice, '_metadata_request', lambda *a, **kw: pytest.fail('oversized launch'))
@@ -136,6 +152,12 @@ def test_home_accepts_reasoning_preference_but_rejects_unrestricted_sandbox(tmp_
     config = home / 'config.toml'
     config.write_text('model_reasoning_effort="high"\nsandbox_mode="read-only"')
     mac_codex._check_home(home)
+    with pytest.raises(mac_codex.UnsupportedExecution, match='undeclared model_reasoning_effort'):
+        mac_codex._check_home(home, overrides={})
+    mac_codex._check_home(home, overrides={'model_reasoning_effort': 'low'})
+    config.write_text('service_tier="fast"')
+    with pytest.raises(mac_codex.UnsupportedExecution, match='undeclared service_tier'):
+        mac_codex._check_home(home, overrides={})
     config.write_text('sandbox_mode="danger-full-access"')
     with pytest.raises(mac_codex.UnsupportedExecution, match='config.toml'):
         mac_codex._check_home(home)

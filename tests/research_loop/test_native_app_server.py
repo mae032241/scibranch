@@ -2005,7 +2005,7 @@ def test_mac_codex_symlink_keeps_launcher_and_grants_resolved_target(tmp_path, m
                                    home=home, args=args, code_mounts=[], context=context)
     if legacy:
         command = backend.wrap_launch(args, facts)
-        assert probes == [(str(launcher), 'skills/list')]
+        assert probes == [(str(launcher), method) for method in ('config/read', 'skills/list')]
     else:
         backend.stage_notice(work)
         command, _ = backend.prepare_launch(args, work, 0, {}, facts, context)
