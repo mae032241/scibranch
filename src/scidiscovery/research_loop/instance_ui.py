@@ -62,6 +62,69 @@ def _size(count):
             return (str(count) if unit == 'B' else f'{count:.1f}') + ' ' + unit
         count /= 1024
 
+
+def _permission_review(view, text):
+    """Show each distinct public permission report once, including role overrides."""
+    default_backend = view.get('native_backend', '未声明')
+    groups = [(default_backend, view['native_permissions'], ['全局默认'])]
+    for role, label in ui_guidance.TARGETS[1:]:
+        override = view.get('role_backends', {}).get(role) or (view.get('role_profiles') or {}).get(role, {})
+        if 'native_permissions' not in override:
+            continue
+        role_backend = override.get('native_backend', default_backend)
+        for backend, permissions, labels in groups:
+            if backend == role_backend and permissions == override['native_permissions']:
+                labels.append(label)
+                break
+        else:
+            groups.append((role_backend, override['native_permissions'], [label]))
+
+    meanings = {'read-only':'只读文件', 'workspace-write':'可写工作目录', 'danger-full-access':'不限制文件访问',
+        'host':'宿主用户权限', 'disabled':'禁用', 'cached':'仅缓存', 'live':'实时检索',
+        'unknown':'由启动器控制，框架无法确认', True:'允许', False:'不允许', None:'无法确认'}
+    controls = {'hint_only':'仅为启动器提示', 'inherited_native_configuration':'沿用原生配置', 'unrestricted':'不限制',
+        'mac_pi_host':'宿主直连，无系统隔离', 'host_readonly_mounts':'宿主只读挂载',
+        'host_workspace_mounts_with_readonly_originals':'宿主工作区挂载，原件只读',
+        'no_extensions':'禁用用户扩展', 'no_default_subagent_extension':'无默认子助手扩展',
+        'trusted_native_extensions':'可信原生扩展', 'extension_dependent':'取决于扩展行为',
+        'native_sandbox':'原生访问控制', 'unsupported':'后端不支持此限制', 'native_configuration':'原生配置'}
+    limitations = {
+        'The launcher owns access controls; declarations do not establish isolation.': '访问控制由启动器负责；这里的声明不代表已建立隔离。',
+        'This retained instance has no frozen framework permission declaration.': '此已有实例没有冻结框架权限声明，实际权限需检查原生配置。',
+        'danger-full-access provides no filesystem or network sandbox.': '当前未限制文件访问，也没有程序联网隔离。',
+        'The requested offline setting is not enforced in danger-full-access mode.': '当前文件访问模式下，关闭程序联网的声明无法生效。',
+        'The workspace-write network option does not enable networking in read-only mode.': '只读模式不会因可写工作目录的联网选项而启用程序联网。',
+        'Trusted macOS host process with no OS-level filesystem or network isolation. Read-only access is a task convention.':
+            'Pi 在 macOS 宿主上运行，文件系统和网络均无系统隔离。只读要求仅为任务约定。',
+        'Tools can modify linked originals, observer sources and other files accessible to the user, including credentials and other tasks.':
+            '工具可修改链接的原件、观察器源码及当前用户可访问的其他文件，包括凭据和其他任务。',
+        'Network is unrestricted, including bash. Offline resource loading leaves provider and tool requests enabled.':
+            '程序联网不受限制，包括 Bash。离线加载资源时仍可请求模型服务和使用工具联网。',
+        'Pi uses its original agent directory. API keys, proxies and CA overrides from the controller environment are not forwarded.':
+            'Pi 使用原有助手目录。控制器不会转发环境中的 API 密钥、代理和自定义 CA 设置。',
+        'Only the primary Pi session is metered. Complete native authorship is unsupported.':
+            '仅计量 Pi 主会话，无法完整核实原生调用的作者身份。',
+        'Trusted configured extensions can make independent calls or start subagents. Their usage may be unmetered.':
+            '已配置的可信扩展可独立调用模型或启动子助手，用量可能未计入。',
+    }
+    body = ''
+    for backend, permissions, labels in groups:
+        body += ('<div class="table-scroll"><table class="permission-review"><caption>'
+            + '、'.join(labels) + '（' + text(backend) + '）</caption>'
+            '<thead><tr><th scope="col">访问项目</th><th scope="col">配置声明</th><th scope="col">后端生效值</th>'
+            '<th scope="col">控制方式</th></tr></thead><tbody>')
+        for key, label in [('workspace', '文件读写'), ('network', '程序联网'), ('web', '网页检索'), ('subagents', '子研究助手')]:
+            values = (permissions['requested'].get(key, '未声明'), permissions['effective'][key])
+            body += ('<tr><th scope="row">' + label + '</th>'
+                + ''.join('<td>' + text(meanings.get(value, value)) + '</td>' for value in values)
+                + '<td>' + controls.get(permissions['enforcement'][key], '未声明') + '</td></tr>')
+        body += '</tbody></table></div>'
+        if permissions['limitations']:
+            body += '<ul class="permission-limit">' + ''.join(
+                '<li>' + text(limitations.get(item, item)) + '</li>' for item in permissions['limitations']) + '</ul>'
+    return body
+
+
 class InstanceUI:
     def __init__(self, root, *, secret_file, instance_roots=(), approval_host=True, workspace=False, multi_workspace=False, translation_service=None, translation_config=None):
         root = Path(root).resolve()
@@ -867,21 +930,7 @@ class InstanceUI:
             + '</details><p><a href="/#live-usage">查看已用额度</a> · <a href="/operations">核对预算调整记录</a></p></section>'
             '<section class="configuration-section"><h2>权限与实验执行</h2>'
             '<p>权限声明与后端生效值分别列出；执行授权仍需满足此实例的合同条件。</p>'
-            '<div class="table-scroll"><table class="permission-review"><thead><tr><th scope="col">访问项目</th><th scope="col">配置声明</th><th scope="col">后端生效值</th><th scope="col">控制方式</th></tr></thead><tbody>')
-        permissions = view.get('native_permissions', {})
-        meanings = {'read-only':'只读文件', 'workspace-write':'可写工作目录', 'danger-full-access':'不限制文件访问',
-            'host':'宿主用户权限',
-            'disabled':'禁用', 'cached':'仅缓存', 'live':'实时检索', 'unknown':'由启动器控制，框架无法确认', True:'允许', False:'不允许'}
-        for key, label in [('workspace', '文件读写'), ('network', '程序联网'), ('web', '网页检索'), ('subagents', '子研究助手')]:
-            body += '<tr><th scope="row">' + label + '</th>' + ''.join('<td>' + text(meanings.get(value, value)) + '</td>' for value in (
-                permissions.get('requested', {}).get(key, '未声明'), permissions.get('effective', {}).get(key, 'unknown'),
-                {'hint_only':'仅为启动器提示', 'inherited_native_configuration':'沿用原生配置', 'unrestricted':'不限制',
-                    'mac_pi_host':'宿主直连，无系统隔离',
-                    'native_sandbox':'原生访问控制', 'unsupported':'后端不支持此限制', 'native_configuration':'原生配置'}.get(
-                    permissions.get('enforcement', {}).get(key), '未声明'))) + '</tr>'
-        body += '</tbody></table></div>'
-        if permissions.get('limitations'):
-            body += '<ul class="permission-limit">' + ''.join('<li>' + text(item) + '</li>' for item in permissions['limitations']) + '</ul>'
+            + _permission_review(view, text))
         body += facts([('实验模式', {'local':'本地执行', 'external':'外部执行'}.get(view.get('experiment_mode'), '未声明')),
             ('实验执行授权合同', '已配置' if settings.get('execution_authority_policy') else '未配置'),
             ('本次页面的执行审批入口', '可用' if self.approvals else '不可用')])
@@ -952,13 +1001,7 @@ class InstanceUI:
         if preview is not None:
             clean = public_output.cleaner(self.root, settings={})
             settings_view = public_output.settings_view(preview)
-            permissions = settings_view.get('native_permissions', {})
             task_preview = clean(preview['objective'], limit=len(preview['objective']))
-            meanings = {'read-only':'只读文件', 'workspace-write':'可写工作目录', 'danger-full-access':'不限制文件访问',
-                'host':'宿主用户权限（无系统隔离）',
-                'disabled':'禁用', 'cached':'仅缓存', 'live':'实时检索', 'unknown':'由启动器控制，框架无法确认', True:'允许', False:'不允许'}
-            def meaning(value):
-                return html.escape(str(meanings.get(value, value)))
             def path_summary(value):
                 path = Path(value)
                 short = '…/' + '/'.join(path.parts[-2:]) if len(path.parts) > 3 else str(path)
@@ -982,19 +1025,7 @@ class InstanceUI:
                 '<div><dt>活动时间上限</dt><dd>'+('不限' if preview['max_seconds'] is None else html.escape(str(preview['max_seconds']))+' 秒')+'</dd></div>'
                 '<div><dt>研究阶段数上限</dt><dd>'+html.escape(str(preview['max_steps']))+' 阶段</dd></div></dl>'
                 '<h3>研究助手的实际权限</h3><p class="note">下面区分声明与后端生效值；实验执行仍受自身授权条件限制。</p>'
-                '<table class="permission-review"><thead><tr><th scope="col">访问项目</th><th scope="col">配置声明</th><th scope="col">生效值</th></tr></thead><tbody>')
-            for key, label in [('workspace','文件读写'),('network','程序联网'),('web','网页检索'),('subagents','子研究助手')]:
-                body += '<tr><th scope="row">'+label+'</th><td>'+meaning(permissions.get('requested',{}).get(key,'未声明'))+'</td><td>'+meaning(permissions.get('effective',{}).get(key,'unknown'))+'</td></tr>'
-            body += '</tbody></table>'
-            if permissions.get('limitations'):
-                limitations = {
-                    'The launcher owns access controls; declarations do not establish isolation.': '访问控制由启动器负责；这里的声明不代表已建立隔离。',
-                    'This retained instance has no frozen framework permission declaration.': '此已有实例没有冻结框架权限声明，实际权限需检查原生配置。',
-                    'danger-full-access provides no filesystem or network sandbox.': '当前未限制文件访问，也没有程序联网隔离。',
-                    'The requested offline setting is not enforced in danger-full-access mode.': '当前文件访问模式下，关闭程序联网的声明无法生效。',
-                    'The workspace-write network option does not enable networking in read-only mode.': '只读模式不会因可写工作目录的联网选项而启用程序联网。',
-                }
-                body += '<p class="permission-limit">权限限制说明：</p><ul class="permission-limit">'+''.join('<li>'+html.escape(limitations.get(item,item))+'</li>' for item in permissions['limitations'])+'</ul>'
+                + _permission_review(settings_view, ui.esc))
             advanced = []
             for label, predicate in [
                 ('角色专用模型', bool(draft['document'].get('agent',{}).get('roles'))),

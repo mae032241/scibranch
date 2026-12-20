@@ -92,9 +92,14 @@ def event(value, clean):
     return None
 
 
-def _native_settings(settings, declared):
+def _native_settings(settings, declared, *, role=None):
     """Project frozen declarations within the current backend's capabilities."""
     backend = backends.selected(settings)
+    if role is not None:
+        profile = (settings.get('role_profiles') or {}).get(role, {})
+        if 'subagents' in profile:
+            backend = backend.for_job(dict(role=role, native_subagents=profile['subagents']))
+            settings = backend.settings
     value = dict(native_permissions=backend.permissions(settings))
     options = declared.get('native_options')
     if isinstance(options, dict):
@@ -128,10 +133,18 @@ def settings_view(settings):
                 continue
             scoped = backends.role_settings(settings, role)
             entry = dict(native_backend=cfg.get('native_backend', backends.DEFAULT_BACKEND),
-                **_native_settings(scoped, cfg))
+                **_native_settings(scoped, cfg, role=role))
             public_roles[role] = entry
         if public_roles:
             value['role_backends'] = public_roles
+    # A profile may change delegation without declaring a separate backend.
+    # Keep that distinction in the public view, including implicit W defaults.
+    for role, profile in (value.get('role_profiles') or {}).items():
+        if role in value.get('role_backends', {}) or 'subagents' not in profile:
+            continue
+        permissions = _native_settings(settings, {}, role=role)['native_permissions']
+        if permissions != value['native_permissions']:
+            profile['native_permissions'] = permissions
     value['ui'] = {key: item for key, item in settings.get('ui', {}).items() if key in {'port', 'open_browser'}}
     value['ui']['approval_secret_source_configured'] = bool(settings.get('ui', {}).get('approval_secret_file'))
     value['source'] = 'frozen_instance'

@@ -1410,6 +1410,88 @@ def test_configuration_discloses_pi_host_permissions(tmp_path, monkeypatch):
     ui, cookie = session(root, key)
     page = ui.get('/configuration', host=ui.host, cookie=cookie)[1].decode()
     assert '<td>只读文件</td><td>宿主用户权限</td><td>宿主直连，无系统隔离</td>' in page
+    assert '<td>不允许</td><td>不允许</td><td>无默认子助手扩展</td>' in page
+
+
+def _role_permission_pages(tmp_path, monkeypatch, *, role_profiles, subagents):
+    from scidiscovery.research_loop import configuration_form, research_config
+    from test_workspace_ui import operator_key
+
+    public = tmp_path / 'public'
+    public.mkdir()
+    objective = public / 'objective.md'
+    objective.write_text('Review permission differences before starting.')
+    agent = tmp_path / 'agent'
+    agent.mkdir()
+    monkeypatch.setenv('PI_CODING_AGENT_DIR', str(agent))
+    monkeypatch.setattr(configuration_form, 'load_catalogs', lambda draft: {})
+    root = tmp_path / 'instance'
+    settings = controller.prepare(root, objective, public, ['codex'],
+        native_options=dict(workspace='workspace-write', network=False, web='disabled', subagents=subagents),
+        role_profiles=role_profiles,
+        max_tokens=100, max_seconds=10, max_steps=2, model='fixture', reasoning_effort=None, service_tier=None,
+        experiment_mode='external', search_policy=None)
+    ui, cookie = session(root, operator_key(tmp_path))
+    draft = configuration_form.imported(research_config.to_document(root, settings=settings), base=tmp_path)
+    confirmation = ui._new_research_page(ui._browser(cookie), draft=draft, preview=settings)[1].decode()
+    current = ui.get('/configuration', host=ui.host, cookie=cookie)[1].decode()
+    return settings, [page.split('<details class="effective-details">')[0] for page in (confirmation, current)]
+
+
+def test_protocol_role_hint_keeps_effective_delegation_unknown():
+    from scidiscovery.research_loop import backends, public_output
+    settings = backends.configuration('protocol', ['operator-launcher'], dict(subagents=True))
+    settings['role_profiles'] = {'W': dict(subagents=False)}
+    view = public_output.settings_view(settings)
+    assert view['native_permissions']['requested']['subagents'] is True
+    worker = view['role_profiles']['W']['native_permissions']
+    assert worker['requested']['subagents'] is False
+    assert worker['effective']['subagents'] == 'unknown'
+    assert worker['enforcement']['subagents'] == 'hint_only'
+    assert settings['native_options']['subagents'] is True
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+def test_profile_only_subagent_permission_in_configuration_and_confirmation(tmp_path, monkeypatch, enabled):
+    from scidiscovery.research_loop import public_output
+
+    settings, pages = _role_permission_pages(tmp_path, monkeypatch,
+        role_profiles={'H': dict(subagents=enabled)}, subagents=not enabled)
+    view = public_output.settings_view(settings)
+    assert 'role_backends' not in settings and 'role_backends' not in view
+    assert 'native_permissions' not in settings['role_profiles']['H']
+    assert view['role_profiles']['H']['native_permissions']['effective']['subagents'] is enabled
+    allowed = '<th scope="row">子研究助手</th><td>允许</td><td>允许</td><td>原生配置</td>'
+    denied = '<th scope="row">子研究助手</th><td>不允许</td><td>不允许</td><td>原生配置</td>'
+    for visible in pages:
+        assert visible.count('<table class="permission-review">') == 2
+        default, role = visible.split('<caption>H · 假设（codex）</caption>')
+        assert (denied if enabled else allowed) in default
+        assert (allowed if enabled else denied) in role
+
+
+@pytest.mark.parametrize('roles, caption', [(('H',), 'H · 假设'), (('H', 'A'), 'H · 假设、A · 综合评估')])
+def test_role_permission_overrides_in_configuration_and_confirmation(tmp_path, monkeypatch, roles, caption):
+    profiles = {role: dict(backend='pi', model='openai/gpt-5.4', reasoning_effort='low',
+        native=dict(resource_mode='configured'), permissions=dict(workspace='read-only', network=True, web='live'))
+        for role in roles}
+    _, pages = _role_permission_pages(tmp_path, monkeypatch, role_profiles=profiles, subagents=False)
+    for visible in pages:
+        assert visible.count('<table class="permission-review">') == 2
+        default, pi = visible.split('<caption>' + caption + '（pi）</caption>')
+        assert '<caption>全局默认（codex）</caption>' in default
+        assert '<td>不允许</td><td>不允许</td><td>原生访问控制</td>' in default
+        assert '<td>允许</td><td>允许</td><td>不限制</td>' in pi
+        assert '<td>实时检索</td><td>实时检索</td><td>可信原生扩展</td>' in pi
+        assert '<td>不允许</td><td>无法确认</td><td>取决于扩展行为</td>' in pi
+        assert '>None<' not in pi and 'extension_dependent' not in pi
+        if sys.platform == 'darwin':
+            assert '宿主直连' not in default
+            assert '<td>只读文件</td><td>宿主用户权限</td><td>宿主直连，无系统隔离</td>' in pi
+            assert '文件系统和网络均无系统隔离' in pi and '启动子助手，用量可能未计入' in pi
+        else:
+            assert '<td>只读文件</td><td>只读文件</td><td>宿主只读挂载</td>' in pi
+            assert '宿主直连' not in pi
 
 
 def test_configuration_reads_audited_budget_without_rewriting_frozen_settings(tmp_path):
