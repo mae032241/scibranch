@@ -1066,9 +1066,10 @@ class Codex(Backend):
         if not self.standard:
             return None
         if sys.platform == 'darwin':
-            from .mac_input_view import DOCKER_EXECUTORS
-            executor = (self.settings.get('execution_config') or {}).get('executor')
-            if executor in DOCKER_EXECUTORS or executor == 'local_execution:command':
+            from .mac_input_view import remote_executor
+            selected = self.settings.get('execution_config') or {}
+            executor = selected.get('executor')
+            if remote_executor(executor, selected.get('configuration')) or executor == 'local_execution:command':
                 return None
         capability=dict(server='scid_experiment',tool='exp')
         if self._workspace_shell_supported():capability['shell_tool']='shell'

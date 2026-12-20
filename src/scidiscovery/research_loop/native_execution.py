@@ -296,7 +296,8 @@ def prepare_from_facts(root, step, record, work, home, args, *, resume_position,
             value['experiment_local_ipc'] = True
         value['executor'] = executor
         _save_permissions(snapshot, value)
-        return list(args), worker_execution_bridge.mac_launcher(executor)
+        return list(args), worker_execution_bridge.mac_launcher(
+            executor, settings['execution_config'].get('configuration'))
     public=Path(job['public_root'])
     native_args=list(args)
     try:

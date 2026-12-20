@@ -6,6 +6,7 @@ import os
 import signal
 import selectors
 import subprocess
+import sys
 import threading
 import time
 from typing import Callable
@@ -17,6 +18,37 @@ COLLECTION_SECONDS = 600.0
 FILE_SECONDS = 120.0
 IDLE_SECONDS = 30.0
 _OWNED_GROUP_ENV = "_SCID_COLLECTION_PROCESS_GROUP"
+
+
+def _exited(process, process_group):
+    if not process_group:
+        return process.poll() is not None
+    # Only the Popen owner may check for exit without releasing the process
+    # group number. Darwin's Python does not expose waitid.
+    if sys.platform == 'darwin':
+        from scidiscovery.research_loop.darwin_process import _child_status
+        return _child_status(process.pid) == signal.SIGCHLD
+    return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
+
+def _close_session(process):
+    if process.returncode is not None:
+        return
+    # Failure paths can arrive here before EOF. Do not signal a PID that is
+    # no longer waitable by this owner, even if Popen has no exit code yet.
+    try:
+        exited = _exited(process, True)
+    except ChildProcessError:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # Darwin can report EPERM for an unreaped leader with no live peers.
+        if sys.platform != 'darwin' or not (exited or _exited(process, True)):
+            raise
+
 
 def run_bounded(command, *, input: bytes, timeout: float, env=None, sink=None,
                 idle_seconds=None, max_output_bytes=None, context=None, process_group=True,
@@ -44,7 +76,7 @@ def run_bounded(command, *, input: bytes, timeout: float, env=None, sink=None,
                 stream = getattr(process, name)
                 os.set_blocking(stream.fileno(), False)
                 selector.register(stream, selectors.EVENT_READ, name)
-            while selector.get_map() or process.poll() is None:
+            while selector.get_map() or not _exited(process, process_group):
                 if context is not None:
                     context.remaining_seconds()
                 now = time.monotonic()
@@ -87,30 +119,24 @@ def run_bounded(command, *, input: bytes, timeout: float, env=None, sink=None,
                             stdout.extend(raw)
                     else:
                         stderr.extend(raw if max_output_bytes is None else raw[:max(0, max_output_bytes - len(stderr))])
-        return subprocess.CompletedProcess(command, process.wait(), bytes(stdout), bytes(stderr))
     except BaseException as error:
         # Preserve bytes already observed even when parsing or the sink failed.
         if not getattr(error, "stdout", None):
             error.stdout = bytes(stdout)
         if not getattr(error, "stderr", None):
             error.stderr = bytes(stderr)
-        try:
-            if process_group:
-                os.killpg(process.pid, signal.SIGKILL)
-            else:
-                process.kill()
-        except ProcessLookupError:
-            pass
-        process.wait()
+        if not process_group:
+            process.kill()
         raise
     finally:
-        if process_group:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        for stream in (process.stdin, process.stdout, process.stderr):
-            stream.close()
+        try:
+            if process_group:
+                _close_session(process)
+            returncode = process.wait()
+        finally:
+            for stream in (process.stdin, process.stdout, process.stderr):
+                stream.close()
+    return subprocess.CompletedProcess(command, returncode, bytes(stdout), bytes(stderr))
 
 
 @dataclass

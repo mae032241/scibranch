@@ -68,7 +68,8 @@ class RemoteClient(Protocol):
 
 
 class SSHRemoteClient:
-    def __init__(self, config: SSHTCADTransportConfig, *, diagnostic_root: Path | None = None) -> None:
+    def __init__(self, config: SSHTCADTransportConfig, *, diagnostic_root: Path | None = None,
+                 command_group: bool = False) -> None:
         executable = Path(config.ssh_executable)
         if not executable.is_file():
             raise ValueError("SSH executable does not exist")
@@ -77,6 +78,7 @@ class SSHRemoteClient:
         ).is_file():
             raise ValueError("destination resolver executable does not exist")
         self.config = config
+        self.command_group = command_group
         self.diagnostic_root = diagnostic_root
         self.context = None
         self.download_progress = lambda _: None
@@ -86,7 +88,7 @@ class SSHRemoteClient:
             if self.context is not None:
                 kwargs["timeout"] = min(kwargs.get("timeout", self.context.remaining_seconds()), self.context.remaining_seconds())
             return run_bounded(command, input=kwargs.get("input", b""), env=kwargs.get("env"),
-                timeout=kwargs["timeout"], context=self.context,
+                timeout=kwargs["timeout"], context=self.context, process_group=not self.command_group,
                 input_stream=kwargs.get("input_stream"), transfer_chunk_bytes=self.config.transfer_chunk_bytes)
         except subprocess.TimeoutExpired as error:
             if self.diagnostic_root is not None:
@@ -263,7 +265,7 @@ class SSHRemoteClient:
                 try:
                     completed = run_bounded(command, input=request, env=_transport_environment(self.config.ssh_executable),
                         timeout=timeout, idle_seconds=self.context.idle_timeout_seconds if self.context else None,
-                        sink=consume, context=self.context, process_group=False, timeout_kind=timeout_kind)
+                        sink=consume, context=self.context, process_group=not self.command_group, timeout_kind=timeout_kind)
                 except subprocess.TimeoutExpired as error:
                     if self.diagnostic_root is not None:
                         preserve_log(self.diagnostic_root, "ssh-stderr", error.stderr or b"")
@@ -883,10 +885,13 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("transport request envelope is invalid")
         operation = str(request.get("operation"))
         config = read_transport_config(args.config)
+        # Keep the resolver, uploader and RPC in the command owner's session.
+        # A standalone transport still supervises its own subprocess groups.
+        parent = os.environ.pop("_SCID_TCAD_COMMAND_PARENT", None)
         transport = SSHTCADTransport(
             SSHRemoteClient(config, diagnostic_root=Path(os.environ.get(
                 "SCIDISCOVERY_TCAD_RESULT_ROOT", "/var/lib/scidiscovery/transport-results"
-            ))),
+            )), command_group=parent == str(os.getppid())),
             local_result_root=os.environ.get(
                 "SCIDISCOVERY_TCAD_RESULT_ROOT", "/var/lib/scidiscovery/transport-results"
             ),

@@ -21,6 +21,72 @@ from tests.operations.test_tcad_archive_collection import _client
 LARGE = 8 * 1024 * 1024 + 1  # Just beyond the historical transport/log limit.
 
 
+@pytest.mark.process_e2e
+def test_transport_signals_before_reaping_and_keeps_original_exit(monkeypatch):
+    from scidiscovery.plugin_runtime import collection
+    calls = []
+    killpg = os.killpg
+
+    def signal_group(pid, number):
+        from types import SimpleNamespace
+        # An already reaped leader would fail this non-consuming wait.
+        assert collection._exited(SimpleNamespace(pid=pid), True)
+        calls.append(number)
+        return killpg(pid, number)
+
+    monkeypatch.setattr(os, 'killpg', signal_group)
+    result = run_bounded([sys.executable, '-c', 'raise SystemExit(7)'], input=b'', timeout=5)
+    assert result.returncode == 7
+    assert calls == [collection.signal.SIGKILL]
+
+
+def test_darwin_group_denial_requires_exited_leader(monkeypatch):
+    from types import SimpleNamespace
+    from scidiscovery.plugin_runtime import collection
+    child = SimpleNamespace(pid=1234, returncode=None)
+    monkeypatch.setattr(collection, 'sys', SimpleNamespace(platform='darwin'))
+    def deny(pid, number):
+        raise PermissionError
+    monkeypatch.setattr(os, 'killpg', deny)
+    monkeypatch.setattr(collection, '_exited', lambda *args: False)
+    with pytest.raises(PermissionError):
+        collection._close_session(child)
+    monkeypatch.setattr(collection, '_exited', lambda *args: True)
+    collection._close_session(child)
+    monkeypatch.setattr(os, 'killpg', lambda *args: pytest.fail('signalled a reaped process group'))
+    def lost_owner(*args):
+        raise ChildProcessError
+    monkeypatch.setattr(collection, '_exited', lost_owner)
+    collection._close_session(child)
+    child.returncode = 7
+    collection._close_session(child)
+
+
+@pytest.mark.process_e2e
+def test_bundled_ssh_standin_stays_in_timed_out_command_group(tmp_path):
+    from tests.operations.process_state import assert_reaped, assert_stopped
+    observed = tmp_path / 'observed'
+    helper = tmp_path / 'standin'
+    helper.write_text('#!/bin/sh\necho "$PPID $$" > "$HOME/observed"\nexec /bin/sleep 8\n')
+    helper.chmod(0o700)
+    config = SSHTCADTransportConfig(ssh_executable=str(helper), destination='fixture@local',
+        remote_helper='/unused', remote_config='/unused', remote_exchange_root='/unused',
+        max_transfer_bytes=1000)
+    path = tmp_path / 'transport.json'
+    path.write_text(config.model_dump_json())
+    path.chmod(0o600)
+    adapter = CommandTCADExecutorAdapter(CommandAdapterConfig(executable=sys.executable,
+        arguments=('-m', 'tcad_artifact.ssh_transport', '--config', str(path)),
+        environment={'PYTHONPATH': os.pathsep.join(sys.path),
+                     'SCIDISCOVERY_TCAD_RESULT_ROOT': str(tmp_path)}, query_timeout_seconds=2),
+        local_result_root=tmp_path)
+    with pytest.raises(RuntimeError, match='short bound'):
+        adapter._call('capabilities', {})
+    wrapper, ssh = map(int, observed.read_text().split())
+    assert_reaped(wrapper)
+    assert_stopped(ssh)
+
+
 @pytest.mark.stress
 def test_full_transport_stdout_and_stderr_exceed_eight_mib():
     result = run_bounded([sys.executable, '-c',

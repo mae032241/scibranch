@@ -2025,7 +2025,7 @@ def test_serve_reaps_bridge_before_checking_cleanup(tmp_path, monkeypatch, platf
     monkeypatch.setattr(bridge, 'stopped', check_cleanup)
     expected = nullcontext() if mode == 'normal' else pytest.raises(ValueError, match='cleanup is unconfirmed')
     with expected:
-        with bridge.serve(tmp_path, None, tmp_path, launch=bridge.docker_only, cancelled=lambda: mode == 'cancel'):
+        with bridge.serve(tmp_path, None, tmp_path, launch=bridge.remote_only, cancelled=lambda: mode == 'cancel'):
             pass
     signals = [(100, signal.SIGUSR1)]
     if mode != 'normal':

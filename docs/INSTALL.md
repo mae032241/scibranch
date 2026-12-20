@@ -13,7 +13,8 @@ when Python lacks `F_OFD_GETLK`. Run from a terminal that can read the system bo
 - Codex needs a compatible native sandbox and an exact skill inventory. A local Python experiment needs an absolute interpreter path and `/usr/bin/sandbox-exec`. Its outbound network access requires both `workspace-write` and an explicit `network = true` in the frozen role permissions.
 - Use Pi only for trusted work. The `mac_pi_host` launcher runs with the user's filesystem and network access. Read-only access is a task convention. Neither Pi mode provides complete native authorship proof. Configure credentials in Pi's own home. Research tasks do not inherit API key variables.
 - The macOS bridge supports managed local Python, Docker and legacy Harbor executors. Docker and Harbor use a Linux container. Prefer an ARM64 image on Apple Silicon.
-- Installing Cov or TCAD does not enable those executors on the macOS bridge. Use a Linux host for these workflows. Cov delivery requires Bubblewrap. New managed TCAD jobs require the command transport with a separately provisioned runner. See the [TCAD plugin](../plugins/tcad_artifact/README.md) for SSH setup and legacy socket restrictions.
+- The macOS bridge accepts frozen TCAD command transports. Provision the Linux runner separately and keep its credentials in the operator configuration. The bridge does not provide a local solver or a socket daemon. See the [TCAD plugin](../plugins/tcad_artifact/README.md) for SSH setup and legacy socket restrictions.
+- Use a Linux host for Cov. Its replay and delivery stages require Bubblewrap namespaces and separate mounts for public inputs, scratch files and promotion targets.
 
 ### Prepare the host
 

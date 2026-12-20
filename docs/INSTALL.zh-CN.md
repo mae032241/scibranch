@@ -13,7 +13,8 @@ macOS 必须安装 `psutil>=6,<8`。建议使用 Python 3.12 和 APFS 等本地�
 - Codex 需要兼容的原生沙箱，并核对实际启用的技能清单。本地 Python 实验需要解释器绝对路径和 `/usr/bin/sandbox-exec`。仅当角色冻结的权限同时指定 `workspace-write` 和 `network = true` 时，才允许实验联网。
 - Pi 仅适用于可信任务。`mac_pi_host` 使用当前用户的文件系统和网络权限，没有操作系统级隔离。只读是任务约定，两种模式均不提供完整原生作者证明。请在 Pi 自己的主目录中配置凭据，科研任务进程不继承 API 密钥环境变量。
 - macOS 执行桥支持受管本地 Python、Docker 和旧版 Harbor 执行器。Docker 和 Harbor 使用 Linux 容器。Apple Silicon 优先选用 ARM64 镜像。
-- 即使安装了插件，macOS 执行桥也不支持 Cov 和 TCAD 执行器。请在 Linux 宿主上使用这两种工作流。Cov 交付依赖 Bubblewrap。新建受管 TCAD 任务需要命令传输及独立部署的 runner。SSH 配置和旧 socket 限制见 [TCAD 插件](../plugins/tcad_artifact/README.md)。
+- macOS 执行桥接受冻结的 TCAD 命令传输。请独立部署 Linux runner，凭据保留在操作员配置中。执行桥不提供本地求解器或 socket 守护进程。SSH 配置和旧 socket 限制见 [TCAD 插件](../plugins/tcad_artifact/README.md)。
+- Cov 仍需 Linux 宿主。回放与交付依赖 Bubblewrap 命名空间，要求分别挂载公开输入、临时目录与交付目标。
 
 ### 准备宿主
 

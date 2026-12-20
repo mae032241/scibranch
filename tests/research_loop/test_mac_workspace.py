@@ -824,7 +824,19 @@ def test_live_handoff_fixture_uses_nonparent_and_published_original(tmp_path, mo
     assert not mac_input_view.registered(root, c.workspace(root, 6))
 
 
-@pytest.mark.parametrize('executor', ['docker_execution:experiment', 'harbor_execution:experiment'])
+@pytest.mark.parametrize('configuration', [
+    {}, dict(transport='socket', socket_path='/legacy'),
+    dict(transport='command'), dict(transport='command', command_config_path='/cmd', socket_path='/legacy')])
+def test_mac_tcad_bridge_requires_command_transport(configuration):
+    from scidiscovery.research_loop import worker_execution_bridge as bridge
+    executor = 'tcad_execution:tcad'
+    policy = dict(experiment_mode='local', execution_config=dict(executor=executor, configuration=configuration))
+    assert mac_input_view.managed_executor(dict(experiment_mode='local'), policy) is None
+    with pytest.raises(ValueError, match='Unknown macOS'):
+        bridge.mac_launcher(executor, configuration)
+
+
+@pytest.mark.parametrize('executor', ['docker_execution:experiment', 'harbor_execution:experiment', 'tcad_execution:tcad'])
 def test_managed_worker_requires_bound_executor_and_exact_launcher(worker, executor, monkeypatch):
     from scidiscovery.research_loop import backends, worker_execution_bridge as bridge
     from scidiscovery.research_loop.experiments import UnsupportedExecution
@@ -838,8 +850,10 @@ def test_managed_worker_requires_bound_executor_and_exact_launcher(worker, execu
         with mac_input_view.task_view(facts, code_mounts=[], options=options):
             pytest.fail('An unbound interpreter must not receive a Worker view')
     policy['execution_config']['executor'] = executor
+    if executor == 'tcad_execution:tcad':
+        policy['execution_config']['configuration'] = dict(transport='command', command_config_path='/private/transport')
     assert mac_input_view.managed_executor(job, policy) == executor
-    assert bridge.mac_launcher(executor) is bridge.docker_only
+    assert bridge.mac_launcher(executor, policy['execution_config'].get('configuration')) is bridge.remote_only
     with monkeypatch.context() as darwin:
         darwin.setattr(sys, 'platform', 'darwin')
         assert backends.Codex(dict(policy, native_launcher_argv=['codex'])).experiment_tool() is None
@@ -847,7 +861,7 @@ def test_managed_worker_requires_bound_executor_and_exact_launcher(worker, execu
         with mac_input_view.task_view(facts, code_mounts=[], options=options):
             pytest.fail('Missing exp launcher')
     with pytest.raises(UnsupportedExecution, match='cannot launch'):
-        bridge.docker_only()
+        bridge.remote_only()
     launcher = views.prepare_experiment_launcher(work, [sys.executable, '-m',
         'scidiscovery.research_loop.worker_execution_bridge', '--submission-directory',
         str(work/bridge.SUBMISSION_DIRECTORY), '--same-turn-wait', '--'])

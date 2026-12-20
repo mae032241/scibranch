@@ -2460,15 +2460,15 @@ def _server(directory, config_path, work, launch, environment, diagnostic_clean)
     return server,initial
 
 
-def docker_only(*args, **kwargs):
+def remote_only(*args, **kwargs):
     from .experiments import UnsupportedExecution
-    raise UnsupportedExecution('Docker dispatch cannot launch a local scientific process')
+    raise UnsupportedExecution('Remote dispatch cannot launch a local scientific process')
 
 
-def mac_launcher(executor):
-    from .mac_input_view import DOCKER_EXECUTORS
-    if executor in DOCKER_EXECUTORS:
-        return docker_only
+def mac_launcher(executor, configuration=None):
+    from .mac_input_view import remote_executor
+    if remote_executor(executor, configuration):
+        return remote_only
     if executor == 'local_execution:command':
         from .mac_command import local_python
         return local_python
@@ -2479,11 +2479,11 @@ def _mac_bridge(work, digest, parent, ready):
     from . import public_output
     work=Path(work)
     server,initial=_server(work/SUBMISSION_DIRECTORY, work/'work/experiment-config.json',
-                           work, docker_only, None, None)
+                           work, remote_only, None, None)
     if server.config_sha256 != digest:
         raise ValueError('Original macOS bridge configuration changed')
     executor = server.configuration['execution_interface']['executor']
-    server.launch = mac_launcher(executor)
+    server.launch = mac_launcher(executor, server.configuration)
     if executor == 'local_execution:command':
         from .mac_command import bind_local_python
         server.launch = bind_local_python(server.record, server.work, server.configuration['native_attempt'])
@@ -2500,7 +2500,8 @@ def serve(directory, config_path, work, *, launch, environment=None, diagnostic_
     server,initial=_server(directory,config_path,work,launch,environment,diagnostic_clean)
     directory,record,identity=server.directory,server.record,server.identity
     darwin=sys.platform=='darwin'
-    if darwin and (environment or launch is not mac_launcher(server.configuration['execution_interface']['executor'])):
+    if darwin and (environment or launch is not mac_launcher(
+            server.configuration['execution_interface']['executor'], server.configuration)):
         raise ValueError('macOS bridge requires the selected managed executor')
     read_ready,write_ready=os.pipe()
     parent_pid=os.getpid()

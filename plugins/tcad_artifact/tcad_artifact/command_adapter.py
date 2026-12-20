@@ -424,6 +424,9 @@ class CommandTCADExecutorAdapter:
             "PATH": "/usr/bin:/bin",
             **self.config.environment,
         }
+        if bundled_ssh_configuration(self.config) is not None:
+            # The outer query deadline can be earlier than the SSH deadline.
+            environment["_SCID_TCAD_COMMAND_PARENT"] = str(os.getpid())
         try:
             active_context=context
             if operation_context is not None:

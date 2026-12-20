@@ -692,13 +692,21 @@ def additional_writes(plan, sources, targets, options, context, *, codex_home=No
 DOCKER_EXECUTORS = frozenset({'docker_execution:experiment', 'harbor_execution:experiment'})
 
 
+def remote_executor(executor, configuration):
+    """Dispatch through the frozen adapter only, never through a local script."""
+    return executor in DOCKER_EXECUTORS or (
+        executor == 'tcad_execution:tcad' and isinstance(configuration, dict)
+        and configuration.get('transport') == 'command' and bool(configuration.get('command_config_path'))
+        and not configuration.get('socket_path'))
+
+
 def managed_executor(job, policy):
     from .python_environment import is_python_command
     if job.get('experiment_mode') != 'local' or (policy or {}).get('experiment_mode') != 'local':
         return None
     selected = policy.get('execution_config') or {}
     executor = selected.get('executor')
-    if executor in DOCKER_EXECUTORS:
+    if remote_executor(executor, selected.get('configuration')):
         return executor
     if (executor == 'local_execution:command'
             and is_python_command(selected.get('configuration', {}).get('run_argv'))):
