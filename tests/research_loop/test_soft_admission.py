@@ -95,6 +95,7 @@ def test_soft_target_admission_still_refuses_exhausted_shared_budget(tmp_path,mo
     assert budget.final_a_barrier(root) is None and budget.closeout_state(root)['begin'] is None
 
 
+@pytest.mark.process_e2e
 def test_known_failed_resume_does_not_require_unused_soft_target(tmp_path):
     from scidiscovery.research_loop import continuation
     from test_soft_node_budget import scene

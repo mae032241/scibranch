@@ -35,15 +35,16 @@ class Original:
 
     @staticmethod
     def _identity(info):
-        return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        content = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns)
+        # Controlled hardlinks may change both nlink and ctime of a sealed
+        # inode. Mutable files need both checks even within one clock tick.
+        if stat.S_IMODE(info.st_mode) == 0o400:
+            return content
+        return content + (info.st_nlink, info.st_ctime_ns)
 
     def check(self):
         current = self._identity(os.fstat(self.stream.fileno()))
         if current == self.identity:
-            return
-        # Controlled hardlink creation may change ctime of an immutable inode.
-        if current[:-1] == self.identity[:-1] and stat.S_IMODE(current[2]) == 0o400:
-            self.identity = current
             return
         raise ValueError('Scientific original changed during reading')
 

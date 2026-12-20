@@ -50,9 +50,12 @@ def test_retired_historical_call_keeps_its_exact_binding_in_observation(tmp_path
     acceptance facts are supplied explicitly; no current grant is fabricated.
     """
     import io
-    import test_worker_delivery_retirement as fixture
+    from scidiscovery.artifact_agent.schema.common import canonical_json
+    from scidiscovery.artifact_agent.schema.execution import ExecutionAdmission, LocalFileDescriptor
     from scidiscovery.research_loop import accepted_budget,execution,experiment_client,experiments as e
     from scidiscovery.research_loop.protocol import stage_scope
+    from tcad_artifact.managed_execution import TCADManagedExecution
+    from tests.operations.test_runtime_plugin_configuration import _ManagedTCADBackend, _small_resolved_execution_package
     from test_scientific_guidance import prepare
     root=prepare(tmp_path,None)
     job=c.build_job(root,1,'W',[]);work=c.workspace(root,1);record=execution.record(root,1)
@@ -64,21 +67,21 @@ def test_retired_historical_call_keeps_its_exact_binding_in_observation(tmp_path
         worker_research_goal_id=c.settings(root)['goal_id'])
     config['execution_interface']=dict(version=e.VERSION,executor='tcad_execution:tcad',
         code=[e.proof(Path(__file__).resolve())],observation_version=e.OBSERVATION_VERSION,
-        terminal_evidence=fixture.TCADManagedExecution.terminal_evidence_kind,
-        result_protocol=fixture.TCADManagedExecution.result_protocol,config_record=dict(config),
-        capabilities=vars(fixture.TCADManagedExecution.lifecycle_capabilities()))
+        terminal_evidence=TCADManagedExecution.terminal_evidence_kind,
+        result_protocol=TCADManagedExecution.result_protocol,config_record=dict(config),
+        capabilities=vars(TCADManagedExecution.lifecycle_capabilities()))
     source=work/'work/package.json'
-    source.write_bytes(fixture.canonical_json(fixture._small_resolved_execution_package().model_dump(mode='json')))
+    source.write_bytes(canonical_json(_small_resolved_execution_package().model_dump(mode='json')))
     identity=e.proof(source)
-    payload=fixture.LocalFileDescriptor(name='0001-retired',local_path=str(source),
+    payload=LocalFileDescriptor(name='0001-retired',local_path=str(source),
         size_bytes=identity['size_bytes'],media_type='application/json')
     owner=record/'trusted-owner.json';c.write(owner,dict(call_id=payload.name,scope=config['scope']))
-    admission=fixture.ExecutionAdmission(outcome='policy',policy_digest='3'*64,policy={},
+    admission=ExecutionAdmission(outcome='policy',policy_digest='3'*64,policy={},
         budget=dict(max_storage_bytes=2_000_000_000,wall_time_seconds=60),
         allowance=dict(max_storage_bytes=2_000_000_000,wall_time_seconds=60),
         outside_allowance='deny',budget_key='4'*64,reason='Trusted dependency fixture; no scientific qualification')
-    backend=fixture._ManagedTCADBackend(tmp_path)
-    wrapper=fixture.TCADManagedExecution(config,backend,
+    backend=_ManagedTCADBackend(tmp_path)
+    wrapper=TCADManagedExecution(config,backend,
         gate=lambda phase,**bound:dict(receipt=e.proof(owner),authorization=admission),
         input_metadata=lambda item:(2,'application/json'),open_input=lambda item:io.BytesIO(b'{}'))
     config['execution_interface']['public_capabilities']=e._public_capabilities(wrapper)

@@ -4,6 +4,7 @@ The component fixture supplies accepted producer facts and stopped inventories;
 the real capture, immutable-file and declared-parent consumers remain exercised.
 """
 import copy
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -207,8 +208,10 @@ def test_corrupt_retained_metadata_is_not_replaced_by_another_copy(capture_case,
     case=capture_case;(case.root/'fact.json').write_bytes(b'first')
     first,_=case.capture(1,observation(candidates=[candidate('original')]))
     case.register(1,first)
-    retained=case.root/first['candidates'][0]['evidence'][0]['snapshot']
+    proof=first['candidates'][0]['evidence'][0]
+    retained=case.root/proof['snapshot']
     retained.chmod(0o600);retained.write_bytes(b'other')
+    os.utime(retained,ns=(retained.stat().st_atime_ns,proof['file_stat'][3]+1_000_000_000))
     def no_copy(*args,**kwargs):
         raise AssertionError('A damaged original cannot be replaced by a new snapshot')
     monkeypatch.setattr(shared_originals,'retain',no_copy)

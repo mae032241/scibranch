@@ -261,11 +261,23 @@ def test_readonly_original_still_rejects_content_and_other_metadata_changes(tmp_
             original.check()
 
 
-def test_mutable_original_does_not_ignore_link_metadata_changes(tmp_path):
+def test_mutable_original_does_not_ignore_link_metadata_changes(tmp_path, monkeypatch):
     import os
+    from types import SimpleNamespace
     source = tmp_path / 'source'; source.write_bytes(b'Mutable original')
     source.chmod(0o600)
     with science.Original(source) as original:
+        before = source.stat()
         os.link(source, tmp_path / 'alias')
+        linked = source.stat()
+        assert linked.st_nlink == before.st_nlink + 1
+        # Reproduce a same-tick link even on a high-resolution filesystem.
+        same_tick = SimpleNamespace(st_dev=linked.st_dev, st_ino=linked.st_ino, st_mode=linked.st_mode,
+            st_size=linked.st_size, st_mtime_ns=linked.st_mtime_ns, st_nlink=linked.st_nlink,
+            st_ctime_ns=before.st_ctime_ns)
+        with monkeypatch.context() as patch:
+            patch.setattr(science, 'os', SimpleNamespace(fstat=lambda fd: same_tick))
+            with pytest.raises(ValueError, match='changed during reading'):
+                original.check()
         with pytest.raises(ValueError, match='changed during reading'):
             original.check()
