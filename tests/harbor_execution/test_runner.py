@@ -298,6 +298,39 @@ def test_shell_one_second_per_call_cap_preserves_available_output_and_early_exit
 
 
 @pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux Bash and GNU timeout")
+@pytest.mark.parametrize("transport", ["docker", "harbor"])
+@pytest.mark.parametrize("code", [124, 125, 137])
+def test_shell_early_timeout_like_exit_preserves_status_and_stderr(tmp_path, transport, code):
+    command = f"printf 'timeout: sending signal TERM' >&2; exit {code}"
+    deadline = int(time.time()) + 30
+    if transport == "docker":
+        control = tmp_path / "control"
+        control.mkdir()
+        (tmp_path / "work").mkdir()
+        script = control / "runner.sh"
+        script.write_text(runner.SHELL_RUNNER)
+        (control / "request.sh").write_text(
+            f"call_id=early-exit\ncontainer_id={'a' * 64}\ndeadline_epoch={deadline}\n"
+            f"deadline_seconds={deadline}\nscience_argv=(/bin/bash -c {shlex.quote(command)})\n")
+        receipt = control / "terminal.json"
+        args = [str(script), "supervise", str(tmp_path)]
+    else:
+        script = Path(__file__).resolve().parents[2] / "plugins/harbor_execution/harbor_execution/shell_command.sh"
+        control = tmp_path / "call"
+        receipt = tmp_path / "call.json"
+        args = [str(script), command, "10", str(deadline), str(receipt), "a" * 32]
+    startup = tmp_path / "startup"
+    startup.write_text("printf startup >&2\n")
+    subprocess.run(["/bin/bash", *args], capture_output=True, timeout=5, check=True,
+                   env=dict(os.environ, BASH_ENV=str(startup)))
+    result = json.loads(receipt.read_text())
+    assert result["reason"] == "exited" and result["returncode"] == code
+    assert result["cleanup_confirmed"] is True
+    assert (control / "stderr.raw").read_bytes() == b"startuptimeout: sending signal TERM"
+
+
+@pytest.mark.process_e2e
 @pytest.mark.parametrize("operation", ["status", "cancel"])
 def test_shell_vm_reboot_preserves_receipts_and_ignores_reused_pid(tmp_path, operation):
     control = tmp_path / "control"
@@ -361,16 +394,27 @@ def test_protected_probe_wrong_syscall_abi_stops_before_entry(tmp_path):
         _stop(root)
 
 
-def test_subreaper_refusal_retains_empty_streams_before_spawn(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reported_errno", [errno.EINVAL, 0])
+def test_subreaper_refusal_retains_empty_streams_before_spawn(tmp_path, monkeypatch, reported_errno):
     root = _call(tmp_path, "raise AssertionError('must not execute')\n")
+    def refuse(*args):
+        if reported_errno:
+            runner.ctypes.set_errno(reported_errno)
+        return -1
     monkeypatch.setattr(runner, "process_identity", lambda pid: dict(pid=pid))
-    monkeypatch.setattr(runner.ctypes, "CDLL", lambda *a, **kw: SimpleNamespace(prctl=lambda *args: -1))
-    monkeypatch.setattr(runner.ctypes, "get_errno", lambda: errno.EINVAL)
+    monkeypatch.setattr(runner.ctypes, "CDLL", lambda *a, **kw: SimpleNamespace(prctl=refuse))
     monkeypatch.setattr(runner.subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected spawn"))
-    assert runner.supervise(root) == 0
+    previous = runner.ctypes.set_errno(errno.EPERM)
+    try:
+        assert runner.supervise(root) == 0
+    finally:
+        runner.ctypes.set_errno(previous)
     terminal = runner.status(root)
-    assert terminal["state"] == "failed" and terminal["reason"] == "subreaper_unavailable"
-    assert terminal["subreaper_errno"] == errno.EINVAL
+    assert terminal["state"] == "failed"
+    if reported_errno:
+        assert terminal["reason"] == "subreaper_unavailable" and terminal["subreaper_errno"] == errno.EINVAL
+    else:
+        assert terminal["reason"] == "runner_error" and "subreaper_errno" not in terminal
     assert terminal["returncode"] is None and terminal["cleanup_confirmed"] is True
     assert "science" not in terminal["native_identity"]
     for name in ("stdout.raw", "stderr.raw"):

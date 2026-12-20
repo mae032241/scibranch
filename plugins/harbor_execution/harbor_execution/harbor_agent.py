@@ -782,7 +782,7 @@ async def bind_main_container(environment, private_root, task_profile="symbolic-
             projection_checks += ("test -f " + original + "; " if mode == "copy" else
                 "{ test -f " + original + " || test -d " + original + "; }; ")
         projection_tools = " ln" if projection is not None and projection["share"] else ""
-        probe_argv = ["/bin/bash", "-c", 'set -e; test "$(id -u)" = 0; '
+        probe_argv = ["/bin/bash", "-p", "-c", 'set -e; test "$(id -u)" = 0; '
             'for tool in setsid timeout cat stat mkfifo mkdir sleep date rm mv chmod' + projection_tools + '; do '
             'command -v "$tool" >/dev/null; done; '
             + projection_checks + '"$@"', "scid-interpreter-probe", *shape["argv"], *readiness]

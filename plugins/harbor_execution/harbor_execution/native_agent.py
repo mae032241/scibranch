@@ -213,7 +213,7 @@ class NativeCodexHarborAgent(BaseAgent):
         await command(["docker", "exec", "--user", user, container, "mkdir", "-p", CONTAINER_ROOT], timeout=15)
         if self.command_mode == "shell":
             await command(["docker", "exec", "--user", user, "--workdir", workdir, container,
-                "/bin/bash", "-c", "for name in bash setsid timeout head mkfifo date cat mv rm sleep; do "
+                "/bin/bash", "-p", "-c", "for name in bash setsid timeout head mkfifo date cat mv rm sleep; do "
                 "command -v \"$name\" >/dev/null || exit 1; done"], timeout=15)
         sources = ("shell_command.sh",) if self.command_mode == "shell" else ("process_guard.py", "container_command.py")
         for name in sources:
@@ -249,14 +249,23 @@ class NativeCodexHarborAgent(BaseAgent):
         if len(inspected) != 1 or inspected[0].get("State", {}).get("Running") is not False:
             raise RuntimeError("the original task container did not confirm stopping")
 
-    async def stop_host(self):
+    async def finish_host(self):
         if self.guard is not None and self.guard.returncode is None:
             self.guard.terminate()
             await asyncio.wait_for(self.guard.wait(), 20)
         if self.guard is not None:
-            receipt = json.loads((self.root / "host-terminal.json").read_text())
+            try:
+                receipt = json.loads((self.root / "host-terminal.json").read_text())
+            except (OSError, ValueError) as error:
+                raise RuntimeError(f"native host cleanup unconfirmed ({type(error).__name__} reading terminal "
+                    f"receipt, guard exit {self.guard.returncode}); see private guard.stderr") from error
+            if receipt.get("reason") == "supervisor_error":
+                raise RuntimeError(f"native supervisor_error ({receipt.get('error_type')}, errno {receipt.get('errno')}, "
+                    f"child started {receipt.get('child_started')}, cleanup confirmed {receipt.get('cleanup_confirmed')}); "
+                    "see private guard.stderr")
             if receipt.get("cleanup_confirmed") is not True:
                 raise RuntimeError("native host process cleanup was not confirmed")
+            return receipt
 
     async def task_processes(self):
         """Observe exact container process identities, without command text or env."""
@@ -396,11 +405,13 @@ class NativeCodexHarborAgent(BaseAgent):
             guard_argv += ["--token-target", str(self.max_tokens)]
         guard_argv += ["--cwd", str(self.workspace), "--", *argv]
         succeeded = False
+        guard_finished = False
         ready = None
         try:
-            self.guard = await asyncio.create_subprocess_exec(*guard_argv,
-                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL, env=self.host_env)
+            with (self.root / "guard.stderr").open("xb") as errors:
+                self.guard = await asyncio.create_subprocess_exec(*guard_argv,
+                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                    stderr=errors, env=self.host_env)
             waiter = asyncio.create_task(self.guard.wait())
             while self.guard.returncode is None:
                 self.usage(context)
@@ -417,13 +428,13 @@ class NativeCodexHarborAgent(BaseAgent):
                 if deadline is not None and time.time() > deadline + 25:
                     raise RuntimeError("native finite guard did not confirm terminal cleanup in its allowance")
             self.usage(context)
-            receipt = json.loads((self.root / "host-terminal.json").read_text())
-            if receipt.get("cleanup_confirmed") is not True:
-                raise RuntimeError("native process cleanup was not confirmed")
-            if receipt.get("reason") not in ("exited", "deadline"):
-                raise RuntimeError("native invocation ended outside its declared completion or time budget")
-            if receipt.get("reason") == "exited" and receipt.get("returncode") != 0:
-                raise RuntimeError("original native Codex invocation failed; see private native.stderr; no retry performed")
+            guard_finished = True
+            receipt = await self.finish_host()
+            reason, code = receipt.get("reason"), receipt.get("returncode")
+            if (reason not in ("exited", "deadline") or type(code) is not int
+                    or (reason == "exited" and code != 0) or receipt.get("log_truncated")):
+                raise RuntimeError(f"original native Codex invocation failed (reason {reason}, exit code {code}, "
+                    f"log truncated {receipt.get('log_truncated', False)}); see private native.stderr; no retry performed")
             if ready is None:
                 if self.admission_denied():
                     raise RuntimeError("native task tool admission failed: approval required under preserved policy never")
@@ -445,15 +456,13 @@ class NativeCodexHarborAgent(BaseAgent):
         finally:
             if not succeeded:
                 async def cleanup():
-                    host_error = None
                     try:
-                        await self.stop_host()
-                    except BaseException as error:
-                        host_error = error
-                    await self.freeze_container()
-                    self.usage(context)
-                    if host_error:
-                        raise RuntimeError("native host cleanup was not confirmed") from host_error
+                        if not guard_finished:
+                            await self.finish_host()
+                    finally:
+                        await self.freeze_container()
+                        if not guard_finished:
+                            self.usage(context)
                 task = asyncio.create_task(cleanup())
                 try:
                     await asyncio.shield(task)

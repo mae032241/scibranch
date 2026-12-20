@@ -287,7 +287,7 @@ class DockerBackend:
             # Preserve the existing private runner interface at this boundary.
             if operation == "read-file":
                 arguments = (arguments[1],)
-            return self._exec(["/bin/bash", root + "/control/runner.sh", operation,
+            return self._exec(["/bin/bash", "-p", root + "/control/runner.sh", operation,
                                root, *arguments])
         return self._exec(self.python_argv + [root + "/control/runner.py", operation,
                                               "--call-root", root] + list(arguments))
@@ -444,7 +444,7 @@ class DockerBackend:
                 settings += "\nexecution_deadline_centiseconds=" + str(math.floor(native_deadline["at_boottime"] * 100))
             science = self.python_argv + [root + "/code/" + entry] + list(arguments)
             settings += "\nscience_argv=(" + shlex.join(science) + ")\n"
-            prepared = self._json(self._exec(["/bin/bash", "-c", _PREPARE_SHELL,
+            prepared = self._json(self._exec(["/bin/bash", "-p", "-c", _PREPARE_SHELL,
                                              "scid-prepare", root, encoded, settings] +
                 ([native_deadline["boot_id"]] if native_deadline is not None else [])))
         else:
@@ -530,7 +530,7 @@ class DockerBackend:
             # supplies neither a missing return code nor scientific success.
             return self._unknown(call_id, "original_container_stopped", cleanup_confirmed=True)
         if self.runner_mode == "shell":
-            probe = self._json(self._exec(["/bin/bash", "-c",
+            probe = self._json(self._exec(["/bin/bash", "-p", "-c",
                 'if [[ -f "$1/control/runner.sh" && ! -L "$1/control/runner.sh" ]]; then printf \'{"runner_present":true}\'; else printf \'{"runner_present":false}\'; fi',
                 "scid-probe", root]))
         else:
@@ -604,7 +604,7 @@ class DockerBackend:
                         raise FileChanged("native file grew beyond its original declared size")
                     target.write(block)
                 if self.runner_mode == "shell":
-                    command = self._exec(["/bin/bash", "-c", _READ_FILE_SHELL,
+                    command = self._exec(["/bin/bash", "-p", "-c", _READ_FILE_SHELL,
                         "scid-read-original", root, relative_path])
                 else:
                     command = self._exec(self.python_argv + ["-c", _READ_FILE,

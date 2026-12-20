@@ -73,10 +73,19 @@ jobs:
             tests/harbor_execution/test_host_children.py::test_native_preparation_cannot_start_after_stop
             tests/harbor_execution/test_host_children.py::test_host_prelaunch_stop_never_spawns
             tests/harbor_execution/test_host_children.py::test_host_supervisor
+            tests/harbor_execution/test_host_children.py::test_host_start_failure_has_no_child
+            tests/harbor_execution/test_host_children.py::test_native_log_limit_and_exit_survive_late_deadline
+            tests/research_loop/test_instance_delete.py::test_delete_after_confirm_requires_original_action_process
+            tests/research_loop/test_mac_delivery.py::test_confirmation_checks_same_size_replacement_without_republishing
+            tests/research_loop/test_web_service.py::test_locked_owner_probe_failure_never_reports_stopped_or_signals
+            tests/research_loop/test_web_service.py::test_locked_unpublished_or_incomplete_owner_is_pending
+            tests/research_loop/test_web_service.py::test_background_repeated_start_restart_and_private_state
             tests/research_loop/test_experiment_tool.py::test_experiment_stdio_call_returns_the_bound_commands_terminal_receipt
           )
           if [[ "$RUNNER_OS" == macOS ]]; then
             targets+=(tests/research_loop/test_mac_local_command.py)
+          else
+            targets+=(tests/harbor_execution/test_runner.py::test_shell_early_timeout_like_exit_preserves_status_and_stderr)
           fi
           python scripts/run_tests.py --config scripts/test_resources_ci.json --lane functional --per-file \
             --require-passes --output .test-evidence/ci-daily "${targets[@]}"
@@ -113,6 +122,9 @@ jobs:
             tests/research_loop/test_host_clock.py::test_host_owner_is_stable_and_independent_of_boot \
             tests/research_loop/test_host_clock.py::test_recovery_checks_group_after_leader_exit \
             tests/research_loop/test_host_clock.py::test_turn_input_checks_actual_owner_birth_time \
+            tests/research_loop/test_instance_delete.py::test_delete_after_confirm_requires_original_action_process \
+            tests/research_loop/test_instance_delete.py::test_delete_binds_audit_and_replay_process_to_original \
+            tests/research_loop/test_web_service.py \
             tests/research_loop/test_instance_delete.py::test_delete_detects_data_volume_mount_aliases \
             tests/research_loop/test_instance_delete.py::test_delete_preserves_data_mount_under_lexical_parent \
             tests/research_loop/test_instance_delete.py::test_delete_rejects_missing_and_nested_mounts \

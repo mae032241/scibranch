@@ -138,7 +138,7 @@ class TaskTransport:
 
     def _read_file(self, path, limit):
         argv = ["docker", "exec", "--user", self.user, "--workdir", self.workdir, self.container,
-            "/bin/bash", "-c", 'if [[ ! -e "$1" ]]; then exit 44; fi; head -c "$2" -- "$1"',
+            "/bin/bash", "-p", "-c", 'if [[ ! -e "$1" ]]; then exit 44; fi; head -c "$2" -- "$1"',
             "native-read", path, str(limit)]
         result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, timeout=8, check=False)
@@ -223,7 +223,7 @@ class TaskTransport:
         atomic_json(self.control_root / "task-latest-call.json", original)
         argv = ["docker", "exec", "--user", self.user, "--workdir", self.workdir, self.container]
         if self.command_mode == "shell":
-            argv += ["/bin/bash", self.runner, command, format(timeout, ".6f"),
+            argv += ["/bin/bash", "-p", self.runner, command, format(timeout, ".6f"),
                 str(int(self.deadline)), receipt, call_id]
         else:
             argv += ["/usr/local/bin/python", "-B", self.runner]

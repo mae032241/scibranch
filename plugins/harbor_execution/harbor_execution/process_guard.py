@@ -322,9 +322,6 @@ class UsageMeter:
 
 
 def supervise(args, argv):
-    children = host_children()
-    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(number, request_stop)
     started = time.time()
     cutoff = (time.monotonic() + max(0.0, args.deadline_epoch - started)
         if args.deadline_epoch is not None else None)
@@ -336,14 +333,20 @@ def supervise(args, argv):
             return "deadline"
         return None
 
-    meter = UsageMeter(args.meter, token_target=args.token_target)
-    selector = selectors.DefaultSelector()
+    meter = selector = None
+    failure = {}
     streams = {}
     sizes = dict(stdout=0, stderr=0)
+    log_truncated = False
     child = None
     reason, returncode, cleanup = "deadline", None, True
     cleanup_started = None
     try:
+        children = host_children()
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(number, request_stop)
+        meter = UsageMeter(args.meter, token_target=args.token_target)
+        selector = selectors.DefaultSelector()
         for name in sizes:
             descriptor = os.open(getattr(args, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             streams[name] = os.fdopen(descriptor, "wb")
@@ -355,17 +358,21 @@ def supervise(args, argv):
                     child = subprocess.Popen(argv, stdin=prompt, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                         cwd=args.cwd, start_new_session=True, close_fds=True)
         if child is not None:
-            reason, cleanup = "exited", False
+            cleanup = False
             for name in sizes:
                 stream = getattr(child, name)
                 os.set_blocking(stream.fileno(), False)
                 selector.register(stream, selectors.EVENT_READ, name)
             while True:
                 children.observe()
-                reason = stop_reason() or reason
-                if reason != "exited" or session_exited(child):
-                    if cleanup_started is None:
+                # Once the leader exits or a stop is requested, draining
+                # remaining pipes must not reclassify it as a late deadline.
+                if cleanup_started is None:
+                    if reason is None:
+                        reason = "exited" if session_exited(child) else stop_reason()
+                    if reason is not None:
                         cleanup_started = time.monotonic()
+                if cleanup_started is not None:
                     number = signal.SIGTERM if time.monotonic() - cleanup_started < 1 else signal.SIGKILL
                     returncode = poll_session(child, number)
                     if children.stop(child, number) and not selector.get_map():
@@ -389,9 +396,14 @@ def supervise(args, argv):
                     if name == "stdout":
                         meter.feed(keep)
                     if len(keep) != len(block):
-                        reason = "log_limit"
+                        log_truncated = True
+                        if cleanup_started is None:
+                            reason = "log_limit"
     except BaseException as error:
         reason = "supervisor_error"
+        failure["error_type"] = type(error).__name__
+        if isinstance(error, OSError):
+            failure["errno"] = error.errno
         if child is not None:
             cleanup = False
             try:
@@ -402,20 +414,22 @@ def supervise(args, argv):
                 returncode = child.returncode
         raise
     finally:
-        for key in selector.get_map().values():
-            key.fileobj.close()
-        selector.close()
+        if selector is not None:
+            for key in selector.get_map().values():
+                key.fileobj.close()
+            selector.close()
         for stream in streams.values():
             stream.flush()
             os.fsync(stream.fileno())
             stream.close()
-        meter.publish(terminal=True)
+        if meter is not None:
+            meter.publish(terminal=True)
         atomic_json(args.receipt, dict(reason=reason, returncode=returncode,
             cleanup_confirmed=cleanup, started_at=started, finished_at=time.time(),
-            deadline_epoch=args.deadline_epoch, log_bytes=sizes, native_argv=argv,
-            token_target=args.token_target,
+            deadline_epoch=args.deadline_epoch, log_bytes=sizes, log_truncated=log_truncated, native_argv=argv,
+            token_target=args.token_target, child_started=child is not None, **failure,
             home_preserved=True, codex_home_preserved=True))
-    return returncode if reason == "exited" and cleanup and returncode is not None else 124
+    return returncode if reason == "exited" and cleanup and not log_truncated and returncode is not None else 124
 
 
 def main():

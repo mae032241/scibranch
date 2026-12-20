@@ -132,6 +132,71 @@ def test_concrete_failure_keeps_original_and_does_not_block_new_call(transport_m
     assert len(dispatched) == 2
 
 
+@pytest.mark.parametrize('phase', ['subreaper', 'selector', 'spawn', 'register'])
+def test_container_start_error_retains_original(transport_module, monkeypatch, tmp_path, capsys, phase):
+    from harbor_execution import container_command
+
+    transport = transport_module.TaskTransport(_binding(tmp_path))
+    dispatched = []
+    def fail(*a, **kw):
+        raise PermissionError(13, 'denied', '/private/command')
+
+    def executor(argv, **kwargs):
+        if 'native-read' in argv:
+            path = tmp_path / Path(argv[-2]).name
+            return subprocess.CompletedProcess(argv, 0, stdout=path.read_bytes(), stderr=b'')
+        args = argv[argv.index(transport.runner):]
+        dispatched.append(args[args.index('--command') + 1])
+        if len(dispatched) > 1:
+            return subprocess.CompletedProcess(argv, 0, stdout=b'{"reason":"exited","returncode":0,"cleanup_confirmed":true}')
+        index = args.index('--receipt') + 1
+        args[index] = str(tmp_path / Path(args[index]).name)
+        monkeypatch.setattr(sys, 'argv', args)
+        status = container_command.main()
+        captured = capsys.readouterr()
+        return subprocess.CompletedProcess(argv, status, stdout=captured.out.encode(), stderr=captured.err.encode())
+
+    closed = []
+    signals = []
+    def spawn(*args, **kwargs):
+        if phase == 'spawn':
+            fail()
+        assert phase == 'register'
+        return child
+
+    if phase == 'selector':
+        monkeypatch.setattr(container_command.selectors, 'DefaultSelector', fail)
+    elif phase in ('spawn', 'register'):
+        monkeypatch.setattr(container_command.selectors, 'DefaultSelector', lambda: types.SimpleNamespace(
+            register=fail, close=lambda: closed.append(True)))
+    if phase == 'register':
+        child = types.SimpleNamespace(stdout=open(os.devnull, 'rb'), stderr=open(os.devnull, 'rb'), poll=lambda: -9)
+        monkeypatch.setattr(container_command, 'owned_descendants', lambda: [])
+        monkeypatch.setattr(container_command, 'signal_owned', lambda items, number: signals.append(number))
+        monkeypatch.setattr(container_command, 'reap_adopted', lambda: True)
+    monkeypatch.setattr(subprocess, 'run', executor)
+    monkeypatch.setattr(container_command, 'subreaper', fail if phase == 'subreaper' else lambda: None)
+    monkeypatch.setattr(container_command.signal, 'signal', lambda *args: None)
+    monkeypatch.setattr(subprocess, 'Popen', spawn)
+    failed = _rpc(transport_module, transport, 'task_exec', command='first')
+    assert failed['isError'] and not (tmp_path / 'task-first-ready.json').exists()
+    call_id = _originals(transport_module, transport)[0]['call_id']
+    terminal = _value(_rpc(transport_module, transport, 'task_call', call_id=call_id))['terminal']
+    assert closed == ([True] if phase in ('spawn', 'register') else [])
+    started = phase == 'register'
+    if started:
+        message = failed['content'][0]['text']
+        assert 'exit 125' in message and 'PermissionError' in message and call_id in message
+        assert 'do not resubmit' in message and '/private/command' not in message
+        assert child.stdout.closed and child.stderr.closed and signals == [container_command.signal.SIGKILL]
+    for value in ([terminal] if started else [_value(failed), terminal]):
+        assert value['reason'] == 'supervisor_error' and value['cleanup_confirmed'] is (not started)
+        assert value['child_started'] is started and value['returncode'] == (-9 if started else None)
+        assert value['error_type'] == 'PermissionError' and value['errno'] == 13 and value['error'] == 'denied'
+    assert not _rpc(transport_module, transport, 'task_exec', command='independent')['isError']
+    assert dispatched == ['first', 'independent']
+
+
 def test_query_rejects_foreign_call_and_arbitrary_path_without_transport(transport_module, monkeypatch, tmp_path):
     module = transport_module
     transport = module.TaskTransport(_binding(tmp_path))
@@ -280,6 +345,57 @@ def test_reconciliation_compares_bound_container_pids_and_keeps_terminal_receipt
     assert reconciliation.get('cleanup_confirmed', False) is (extra_pid is None)
 
 
+@pytest.mark.parametrize('reason,code,truncated,accepted', [
+    ('supervisor_error', None, False, False), ('supervisor_error', -9, False, False),
+    ('exited', 7, False, False), ('log_limit', 7, True, False),
+    ('exited', 0, True, False), ('deadline', None, False, False),
+    ('deadline', -15, False, True), ('exited', 0, False, True),
+])
+def test_native_terminal_before_grading(native_module, tmp_path, monkeypatch, reason, code, truncated, accepted):
+    agent = native_module.NativeCodexHarborAgent(logs_dir=tmp_path / 'trial' / 'agent',
+        max_seconds=30, max_tokens=None)
+    agent.binding = {}
+    context = types.SimpleNamespace()
+    events = []
+
+    async def launch(*args, **kwargs):
+        events.append('launch')
+        failure = {}
+        if reason == 'supervisor_error':
+            kwargs['stderr'].write(b'private traceback')
+            failure = dict(error_type='PermissionError', errno=13, child_started=code is not None)
+        native_module.atomic_json(agent.root / 'host-terminal.json', dict(
+            cleanup_confirmed=code != -9, reason=reason, returncode=code, log_truncated=truncated, **failure))
+        async def wait():
+            return 124 if reason != 'exited' or truncated else code
+        return types.SimpleNamespace(returncode=await wait(), wait=wait)
+
+    async def freeze():
+        events.append('freeze')
+
+    async def reconcile():
+        events.append('reconcile')
+        return dict(calls=[], cleanup_basis='container_process_observation')
+
+    monkeypatch.setattr(native_module.asyncio, 'create_subprocess_exec', launch)
+    monkeypatch.setattr(native_module, 'first_task_ready', lambda *a, **kw: dict(call_id='a' * 32))
+    monkeypatch.setattr(agent, 'freeze_container', freeze)
+    monkeypatch.setattr(agent, 'reconcile_task_command', reconcile)
+    if accepted:
+        asyncio.run(agent.run('mechanical transport only', object(), context))
+        assert context.metadata['native_completion_reason'] == reason
+        assert events == ['launch', 'reconcile']
+    else:
+        expected = (f'PermissionError, errno 13, child started {code is not None}, cleanup confirmed {code != -9}'
+            if reason == 'supervisor_error' else f'reason {reason}, exit code {code}')
+        with pytest.raises(RuntimeError, match=expected):
+            asyncio.run(agent.run('mechanical transport only', object(), context))
+        if reason == 'supervisor_error':
+            assert (agent.root / 'guard.stderr').read_bytes() == b'private traceback'
+        assert not hasattr(context, 'metadata')
+        assert events == ['launch', 'freeze']
+
+
 @pytest.mark.process_e2e
 @pytest.mark.parametrize('first_state', ['missing', 'active', 'clean', 'clean-active'])
 def test_real_stdio_two_calls_reach_native_final_consumer(native_module, monkeypatch, tmp_path, first_state):
@@ -350,29 +466,37 @@ def test_real_stdio_two_calls_reach_native_final_consumer(native_module, monkeyp
 @pytest.mark.process_e2e
 @pytest.mark.skipif(sys.platform != 'linux', reason='Linux task runners')
 @pytest.mark.parametrize('mode', ['python', 'shell'])
+@pytest.mark.parametrize('code', [7, 124])
 def test_local_runner_first_ready_requires_independent_success(
-        native_module, transport_module, tmp_path, monkeypatch, mode):
+        native_module, transport_module, tmp_path, monkeypatch, mode, code):
     deadline = time.time() + 60
     transport = transport_module.TaskTransport(_binding(tmp_path, mode=mode, deadline=deadline))
     ready = tmp_path / 'task-first-ready.json'
     run = subprocess.run
+    if mode == 'shell':
+        startup = tmp_path / 'startup'
+        startup.write_text('set -e\nprintf startup\n')
+        monkeypatch.setenv('BASH_ENV', str(startup))
     # Replace only the Docker transport. Execute each shipped command runner
     # in a separate process and read its own receipt and logs.
     def local(argv, **kwargs):
         if 'native-read' in argv:
             path = tmp_path / Path(argv[-2]).relative_to(native_module.CONTAINER_ROOT)
-            return subprocess.CompletedProcess(argv, 0, stdout=path.read_bytes(), stderr=b'')
+            return run([*argv[argv.index('/bin/bash'):-2], str(path), argv[-1]], cwd=tmp_path, **kwargs)
         args = argv[argv.index(transport.runner) + 1:]
         receipt = -2 if mode == 'shell' else args.index('--receipt') + 1
         args[receipt] = str(tmp_path / Path(args[receipt]).name)
-        command = ['/bin/bash'] if mode == 'shell' else [sys.executable, '-B']
+        command = argv[argv.index('/bin/bash'):argv.index(transport.runner)] if mode == 'shell' else [sys.executable, '-B']
         return run([*command, str(PLUGIN / 'harbor_execution' / Path(transport.runner).name), *args],
             cwd=tmp_path, **kwargs)
     monkeypatch.setattr(subprocess, 'run', local)
-    failed = _rpc(transport_module, transport, 'task_exec', command='exit 7')
-    assert failed['isError'] and _value(failed)['returncode'] == 7 and not ready.exists()
+    failed = _rpc(transport_module, transport, 'task_exec', command=f'exit {code}')
+    assert failed['isError'] and _value(failed)['returncode'] == code and not ready.exists()
+    assert _value(failed)['reason'] == 'exited'
+    queried = _rpc(transport_module, transport, 'task_call', call_id=_value(failed)['call_id'])
+    assert _value(queried)['terminal']['returncode'] == code
     success = _rpc(transport_module, transport, 'task_exec', command='printf ready')
-    assert not success['isError'] and _value(success)['stdout'] == 'ready'
+    assert not success['isError'] and _value(success)['stdout'] == ('startupready' if mode == 'shell' else 'ready')
     assert native_module.first_task_ready(ready, deadline_epoch=deadline)['call_id'] == _value(success)['call_id']
 
 

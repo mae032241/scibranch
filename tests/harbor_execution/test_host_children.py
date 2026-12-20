@@ -78,6 +78,80 @@ def test_host_prelaunch_stop_never_spawns(tmp_path, monkeypatch):
     assert record['reason'] == 'cancelled' and record['returncode'] is None and record['cleanup_confirmed']
 
 
+@pytest.mark.parametrize('runner,phase', [
+    ('host_runner', 'ownership'), ('host_runner', 'boot'), ('host_runner', 'spawn'),
+    ('process_guard', 'ownership'), ('process_guard', 'signals'), ('process_guard', 'meter'),
+    ('process_guard', 'selector'), ('process_guard', 'spawn'),
+])
+def test_host_start_failure_has_no_child(tmp_path, monkeypatch, runner, phase):
+    from types import SimpleNamespace
+    from harbor_execution import host_runner
+
+    def fail(*args, **kwargs):
+        raise PermissionError(13, 'permission denied', '/private/command')
+
+    module = host_runner if runner == 'host_runner' else process_guard
+    monkeypatch.setattr(module, 'host_children', fail if phase == 'ownership' else lambda: None)
+    monkeypatch.setattr(signal, 'signal', fail if phase == 'signals' else lambda *args: None)
+    monkeypatch.setattr(module, '_STOP', False)
+    if phase == 'meter':
+        monkeypatch.setattr(process_guard, 'UsageMeter', fail)
+    if phase == 'selector':
+        monkeypatch.setattr(process_guard.selectors, 'DefaultSelector', fail)
+    monkeypatch.setattr(host_runner.host_clock, 'boot_id', lambda: 'current')
+    monkeypatch.setattr(subprocess, 'Popen', fail if phase == 'spawn' else lambda *a, **kw: pytest.fail('spawn'))
+    receipt = tmp_path / 'terminal.json'
+    expected = ValueError if phase == 'boot' else PermissionError
+    with pytest.raises(expected):
+        if runner == 'host_runner':
+            host_runner.supervise(['unused'], None, receipt, **(
+                dict(deadline_boottime=1., boot_id='previous') if phase == 'boot' else {}))
+        else:
+            args = SimpleNamespace(cwd=tmp_path, stdin=tmp_path/'in', stdout=tmp_path/'out', stderr=tmp_path/'err',
+                meter=tmp_path/'usage', token_target=None, deadline_epoch=None, receipt=receipt)
+            args.stdin.write_bytes(b'')
+            process_guard.supervise(args, ['unused'])
+    record = json.loads(receipt.read_text())
+    assert record['reason'] == 'supervisor_error' and record['error_type'] == expected.__name__
+    assert record['child_started'] is False and record['returncode'] is None and record['cleanup_confirmed']
+    assert '/private/command' not in receipt.read_text()
+    if phase != 'boot':
+        assert record['errno'] == 13
+    if runner == 'process_guard' and phase in ('selector', 'spawn'):
+        assert json.loads(args.meter.read_text())['terminal']
+
+
+@pytest.mark.parametrize('already_exited', [True, False])
+@pytest.mark.parametrize('stop', ['timeout', 'cancelled'])
+def test_container_exit_at_stop_poll(monkeypatch, already_exited, stop):
+    from types import SimpleNamespace
+    from harbor_execution import container_command
+
+    now = [0.]
+    def poll():
+        now[0] = 1.
+        container_command._STOP = stop == 'cancelled'
+        return next(codes, 7)
+
+    codes = iter([] if already_exited else [None])
+    monkeypatch.setattr(container_command, '_STOP', False)
+    monkeypatch.setattr(container_command, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(container_command, 'subreaper', lambda: None)
+    monkeypatch.setattr(container_command, 'owned_descendants', lambda: [])
+    monkeypatch.setattr(container_command, 'reap_adopted', lambda: True)
+    monkeypatch.setattr(signal, 'signal', lambda *args: None)
+    out, writer = os.pipe()
+    err, err_writer = os.pipe()
+    os.close(writer)
+    os.close(err_writer)
+    with os.fdopen(out, 'rb') as stdout, os.fdopen(err, 'rb') as stderr:
+        child = SimpleNamespace(poll=poll, stdout=stdout, stderr=stderr)
+        monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: child)
+        result = container_command.execute('unused', .5, None)
+    assert result['cleanup_confirmed'] and result['returncode'] == 7
+    assert result['reason'] == ('exited' if already_exited else stop)
+
+
 @pytest.mark.parametrize('late_eof', [False, True])
 def test_container_cleanup_requires_eof_through_kill_window(monkeypatch, late_eof):
     from types import SimpleNamespace
@@ -192,7 +266,7 @@ def test_late_cleanup_requires_pipe_eof(tmp_path, monkeypatch, late_eof):
     prompt = tmp_path/'prompt'
     prompt.write_text('')
     args = SimpleNamespace(cwd=tmp_path, stdin=prompt, stdout=tmp_path/'out', stderr=tmp_path/'err',
-        meter=tmp_path/'usage', token_target=None, deadline_epoch=None, receipt=tmp_path/'terminal.json')
+        meter=tmp_path/'usage', token_target=None, deadline_epoch=1., receipt=tmp_path/'terminal.json')
     # The leader exited, but a peer outside the observed group retained stdout.
     read_fd, write_fd = os.pipe()
     err_read, err_write = os.pipe()
@@ -216,7 +290,7 @@ def test_late_cleanup_requires_pipe_eof(tmp_path, monkeypatch, late_eof):
         monkeypatch.setattr(process_guard, 'host_children', lambda: children)
         monkeypatch.setattr(signal, 'signal', lambda *args: None)
         monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: process)
-        monkeypatch.setattr(process_guard, 'time', SimpleNamespace(time=time.time,
+        monkeypatch.setattr(process_guard, 'time', SimpleNamespace(time=lambda: now[0],
             monotonic=lambda: now[0], sleep=lambda seconds: None))
         assert process_guard.supervise(args, ['unused']) == (7 if late_eof else 124)
         assert stdout.closed
@@ -225,6 +299,40 @@ def test_late_cleanup_requires_pipe_eof(tmp_path, monkeypatch, late_eof):
     assert record['cleanup_confirmed'] is late_eof
     assert args.stdout.read_bytes() == tail
     assert json.loads(args.meter.read_text())['observed_total_tokens'] == 5
+
+
+@pytest.mark.parametrize('exited', [False, True])
+def test_native_log_limit_and_exit_survive_late_deadline(tmp_path, monkeypatch, exited):
+    from types import SimpleNamespace
+
+    args = SimpleNamespace(cwd=tmp_path, stdin=tmp_path/'in', stdout=tmp_path/'out', stderr=tmp_path/'err',
+        meter=None, token_target=None, deadline_epoch=1., receipt=tmp_path/'terminal.json')
+    args.stdin.write_bytes(b'')
+    now = [0.]
+    def observe():
+        now[0] += 1.
+    monkeypatch.setattr(process_guard, 'host_children', lambda: SimpleNamespace(
+        observe=observe, stop=lambda child, number: True))
+    monkeypatch.setattr(process_guard, 'time', SimpleNamespace(time=lambda: now[0], monotonic=lambda: now[0]))
+    monkeypatch.setattr(process_guard, 'session_exited', lambda child: exited)
+    monkeypatch.setattr(process_guard, 'poll_session', lambda child, number: 7)
+    monkeypatch.setattr(process_guard, 'MAX_LOG_BYTES', 1)
+    monkeypatch.setattr(signal, 'signal', lambda *args: None)
+    out, writer = os.pipe()
+    os.write(writer, b'ab')
+    os.close(writer)
+    err, err_writer = os.pipe()
+    os.close(err_writer)
+    with os.fdopen(out, 'rb') as stdout, os.fdopen(err, 'rb') as stderr:
+        child = SimpleNamespace(stdout=stdout, stderr=stderr)
+        monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: child)
+        if not exited:
+            args.deadline_epoch = 2.  # First poll still live, limit reached during read.
+        assert process_guard.supervise(args, ['unused']) == 124
+    record = json.loads(args.receipt.read_text())
+    assert record['reason'] == ('exited' if exited else 'log_limit')
+    assert record['log_truncated'] and record['cleanup_confirmed'] and record['returncode'] == 7
+    assert args.stdout.read_bytes() == b'a'
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin process ownership')
@@ -332,6 +440,7 @@ def test_host_supervisor_fault_stops_group_and_retained_children(tmp_path, monke
     assert ('peers', signal.SIGKILL) in events
     record = json.loads(receipt.read_text())
     assert record['reason'] == 'supervisor_error'
+    assert record['child_started'] is True and record['error_type'] == 'RuntimeError'
     assert record['returncode'] == (None if wait_timeout else -signal.SIGKILL)
     assert record['cleanup_confirmed'] is False
 

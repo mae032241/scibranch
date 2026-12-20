@@ -39,34 +39,36 @@ def _pump_log(stream):
 
 
 def supervise(argv, deadline_epoch, receipt, *, deadline_boottime=None, boot_id=None, combined_log=False):
-    children = host_children()
-    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(number, _request_stop)
     started = time.time()
-    if deadline_boottime is not None:
-        if host_clock.boot_id() != boot_id:
-            raise ValueError('original host deadline boot identity differs')
-        clock = host_clock.boottime
-        cutoff = deadline_boottime
-    else:
-        clock = time.monotonic
-        cutoff = None if deadline_epoch is None else clock() + max(0., deadline_epoch - started)
     process = None
     log = None
     reason, returncode, cleanup = "deadline", None, True
-    def expired():
-        return cutoff is not None and (clock() >= cutoff or (
-            deadline_boottime is None and time.time() >= deadline_epoch))
-
-    if _STOP:
-        reason = "cancelled"
-    elif not expired():
-        process = subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE if combined_log else None, stderr=subprocess.STDOUT if combined_log else None)
-        if combined_log:
-            log = process.stdout
-        reason, cleanup = "exited", False
+    failure = {}
     try:
+        children = host_children()
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(number, _request_stop)
+        if deadline_boottime is not None:
+            if host_clock.boot_id() != boot_id:
+                raise ValueError('original host deadline boot identity differs')
+            clock = host_clock.boottime
+            cutoff = deadline_boottime
+        else:
+            clock = time.monotonic
+            cutoff = None if deadline_epoch is None else clock() + max(0., deadline_epoch - started)
+
+        def expired():
+            return cutoff is not None and (clock() >= cutoff or (
+                deadline_boottime is None and time.time() >= deadline_epoch))
+
+        if _STOP:
+            reason = "cancelled"
+        elif not expired():
+            process = subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE if combined_log else None, stderr=subprocess.STDOUT if combined_log else None)
+            if combined_log:
+                log = process.stdout
+            reason, cleanup = "exited", False
         while process is not None:
             children.observe()
             if session_exited(process):
@@ -87,6 +89,9 @@ def supervise(argv, deadline_epoch, receipt, *, deadline_boottime=None, boot_id=
             _pump_log(log)
     except BaseException as error:
         reason = "supervisor_error"
+        failure["error_type"] = type(error).__name__
+        if isinstance(error, OSError):
+            failure["errno"] = error.errno
         if process is not None:
             try:
                 stop_after_error(process, children)
@@ -100,7 +105,7 @@ def supervise(argv, deadline_epoch, receipt, *, deadline_boottime=None, boot_id=
             log.close()
         atomic_json(receipt, {"reason": reason, "returncode": returncode,
             "cleanup_confirmed": cleanup, "started_at": started,
-            "finished_at": time.time()})
+            "child_started": process is not None, "finished_at": time.time(), **failure})
     return returncode if reason == "exited" and cleanup and returncode is not None else 124
 
 

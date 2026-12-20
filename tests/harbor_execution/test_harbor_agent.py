@@ -537,12 +537,12 @@ def test_shell_binding_probes_the_selected_original_interpreter(entry, monkeypat
             return json.dumps([dict(Id=full, State=dict(Running=True), Config=dict(User='',
                 Labels={'com.docker.compose.service': 'main',
                     'com.docker.compose.project': 'exact_trial'}))])
-        assert argv[:7] == ['docker', 'exec', '--user', '0', full, '/bin/bash', '-c']
-        assert 'test "$(id -u)" = 0' in argv[7]
-        assert 'command -v "$tool"' in argv[7]
-        assert argv[7].endswith('"$@"')
-        assert argv[8:9 + len(interpreter)] == ['scid-interpreter-probe', *interpreter]
-        readiness = argv[9 + len(interpreter):]
+        assert argv[:8] == ['docker', 'exec', '--user', '0', full, '/bin/bash', '-p', '-c']
+        assert 'test "$(id -u)" = 0' in argv[8]
+        assert 'command -v "$tool"' in argv[8]
+        assert argv[8].endswith('"$@"')
+        assert argv[9:10 + len(interpreter)] == ['scid-interpreter-probe', *interpreter]
+        readiness = argv[10 + len(interpreter):]
         if interpreter[0] == '/bin/bash':
             assert readiness == ['-c', "printf '%s\\n' scid-original-environment-ok"]
             assert all('Rscript' not in argument for argument in argv)

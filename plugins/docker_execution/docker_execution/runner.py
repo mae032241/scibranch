@@ -64,7 +64,7 @@ verify_review_candidate() {
   if ((remaining <= 0)); then reason=timeout; code=124; return 1; fi
   printf -v remaining_seconds '%d.%02d' "$((remaining / 100))" "$((remaining % 100))"
   # Every verification step shares one finite group without the slot descriptor.
-  setsid timeout --signal=TERM --kill-after=1s "${remaining_seconds}s" /bin/bash -c '
+  setsid timeout --signal=TERM --kill-after=1s "${remaining_seconds}s" /bin/bash -p -c '
     if [[ ! -f "$1" || -L "$1" ]]; then
       printf "%s\n" "Review probe candidate must be a regular file, not a symlink." >&2
       exit 1
@@ -257,7 +257,7 @@ case "$operation" in
       project_workspace || { printf '%s\n' 'Workspace projection failed.' >&2; exit 1; }
     fi
     refresh_remaining
-    (( remaining > 0 )) || exit 124
+    if (( remaining <= 0 )); then : > "$control/execute.timeout"; exit 124; fi
     exec "${science_argv[@]}" ;;
   status|cancel) report_call ;;
   launch)
@@ -268,7 +268,7 @@ case "$operation" in
     # A durable one-time claim survives any uncertain Docker reply. Neither
     # status nor an existing claim can start another scientific process.
     if mkdir "$control/launched" 2>/dev/null; then
-      setsid /bin/bash "$0" supervise "$root" "${3-}" </dev/null >/dev/null 2>&1 &
+      setsid /bin/bash -p "$0" supervise "$root" "${3-}" </dev/null >/dev/null 2>&1 &
     fi
     for ((i=0; i<40; i++)); do
       [[ -f "$control/supervisor.pid" || -f "$control/terminal.json" || -f "$control/unresolved.json" ]] && break
@@ -320,9 +320,20 @@ case "$operation" in
       printf -v remaining_seconds '%d.%02d' "$((remaining / 100))" "$((remaining % 100))"
       command_argv=("${science_argv[@]}")
       if [[ -n ${workspace_projection_source-} || -n ${3-} ]]; then
-        command_argv=(/bin/bash "$control/runner.sh" execute "$root" "$clock_deadline")
+        command_argv=(/bin/bash -p "$control/runner.sh" execute "$root" "$clock_deadline")
       fi
-      setsid timeout --signal=TERM --kill-after=1s "${remaining_seconds}s" "${command_argv[@]}" \
+      # Reserve 124/137 for GNU timeout. The waiting shell stays in the
+      # group through TERM so --kill-after still covers a stubborn command.
+      setsid timeout --signal=TERM --kill-after=1s "${remaining_seconds}s" /bin/bash -p -c '
+        trap : TERM
+        result=$1; shift
+        "$@"; rc=$?
+        if ((rc == 124 || rc == 137)); then
+          printf "%s" "$rc" > "$result"
+          exit 125
+        fi
+        exit "$rc"
+      ' _ "$control/command.exit" "${command_argv[@]}" \
         > "$control/stdout.pipe" 2> "$control/stderr.pipe" & science=$!
       while kill -0 "$science" 2>/dev/null; do
         if [[ -f "$control/cancel" ]]; then
@@ -344,7 +355,11 @@ case "$operation" in
         sleep .05
       done
       if [[ "$clean" == true ]]; then wait "$science"; code=$?; fi
-      if [[ "$reason" == exited && ( "$code" == 124 || "$code" == 137 ) ]]; then reason=timeout; fi
+      if [[ "$reason" == exited ]]; then
+        if [[ "$code" == 124 || "$code" == 137 ]]; then reason=timeout
+        elif [[ -f "$control/execute.timeout" ]]; then reason=timeout; code=124
+        elif [[ "$code" == 125 && -s "$control/command.exit" ]]; then code=$(< "$control/command.exit"); fi
+      fi
       until=$(( $(elapsed_now) + 3 ))
       while kill -0 "$out_reader" 2>/dev/null || kill -0 "$err_reader" 2>/dev/null; do
         if (( $(elapsed_now) >= until )); then clean=false; break; fi
@@ -853,8 +868,12 @@ class _SubreaperUnavailable(OSError):
 
 def _subreaper():
     libc = ctypes.CDLL(None, use_errno=True)
+    ctypes.set_errno(0)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # Linux PR_SET_CHILD_SUBREAPER.
-        raise _SubreaperUnavailable(ctypes.get_errno(), "native descendant ownership unavailable")
+        error = ctypes.get_errno()
+        if error <= 0:
+            raise RuntimeError("prctl failed without a Linux errno")
+        raise _SubreaperUnavailable(error, "native descendant ownership unavailable")
 
 
 def _owned_descendants():

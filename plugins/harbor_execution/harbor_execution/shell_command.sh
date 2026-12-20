@@ -51,8 +51,17 @@ stdout_reader=$!
 drain "$call_root/stderr.pipe" "$call_root/stderr.raw" &
 stderr_reader=$!
 
-setsid timeout --signal=TERM --kill-after=1s "${timeout_seconds}s" \
-    /bin/bash -c "$command_text" > "$call_root/stdout.pipe" 2> "$call_root/stderr.pipe" &
+# Reserve timeout's 124/137, including when Bash startup writes to stderr.
+# Wait through TERM to keep the original kill-after watchdog alive.
+setsid timeout --signal=TERM --kill-after=1s "${timeout_seconds}s" /bin/bash -p -c '
+    trap : TERM
+    /bin/bash -c "$1"; rc=$?
+    if ((rc == 124 || rc == 137)); then
+        printf "%s" "$rc" > "$2"
+        exit 125
+    fi
+    exit "$rc"
+' _ "$command_text" "$call_root/command.exit" > "$call_root/stdout.pipe" 2> "$call_root/stderr.pipe" &
 science_pid=$!
 wait "$science_pid"
 returncode=$?
@@ -60,6 +69,8 @@ if [[ "$cancelled" == true ]]; then
     reason=cancelled
 elif (( returncode == 124 || returncode == 137 )); then
     reason=timeout
+elif [[ "$returncode" == 125 && -s "$call_root/command.exit" ]]; then
+    returncode=$(< "$call_root/command.exit")
 fi
 # Kill any surviving members of this original command's process group.
 kill -TERM -- "-$science_pid" 2>/dev/null || true
