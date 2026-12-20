@@ -145,7 +145,8 @@ def test_execute_forwards_validated_equals_options_with_opaque_script_tail(tmp_p
     monkeypatch.setattr(bridge, '_bridge_deadline', lambda *args: None)
     monkeypatch.setattr(experiment_client, 'root_for_configuration', lambda given: tmp_path)
     validated = []
-    monkeypatch.setattr(experiment_client, 'input_reference', lambda given, path: validated.append(path))
+    monkeypatch.setattr(experiment_client, 'load_client_facts', lambda given: dict(work=work))
+    monkeypatch.setattr(experiment_client, '_observe_input_reference', lambda given, path, *, facts: validated.append(path))
     forwarded = []
 
     def main(arguments):

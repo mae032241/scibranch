@@ -9,6 +9,7 @@ their mocked backend does not launch the configured command transport.
 """
 import json
 from pathlib import Path
+import sys
 import uuid
 
 import pytest
@@ -1002,7 +1003,7 @@ from test_mutable_run_inputs import fixed_code
 
 
 @pytest.fixture
-def compiler_case(tmp_path, monkeypatch):
+def compiler_case(tmp_path, monkeypatch, request):
     """Real accepted control owners; only admission and Git (fixed_code) are synthetic."""
     from scidiscovery.research_loop import profiles
     from scidiscovery.research_loop.protocol import stage_scope
@@ -1012,7 +1013,13 @@ def compiler_case(tmp_path, monkeypatch):
     controller.prepare(root, objective, public, ['fixture-never-launch'], max_tokens=1000,
         max_seconds=60, max_steps=4, model='fixture', reasoning_effort='high',
         search_policy=None, experiment_mode='external')
-    job = c.build_job(root, 2, 'W', [])
+    bound = getattr(request, 'param', None) == 'bound_author'
+    if bound:
+        document = dict(solver_kind='sdevice', files=[dict(relative_path='main.cmd', content='Solve {}\n')],
+            entrypoint='main.cmd', resource_limits=dict(wall_time_seconds=1, cpu_time_seconds=1,
+            max_memory_bytes=1024, max_output_bytes=128, max_storage_bytes=100000))
+        finish(root, 1, 'H', [], action='wait', files={'author.json': json.dumps(document)})
+    job = c.build_job(root, 2, 'W', [1] if bound else [])
     work = c.workspace(root, 2); job_path = root / 'jobs/002.json'
     intent_path = root / 'native-evidence/002/native-intent.json'
     intent = dict(task_ref=c.record_ref(job_path), **profiles.binding(c.settings(root), job))
@@ -1045,6 +1052,44 @@ def compiler_case(tmp_path, monkeypatch):
     monkeypatch.setattr(inputs.q, '_save', saved)
     return dict(host=host, author=author, output=output, receipts=receipts,
         options=dict(slots=[], aliases={}, capability=inputs.q._identity(capability), contract=contract))
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Registered Darwin compiler source')
+@pytest.mark.parametrize('compiler_case', ['bound_author'], indirect=True)
+def test_mac_bound_compiler_keeps_original_after_view_retirement(compiler_case, monkeypatch):
+    from scidiscovery.research_loop import experiment_client, mac_input_view, shared_input_views as views
+    from scidiscovery.research_loop import worker_execution_bridge as bridge
+    case = compiler_case
+    host, output = case['host'], case['output']
+    facts = experiment_client.load_client_facts(host.config)
+    name = 'inputs/parents/001/artifacts/author.json'
+    work = facts['work']
+    logical = work / name
+    original = facts['material_paths'][name]
+    mac_input_view.prepare_links(host.root, work, [views.InputBinding(logical, original, 'material')])
+    adapter = object.__new__(managed.TCADManagedExecution)
+    adapter.compilation_original = case['options']['capability']
+    adapter.compilation_capability = {}
+    adapter.implementation_inputs = host
+    monkeypatch.setattr(e, '_public_capabilities', lambda adapter: [case['options']['contract']])
+    packages = []
+    def pack(author, **kwargs):
+        assert author.entrypoint == 'main.cmd'
+        packages.append(author)
+        return b'{"package":"fixture"}'
+    monkeypatch.setattr(managed, 'compile_native_implementation', pack)
+    args = bridge._arguments(['compile', '--implementation', name], work, host.config)
+    assert args[2] == str(logical)
+    for _ in range(2):
+        assert adapter.compile_implementation(Path(args[2]), {}, output)['status'] == 'compiled'
+    assert len(packages) == len(case['receipts']) == 1
+    _, ref = case['receipts'][0]
+    value = inputs.verify_compilation(host.root, ref)
+    assert value['author_input']['material_path'] == name
+    assert value['author_origin']['path'] == str(logical)
+    mac_input_view.retire(host.root, work)
+    assert not logical.exists()
+    assert inputs.verify_compilation(host.root, ref) == value
 
 
 def test_compiler_git_builder_reads_commit_after_draft_edit_and_export_cleanup(compiler_case, fixed_code, monkeypatch):

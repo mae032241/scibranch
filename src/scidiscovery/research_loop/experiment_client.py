@@ -313,9 +313,9 @@ def _code_path_from_facts(facts,path):
     from . import project_layout
     from .experiments import CallerError
     root,work,job=facts['root'],facts['work'],facts['job']
-    if _input_matches_from_facts(facts,path):return path,False
+    if _input_matches_from_facts(facts,path):return path,False,None
     project=job.get('project')
-    if project is None:return path,False
+    if project is None:return path,False,None
     layout=project_layout.code_roots(project,work)
     aliases = [Path(project['base_root']), layout['root']]
     if sys.platform == 'darwin':
@@ -323,18 +323,25 @@ def _code_path_from_facts(facts,path):
     for alias in aliases:
         if not path.is_relative_to(alias):continue
         relative=path.relative_to(alias)
-        if '..' in relative.parts or not any(
-                relative.is_relative_to(row['relative']) and relative!=Path(row['relative'])
-                for row in layout['editable']):
+        slot = next((Path(row['relative']) for row in layout['editable']
+                     if relative.is_relative_to(row['relative'])), None)
+        if '..' in relative.parts or slot is None or relative == slot:
             raise CallerError('Choose a code entry inside a declared project editable directory.')
-        return layout['root']/relative,True
-    return path,False
+        view = (alias / slot, layout['root'] / slot) if sys.platform == 'darwin' and alias == work / 'inputs/project' else None
+        return layout['root']/relative,True,view
+    return path,False,None
 
 
 def _observe_code_path(path, *, facts):
     from .experiments import IntegrityError
     path=Path(path).absolute()
-    selected,ordinary=_code_path_from_facts(facts,path)
+    selected,ordinary,view=_code_path_from_facts(facts,path)
+    if view is not None:
+        from . import mac_input_view
+        try:
+            mac_input_view.verify_material(facts['root'], facts['work'], *view, require_registration=True)
+        except (OSError, ValueError) as error:
+            raise IntegrityError('Project code view is unavailable or changed') from error
     if ordinary and selected.resolve()!=selected:
         raise IntegrityError('Code selection requires an exact ordinary project draft path')
     return selected

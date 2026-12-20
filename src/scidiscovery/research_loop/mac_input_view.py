@@ -296,14 +296,14 @@ def registered(root, work):
     return os.path.lexists(views._binding(root, work).parent / 'mac-inputs')
 
 
-def verify_material(root, work, path, original, *, preparing=False):
+def verify_material(root, work, path, original, *, preparing=False, require_registration=False):
     """Check one logical name against an independently selected original.
 
-    Only a direct, registered file link can participate in this lookup. The
-    caller always fingerprints the accepted original, never the symlink.
+    Check a direct material link or a project slot at its registered root.
+    Callers inspect the independently selected original, never the symlink.
     """
     store = views._exact(views._binding(root, work).parent / 'mac-inputs')
-    if not store.exists():
+    if not require_registration and not store.exists():
         views._exact(path)
         return
     retiring = os.path.lexists(store / 'retiring')

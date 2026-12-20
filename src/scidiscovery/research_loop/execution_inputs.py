@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import json
 from pathlib import Path
 import re
+import sys
 import uuid
 
 from . import contracts as c, qualification as q, execution, experiment_client
@@ -364,11 +365,15 @@ def verify_compilation(root, ref, *, material=None, client_binding=None, source=
     if 'code_version' not in value:
         q._read(root, value['author'])
         author_origin = Path(value['author_origin']['path'])
+        author_input = value.get('author_input')
+        # A sealed material's logical name can be mounted or already retired.
+        # Its producer and retained original below are the durable evidence.
+        logical = (sys.platform == 'darwin' and author_input is not None
+                   and author_origin.is_relative_to(c.workspace(root, step) / 'inputs'))
         if (not author_origin.is_relative_to(c.workspace(root, step))
-                or author_origin.resolve() != author_origin
+                or '..' in author_origin.parts or (not logical and author_origin.resolve() != author_origin)
                 or any(value['author'][key] != value['author_origin'][key] for key in ('size_bytes',))):
             raise q.IntegrityError('Compiler author snapshot differs from its declared source')
-        author_input = value.get('author_input')
         if author_input is not None:
             author_material = resolve_native_original(root, author_input, compiler_job=job)
             if (author_origin != c.workspace(root, step) / author_material['path']
@@ -1016,12 +1021,30 @@ class NativeInputHost:
         policy=c.settings(self.root,self.job).get('storage_policy')
         work = c.workspace(self.root, self.job['step']); source = experiment_client.code_path(self.config,source); output = Path(output).absolute()
         output_allowed = _private_compile_output(self.root, self.job, self.config, output)
-        if (source.resolve() != source or not source.is_relative_to(work)
+        # Bound Darwin inputs are logical names. input_reference below verifies
+        # the registered link and supplies the original read by the builder.
+        author_material = None
+        if source.is_relative_to(work / 'inputs') and '..' not in source.parts:
+            found = {json.dumps(row, sort_keys=True): row for row in _bound(self.job)
+                     if work / row['path'] == source}
+            if len(found) == 1:
+                author_material = next(iter(found.values()))
+        logical = sys.platform == 'darwin' and author_material is not None
+        if (not source.is_relative_to(work) or (not logical and source.resolve() != source)
                 or output.resolve() != output or not output_allowed
                 or any(parent.is_symlink() for parent in output.parents)):
             raise e.CallerError('Compile source/output must be original files in this task and its host-owned output namespace')
         from . import atomic_files, code_versions
         logical_source=source
+        bound_reference = None
+        bound_bytes = None
+        if logical:
+            bound_reference = experiment_client.input_reference(self.config, logical_source)
+            source = Path(bound_reference['path'])
+            bound_generation = atomic_files._generation(c.regular(source).lstat())
+            bound_bytes = source.read_bytes()
+        if callable(slots):
+            slots = slots(bound_bytes if logical else c.regular(source).read_bytes())
         if set(aliases) != {slot['semantic_name'] for slot in slots}:
             missing=sorted({slot['semantic_name'] for slot in slots}-set(aliases))
             extra=sorted(set(aliases)-{slot['semantic_name'] for slot in slots})
@@ -1084,17 +1107,15 @@ class NativeInputHost:
             else:
                 if existing is not None and 'code_version' in existing:
                     raise q.IntegrityError('Existing compiled output requires its original current-W code selection')
-                reference = experiment_client.input_reference(self.config, logical_source)
+                reference = bound_reference if logical else experiment_client.input_reference(self.config, logical_source)
                 source = Path(reference['path'])
                 source_identity = {key: reference[key] for key in ('path', 'size_bytes')}
                 author_origin = dict(source_identity, path=str(logical_source)); author_input = None
                 if logical_source.is_relative_to(work / 'inputs'):
-                    found = {json.dumps(row, sort_keys=True): row for row in _bound(self.job)
-                             if work / row['path'] == logical_source}
-                    if len(found) != 1:
+                    if author_material is None:
                         raise ValueError('Author input must name one exact frozen scientific document')
-                    material = next(iter(found.values())); author_input = _producer(self.root, material)
-                    if any(source_identity[key] != material[key] for key in ('size_bytes',)):
+                    author_input = _producer(self.root, author_material)
+                    if source_identity['size_bytes'] != author_material['size_bytes']:
                         raise q.IntegrityError('Author input differs from its original scientific document')
             if existing is not None:
                 if code_version is None and (existing.get('author_origin') != author_origin
@@ -1102,8 +1123,8 @@ class NativeInputHost:
                     raise q.IntegrityError('Existing compiled output differs from its original author source')
                 return dict(status='compiled',path=str(output),
                     qualification='Unreviewed compiled material; no execution permission')
-            source_generation = atomic_files._generation(c.regular(source).lstat())
-            authored = source.read_bytes()
+            source_generation = bound_generation if logical else atomic_files._generation(c.regular(source).lstat())
+            authored = bound_bytes if logical else source.read_bytes()
             if (atomic_files._generation(source.lstat()) != source_generation
                     or code_version is None and (q._identity(source) != source_identity
                         or len(authored) != source_identity['size_bytes'])):

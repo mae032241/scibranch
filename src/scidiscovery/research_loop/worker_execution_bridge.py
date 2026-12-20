@@ -138,6 +138,7 @@ def _arguments(arguments, work, config=None):
         from .experiments import UnsupportedExecution
         raise UnsupportedExecution('Extraction consultations permit only --probe runs and original-call queries.')
     result=[arguments[0]];index=1
+    input_facts = None
     while index<len(arguments):
         tokens=_option_arguments([arguments[index]])
         option=tokens[0];inline=len(tokens)==2
@@ -154,13 +155,16 @@ def _arguments(arguments, work, config=None):
         if option in PATH_OPTIONS:
             path=research_file_argument(value) if option=='--research' else Path(value)
             if not path.is_absolute():path=work/path
-            try:resolved=path.resolve()
+            logical = (sys.platform == 'darwin' and config is not None
+                       and path.is_relative_to(work / 'inputs')
+                       and option in {'--script', '--payload', '--implementation', '--scientific-files', '--research'})
+            try:
+                if ('..' in path.parts or not path.is_relative_to(work) or path == work
+                        or (not logical and path.resolve() != path)):
+                    raise CallerError('Use an ordinary scientific file inside the assigned task workspace; do not use links or parent directories.')
             except OSError as error:
                 if option=='--research':_research_path_error(error)
                 raise
-            if (resolved!=path or not path.is_relative_to(work)
-                    or path==work):
-                raise CallerError('Use an ordinary scientific file inside the assigned task workspace; do not use links or parent directories.')
             if option=='--to':
                 path=_observe_fetch_destination(work,path)
             if option not in {'--output','--to'}:
@@ -180,7 +184,15 @@ def _arguments(arguments, work, config=None):
                         pass
                     elif config is not None:
                         from . import experiment_client
-                        experiment_client.input_reference(config,path)
+                        from .experiments import IntegrityError
+                        if input_facts is None:
+                            input_facts = experiment_client.load_client_facts(config)
+                            if input_facts['work'] is not None and input_facts['work'] != work:
+                                raise IntegrityError('Input view belongs to a different task workspace')
+                        if (logical and input_facts['work'] is not None and option in {'--script', '--payload', '--implementation'}
+                                and config.get('scope', {}).get('role') == 'W'):
+                            path = experiment_client._observe_code_path(path, facts=input_facts)
+                        experiment_client._observe_input_reference(config, path, facts=input_facts)
                     elif not path.is_file():raise FileNotFoundError(path)
                 except FileNotFoundError:
                     raise CallerError(f'The selected {option} scientific input is missing. Write or select its task file; script paths are relative to the task workspace, independently of --experiment-dir.',error='scientific_input_not_found') from None

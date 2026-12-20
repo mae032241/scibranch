@@ -1,5 +1,6 @@
 """Synthetic trusted compiler context; no solver, backend, or scientific verdict."""
 import json
+import sys
 
 import pytest
 
@@ -52,6 +53,36 @@ def test_future_compile_only_reaches_builder_for_exact_private_package_namespace
     with pytest.raises(BuilderReached):
         compile(output)
     assert not output.exists()
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Registered compiler input')
+def test_compiler_reads_bound_author_original_through_mac_view(compiler, monkeypatch):
+    from pathlib import Path
+    from scidiscovery.research_loop import experiments, mac_input_view, shared_input_views as views
+    host, work, _ = compiler
+    original = host.root / 'author.json'
+    original.write_bytes(b'{"scientific_source":"bound"}')
+    logical = work / 'inputs/parents/001/artifacts/author.json'
+    name = logical.relative_to(work).as_posix()
+    material = dict(path=name, size_bytes=original.stat().st_size)
+    host.job['direct_materials'] = [material]
+    mac_input_view.prepare_links(host.root, work, [views.InputBinding(logical, original, 'material')])
+    facts = experiment_client.client_bindings_from_facts(host.root, work, host.job,
+        material_paths={name: original}, material_sources={})
+    monkeypatch.setattr(experiment_client, 'input_reference',
+        lambda config, path: experiment_client._observe_input_reference(config, path, facts=facts))
+    monkeypatch.setattr(execution_inputs, '_producer', lambda root, row: dict(producer_step=1))
+    output = Path(host.config['record_dir']).parent / 'implementations/I001/package.json'
+    def builder(raw, resolved):
+        assert raw == original.read_bytes()
+        raise BuilderReached
+
+    with pytest.raises(BuilderReached):
+        host.compile(logical, output, slots=[], aliases={}, capability=None, contract=None, builder=builder)
+    logical.unlink()
+    logical.symlink_to(original)
+    with pytest.raises(experiments.IntegrityError):
+        host.compile(logical, output, slots=[], aliases={}, capability=None, contract=None, builder=builder)
 
 
 @pytest.mark.parametrize('location', ['science_artifacts', 'wrong_name', 'short_reference', 'traversal', 'wrong_owner', 'symlink'])

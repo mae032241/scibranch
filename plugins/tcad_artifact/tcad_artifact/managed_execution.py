@@ -174,7 +174,8 @@ class TCADManagedExecution:
                 rows=error.errors(include_input=False,include_context=False,include_url=False)
                 details='; '.join(f'{".".join(str(item) for item in row["loc"]) or "document"}: {row["msg"]} [{row["type"]}]' for row in rows[:8])
                 raise e.CallerError('TCAD implementation JSON is invalid: '+details[:1800]) from error
-        authored = author_document(c.regular(Path(source).absolute()).read_bytes())
+        def input_slots(raw):
+            return [slot.model_dump(mode='json') for slot in author_document(raw).input_slots]
         contract = next(item for item in e._public_capabilities(self) if item['key'] == 'implementation_authoring')
 
         def build(raw, resolved):
@@ -183,7 +184,7 @@ class TCADManagedExecution:
             return compile_native_implementation(author, capability=self.compilation_capability, resolved_inputs=inputs)
 
         return self.implementation_inputs.compile(source, output,
-            slots=[slot.model_dump(mode='json') for slot in authored.input_slots], aliases=aliases,
+            slots=input_slots, aliases=aliases,
             capability=self.compilation_original, contract=contract, builder=build)
 
     def _check(self, phase, call, payload, *, prepared=None, prior=None):

@@ -1,4 +1,5 @@
 import json
+import sys
 
 import pytest
 
@@ -238,3 +239,35 @@ def test_project_slots_cannot_alias_other_draft_paths(layout):
     for path in ('project/other', 'work/project-scratch', 'artifacts/project/other'):
         with pytest.raises(ValueError, match='relative directory'):
             mac_input_view._layout(work, [views.InputBinding(name, work / path, 'project_slot')])
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin project alias')
+def test_bridge_project_entry_requires_live_registered_editable_slot(layout, monkeypatch):
+    from scidiscovery.research_loop import experiment_client, experiments, worker_execution_bridge as bridge
+    root, work, entries = layout
+    slot = work / 'inputs/project/pkg/src'
+    draft = work / 'project/pkg/src'
+    draft.mkdir(parents=True)
+    entry = draft / 'run.py'
+    entry.write_text('print(1)')
+    project = dict(base_root=str(root.parent / 'base'), editable=['pkg/src'], scratch=[], outputs=[],
+                   base_identity=dict(object_format='sha1', commit='a' * 40))
+    facts = experiment_client.client_bindings_from_facts(root, work, dict(project=project, direct_materials=[]),
+        material_paths={}, material_sources={})
+    monkeypatch.setattr(experiment_client, 'load_client_facts', lambda config: facts)
+    config = dict(scope=dict(role='W'))
+    mac_input_view.prepare_links(root, work, (*entries, views.InputBinding(slot, draft, 'project_slot')))
+    args = ['run', '--script', 'inputs/project/pkg/src/run.py']
+    assert bridge._arguments(args, work, config) == ['run', '--script', str(entry)]
+    assert bridge._arguments(['compile', '--implementation=' + args[2]], work, config) == [
+        'compile', '--implementation=' + str(entry)]
+    (draft / 'alias.py').symlink_to(entry)
+    for path in (slot / 'alias.py', slot / '../src/run.py', work / 'inputs/project/other/run.py'):
+        with pytest.raises((experiments.CallerError, experiments.IntegrityError)):
+            bridge._arguments(['run', '--payload', str(path)], work, config)
+    with pytest.raises((experiments.CallerError, experiments.IntegrityError)):
+        bridge._arguments(args, work, dict(scope=dict(role='A')))
+    slot.unlink()
+    slot.symlink_to(draft)
+    with pytest.raises(experiments.IntegrityError):
+        bridge._arguments(args, work, config)

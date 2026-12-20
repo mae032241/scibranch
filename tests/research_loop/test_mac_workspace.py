@@ -107,6 +107,43 @@ def test_rejects_wrong_public_conclusion(worker):
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin registered material lookup')
+def test_bridge_keeps_declared_material_aliases_and_rejects_replaced_link(worker, monkeypatch):
+    from scidiscovery.research_loop import experiment_client, experiments, worker_execution_bridge as bridge
+    facts, plan = worker
+    root, work = facts['root'], facts['work']
+    config = dict(scope=dict(step=2, role='W'), record_dir=str(experiment_client.record_directory(root, 2)))
+    mac_input_view.prepare(facts, plan)
+    script = 'inputs/global/objective.md'
+    research = 'inputs/parents/001/conclusion.json'
+    args = ['run', '--script=' + script, '--research', research, '--', '../opaque']
+    assert bridge._arguments(args, work, config) == [
+        'run', f'--script={work / script}', '--research', str(work / research), '--', '../opaque']
+    assert experiment_client.payload_path(config, work / script) == facts['material_paths'][script]
+    ordinary = work / 'work/research.json'
+    ordinary.write_text('{}')
+    loads = []
+    load = experiment_client.load_client_facts
+    with monkeypatch.context() as patch:
+        patch.setattr(experiment_client, 'load_client_facts', lambda cfg: loads.append(cfg) or load(cfg))
+        bridge._arguments(['run', '--research', str(ordinary), '--payload', script], work, config)
+    assert loads == [config]
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, 'platform', 'linux')
+        with pytest.raises(experiments.CallerError):
+            bridge._arguments(args, work, config)
+    for option in ('--output', '--to', '--experiment-dir', '--code-dir'):
+        with pytest.raises(experiments.CallerError):
+            bridge._arguments(['run', option, script], work, config)
+    with pytest.raises(experiments.CallerError):
+        bridge._arguments(['run', '--script', 'inputs/../' + script], work, config)
+    original = (work / script).readlink()
+    (work / script).unlink()
+    (work / script).symlink_to(original)
+    with pytest.raises(experiments.IntegrityError):
+        bridge._arguments(args, work, config)
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin registered material lookup')
 def test_recovery_rebuilds_sources_and_proves_only_registered_links(worker):
     from scidiscovery.research_loop import experiment_client, experiments
     facts, plan = worker
