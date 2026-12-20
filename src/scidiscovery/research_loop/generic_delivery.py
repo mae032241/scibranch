@@ -63,7 +63,8 @@ def descriptor(directory, *, python=sys.executable):
             or directory.is_relative_to(Path(path).resolve()) for path in roots)):
         raise ValueError('Delivery requires explicit Python runtime roots')
     module = str(Path(__file__).resolve())
-    return dict(adapter=module, launcher_argv=[python, module, '--isolate'],
+    flags = ['-I', '-B', '-S'] if sys.platform == 'darwin' else []
+    return dict(adapter=module, launcher_argv=[python, *flags, module, '--isolate'],
         config=dict(python=python, runtime_roots=list(dict.fromkeys(roots))),
         target=dict(directory=str(directory)), capabilities=[], readonly_inputs_version=1,
         effect_scope='Copy and confirm already retained declared files in a local directory only. '
@@ -152,26 +153,39 @@ def leaf(request, *, paths=None, target=None):
     return dict(reply, status='unknown', note='exact_local_directory_delivery_not_confirmed', diagnostic=diagnostic)
 
 
+def _darwin_profile(read_files, target, *, promote):
+    """Keep paths out of Seatbelt source and allow stat only on necessary ancestors."""
+    files = set(read_files)
+    parents = {parent for path in files | {target} for parent in path.parents}
+    names = {path: f'P{i}' for i, path in enumerate(sorted(files | parents | {target}))}
+    directory = f'(subpath (param "{names[target]}"))'
+    rules = ['(version 1)', '(deny default)', f'(allow file-read* {directory})']
+    for operation, paths in [('file-read-metadata', parents), ('file-read*', files)]:
+        rules.extend(f'(allow {operation} (literal (param "{names[path]}")))' for path in sorted(paths))
+    if promote:
+        rules.append(f'(allow file-write* {directory})')
+    return '\n'.join(rules).encode(), [value for path, key in names.items()
+                                       for value in (key.encode(), os.fsencode(path))]
+
+
 def _restrict_darwin(read_files, target, *, promote):
     """Enter Seatbelt once, inside the dedicated, already loaded Python leaf."""
     import ctypes
-    def literal(path):
-        return json.dumps(str(path), ensure_ascii=False)
-
-    rules = ['(version 1)', '(deny default)', '(allow file-read-metadata)',
-             f'(allow file-read* (subpath {literal(target)}))']
-    rules.extend(f'(allow file-read* (literal {literal(path)}))' for path in read_files)
-    if promote:
-        rules.append(f'(allow file-write* (subpath {literal(target)}))')
-    lib = ctypes.CDLL('/usr/lib/libsandbox.dylib', use_errno=True)
+    profile, values = _darwin_profile(read_files, target, promote=promote)
+    params = (ctypes.c_char_p * (len(values) + 1))(*values, None)
+    lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    init = lib.sandbox_init_with_parameters
+    init.argtypes = [ctypes.c_char_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_char_p),
+                     ctypes.POINTER(ctypes.c_char_p)]
     error = ctypes.c_char_p()
-    if lib.sandbox_init('\n'.join(rules).encode(), 0, ctypes.byref(error)):
+    if init(profile, 0, params, ctypes.byref(error)):
         raise OSError(ctypes.get_errno(), (error.value or b'Seatbelt unavailable').decode(errors='replace'))
 
 
 def _darwin_leaf(request):
-    # Load the trusted protocol before restricting module lookup. Candidate
-    # files are always data and are never added to the Python search path.
+    # runpy imports pkgutil lazily. Load this stdlib dependency before locking
+    # down module lookup, keeping all protocol reads and execution inside.
+    import pkgutil  # noqa: F401
     proof = next(row for row in request['inputs'] if row['label'] == 'scid-current-protocol')
     protocol = Path(proof['path'])
     if protocol != Path(__file__).resolve().with_name('protocol.py'):
@@ -180,9 +194,25 @@ def _darwin_leaf(request):
     paths = {name: Path(row['path']) for name, row in request['object_refs'].items()}
     if any(path.is_relative_to(target) for path in (*paths.values(), protocol)):
         raise ValueError('Delivery target overlaps a selected original')
+    _restrict_darwin([*paths.values(), protocol], target, promote=request['phase'] == 'promote')
     _guard(request, protocol)
-    _restrict_darwin(paths.values(), target, promote=request['phase'] == 'promote')
     return leaf(request, paths=paths, target=target)
+
+
+def _probe_darwin():
+    module = Path(__file__).resolve()
+    outside = Path(sys.executable).resolve(strict=True)
+    _restrict_darwin([], module.parent, promote=False)
+    with module.open('rb') as stream:
+        stream.read(1)
+    for name, check in [('outside metadata', outside.stat),
+                        ('outside read', lambda: os.close(os.open(outside, os.O_RDONLY))),
+                        ('read-only target write', lambda: os.close(os.open(module, os.O_WRONLY)))]:
+        try:
+            check()
+        except PermissionError:
+            continue
+        raise RuntimeError(f'Seatbelt probe unexpectedly allowed {name}')
 
 
 def isolate(request, adapter):
@@ -221,7 +251,9 @@ def isolate(request, adapter):
             raise ValueError('Selected delivery original or mountpoint changed')
         labels.append(name)
     if sys.platform == 'darwin':
-        return os.execv(str(python), [str(python), '-I', '-B', '-S', adapter, '--darwin-leaf'])
+        os.chdir('/')
+        return os.execve(str(python), [str(python), '-I', '-B', '-S', adapter, '--darwin-leaf'],
+                         {'PATH': os.defpath})
     bwrap = shutil.which('bwrap')
     if bwrap is None:raise ValueError('Directory delivery requires the qualified namespace launcher')
     args = [bwrap, '--unshare-user', '--unshare-pid', '--unshare-net', '--unshare-ipc', '--unshare-uts',
@@ -259,18 +291,14 @@ def isolated_entry(request, adapter):
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['--probe'] and sys.platform == 'darwin':
-        # This subprocess makes no delivery and has no writable filesystem.
-        module = Path(__file__).resolve()
-        _restrict_darwin([], module.parent, promote=False)
-        with module.open('rb') as stream:
-            stream.read(1)
+        _probe_darwin()
         sys.exit(0)
     request=json.load(sys.stdin)
     if sys.argv[1] == '--isolate':
         isolated_entry(request, str(Path(sys.argv[2]).resolve()))
     elif sys.argv[1:] == ['--darwin-leaf'] and sys.platform == 'darwin':
         print(json.dumps(_darwin_leaf(request), allow_nan=False))
-    elif sys.argv[1:] == ['--leaf']:
+    elif sys.argv[1:] == ['--leaf'] and sys.platform != 'darwin':
         print(json.dumps(leaf(request), allow_nan=False))
     else:
         raise ValueError('Directory delivery requires its isolated entry')
