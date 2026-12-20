@@ -47,6 +47,8 @@ def _supply_runtime_dependencies(site_packages: Path) -> None:
         "cryptography", "cffi", "pycparser",
     ):
         _copy_runtime_distribution(package_name, site_packages)
+    if sys.platform == "darwin":
+        _copy_runtime_distribution("psutil", site_packages)
     if sys.version_info < (3, 11):
         _copy_runtime_distribution("tomli", site_packages)
 

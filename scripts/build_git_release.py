@@ -67,6 +67,15 @@ TOOLS = (
     "scripts/installed_candidates.py",
     "scripts/probe_native_code_mode.py",
     "scripts/acceptance/behavior_card.py",
+    "scripts/acceptance/mac_codex_handoff.py",
+    "scripts/acceptance/mac_colima.py",
+    "scripts/acceptance/mac_harbor.py",
+    "scripts/acceptance/mac_images.py",
+    "scripts/acceptance/mac_images.json",
+    "scripts/acceptance/h5py.Dockerfile",
+    "scripts/acceptance/pymatgen.Dockerfile",
+    "scripts/acceptance/mac_pi_probe.py",
+    "scripts/acceptance/mac_pi_worker.py",
     "scripts/acceptance/worker_evidence_view.py",
     "scripts/verify_lifecycle_fixes.py",
     "scripts/verify_g1_g3.py",
@@ -90,6 +99,14 @@ IGNORED_NAMES = {
     ".git",
     ".agent",
     ".agents",
+    ".codex",
+    "AGENTS.md",
+    ".DS_Store",
+    ".temp",
+    ".trial",
+    ".venv",
+    ".coverage",
+    "htmlcov",
     ".pytest_cache",
     "__pycache__",
     "build",
@@ -119,6 +136,7 @@ FORBIDDEN_PATTERNS = (
     (
         re.compile(
             r"(?:/home/(?!user(?:/|$)|tcad(?:/|$))[A-Za-z0-9._-]+/|"
+            r"(?<!\b[a-z]:)/Users/(?!user(?:/|$))[\w.-]+|"
             r"C:[/\\]Users[/\\](?!user(?:[/\\]|$))[A-Za-z0-9._-]+[/\\])",
             re.IGNORECASE,
         ),
