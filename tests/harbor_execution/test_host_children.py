@@ -50,6 +50,95 @@ time.sleep(20)
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin process ownership')
+@pytest.mark.parametrize('fault', ['none', 'denied', 'overflow'])
+def test_reparented_peer_descendants_are_retained_before_signalling(monkeypatch, fault):
+    from types import SimpleNamespace
+    import psutil
+    from scidiscovery.research_loop import darwin_process
+    signals = []
+
+    class Peer:
+        def __init__(self, pid):
+            self.pid = pid
+            self.live = True
+            self.descendants = []
+
+        def is_running(self):
+            return self.live
+
+        def status(self):
+            return psutil.STATUS_RUNNING
+
+        def children(self, recursive):
+            assert recursive and self.live
+            return self.descendants
+
+        def send_signal(self, number):
+            signals.append((self.pid, number))
+
+    parent, leaf = Peer(41), Peer(42)
+    visible = [parent]
+    monkeypatch.setattr(psutil.Process, 'children', lambda *a, **kw: list(visible))
+    monkeypatch.setattr(darwin_process, 'group_absent', lambda pid: True)
+    tracker = process_guard.host_children()
+    tracker.observe(force=True)
+    visible.clear()
+    if fault == 'denied':
+        def denied_once(*args, **kwargs):
+            monkeypatch.setattr(psutil.Process, 'children', lambda *a, **kw: [])
+            raise psutil.AccessDenied(40)
+        monkeypatch.setattr(psutil.Process, 'children', denied_once)
+    parent.descendants = [leaf]
+    leader = SimpleNamespace(pid=40, returncode=0)
+    if fault == 'overflow':
+        monkeypatch.setattr(process_guard, 'MAX_PROCESSES', 1)
+        with pytest.raises(RuntimeError, match='count bound'):
+            tracker.observe(force=True)
+        with pytest.raises(RuntimeError, match='count bound'):
+            tracker.stop(leader, signal.SIGKILL)
+        assert set(signals) == {(peer.pid, signal.SIGKILL) for peer in (parent, leaf)}
+        return
+    assert not tracker.stop(leader, signal.SIGTERM)
+    assert (leaf.pid, signal.SIGTERM) in signals
+    parent.live = False
+    assert not tracker.stop(leader, signal.SIGKILL)
+    assert signals[-1] == (leaf.pid, signal.SIGKILL)
+    leaf.live = False
+    assert tracker.stop(leader, signal.SIGKILL)
+
+
+def test_host_supervisor_fault_stops_group_and_retained_children(tmp_path, monkeypatch):
+    from harbor_execution import host_runner
+    from types import SimpleNamespace
+    events = []
+    process = SimpleNamespace(pid=42, returncode=None)
+    def wait(timeout):
+        events.append('wait')
+        process.returncode = -signal.SIGKILL
+        return process.returncode
+    process.wait = wait
+    process.poll = lambda: process.returncode
+    process.kill = lambda: events.append('leader-only')
+    def fail():
+        raise RuntimeError('original observation failed')
+    def stop(child, number):
+        events.append(('peers', number))
+        return child.returncode is not None
+    monkeypatch.setattr(host_runner, 'host_children', lambda: SimpleNamespace(observe=fail, stop=stop))
+    monkeypatch.setattr(host_runner.signal, 'signal', lambda *args: None)
+    monkeypatch.setattr(host_runner.subprocess, 'Popen', lambda *a, **kw: process)
+    monkeypatch.setattr(os, 'killpg', lambda pid, number: events.append(('group', pid, number)))
+    receipt = tmp_path/'terminal.json'
+    with pytest.raises(RuntimeError, match='original observation failed'):
+        host_runner.supervise(['unused'], None, receipt)
+    assert events.index(('group', 42, signal.SIGKILL)) < events.index('wait')
+    assert ('peers', signal.SIGKILL) in events
+    record = json.loads(receipt.read_text())
+    assert record['reason'] == 'supervisor_error' and record['returncode'] == -signal.SIGKILL
+    assert record['cleanup_confirmed'] is False
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin process ownership')
 def test_unobserved_group_never_confirms_cleanup(monkeypatch):
     from types import SimpleNamespace
     import psutil

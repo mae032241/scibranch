@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -61,11 +62,28 @@ def supervise(argv, deadline_epoch, receipt, *, deadline_boottime=None, boot_id=
                 cleanup = True
                 break
             time.sleep(.05)
-    except BaseException:
+    except BaseException as error:
         reason = "supervisor_error"
-        if process is not None and process.poll() is None:
-            process.kill()
-            returncode = process.wait(timeout=3)
+        if process is not None:
+            try:
+                # As sole waiter we still own the detached leader until reaping.
+                # Do not poll away the group identity on the failure path.
+                if process.returncode is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        process.kill()
+                    returncode = process.wait(timeout=3)
+                until = time.monotonic() + 3
+                while time.monotonic() < until:
+                    if children.stop(process, signal.SIGKILL):
+                        # A failed observation leaves an unverified interval.
+                        break
+                    time.sleep(.05)
+            except Exception as cleanup_error:
+                raise error from cleanup_error
         raise
     finally:
         atomic_json(receipt, {"reason": reason, "returncode": returncode,

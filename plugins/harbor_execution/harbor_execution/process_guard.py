@@ -163,10 +163,26 @@ class DarwinChildren:
         self.next_sample = now + .25
         # Process objects retain birth time and recheck it before signalling.
         # Retain observed children even if an intermediate parent exits.
+        complete = True
         try:
-            self.peers.update(self.owner.children(recursive=True))
+            visible = set(self.owner.children(recursive=True))
         except psutil.AccessDenied:
-            return False  # Still signal retained peers, but do not certify this scan.
+            visible = set()
+            complete = False
+        # A process reparented to launchd can still spawn its own detached
+        # workers. Follow only retained, birth-checked peers missing from this
+        # snapshot. One recursive scan already covers their visible descendants.
+        for peer in self.peers:
+            if peer in visible:
+                continue
+            try:
+                if peer.is_running():
+                    visible.update(peer.children(recursive=True))
+            except psutil.NoSuchProcess:
+                pass
+            except psutil.AccessDenied:
+                complete = False
+        self.peers.update(visible)
         if len(self.peers) > MAX_PROCESSES:
             raise RuntimeError("native process snapshot exceeds its count bound")
         for peer in tuple(self.peers):
@@ -177,23 +193,26 @@ class DarwinChildren:
                 self.peers.discard(peer)
             except psutil.AccessDenied:
                 pass  # Keep the observed peer until it is known to have stopped.
-        return True
+        return complete
 
     def stop(self, child, number):
         import psutil
         from scidiscovery.research_loop.darwin_process import group_absent, owns_child
-        observed = self.observe(force=True)
+        # A persistent snapshot failure must not strand known detached peers.
+        try:
+            observed = self.observe(force=True)
+        finally:
+            for peer in self.peers:
+                try:
+                    peer.send_signal(number)
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass  # The next observation must confirm disappearance.
         if not observed and child.returncode is None and owns_child(child.pid):
             # The first scan can fail before even the leader was recorded.
             try:
                 os.killpg(child.pid, number)
             except (ProcessLookupError, PermissionError):
                 pass  # Still unconfirmed until a successful scan and group probe.
-        for peer in self.peers:
-            try:
-                peer.send_signal(number)
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass  # The next observation must confirm disappearance.
         # Never signal a stale numeric group after losing the leader.
         if not observed or child.returncode is None or self.peers:
             return False
@@ -340,7 +359,7 @@ def supervise(args, argv):
                         returncode = child.wait(timeout=3)
                     break
                 if stopped:
-                    cleanup = True
+                    cleanup = reason != "supervisor_error"
                     break
                 time.sleep(.04)
         selector.close()
