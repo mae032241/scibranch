@@ -1996,15 +1996,18 @@ def test_mac_codex_symlink_keeps_launcher_and_grants_resolved_target(tmp_path, m
         backend.stage_notice(work)
         probes = []
 
-        def inventory(argv, directory, env, **kwargs):
-            probes.append(argv[0])
-            return dict(mcp_servers={})
+        def inventory(argv, directory, env, *, method, **kwargs):
+            probes.append((argv[0], method))
+            if method == 'skills/list':
+                return dict(data=[dict(cwd=str(work), errors=[], skills=[])])
+            if method == 'hooks/list':
+                from test_budget_notice import hook_metadata
+                return hook_metadata(work, declared=budget_notice.definition(work, 0))
+            return dict(config=dict(mcp_servers={}))
 
-        monkeypatch.setattr(budget_notice, 'read_config', inventory)
-        monkeypatch.setattr(budget_notice, 'list_hooks', inventory)
-        monkeypatch.setattr(budget_notice, 'validate_hook_trust', lambda *a, **kw: None)
+        monkeypatch.setattr(budget_notice, '_metadata_request', inventory)
         command, _ = backend.prepare_launch(args, work, 0, {}, facts, context)
-        assert probes == [str(launcher), str(launcher)]
+        assert probes == [(str(launcher), method) for method in ('config/read', 'skills/list', 'hooks/list')]
         command = command[command.index('--')+1:]
     declaration = rpc.invocation(command)
     assert declaration['command'][0] == str(launcher)

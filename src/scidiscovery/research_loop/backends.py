@@ -1270,7 +1270,11 @@ class Codex(Backend):
     def prepare_launch(self, args, work, attempt, env, view_facts, context, *, diagnostic=None):
         if view_facts.get('enforcement') == 'mac_codex_profile':
             from . import mac_codex
-            return mac_codex.launch(self, args, work, attempt, env, view_facts, context)
+            try:
+                return mac_codex.launch(self, args, work, attempt, env, view_facts, context, diagnostic=diagnostic)
+            except (OSError,ValueError,TypeError,KeyError,RecursionError,subprocess.TimeoutExpired) as error:
+                mac_codex.report_preflight(diagnostic, error)
+                raise
         queue = getattr(self, '_turn_input', None)
         if queue is not None:
             from . import turn_input

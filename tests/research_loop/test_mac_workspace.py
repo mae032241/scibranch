@@ -320,7 +320,9 @@ def test_codex_rules_follow_prepared_worker_view(worker):
     assert rules[str(work/'work/budget-status.json')] == 'read'
     assert rules[str(work/'work/execution-results')] == 'read'
     assert rules[str(work/'.git')] == 'deny'
+    assert rules[str(work/'.agents')] == 'deny'
     assert rules[str(work/'work/.native-metadata-0.json')] == 'read'
+    assert rules[str(work/'work/.native-metadata-0.lock')] == 'deny'
     assert rules[str(work/'work/.turn-input')] == 'read'
     assert str(plan.history.root) not in rules and str(facts['root']) not in rules
     assert rules[str(facts['material_paths']['inputs/global/objective.md'])] == 'read'
@@ -376,18 +378,27 @@ def test_worker_launch_requires_scoped_rpc_and_trusted_hooks(worker, tmp_path, m
         assert '--dangerously-bypass-hook-trust' not in argv
         return dict(mcp_servers=dict(foreign=dict(enabled=True), dormant=dict(enabled=False)))
     monkeypatch.setattr(budget_notice, 'read_config', discover)
+    def skills(argv, directory, environment, *, method, params, timeout):
+        assert method == 'skills/list' and params == dict(cwds=[str(work)], forceReload=True)
+        assert 'mcp_servers.foreign.enabled=false' in argv
+        assert turn_input.ENV not in environment
+        return dict(data=[dict(cwd=str(work), errors=[], skills=[])])
+    monkeypatch.setattr(budget_notice, '_metadata_request', skills)
     def inventory(argv, directory, environment, **kwargs):
         assert 'mcp_servers.foreign.enabled=false' in argv
         assert turn_input.ENV not in environment
-        return {}
+        return dict(data=[dict(warnings=['private warning'])])
     monkeypatch.setattr(budget_notice, 'list_hooks', inventory)
+    diagnostics = []
     with pytest.raises(ValueError, match='inventory'):
-        backend.prepare_launch(args, work, 0, env, launch, context)
+        backend.prepare_launch(args, work, 0, env, launch, context, diagnostic=diagnostics.append)
+    assert len(diagnostics) == 1 and diagnostics[0].startswith(b'Budget notice preflight: ValueError: Hook inventory')
     checked = []
     def trust(before, observed, hooks, directory, *, owned_config):
         checked.append((directory, owned_config))
     monkeypatch.setattr(budget_notice, 'validate_hook_trust', trust)
-    command, channel = backend.prepare_launch(args, work, 0, env, launch, context)
+    command, channel = backend.prepare_launch(args, work, 0, env, launch, context, diagnostic=diagnostics.append)
+    assert len(diagnostics) == 2 and b'Native hook warnings' in diagnostics[-1] and b'private' not in diagnostics[-1]
     assert checked == [(work, True)] and channel['status'] == 'available'
     assert env[turn_input.ENV] == str(backend._turn_input['inbox'])
     assert command[1] == native_app_server.__file__
@@ -514,6 +525,8 @@ def test_installed_codex_worker_sandbox(scene, tmp_path, role):
     private.write_text('hidden')
     hint = work/'work/budget-status.json'
     hint.write_text('budget')
+    lock = work/'work/.native-metadata-0.lock'
+    lock.touch()
     launch = backend.load_launch_facts(root, facts['job'], work, home=home, args=args,
         context=context, selected_code=[], source_facts=facts, policy=facts['policy'])
     command, channel = backend.prepare_launch(args, work, 0, env, launch, context)
@@ -567,6 +580,9 @@ check private deny cat "$2"
 check unlink deny rm inputs/parents/001/conclusion.json
 check rename deny mv inputs/history inputs/replaced
 check budget-protected deny sh -c 'echo changed > work/budget-status.json'
+check lock-read deny cat work/.native-metadata-0.lock
+check lock-write deny sh -c 'echo changed > work/.native-metadata-0.lock'
+check lock-delete deny rm work/.native-metadata-0.lock
 check absent-protected deny sh -c 'echo changed > work/science-resume.json'
 check publication-protected deny sh -c 'echo changed > work/execution-results/published'
 check input-protected deny sh -c 'echo changed > inputs/global/objective.md'
@@ -578,6 +594,7 @@ exit "$failed"
     control.unlink()
     assert result.returncode == 0, result.stderr[-3500:]
     assert hint.read_text() == 'budget' and published.read_text() == 'published'
+    assert lock.read_bytes() == b''
     assert not (work/'work/science-resume.json').exists()
     assert all((slot/'result').read_text() == 'written\n' for slot in plan.write_slots)
     thread = _check_installed_profile(declaration, work, env)
@@ -890,10 +907,29 @@ def test_codex_skill_scope(skill_inputs, tmp_path, monkeypatch):
         mac_codex._selected_skills(facts, home, None)
 
 
+def test_codex_exposes_only_the_selected_skill_projection(skill_inputs, tmp_path):
+    from scidiscovery.research_loop import mac_codex, native_app_server
+    facts, library = skill_inputs
+    work, home = facts['work'], tmp_path/'home'
+    skills = mac_codex._selected_skills(facts, home, None)
+    (work/'.agents/private').touch()
+    with pytest.raises(mac_codex.UnsupportedExecution, match='sibling'):
+        mac_codex._selected_skills(facts, home, None)
+    (work/'.agents/private').unlink()
+    flags = mac_codex.prepare(facts, skills=skills, code_mounts=[], executable=Path(sys.executable).resolve(),
+        options=dict(workspace='workspace-write', network=False, web='disabled'))
+    config = native_app_server.tomllib.loads('\n'.join(flags[1::2]))
+    rules = config['permissions'][mac_codex.PROFILE]['filesystem']
+    assert str(work/'.agents') not in rules
+    assert rules[str(work)] == rules[str(library/'alpha')] == 'read'
+    assert str(library) not in rules and str(library/'beta') not in rules
+
+
 @pytest.mark.process_e2e
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Requires installed macOS Codex')
 def test_installed_codex_skill_inventory(skill_inputs, tmp_path):
     import shutil
+    import subprocess
     from scidiscovery.research_loop import backends, mac_codex
     from scidiscovery.research_loop.storage_policy import Deadline
     if not shutil.which('codex'):
@@ -917,6 +953,15 @@ def test_installed_codex_skill_inventory(skill_inputs, tmp_path):
             backend.prepare_launch(args, work, 0, env, launch, context)
         (library/'alpha/scripts/SKILL.md').unlink()
         backend.prepare_launch(args, work, 0, env, launch, context)
+        script = '''
+grep -q 'Manual version one' .agents/skills/alpha/SKILL.md || exit 1
+grep -q 'live resource' .agents/skills/alpha/scripts/run.py || exit 1
+if message=$(cat "$1" 2>&1); then exit 1; fi
+case "$message" in *"Operation not permitted"*|*"Permission denied"*) exit 0;; *) exit 1;; esac
+'''
+        subprocess.run([launch['binary'], *launch['flags'], 'sandbox', '-P', mac_codex.PROFILE,
+            '-C', work, '--', '/bin/sh', '-c', script, 'probe', library/'beta/SKILL.md'],
+            cwd=work, env=env, timeout=20, check=True)
     finally:
         launch['release_view'](facts['root'], work)
 

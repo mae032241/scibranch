@@ -616,6 +616,10 @@ def metadata_path(work, attempt):
     return Path(work) / 'work' / (METADATA + str(attempt) + '.json')
 
 
+def metadata_lock_path(path):
+    return path.with_suffix('.lock')
+
+
 def read_metadata(path):
     """Read the compact current hook projection, never its transcript pointer."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
@@ -681,7 +685,7 @@ def record_metadata(work, attempt, event=None, *, reader=None):
     replay cannot be invented or deduplicated by guessing from a turn ID.
     """
     path = metadata_path(work, attempt)
-    lock = os.open(path.with_suffix('.lock'), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    lock = os.open(metadata_lock_path(path), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         value = read_metadata(path)
@@ -759,7 +763,7 @@ def start_delivery(path, *, source, nonce, cwd, attempt):
 def update_delivery(path, nonce, sequence, *, fault=None):
     """Parent acknowledgement AFTER acceptance/publication, or a sticky fault."""
     path = Path(path)
-    lock = os.open(path.with_suffix('.lock'), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    lock = os.open(metadata_lock_path(path), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         value = read_metadata(path)
@@ -785,7 +789,7 @@ def deliver_metadata(path, nonce, event, *, timeout=METADATA_HOOK_TIMEOUT_SECOND
     by a late acknowledgement or another invocation of this helper.
     """
     path = Path(path)
-    lock = os.open(path.with_suffix('.lock'), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    lock = os.open(metadata_lock_path(path), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         value = read_metadata(path)

@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import subprocess
 import sys
 
 from . import mac_input_view, shared_input_views as views
@@ -12,7 +13,7 @@ from .experiments import UnsupportedExecution
 from .native_app_server import NATIVE_PROFILE as PROFILE
 
 
-def permission_flags(work, targets, plan, *, executable, network):
+def permission_flags(work, targets, plan, *, executable, network, skills=()):
     """Serialize exact grants only. No user configuration or shell interpolation."""
     work = views._exact(work)
     binary = views._exact(executable)
@@ -22,13 +23,16 @@ def permission_flags(work, targets, plan, *, executable, network):
     for path in plan.write_slots:
         rules[str(path)] = 'write'
     for path in (*plan.protected, *plan.live_readonly):
-        rules[str(views._exact(path))] = 'read'
+        # A read-only descriptor still permits flock on the metadata writer's lock.
+        rules[str(views._exact(path))] = 'deny' if path.suffix == '.lock' else 'read'
     for source in targets:
         rules[str(source)] = 'read'
     if any(entry.kind == 'author_task' for entry in plan.inputs):
         rules[str(work / 'science-task.json')] = 'deny'
-    for name in ('.git', '.agents', '.codex', '.pi', '.aws'):
+    for name in ('.git', '.codex', '.pi', '.aws'):
         rules[str(work / name)] = 'deny'
+    if not skills:
+        rules[str(work / '.agents')] = 'deny'
     if any(any(char in key for char in '*?[]') for key in rules):
         raise UnsupportedExecution('Permission paths must be literal')
     table = ','.join(json.dumps(key, ensure_ascii=False)+'='+json.dumps(value)
@@ -59,7 +63,7 @@ def prepare(sources, *, code_mounts, options, executable, context=None, skills=(
         targets = (*targets, *(Path(row['path']).parent for row in skills))
         plan = mac_input_view.additional_writes(plan, sources, targets, options, context, codex_home=home)
         return permission_flags(sources['work'], targets, plan, executable=executable,
-                                network=options['network'])
+                                network=options['network'], skills=skills)
 
 
 def profile_command(args, flags, executable):
@@ -128,6 +132,10 @@ def _selected_skills(sources, home, context):
         return ()
     root = sources['root']
     skills = skill_supply.load_selected_resources(root, sources['policy'], sources['job'])['resources']
+    # The projection owner already checked each entry in .agents/skills.
+    # A parent deny also blocks traversal to the selected symlinks.
+    if skills and any(child.name != 'skills' for child in (sources['work'] / '.agents').iterdir()):
+        raise UnsupportedExecution('Unexpected sibling in the Codex skill projection')
     inventory = views._Inventory(context)
     inventory.reject_links = inventory.observe_links = True
     for row in skills:
@@ -144,12 +152,28 @@ def _check_skills(command, work, env, skills, timeout):
     from . import budget_notice
     result = budget_notice._metadata_request(command, work, env, method='skills/list',
         params=dict(cwds=[str(work)], forceReload=True), timeout=timeout)
-    row, = result['data']
+    data = result.get('data') if isinstance(result, dict) else None
+    if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
+        raise UnsupportedExecution('Codex skill inventory unavailable')
+    row = data[0]
+    if row.get('cwd') != str(work) or row.get('errors') != [] or not isinstance(row.get('skills'), list):
+        raise UnsupportedExecution('Codex skill inventory unavailable')
     expected = {item['name']: item['path'] for item in skills}
-    observed = [(item['name'], item['path']) for item in row['skills'] if item['enabled']
-                and (item['scope'] == 'repo' or item['name'] in expected)]
-    if (row['cwd'] != str(work) or row['errors'] or len(observed) != len(expected)
-            or dict(observed) != expected):
+    pending = set(expected)
+    for item in row['skills']:
+        if not isinstance(item, dict) or type(item.get('enabled')) is not bool:
+            raise UnsupportedExecution('Codex skill inventory unavailable')
+        if not item['enabled']:
+            continue
+        name = item.get('name')
+        if not isinstance(name, str) or not isinstance(item.get('path'), str):
+            raise UnsupportedExecution('Codex skill inventory unavailable')
+        if item.get('scope') == 'system' and name not in expected:
+            continue
+        if item.get('scope') != 'repo' or name not in pending or expected[name] != item['path']:
+            raise UnsupportedExecution('Codex did not discover the exact selected skills')
+        pending.remove(name)
+    if pending:
         raise UnsupportedExecution('Codex did not discover the exact selected skills')
 
 
@@ -188,7 +212,21 @@ def launch_facts(backend, sources, *, home, args, code_mounts, context):
                 binary=binary, flags=flags, home=Path(home), skills=skills)
 
 
-def launch(backend, args, work, attempt, env, facts, context):
+def report_preflight(diagnostic, error):
+    """Keep the native diagnostic format without copying argv or server output."""
+    if diagnostic is None:
+        return
+    from scidiscovery.plugin_runtime.diagnostics import redact
+    if isinstance(error, subprocess.TimeoutExpired):
+        reason = f'Native inventory timed out after {error.timeout} seconds'
+    else:
+        reason = str(error).partition('; stderr=')[0].partition(' RPC error: ')[0]
+        reason = redact(' '.join(reason.splitlines()))
+    message = f'{type(error).__name__}: {reason}'.encode('utf-8', errors='replace')[:1024]
+    diagnostic(b'Budget notice preflight: ' + message + b'\n')
+
+
+def launch(backend, args, work, attempt, env, facts, context, *, diagnostic=None):
     """Require the verified hook transport. Never fall through to bare exec."""
     from . import budget_notice, native_app_server, turn_input
     from .backends import _verify_budget_helper
@@ -208,10 +246,11 @@ def launch(backend, args, work, attempt, env, facts, context):
     candidate = backend.budget_hook_args(scoped, hooks)
     inventory = backend.hook_inventory_args(candidate, work)
     inventory[0] = str(binary)
-    if facts.get('skills'):
-        _check_skills(inventory, work, env, facts['skills'], min(15, context.remaining_seconds()))
+    _check_skills(inventory, work, env, facts['skills'], min(15, context.remaining_seconds()))
     observed = budget_notice.list_hooks(inventory, work, env, timeout=min(15, context.remaining_seconds()))
     budget_notice.validate_hook_trust(None, observed, hooks, work, owned_config=True)
+    if observed['data'][0]['warnings']:
+        report_preflight(diagnostic, ValueError('Native hook warnings present; exact required definitions and trust qualified'))
     context.remaining_seconds()
     command = backend.transport_args(backend.budget_hook_args(scoped, hooks, trusted=True))
     queue = getattr(backend, '_turn_input', None)

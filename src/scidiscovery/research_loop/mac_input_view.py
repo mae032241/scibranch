@@ -548,8 +548,9 @@ def task_view(sources, *, code_mounts, options, context=None):
         if plan.history is not None or {entry.destination for entry in plan.inputs} != allowed:
             raise UnsupportedExecution('Formal review view differs from its selected inputs')
     attempt = sources['native']['intent'].get('attempt', 0)
-    protected = (*plan.protected, work / 'work/.turn-input',
-                 *(budget_notice.metadata_path(work, number) for number in range(attempt + 1)))
+    metadata = tuple(budget_notice.metadata_path(work, number) for number in range(attempt + 1))
+    protected = (*plan.protected, work / 'work/.turn-input', *metadata,
+                 *(budget_notice.metadata_lock_path(path) for path in metadata))
     if job.get('project'):
         from . import mac_project
         scratch = mac_project.scratch_root(work, attempt)
