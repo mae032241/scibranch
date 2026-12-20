@@ -255,7 +255,7 @@ def _load_selected_base_facts(root, selected, *, base, policy, head, bind_inputs
                 sources[step] = dict(owner=owner)
     authority = execution_authority.job_facts(root,job,base=base,policy=policy,sources=sources)
     execution_authority.bind_job(root,job,facts=authority)
-    return job, dict(inputs=inputs, authority=authority, sources=sources)
+    return job, dict(inputs=inputs, authority=authority, sources=sources, admitted=admitted is not None)
 
 
 def selected_science_view(root, job):
@@ -428,6 +428,11 @@ def _load_selected_job_facts(root, work, job, *, base, policy, head, selected, p
     original_statements = expected.pop('user_guidance', [])
     actual = copy.deepcopy(job)
     statements = actual.pop('user_guidance', [])
+    if 'execution_qualifications' in expected and facts['admitted']:
+        # validate_job checks the exact original list below. Rebuilding it
+        # for a new fork deliberately excludes historical host-only passes.
+        expected.pop('execution_qualifications')
+        actual.pop('execution_qualifications', None)
     if actual != expected or statements[:len(original_statements)] != original_statements:
         raise ValueError('Fork task differs from its exact selected input contract')
     if job.get('formal_review') and statements != original_statements:

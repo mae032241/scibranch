@@ -6,6 +6,7 @@ renew budgets, or establish independence for unobserved native helpers.
 import copy
 import json
 from pathlib import Path
+import sys
 from typing import get_args
 
 from . import configuration_updates
@@ -50,6 +51,10 @@ def freeze_contract(root, directory=None):
 
 def contract(root, job=None):
     settings = configuration_updates.for_job(root, job) if job is not None else configuration_updates.current(root)
+    return _contract_for_settings(root, settings)
+
+
+def _contract_for_settings(root, settings):
     policy = settings.get('formal_review_policy')
     if policy is None:
         return None
@@ -61,11 +66,22 @@ def contract(root, job=None):
     return policy['contract']
 
 
+def _legacy_pi_host(backend):
+    # Before the Darwin host policy was corrected, a closed Pi role could
+    # freeze full authorship support even though the host was unisolated.
+    return (sys.platform == 'darwin' and backend.name == 'pi'
+        and backend.settings['native_options'].get('resource_mode', 'closed') == 'closed'
+        and (backend.settings.get('native_capabilities') or {}).get('complete_native_authorship') is True)
+
+
 def capture_participants(root, job):
     """Retain actual native identity, never inferred from role or subject inputs."""
     root = Path(root).resolve()
     from . import backends, continuation
     adapter = backends.selected(backends.role_settings(configuration_updates.for_job(root, job), job=job)).for_job(job)
+    directory = c.host_record(c.workspace(root, job['step']))
+    target = directory / 'native-authorship.json'
+    previous = c.read(c.regular(target)) if _legacy_pi_host(adapter) and target.exists() else None
     rows, participants, complete = [], set(), True
     for number, record in enumerate(execution.records(root, job['step'])):
         if not (record / 'native-outcome.json').exists():
@@ -79,13 +95,55 @@ def capture_participants(root, job):
         row = dict(attempt=number, intent=q._ref(root, record / 'native-intent.json'),
                    outcome=q._ref(root, record / 'native-outcome.json'))
         binding = outcome.get('native_identity') or {}
+        path = directory / 'authorship' / f'{number:03d}.json'
+        prior = (previous['attempts'][number] if previous is not None
+            and number < len(previous['attempts']) else {})
+        if prior.get('status') == 'known':
+            # A crash can leave the identity receipt ahead of result-identity.
+            # Reconstruct its exact row from the old metadata, never a live home.
+            if (binding.get('backend') != adapter.name
+                    or (outcome.get('shared_inputs') or {}).get('enforcement') != 'mac_pi_host'):
+                raise q.IntegrityError('Retained Pi author changed its original host binding')
+            retained = q._ref(root, path)
+            metadata = q._read(root, retained)
+            if metadata != dict(version=1, kind=adapter.authorship_proof_kind(binding),
+                    session=metadata['session'], intent=row['intent'], outcome=row['outcome'],
+                    native_process=q._ref(root, record / 'native-process.json')):
+                raise q.IntegrityError('Retained Pi author metadata changed')
+            row.update(status='known', session=metadata['session'], proof_kind=metadata['kind'], metadata=retained)
+            identity = _metadata_participant(row, metadata, outcome, q._read(root, row['intent']),
+                q._read(root, metadata['native_process']), c.workspace(root, job['step']),
+                c.record_ref(record / 'native-intent.json'))
+            participants.add(identity)
+            rows.append(dict(row, participant=list(identity)))
+            continue
+        if prior.get('status') == 'unsupported' and prior.get('reason') == 'pi_controlled_native_proof_invalid':
+            # The old closed launcher attempted acquisition. Today's host gate
+            # stops earlier, so reproduce only the old retained-proof failure.
+            from . import pi_backend
+            permissions = outcome.get('native_permissions') or {}
+            if (outcome.get('native_backend') != 'pi' or not adapter.authorship_scope(binding)
+                    or not binding.get('path')
+                    or (outcome.get('shared_inputs') or {}).get('enforcement') != 'mac_pi_host'
+                    or permissions.get('enforcement', {}).get('workspace') != 'mac_pi_host'
+                    or permissions.get('effective', {}).get('workspace') != 'host'):
+                raise q.IntegrityError('Retained Pi failure changed its original host binding')
+            intent = q._read(root, row['intent'])
+            try:
+                pi_backend._participant(outcome, intent, c.workspace(root, job['step']), retained=True)
+            except ValueError as error:
+                if str(error) != prior['reason']:
+                    raise q.IntegrityError('Retained Pi authorship failure changed') from error
+                complete = False
+                rows.append(dict(row, status='unsupported', reason=str(error)))
+                continue
+            raise q.IntegrityError('Retained Pi failure now has a valid native identity')
         try:
             provider=backends.participant_provider(binding)
             if not adapter.complete_authorship or provider.name != adapter.name or not binding.get('path',):
                 raise ValueError('native_participant_identity_unsupported')
             intent = q._read(root, row['intent'])
             original = adapter.acquire_participant_session(outcome, intent, c.workspace(root, job['step']))
-            path = c.host_record(c.workspace(root, job['step'])) / 'authorship' / f'{number:03d}.json'
             path.parent.mkdir(parents=True, exist_ok=True)
             kind=provider.authorship_proof_kind(binding)
             metadata = dict(version=1, kind=kind, session=original,
@@ -103,9 +161,13 @@ def capture_participants(root, job):
             complete = False
             row.update(status='unsupported', reason=str(error))
         rows.append(row)
-    return q._save(root, c.host_record(c.workspace(root, job['step'])) / 'native-authorship.json',
-        dict(version=2, complete=complete and bool(rows), participants=[list(row) for row in sorted(participants)],
-             attempts=rows, scope='Actual controlled native participants only; arbitrary shell work remains outside this proof.'))
+    proof = dict(version=2, complete=complete and bool(rows), participants=[list(row) for row in sorted(participants)],
+        attempts=rows, scope='Actual controlled native participants only; arbitrary shell work remains outside this proof.')
+    if previous is None:
+        return q._save(root, target, proof)
+    if previous != proof:
+        raise q.IntegrityError('Frozen source receipt changed')
+    return q._ref(root, target)
 
 
 def _metadata_participant(row, metadata, outcome, intent, process, workspace, intent_reference):
@@ -131,11 +193,11 @@ def _metadata_participant(row, metadata, outcome, intent, process, workspace, in
         raise q.IntegrityError('Authorship compact native identity changed: provider proof') from error
 
 
-def participants(root, job, seal, *, source=None, historical=False):
+def participants(root, job, seal, *, source=None, historical=False, scope=None):
     from . import originals
     source = originals.node(root, job['step']) if source is None else source
     if source.inherited:
-        return _inherited_participants(source, job, seal, historical=historical)
+        return _inherited_participants(source, job, seal, historical=historical, scope=scope)
     ref = seal.get('native_authorship')
     if ref is None:
         return dict(complete=False, participants=[], reason='native_identity_unavailable')
@@ -184,12 +246,14 @@ def participants(root, job, seal, *, source=None, historical=False):
     expected = [list(row) for row in sorted(found)]
     if proof['participants'] != expected or proof['complete'] != (complete and bool(chain)):
         raise q.IntegrityError('Authorship completeness differs from its native originals')
-    return _participant_status(proof, expected, unisolated, historical)
+    return _participant_status(proof, expected, unisolated, historical, scope)
 
 
-def _participant_status(proof, expected, unisolated, historical):
+def _participant_status(proof, expected, unisolated, historical, scope):
     # Check the sealed inventory as originally recorded before assessing whether
     # it can establish independence today. Keep known identities for overlap.
+    if unisolated and scope is not None:
+        scope.add('mac_pi_host')
     if unisolated and not historical:
         return dict(complete=False, participants=expected, reason='native_authorship_unisolated')
     return dict(complete=proof['complete'], participants=expected,
@@ -235,7 +299,7 @@ def _inherited_attempt_inventory(source, proof, seal):
         raise q.IntegrityError('Inherited authorship omitted its terminal attempt')
 
 
-def _inherited_participants(source, job, seal, *, historical=False):
+def _inherited_participants(source, job, seal, *, historical=False, scope=None):
     """Verify retained headers in the original workspace identity, without a home."""
     from . import originals
     ref = seal.get('native_authorship')
@@ -294,7 +358,7 @@ def _inherited_participants(source, job, seal, *, historical=False):
     expected = [list(row) for row in sorted(found)]
     if proof['participants'] != expected or proof['complete'] != (complete and bool(proof['attempts'])):
         raise q.IntegrityError('Inherited authorship completeness changed')
-    return _participant_status(proof, expected, unisolated, historical)
+    return _participant_status(proof, expected, unisolated, historical, scope)
 
 
 def validate_original(source, job, seal, payload, *, controls_only=False):
@@ -325,18 +389,14 @@ def validate_original(source, job, seal, payload, *, controls_only=False):
         if any(proof.get(key) != value for key, value in expected.items()):
             raise q.IntegrityError('Original formal review changed its frozen subject or verdict')
         return
-    reviewer = _inherited_participants(source, job, seal, historical=True)
+    scope = set()
+    reviewer = _inherited_participants(source, job, seal, historical=True, scope=scope)
     host_root = source.storage_root.parents[1] if source.inherited else source.storage_root
-    actual_authors = authors(host_root, subject['producer_step'], source=producer, historical=True)
-    independent = review_rules.independence(
-        [tuple(row) for row in actual_authors['participants']], [tuple(row) for row in reviewer['participants']],
-        authors_complete=actual_authors['complete'], reviewers_complete=reviewer['complete'])
-    expected = dict(version=1, review_step=job['step'], subject=subject, request=job['formal_review'],
-        contract=request['contract'], authors=actual_authors, reviewer=reviewer,
-        native_authorship=seal.get('native_authorship'), raw_ref=seal['raw_ref'], result_ref=seal['result_ref'],
-        verdict=payload['verdict'], independence=independent,
-        status='passed' if independent == 'independent' and payload['verdict'] == 'pass' else 'not_qualified')
-    if request['authors'] != actual_authors or proof != expected:
+    actual_authors = authors(host_root, subject['producer_step'], source=producer, historical=True,
+        scope=scope, producer_facts=dict(owner=producer, seal=original_seal))
+    expected = _review_proof(job, payload, seal, request, subject, actual_authors, reviewer,
+        scope=scope, legacy='ineligibility' not in proof)
+    if proof != expected:
         raise q.IntegrityError('Original formal review changed its subject, authors, or verdict')
 
 
@@ -352,7 +412,8 @@ def _author_source(owner, sources):
     return facts
 
 
-def authors(root, step, active=None, memo=None, *, source=None, historical=False, accepted_sources=None):
+def authors(root, step, active=None, memo=None, *, source=None, historical=False, accepted_sources=None,
+            scope=None, producer_facts=None):
     """Trace exact implementations and W continuation/consultation contributors."""
     active, memo = set() if active is None else active, {} if memo is None else memo
     from . import originals
@@ -363,13 +424,13 @@ def authors(root, step, active=None, memo=None, *, source=None, historical=False
     if key in memo:
         return memo[key]
     context = owner if owner.inherited else None
-    facts = _author_source(owner, accepted_sources)
+    facts = _author_source(owner, accepted_sources) if producer_facts is None else producer_facts
     if 'job' not in facts:
         facts['job'] = originals.source_job(owner)
     if 'seal' not in facts:
         facts['seal'] = c.read(originals.source_record(owner, 'result-identity.json'))
     job, seal = facts['job'], facts['seal']
-    own = (participants(root, job, seal, source=owner, historical=True) if historical else
+    own = (participants(root, job, seal, source=owner, historical=True, scope=scope) if historical else
         participants(root, job, seal, source=owner))
     # A sealed pass already owns its output and compiler acceptance. Only the
     # provenance of its Pi identities is ambiguous. Stop at a disqualifying one.
@@ -412,7 +473,7 @@ def authors(root, step, active=None, memo=None, *, source=None, historical=False
                     influence.append((origin,producer))
         for origin,producer in influence:
             contributor=authors(root,origin,{*active,key},memo,source=producer,
-                historical=historical, accepted_sources=accepted_sources)
+                historical=historical, accepted_sources=accepted_sources, scope=scope)
             complete=complete and contributor['complete']
             people.update(tuple(row) for row in contributor['participants'])
         contributions = list(job.get('selected_inputs', []))
@@ -475,7 +536,7 @@ def authors(root, step, active=None, memo=None, *, source=None, historical=False
                     for row in origin_seal['materials']) or selected['origin_result_ref'] != origin_seal['result_ref']):
                 raise q.IntegrityError('Declared author contribution differs from its exact producer')
             contributor = authors(root, origin, {*active, key}, memo, source=producer,
-                historical=historical, accepted_sources=accepted_sources)
+                historical=historical, accepted_sources=accepted_sources, scope=scope)
             complete = complete and contributor['complete']
             people.update(tuple(row) for row in contributor['participants'])
     value = dict(complete=complete, participants=[list(row) for row in sorted(people)],
@@ -626,10 +687,13 @@ def selected_compiler(root, reference, *, controls_only=False):
 
 def input_binding(root, reference, *, sources=None, owner=None):
     """Exact material and producer metadata, retaining any supplied original owner."""
-    from . import originals, history, material_references
-    sources = {} if sources is None else sources
     context, request = _request_original(root, reference, owner=owner)
-    requester = originals.source_job(context)
+    return _input_binding(root, context, request, sources={} if sources is None else sources)
+
+
+def _input_binding(root, context, request, *, sources):
+    from . import originals, material_references
+    originals.source_job(context)
     subject = request['subject']
     producer, seal = _seal_original(root, subject['producer_step'], subject['producer_seal'], context,
         facts=sources.get(subject['producer_step']))
@@ -705,6 +769,10 @@ def choice_constraints(root, job, references=None):
     """Freeze existing failures, not a retry allowance or a second history store."""
     from . import backends
     backend=backends.selected(backends.role_settings(configuration_updates.for_job(root, job), job=job)).for_job(job)
+    return _choice_constraints(root, job, backend, references)
+
+
+def _choice_constraints(root, job, backend, references):
     if references is None:
         paths=sorted((Path(root)/'native-evidence').glob('*/formal-review-unavailable.json'),key=lambda path:int(path.parent.name))
         references=[q._ref(root,path) for path in paths if int(path.parent.name)<job['step']]
@@ -804,9 +872,20 @@ def validate_job(root, job, *, sources=None):
         if ((work/'inputs/history').exists() or (work/'inputs/history').is_symlink()
                 or any((work/'inputs/parents').glob('*/conclusion.json'))):
             raise q.IntegrityError('Formal review retained default historical or requester conclusions')
-    if 'formal_review_choices' in job and job['formal_review_choices']!=choice_constraints(root,job,job['formal_review_choices']['unavailable']):
-        raise q.IntegrityError('Frozen formal review choice constraints changed')
-    if job.get('formal_review_version')==1 and contract(root, job) is None:
+    if 'formal_review_choices' in job or job.get('formal_review_version') == 1:
+        settings = configuration_updates.for_job(root, job)
+    if 'formal_review_choices' in job:
+        from . import backends
+        backend = backends.selected(settings, job=job).for_job(job)
+        saved = job['formal_review_choices']
+        expected = _choice_constraints(root, job, backend, saved['unavailable'])
+        if (saved.get('launcher_supported') is True and job.get('role') == 'A'
+                and job.get('formal_review_version') == 1 and not job.get('formal_review')
+                and job.get('purpose') != 'worker_consultation' and _legacy_pi_host(backend)):
+            expected['launcher_supported'] = True
+        if type(saved.get('launcher_supported')) is not bool or saved != expected:
+            raise q.IntegrityError('Frozen formal review choice constraints changed')
+    if job.get('formal_review_version') == 1 and _contract_for_settings(root, settings) is None:
         raise q.IntegrityError('Formal review task lost its operator contract')
     return binding
 
@@ -851,39 +930,60 @@ def public(root, job):
         final_response=list(schema()['properties']), outputs='artifacts/')
 
 
-def _qualification(root, job, payload, seal, *, historical=False):
+def _qualification(root, job, payload, seal, *, legacy=False):
     context, request = _request_original(root, job['formal_review'])
     subject = request['subject']
-    producer, _ = _seal_original(root, subject['producer_step'], subject['producer_seal'], context)
+    sources = {}
+    _input_binding(root, context, request, sources=sources)
+    original = sources[subject['producer_step']]
+    producer = original['owner']
     if job.get('fork_source'):
         subject = dict(subject, producer_seal=dict(subject['producer_seal'], origin_identity=producer.origin_identity))
-    current_authors = authors(root, subject['producer_step'], source=producer, historical=historical)
-    input_binding(root, job['formal_review'])
-    if request['authors'] != current_authors:
+    scope = set()
+    recorded = authors(root, subject['producer_step'], source=producer, historical=True,
+        scope=scope, producer_facts=original)
+    reviewer = participants(root, job, seal, historical=True, scope=scope)
+    return _review_proof(job, payload, seal, request, subject, recorded, reviewer, scope=scope, legacy=legacy)
+
+
+def _review_proof(job, payload, seal, request, subject, recorded, reviewer, *, scope, legacy):
+    """Validate original identities before applying today's eligibility to a new seal."""
+    if request['authors'] != recorded:
         raise q.IntegrityError('Formal review contract or subject authors changed')
-    reviewer = participants(root, job, seal, historical=historical)
-    independent = review_rules.independence(
-        [tuple(row) for row in current_authors['participants']], [tuple(row) for row in reviewer['participants']],
-        authors_complete=current_authors['complete'], reviewers_complete=reviewer['complete'])
+    restricted = not legacy and 'mac_pi_host' in scope
+    independent = 'unknown' if restricted else review_rules.independence(
+        [tuple(row) for row in recorded['participants']], [tuple(row) for row in reviewer['participants']],
+        authors_complete=recorded['complete'], reviewers_complete=reviewer['complete'])
     return dict(version=1, review_step=job['step'], subject=subject, request=job['formal_review'],
-        contract=request['contract'], authors=current_authors, reviewer=reviewer,
+        contract=request['contract'], authors=recorded, reviewer=reviewer,
         native_authorship=seal.get('native_authorship'), raw_ref=seal['raw_ref'], result_ref=seal['result_ref'],
         verdict=payload['verdict'], independence=independent,
+        **(dict(ineligibility='native_authorship_unisolated') if restricted else {}),
         status='passed' if independent=='independent' and payload['verdict']=='pass' else 'not_qualified')
 
 
 def seal_review(root, job, payload, seal):
-    return q._save(root, c.host_record(c.workspace(root, job['step'])) / 'formal-review.json',
-                   _qualification(root, job, payload, seal))
+    path = c.host_record(c.workspace(root, job['step'])) / 'formal-review.json'
+    if path.exists():
+        # Publication may have stopped after this receipt. Its historical
+        # status is evidence only. Admission always rechecks the Pi scope.
+        ref = q._ref(root, path)
+        _validate_review(root, job, payload, seal, ref)
+        return ref
+    return q._save(root, path, _qualification(root, job, payload, seal))
+
+
+def _validate_review(root, job, payload, seal, ref):
+    proof = q._read(root, ref) if ref is not None else None
+    if proof is None or proof != _qualification(root, job, payload, seal, legacy='ineligibility' not in proof):
+        raise q.IntegrityError('Formal review qualification differs from its sealed originals')
 
 
 def validate_seal(root, job, payload, seal):
     if job.get('formal_review_version')==1 and 'native_authorship' not in seal:
         raise q.IntegrityError('Sealed task lost its native authorship original')
     if job.get('formal_review'):
-        ref = seal.get('formal_review')
-        if ref is None or q._read(root, ref) != _qualification(root, job, payload, seal, historical=True):
-            raise q.IntegrityError('Formal review qualification differs from its sealed originals')
+        _validate_review(root, job, payload, seal, seal.get('formal_review'))
     elif 'native_authorship' in seal:
         participants(root, job, seal)
 
@@ -992,9 +1092,10 @@ def receipt_facts(root, receipt, *, proof, owner, base, sources, requests):
         bound_receipt = seal.get('formal_review')
     # Older Pi passes record only the session name, which was shared by the
     # mounted and unisolated providers. Resolve their scope at this read boundary.
+    scope = set()
     if proof.get('version') == 1 and proof['status'] == 'passed':
         if any(kind == 'pi_native_session' for kind, _ in proof['reviewer']['participants']):
-            if participants(root, job, seal, source=context) != proof['reviewer']:
+            if participants(root, job, seal, source=context, historical=True, scope=scope) != proof['reviewer']:
                 raise q.IntegrityError('Pi reviewer lacks a complete native authorship proof')
         if any(kind == 'pi_native_session' for kind, _ in proof['authors']['participants']):
             subject = proof['subject']
@@ -1002,21 +1103,45 @@ def receipt_facts(root, receipt, *, proof, owner, base, sources, requests):
             producer = (originals.dependency(context, step, seal_ref=subject['producer_seal'])
                 if context.inherited else _reference_owner(root, step, subject['producer_seal'],
                     base=base, owners=owners))
+            author_scope = retained.setdefault('author_scope', set())
             if authors(root, step, source=producer, memo=retained.setdefault('authors', {}),
-                    accepted_sources=sources) != proof['authors']:
+                    historical=True, scope=author_scope, accepted_sources=sources) != proof['authors']:
                 raise q.IntegrityError('Pi subject lacks a complete native authorship proof')
+            scope.update(author_scope)
+    if 'mac_pi_host' in scope:
+        # A historical task may retain only the exact pass that was issued.
+        # Check its request, selected subject and accepted verdict before
+        # excluding it from current admission. No live session is consulted.
+        request = retained['value']
+        subject = request['subject']
+        if job.get('fork_source'):
+            original = dict(subject['producer_seal'])
+            original.setdefault('origin_identity', request_owner.origin_identity)
+            subject = dict(subject, producer_seal=original)
+        expected = _review_proof(job, selected['accepted_result'], seal, request, subject,
+            proof['authors'], proof['reviewer'], scope=scope, legacy=True)
+        if expected != proof:
+            raise q.IntegrityError('Historical formal review differs from its sealed originals')
     producer_origin = _receipt_subject_origin(root, receipt, proof,
         base=base, context=context, owners=[*owners, context])
     return dict(proof=proof, request=retained['value'], bound_receipt=bound_receipt,
+        ineligibility='native_authorship_unisolated' if 'mac_pi_host' in scope else None,
         subject=subject_from_receipt_facts(receipt, proof=proof, producer_origin=producer_origin))
 
 
-def require_review_from_facts(subject, receipt, *, facts):
-    """Accept a produced exact sealed pass without reading any originals."""
+def eligible_review_from_facts(subject, receipt, *, facts):
+    """Only a compatible historical pass can be excluded solely for host scope."""
     proof, request = facts['proof'], facts['request']
     if (facts['bound_receipt'] != receipt or facts['subject'] != subject
             or proof['contract'] != request['contract'] or proof['status'] != 'passed'):
         raise ValueError('Exact subject has no compatible independent sealed pass')
+    return facts.get('ineligibility') is None
+
+
+def require_review_from_facts(subject, receipt, *, facts):
+    """Accept a produced exact sealed pass without reading any originals."""
+    if not eligible_review_from_facts(subject, receipt, facts=facts):
+        raise ValueError('Exact subject has no compatible independent sealed pass: ' + facts['ineligibility'])
     return receipt
 
 

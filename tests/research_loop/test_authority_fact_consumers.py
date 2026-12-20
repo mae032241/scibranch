@@ -21,10 +21,15 @@ def records():
         producer_seal=dict(path='native-evidence/002/result-identity.json', size_bytes=57),
         material=material)
     review_contract = dict(path='qualification/review-contract.json', size_bytes=19)
-    proof = dict(review_step=4, subject=subject, contract=review_contract,
-        status='passed', verdict='pass', independence='independent')
     request_ref = dict(path='native-evidence/003/formal-review-request.json', size_bytes=43)
-    request = dict(contract=review_contract)
+    authors = dict(complete=True, reason=None, participants=[['codex_exec', 'author']])
+    reviewer = dict(complete=True, reason=None, participants=[['codex_exec', 'reviewer']])
+    request = dict(contract=review_contract, subject=subject, authors=authors)
+    seal = dict(raw_ref=dict(path='science-output.json'), result_ref=dict(path='result.json'),
+        native_authorship=dict(path='native-authorship.json'))
+    proof = dict(version=1, review_step=4, subject=subject, contract=review_contract,
+        status='passed', verdict='pass', independence='independent', authors=authors,
+        reviewer=reviewer, request=request_ref, **seal)
     review_facts = dict(proof=proof, request=request, bound_receipt=receipt,
         subject=copy.deepcopy(subject))
     job = dict(step=6, role='W', direct_refs=[dict(path='inputs/parents/005/conclusion.json')],
@@ -33,9 +38,9 @@ def records():
     document = dict(version=1, options=list(authority.OPTIONS), scope=authority.SCOPE,
         stage='decision_originals_resource_gate_separate')
     facts = dict(inputs=copy.deepcopy(authority._job_inputs(job)), contract=policy['contract'],
-        qualifications=[receipt])
+        qualifications=[receipt], historical_qualifications=[receipt])
     return dict(root=root, identity=identity, material=material, receipt=receipt,
-        subject=subject, proof=proof, request_ref=request_ref, request=request,
+        subject=subject, proof=proof, request_ref=request_ref, request=request, seal=seal,
         review_facts=review_facts, job=job, policy=policy, document=document, facts=facts)
 
 
@@ -73,7 +78,7 @@ def test_authority_and_receipt_consumers_do_not_read(monkeypatch):
     with closed_reads(monkeypatch):
         assert authority.contract_from_facts(data['policy'], document=data['document']) == data['policy']['contract']
         assert authority._qualification_candidates(job, sources=sources) == [data['receipt']]
-        assert authority._qualifications(job, candidates=candidates) == [data['receipt']]
+        assert authority._qualifications(job, candidates=candidates) == ([data['receipt']], [data['receipt']])
         subject = review.subject_from_receipt_facts(data['receipt'], proof=data['proof'], producer_origin=None)
         assert review.require_review_from_facts(subject, data['receipt'], facts=data['review_facts']) == data['receipt']
         authority.bind_job(data['root'], job, facts=data['facts'])
@@ -107,7 +112,7 @@ def test_unsupported_review_and_unbound_science_never_become_grants(monkeypatch)
         assert authority._qualifications(data['job'], candidates=[
             dict(receipt=data['receipt'], proof=unsupported, review=None),
             dict(receipt=data['receipt'], proof=unrelated, review=None),
-        ]) == []
+        ]) == ([], [])
         disabled = dict(data['facts'], contract=None, qualifications=[])
         invented = dict(data['job'], execution_authority=data['policy']['contract'],
             execution_qualifications=[data['receipt']])
@@ -115,6 +120,33 @@ def test_unsupported_review_and_unbound_science_never_become_grants(monkeypatch)
             authority.validate_job(data['root'], invented, facts=disabled)
         with pytest.raises(q.IntegrityError, match='contract changed'):
             authority.contract_from_facts(data['policy'], document=dict(data['document'], scope='scientific pass'))
+
+
+def test_unisolated_historical_pass_excludes_only_its_own_grant(monkeypatch):
+    data = records()
+    old = dict(data['receipt'], path='native-evidence/003/formal-review.json')
+    other = dict(data['receipt'], path='native-evidence/002/formal-review.json')
+    excluded = dict(data['review_facts'], bound_receipt=old, ineligibility='native_authorship_unisolated')
+    candidates = [dict(receipt=old, proof=data['proof'], review=excluded),
+        dict(receipt=data['receipt'], proof=data['proof'], review=data['review_facts']),
+        dict(receipt=other, proof=data['proof'], review=dict(excluded, bound_receipt=other))]
+    with closed_reads(monkeypatch):
+        current, historical = authority._qualifications(data['job'], candidates=candidates)
+        assert current == [data['receipt']] and historical == [old, data['receipt'], other]
+        facts = dict(data['facts'], qualifications=current, historical_qualifications=historical)
+        authority.bind_job(data['root'], data['job'], facts=facts)
+        assert data['job']['execution_qualifications'] == current
+        for binding in (current, historical):
+            authority.validate_job(data['root'], dict(data['job'], execution_qualifications=binding), facts=facts)
+        for changed in ([], historical[:2], historical[1:], historical[::-1], current * 2,
+                [old, dict(data['receipt'], size_bytes=999), other]):
+            with pytest.raises(q.IntegrityError, match='qualifications differ'):
+                authority.validate_job(data['root'], dict(data['job'], execution_qualifications=changed), facts=facts)
+        with pytest.raises(ValueError, match='native_authorship_unisolated'):
+            review.require_review_from_facts(data['subject'], old, facts=excluded)
+        excluded['bound_receipt'] = data['receipt']
+        with pytest.raises(ValueError, match='Exact subject'):
+            authority._qualifications(data['job'], candidates=candidates)
 
 
 def test_authority_facts_cannot_move_to_another_subject_or_be_changed_through_job(monkeypatch):
@@ -130,6 +162,41 @@ def test_authority_facts_cannot_move_to_another_subject_or_be_changed_through_jo
             authority.bind_job(data['root'], changed, facts=data['facts'])
 
 
+def test_selected_fork_keeps_old_bindings_only_after_admission(monkeypatch):
+    from scidiscovery.research_loop import fork_runtime
+    data = records()
+    root = data['root']
+    job = dict(data['job'], direct_refs=[], history=dict(prefix={}))
+    source = originals.NodeSource(data['identity'], job['step'], str(root), root)
+    historical = [data['receipt']]
+    authority_facts = dict(data['facts'], inputs=authority._job_inputs(job),
+        qualifications=[], historical_qualifications=historical)
+    facts = dict(authority=authority_facts, sources={}, admitted=False)
+    expected = copy.deepcopy(job)
+    authority.bind_job(root, expected, facts=authority_facts)
+    assert expected['execution_qualifications'] == []
+    monkeypatch.setattr(fork_runtime, '_load_selected_base_facts',
+        lambda *args, **kw: (copy.deepcopy(expected), facts))
+    monkeypatch.setattr(c, '_active_inputs', lambda *args, **kw: None)
+    monkeypatch.setattr(handoff_state, 'material_paths', lambda *args, **kw: {})
+
+    def validate(actual):
+        fork_runtime._load_selected_job_facts(root, c.workspace(root, job['step']), actual,
+            base={}, policy={}, head={}, selected=dict(source=source, job=job))
+
+    saved = dict(expected, execution_qualifications=historical)
+    validate(expected)
+    with pytest.raises(ValueError, match='exact selected input contract'):
+        validate(saved)
+    facts['admitted'] = True
+    validate(saved)
+    assert saved['execution_qualifications'] == historical
+    with pytest.raises(q.IntegrityError, match='qualifications differ'):
+        validate(dict(saved, execution_qualifications=historical * 2))
+    with pytest.raises(ValueError, match='exact selected input contract'):
+        validate(dict(saved, role='A'))
+
+
 def test_inherited_subject_interpretation_uses_only_produced_origin(monkeypatch):
     data = records()
     origin = dict(goal_id='b' * 32, settings_ref=dict(path='/original/settings.json'))
@@ -141,7 +208,8 @@ def test_inherited_subject_interpretation_uses_only_produced_origin(monkeypatch)
 
 
 @pytest.mark.parametrize('inherited', [False, True])
-def test_authority_producer_reuses_selected_sources_and_reads_each_original_once(monkeypatch, inherited):
+@pytest.mark.parametrize('host_review', [False, True])
+def test_authority_producer_reuses_selected_sources_and_reads_each_original_once(monkeypatch, inherited, host_review):
     data = records()
     root = data['root']
     identity = data['identity']
@@ -160,8 +228,18 @@ def test_authority_producer_reuses_selected_sources_and_reads_each_original_once
     parent = dict(owner=parent_owner, job=dict(execution_qualifications=[data['receipt']],
         evidence_return=dict(kind='formal_review_return', review=data['receipt'])))
     reviewer = dict(owner=review_owner, job=dict(step=4, formal_review=data['request_ref']),
-        seal=dict(formal_review={key:value for key,value in data['receipt'].items() if key != 'origin_identity'}))
+        seal=dict(data['seal'], formal_review={key:value for key,value in data['receipt'].items() if key != 'origin_identity'}))
     reads, accepted = [], []
+    identities = []
+    if host_review:
+        actor = dict(complete=True, participants=[['pi_native_session', 'original-reviewer']], reason=None)
+        data['proof']['reviewer'] = actor
+        def participant(root, job, seal, *, source, historical, scope):
+            assert source == review_owner and historical
+            identities.append(source.step)
+            scope.add('mac_pi_host')
+            return actor
+        monkeypatch.setattr(review, 'participants', participant)
 
     def read_original(given_root, reference, *, source=None):
         assert given_root == root
@@ -194,7 +272,10 @@ def test_authority_producer_reuses_selected_sources_and_reads_each_original_once
     monkeypatch.setattr(handoff_state, 'read_sealed', forbidden)
     facts = authority.job_facts(root, data['job'], base=dict(goal_id=data['identity']['goal_id']),
         policy=dict(execution_authority_policy=data['policy']), sources={4: reviewer, 5: parent})
-    assert facts['qualifications'] == [data['receipt']]
+    assert facts['qualifications'] == ([] if host_review else [data['receipt']])
+    assert facts['historical_qualifications'] == [data['receipt']]
+    assert facts['qualified_materials'] == ([] if host_review else [data['material']['path']])
+    assert identities == ([4] if host_review else [])
     assert reads == [data['policy']['contract'], data['receipt'], data['request_ref']]
     assert accepted == [root / 'native-evidence/004/result.json']
 

@@ -194,6 +194,40 @@ def test_fresh_formal_request_gate_is_distinct_from_retained_unsupported_gate(mo
         assert review._request_value('/instance', [subject], {'role': 'A'})['reason'] == 'reviewer_identity_unsupported'
 
 
+@pytest.mark.parametrize('role_override', [False, True])
+def test_retained_host_choice_preserves_unavailable_checks_but_cannot_launch(monkeypatch, role_override):
+    monkeypatch.setattr(sys, 'platform', 'darwin')
+    root = Path('/instance')
+    contract = dict(path='qualification/review-contract.json')
+    frozen = settings(formal_review_policy=dict(contract=contract))
+    role = settings(native_capabilities=dict(complete_native_authorship=True))
+    if role_override:
+        frozen.update(native_backend='codex', role_backends={'A': role})
+    else:
+        frozen.update(role)
+    ref = dict(path='native-evidence/001/formal-review-unavailable.json')
+    failure = dict(requester=dict(step=1))
+    job = dict(step=4, role='A', formal_review_version=1, evidence_return=dict(kind='formal_review_return'),
+        formal_review_choices=dict(launcher_supported=True, unavailable=[ref]))
+    monkeypatch.setattr(configuration_updates, 'for_job', lambda *args: frozen)
+    monkeypatch.setattr(q, '_read', lambda root, reference: review._contract() if reference == contract else failure)
+    monkeypatch.setattr(q, '_ref', lambda root, path: dict(path=str(path.relative_to(root))))
+    monkeypatch.setattr(review, 'unavailable', lambda root, step: failure)
+    monkeypatch.setattr(review, '_subject', lambda *args: dict(producer_step=1))
+    monkeypatch.setattr(review, 'authors', lambda *args: dict(complete=True))
+    review.validate_job(root, job)
+    assert review.choice_constraints(root, job, references=[ref])['launcher_supported'] is False
+    assert review._request_value(root, [], job)['reason'] == 'reviewer_identity_unsupported'
+    with pytest.raises(q.IntegrityError, match='unavailable original'):
+        review.validate_job(root, dict(job, formal_review_choices=dict(launcher_supported=True,
+            unavailable=[dict(ref, path='native-evidence/002/formal-review-unavailable.json')])))
+    for capability in (False, 1):
+        role['native_capabilities']['complete_native_authorship'] = capability
+        with pytest.raises(q.IntegrityError, match='choice constraints'):
+            review.validate_job(root, job)
+    review.validate_job(root, dict(job, formal_review_choices=dict(launcher_supported=False, unavailable=[ref])))
+
+
 def test_capability_or_session_bound_event_alone_never_qualifies_old_receipt(monkeypatch):
     monkeypatch.setattr(sys, 'platform', 'linux')
     outcome, intent, process, work = compact_pi_facts()
@@ -236,14 +270,15 @@ def test_sealed_host_participant_preserves_identity_without_qualification(monkey
     actor = ['pi_native_session', 'sdk-session']
     row, metadata = retained_rows(outcome)
     base = 'native-evidence/001/'
-    row.update(status='known', participant=actor, metadata={'path': base+'metadata.json'})
+    row.update(status='known', participant=actor, metadata={'path': base+'authorship/000.json'})
     row['intent']['path'] = base+'native-intent.json'
     row['outcome']['path'] = base+'native-outcome.json'
     metadata['native_process'] = {'path': base+'native-process.json'}
-    proof = dict(complete=True, participants=[actor], attempts=[row])
+    proof = dict(version=2, complete=True, participants=[actor], attempts=[row],
+        scope='Actual controlled native participants only; arbitrary shell work remains outside this proof.')
     seal = dict(native_authorship={'path': base+'native-authorship.json'},
         job_ref=intent['task_ref'], raw_ref={'path': base+'science-output.json'})
-    loaded = {base+'native-authorship.json': proof, base+'metadata.json': metadata,
+    loaded = {base+'native-authorship.json': proof, base+'authorship/000.json': metadata,
         base+'native-intent.json': intent, base+'native-outcome.json': outcome, base+'native-process.json': process}
     root = Path('/instance')
     source = SimpleNamespace(step=1, inherited=inherited, original_root=str(root), origin_identity={},
@@ -260,8 +295,24 @@ def test_sealed_host_participant_preserves_identity_without_qualification(monkey
             adapter().acquire_participant_session(outcome, intent, work)
         assert review.participants(root, dict(step=1), seal, source=source) == dict(
             complete=False, participants=[actor], reason='native_authorship_unisolated')
-        assert review.participants(root, dict(step=1), seal, source=source, historical=True) == dict(
+        scope = set()
+        assert review.participants(root, dict(step=1), seal, source=source, historical=True, scope=scope) == dict(
             complete=True, participants=[actor], reason=None)
+        assert scope == {'mac_pi_host'}
+        if not inherited:
+            with guarded.context() as interrupted:
+                interrupted.setattr(sys, 'platform', 'darwin')
+                interrupted.setattr(configuration_updates, 'for_job', lambda *a:
+                    settings(native_capabilities=dict(complete_native_authorship=True)))
+                interrupted.setattr(Path, 'resolve', lambda path: path)
+                interrupted.setattr(Path, 'exists', lambda path: str(path.relative_to(root)) in loaded)
+                interrupted.setattr(c, 'regular', lambda path: str(path.relative_to(root)))
+                interrupted.setattr(q, '_save', lambda *args: pytest.fail('Recovery rewrote a frozen receipt'))
+                assert review.capture_participants(root, dict(step=1, role='A')) == seal['native_authorship']
+                proof['participants'] = []
+                with pytest.raises(q.IntegrityError, match='Frozen source receipt changed'):
+                    review.capture_participants(root, dict(step=1, role='A'))
+                proof['participants'] = [actor]
         subject = dict(producer_step=1, material={'path': 'exact-subject'})
         guarded.setattr(review, 'contract', lambda *a: {'path': 'contract'})
         guarded.setattr(review, '_subject', lambda *a: subject)
@@ -273,6 +324,55 @@ def test_sealed_host_participant_preserves_identity_without_qualification(monkey
         metadata['session']['controlled']['transport']['session_id'] = 'borrowed'
         with pytest.raises(q.IntegrityError, match='provider proof'):
             review.participants(root, dict(step=1), seal, source=source, historical=True)
+
+
+@pytest.mark.parametrize('damage', ['missing', 'incomplete'])
+def test_interrupted_host_capture_retains_only_the_reproduced_pi_failure(monkeypatch, damage):
+    root = Path('/instance')
+    record = root/'native-evidence/001'
+    outcome, intent, _, _ = compact_pi_facts()
+    outcome['shared_inputs']['enforcement'] = 'mac_pi_host'
+    outcome['native_permissions'] = dict(enforcement=dict(workspace='mac_pi_host'), effective=dict(workspace='host'))
+    binding = outcome['native_identity']
+    valid = binding.pop('controlled')
+    valid['outcome_sha256'] = digest(pi._outcome_facts(outcome))
+    if damage == 'incomplete':
+        binding['controlled'] = dict(valid, prefix_verified=False)
+    row = dict(attempt=0, status='unsupported', reason='pi_controlled_native_proof_invalid',
+        intent=dict(path='native-evidence/001/native-intent.json'),
+        outcome=dict(path='native-evidence/001/native-outcome.json'))
+    proof = dict(version=2, complete=False, participants=[], attempts=[row],
+        scope='Actual controlled native participants only; arbitrary shell work remains outside this proof.')
+    loaded = {record/'native-authorship.json': proof, record/'native-outcome.json': outcome,
+        record/'native-intent.json': intent}
+    monkeypatch.setattr(sys, 'platform', 'darwin')
+    monkeypatch.setattr(configuration_updates, 'for_job', lambda *a:
+        settings(native_capabilities=dict(complete_native_authorship=True)))
+    monkeypatch.setattr(execution, 'records', lambda *a: [record])
+    monkeypatch.setattr(Path, 'resolve', lambda path: path)
+    monkeypatch.setattr(Path, 'exists', lambda path: path in loaded)
+    monkeypatch.setattr(c, 'regular', lambda path: path)
+    monkeypatch.setattr(c, 'read', lambda path: loaded[path])
+    monkeypatch.setattr(q, '_read', lambda root, ref: loaded[root/ref['path']])
+    monkeypatch.setattr(q, '_ref', lambda root, path: dict(path=str(path.relative_to(root))))
+    monkeypatch.setattr(q, '_save', lambda *args: pytest.fail('Recovery rewrote an unsupported identity'))
+
+    def capture():
+        return review.capture_participants(root, dict(step=1, role='A'))
+
+    assert capture() == dict(path='native-evidence/001/native-authorship.json')
+    assert not proof['complete'] and not proof['participants']
+    row['reason'] = 'another_failure'
+    with pytest.raises(q.IntegrityError, match='Frozen source receipt changed'):
+        capture()
+    row['reason'] = 'pi_controlled_native_proof_invalid'
+    outcome['shared_inputs']['enforcement'] = 'kernel_readonly_mounts'
+    with pytest.raises(q.IntegrityError, match='original host binding'):
+        capture()
+    outcome['shared_inputs']['enforcement'] = 'mac_pi_host'
+    binding['controlled'] = valid
+    with pytest.raises(q.IntegrityError, match='valid native identity'):
+        capture()
 
 
 @pytest.mark.parametrize('inherited', [False, True])
@@ -299,9 +399,15 @@ def test_host_formal_review_validates_the_recorded_verdict_without_granting_a_ne
     originals_by_path = {data['request_ref']['path']: request, data['receipt']['path']: proof,
         data['subject']['producer_seal']['path']: {}}
     seen = []
-    def identities(name, value, historical):
+    def identities(name, value, historical, scope):
         seen.append((name, historical))
-        return value if historical else dict(value, complete=False, reason='native_authorship_unisolated')
+        scope.add('mac_pi_host')
+        return value
+
+    def binding(root, context, original, *, sources):
+        assert context is source and original is request
+        sources[2] = dict(owner=producer, seal={})
+
     with deny_io(monkeypatch) as guarded:
         guarded.setattr(originals, 'source_for_ref', lambda *a: source)
         guarded.setattr(originals, 'dependency', lambda *a, **kw: producer)
@@ -310,11 +416,14 @@ def test_host_formal_review_validates_the_recorded_verdict_without_granting_a_ne
         guarded.setattr(q, '_read', lambda root, ref: originals_by_path[ref['path']])
         guarded.setattr(execution_inputs, '_sealed_material', lambda **kw: None)
         guarded.setattr(review, '_request_original', lambda *a: (source, request))
-        guarded.setattr(review, '_seal_original', lambda *a: (producer, {}))
-        guarded.setattr(review, 'input_binding', lambda *a, **kw: {})
-        guarded.setattr(review, 'authors', lambda *a, historical=False, **kw: identities('authors', author, historical))
-        guarded.setattr(review, '_inherited_participants' if inherited else 'participants',
-            lambda *a, historical=False, **kw: identities('reviewer', reviewer, historical))
+        guarded.setattr(review, '_input_binding', binding)
+        guarded.setattr(q, '_ref', lambda root, path: data['receipt'])
+        guarded.setattr(q, '_save', lambda *args: pytest.fail('Recovery rewrote a frozen receipt'))
+        guarded.setattr(Path, 'exists', lambda path: True)
+        guarded.setattr(review, 'authors', lambda *a, historical, scope, **kw: identities('authors', author, historical, scope))
+        for name in ('_inherited_participants', 'participants'):
+            guarded.setattr(review, name,
+                lambda *a, historical, scope, **kw: identities('reviewer', reviewer, historical, scope))
         def verify():
             if inherited:
                 review.validate_original(source, job, seal, dict(verdict=verdict))
@@ -322,9 +431,26 @@ def test_host_formal_review_validates_the_recorded_verdict_without_granting_a_ne
                 review.validate_seal(root, job, dict(verdict=verdict), seal)
         verify()
         assert sorted(seen) == [('authors', True), ('reviewer', True)]
+        assert review.seal_review(root, job, dict(verdict=verdict), seal) == data['receipt']
         proof['status'] = 'not_qualified' if verdict == 'pass' else 'passed'
         with pytest.raises(q.IntegrityError):
             verify()
+        with pytest.raises(q.IntegrityError):
+            review.seal_review(root, job, dict(verdict=verdict), seal)
+        guarded.setattr(Path, 'exists', lambda path: False)
+        guarded.setattr(q, '_save', lambda root, path, value: value)
+        seen.clear()
+        new = review.seal_review(root, job, dict(verdict=verdict), seal)
+        assert sorted(seen) == [('authors', True), ('reviewer', True)]
+        assert new['authors'] == author and new['reviewer'] == reviewer
+        assert new['verdict'] == verdict and new['independence'] == 'unknown'
+        assert new['status'] == 'not_qualified' and new['ineligibility'] == 'native_authorship_unisolated'
+        originals_by_path[data['receipt']['path']] = new
+        verify()
+        new['status'] = 'passed'
+        with pytest.raises(q.IntegrityError):
+            verify()
+        request['authors'] = dict(author, participants=[['pi_native_session', 'another-author']])
         with pytest.raises(q.IntegrityError, match='subject authors changed'):
             review.seal_review(root, job, dict(verdict='pass'), seal)
 
@@ -334,36 +460,70 @@ def test_direct_pass_reuse_requires_complete_pi_participation(monkeypatch, tmp_p
     from test_authority_fact_consumers import records
     data = records()
     actor = dict(complete=True, participants=[['pi_native_session', 'sdk-session']], reason=None)
-    proof = dict(data['proof'], version=1, authors=dict(participants=[]), reviewer=dict(participants=[]))
+    proof = dict(data['proof'])
     proof[side] = actor
     owner = originals.NodeSource(data['identity'], 4, str(tmp_path), tmp_path)
     selected = dict(owner=owner, job=dict(step=4, formal_review=data['request_ref']),
-        seal=dict(formal_review=data['receipt']), accepted_result={})
-    requests = [dict(owner=owner, reference=data['request_ref'], value=data['request'])]
+        seal=dict(data['seal'], formal_review=data['receipt']), accepted_result=dict(verdict='pass'))
+    requests = [dict(owner=owner, reference=data['request_ref'], value=dict(data['request'], authors=proof['authors']))]
     observed = dict(actor)
-    monkeypatch.setattr(review, 'authors' if side == 'authors' else 'participants', lambda *a, **kw: observed)
+    enforcement = 'kernel_readonly_mounts'
+    def identity(*args, historical, scope, **kwargs):
+        assert historical
+        scope.add(enforcement)
+        return observed
+    monkeypatch.setattr(review, 'authors' if side == 'authors' else 'participants', identity)
     def acquire():
         return review.receipt_facts(tmp_path, data['receipt'], proof=proof, owner=owner,
             base={}, sources=[selected, dict(owner=originals.at_step(owner, 2))], requests=requests)
-    assert acquire()['proof'] == proof
-    observed.update(complete=False, reason='native_authorship_unisolated')
+    assert review.require_review_from_facts(data['subject'], data['receipt'], facts=acquire()) == data['receipt']
+    enforcement = 'mac_pi_host'
+    facts = acquire()
+    assert facts['proof'] == proof and proof['status'] == 'passed'
+    with pytest.raises(ValueError, match='native_authorship_unisolated'):
+        review.require_review_from_facts(data['subject'], data['receipt'], facts=facts)
+    with monkeypatch.context() as direct:
+        direct.setattr(c, 'settings', lambda root: {})
+        direct.setattr(originals, 'node_from_base', lambda root, step, **kw: originals.at_step(owner, step))
+        direct.setattr(originals, 'source_job', lambda source: selected['job'])
+        direct.setattr(originals, 'source_record', lambda source, name: name)
+        direct.setattr(review.handoff_state, '_accepted_marker', lambda *args: None)
+        direct.setattr(c, 'read', lambda name: selected['seal'] if name == 'result-identity.json' else selected['accepted_result'])
+        direct.setattr(q, '_read', lambda root, ref, **kw: proof if ref == data['receipt'] else requests[0]['value'])
+        with pytest.raises(ValueError, match='native_authorship_unisolated'):
+            review.require_review(tmp_path, data['subject'], data['receipt'])
+        from scidiscovery.research_loop import execution_authority
+        payload = SimpleNamespace(local_path=data['material']['source'], size_bytes=data['material']['size_bytes'])
+        alias = dict(path=payload.local_path, size_bytes=payload.size_bytes)
+        direct.setattr(q, '_identity', lambda path: alias)
+        direct.setattr(q, 'execution_payload', lambda root, material: alias)
+        previous = dict(data['job'], execution_qualifications=[data['receipt']])
+        with pytest.raises(ValueError, match='native_authorship_unisolated'):
+            execution_authority._selected_subject(tmp_path, previous, payload)
+    selected['accepted_result']['verdict'] = 'revise'
+    with pytest.raises(q.IntegrityError, match='sealed originals'):
+        acquire()
+    selected['accepted_result']['verdict'] = 'pass'
+    observed.update(participants=[['pi_native_session', 'borrowed']])
     with pytest.raises(q.IntegrityError, match='complete native authorship'):
         acquire()
 
 
 @pytest.mark.parametrize('edge', ['direct', 'compiled_supplied', 'compiled_loaded'])
-def test_pi_pass_reads_supplied_author_chain_without_reopening_accepted_sources(monkeypatch, tmp_path, edge):
+@pytest.mark.parametrize('host_contributor', [False, True])
+def test_pi_pass_reads_supplied_author_chain_without_reopening_accepted_sources(monkeypatch, tmp_path,
+        edge, host_contributor):
     from scidiscovery.research_loop import execution_inputs, handoff_state, material_references
     from test_authority_fact_consumers import records
     data = records()
     owner = originals.NodeSource(data['identity'], 4, str(tmp_path), tmp_path)
     selected = dict(owner=owner, job=dict(step=4, formal_review=data['request_ref']),
-        seal=dict(formal_review=data['receipt']), accepted_result={})
+        seal=dict(data['seal'], formal_review=data['receipt']), accepted_result=dict(verdict='pass'))
     producer = dict(owner=originals.at_step(owner, 2), job=dict(step=2, role='W', material_refs=[],
         direct_refs=[dict(path='inputs/parents/001/conclusion.json')]), seal={})
     contributor = dict(owner=originals.at_step(owner, 1), job=dict(step=1, role='W', material_refs=[]), seal={})
     proof = dict(data['proof'], version=1, authors=dict(complete=True, reason=None,
-        participants=[['pi_native_session', '1'], ['pi_native_session', '2']]), reviewer=dict(participants=[]))
+        participants=[['pi_native_session', '1'], ['pi_native_session', '2']]))
     def forbidden(*a, **kw):
         pytest.fail('Sealed review scope reopened a supplied producer or repeated acceptance')
     for module, name in ((originals, 'source_job'), (originals, 'source_record'),
@@ -404,14 +564,17 @@ def test_pi_pass_reads_supplied_author_chain_without_reopening_accepted_sources(
         monkeypatch.setattr(execution_inputs, 'resolve_native_original', forbidden)
         monkeypatch.setattr(execution_inputs, 'verify_compilation', forbidden)
     seen = []
-    def supplied(root, job, seal, *, source):
+    def supplied(root, job, seal, *, source, historical, scope):
+        assert historical
         seen.append(source.step)
+        if host_contributor and source.step == 1:
+            scope.add('mac_pi_host')
         return dict(complete=True, participants=[['pi_native_session', str(source.step)]], reason=None)
     monkeypatch.setattr(review, 'participants', supplied)
     facts = review.receipt_facts(tmp_path, data['receipt'], proof=proof, owner=owner, base={},
         sources=[selected, producer, contributor],
-        requests=[dict(owner=owner, reference=data['request_ref'], value=data['request'])])
-    assert review.require_review_from_facts(data['subject'], data['receipt'], facts=facts) == data['receipt']
+        requests=[dict(owner=owner, reference=data['request_ref'], value=dict(data['request'], authors=proof['authors']))])
+    assert review.eligible_review_from_facts(data['subject'], data['receipt'], facts=facts) is not host_contributor
     assert seen == [2, 1]
     assert reads == (['native-evidence/001/result-identity.json'] if edge == 'compiled_loaded' else [])
 
@@ -1070,8 +1233,7 @@ print('readonly-formal-a-ok')
     # retained author through shared sealing to exercise actual actor overlap.
     with monkeypatch.context() as self_review:
         self_review.setattr(review, 'participants', lambda *a, **kw: author)
-        self_review.setattr(q, '_save', lambda root, path, value: value)
-        overlap = review.seal_review(root, reviewer_job, json.loads(verdict), reviewer_seal)
+        overlap = review._qualification(root, reviewer_job, json.loads(verdict), reviewer_seal)
     assert overlap['verdict'] == 'pass' and overlap['independence'] == 'overlap' and overlap['status'] == 'not_qualified'
     with pytest.raises(ValueError, match='independent sealed pass'):
         review.require_review_from_facts(proof['subject'], receipt, facts=dict(proof=overlap,

@@ -169,18 +169,19 @@ def _qualification_candidates(job, *, sources):
 
 
 def _qualifications(job, *, candidates):
-    """Accept exact sealed review facts; this consumer never loads originals."""
-    result = []
+    """Compute both exact ordered bindings in one pass over accepted originals."""
+    current, historical = [], []
     bound = [*job['direct_materials'], *[row['material'] for row in job.get('selected_inputs', [])]]
     for item in candidates:
         ref, proof = item['receipt'], item['proof']
-        if proof['subject']['material'] in bound and ref not in result:
+        if proof['subject']['material'] in bound and ref not in historical:
             # Unqualified findings remain scientific evidence, never a grant.
             if proof['status'] == 'passed':
                 facts = item['review']
-                review.require_review_from_facts(facts['subject'], ref, facts=facts)
-                result.append(ref)
-    return result
+                if review.eligible_review_from_facts(facts['subject'], ref, facts=facts):
+                    current.append(ref)
+                historical.append(ref)
+    return current, historical
 
 
 def _job_inputs(job):
@@ -224,7 +225,7 @@ def job_facts(root, job, *, base, policy, sources):
             item['review'] = review.receipt_facts(root, receipt, proof=proof, owner=owner,
                 base=base, sources=review_sources, requests=requests)
         candidates.append(item)
-    facts['qualifications'] = _qualifications(job, candidates=candidates)
+    facts['qualifications'], facts['historical_qualifications'] = _qualifications(job, candidates=candidates)
     facts['qualified_materials'] = [item['proof']['subject']['material']['path'] for item in candidates
         if item['receipt'] in facts['qualifications']]
     return facts
@@ -250,8 +251,10 @@ def validate_job(root, job, *, facts):
         if 'execution_authority' in job or 'execution_qualifications' in job:
             raise q.IntegrityError('Task invented execution authority')
         return
+    # Historical task integrity is separate from admission. New tasks bind
+    # only current passes, and dispatch still requires the selected review.
     if (job.get('execution_authority') != facts['contract']
-            or job.get('execution_qualifications') != facts['qualifications']):
+            or job.get('execution_qualifications') not in (facts['qualifications'], facts['historical_qualifications'])):
         raise q.IntegrityError('Task execution qualifications differ from direct frozen originals')
 
 
