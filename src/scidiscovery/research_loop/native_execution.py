@@ -275,6 +275,10 @@ def prepare_from_facts(root, step, record, work, home, args, *, resume_position,
         executor = mac_input_view.managed_executor(job, settings)
         if executor is None:
             raise e.UnsupportedExecution('Unsupported macOS executor or interpreter')
+        if executor == 'local_execution:command':
+            options = settings.get('native_options') or {}
+            value['experiment_network'] = (options.get('workspace') == 'workspace-write'
+                                           and options.get('network') is True)
         experiment_python = _experiment_python(settings, sys.executable)
         if experiment_python is not None:
             value['experiment_python'] = experiment_python

@@ -7,8 +7,65 @@ from scidiscovery.research_loop import contracts, execution, experiments, mac_co
 from test_mac_local_command import local_case
 
 
+@pytest.mark.parametrize('network', [False, True, None])
+def test_local_bridge_uses_only_frozen_attempt_network(local_case, monkeypatch, network):
+    from scidiscovery.research_loop import backends, native_execution, worker_execution_bridge as bridge
+    from types import SimpleNamespace
+    monkeypatch.setattr(native_execution.sys, 'platform', 'darwin')
+    subject, accepted, _, _ = local_case
+    work = Path(accepted['cwd'])
+    root = work.parents[2]
+    record = execution.origin(root, 1)
+    record.mkdir(parents=True, exist_ok=True)
+    task = dict(path=str(root/'jobs/001.json'))
+    intent = dict(task_ref=task)
+    job = dict(step=1, role='W', experiment_mode='local')
+    executor = 'local_execution:command'
+    base = dict(experiment_mode='local', execution_config=dict(
+        executor=executor, configuration=dict(run_argv=subject.config['run_argv'])),
+        native_options=dict(workspace='workspace-write', network=not network),
+        role_backends={'W': dict(native_options=None if network is None else
+                                 dict(workspace='workspace-write', network=network))})
+    settings = backends.role_settings(base, job=job)
+    native = dict(record=record, intent=intent, task_ref=task,
+                  intent_proof=dict(path=str(record/'native-intent.json')))
+    facts = dict(root=root, work=work, target=work, job=job, native=native, policy=settings)
+    native_execution.prepare_from_facts(root, 1, record, work, root/'home', ['codex'],
+        resume_position=None, job=job, intent=intent, settings=settings, source_facts=facts,
+        selected_code=[], material_sources={}, projection=None)
+    attempt = accepted['native_attempt'] = dict(number=0, execution_key=task)
+    server = SimpleNamespace(record=record, root=root, config_sha256='hash', work=work,
+        configuration=dict(native_attempt=attempt, execution_interface=dict(executor=executor)))
+    monkeypatch.setattr(bridge, '_server', lambda *args: (server, None))
+    monkeypatch.setattr(bridge, '_bridge_process', lambda *args: None)
+    from scidiscovery.research_loop import public_output
+    monkeypatch.setattr(public_output, 'cleaner', lambda root: None)
+    bridge._mac_bridge(work, 'hash', 1, 2)
+    # The fresh bridge must not reopen the permission receipt for each launch.
+    (record/'native-execution-permissions.json').unlink()
+    argv, _, finish = server.launch(subject.config, accepted, accepted['command'], accepted['cwd'])
+    try:
+        assert ('network-outbound' in argv[argv.index('-p')+1]) is (network is True)
+    finally:
+        finish(0, True, True)
+    accepted['native_attempt'] = dict(attempt, number=1)
+    with pytest.raises(experiments.IntegrityError, match='attempt'):
+        server.launch(subject.config, accepted, accepted['command'], accepted['cwd'])
+
+
+@pytest.mark.parametrize('change', [dict(workspace='/other'), dict(native_attempt=dict(number=1)),
+                                    dict(executor='other'), dict(experiment_network=1)])
+def test_local_bridge_rejects_mismatched_or_invalid_grant(tmp_path, change):
+    attempt = dict(number=0)
+    receipt = dict(executor='local_execution:command', native_attempt=attempt,
+                   workspace=str(tmp_path), experiment_network=True)
+    contracts.write(tmp_path/'native-execution-permissions.json', {**receipt, **change})
+    with pytest.raises(experiments.IntegrityError, match='attempt'):
+        mac_command.bind_local_python(tmp_path, tmp_path, attempt)
+
+
 @pytest.fixture
-def alternate_python(local_case, tmp_path, monkeypatch):
+def alternate_python(local_case, tmp_path):
     subject, accepted, _, _ = local_case
     target = tmp_path / 'installation/bin/python3'
     target.parent.mkdir(parents=True)
@@ -21,20 +78,21 @@ def alternate_python(local_case, tmp_path, monkeypatch):
     prefix = tmp_path / 'framework'
     prefix.mkdir()
     record = tmp_path / 'attempt'
-    monkeypatch.setattr(execution, 'record', lambda root, step, number: record)
     contracts.write(record / 'native-execution-permissions.json', dict(
-        native_attempt=accepted['native_attempt'], workspace=accepted['cwd'],
+        executor='local_execution:command', native_attempt=accepted['native_attempt'], workspace=accepted['cwd'],
         experiment_python=dict(run_argv=subject.config['run_argv'], runtime_roots=[str(prefix)])))
-    return subject.config, accepted, launcher, target
+    launch = mac_command.bind_local_python(record, Path(accepted['cwd']), accepted['native_attempt'])
+    return subject.config, accepted, launcher, target, launch
 
 
 def test_selected_launcher_and_target_are_literal_reads(alternate_python):
-    config, accepted, launcher, target = alternate_python
+    config, accepted, launcher, target, launch = alternate_python
     argument = 'quoted $HOME; exit 1'
     accepted['command'].append(argument)
-    argv, _, finish = mac_command.local_python(config, accepted, accepted['command'], accepted['cwd'])
+    argv, _, finish = launch(config, accepted, accepted['command'], accepted['cwd'])
     try:
         env = dict(item.split('=', 1) for item in argv[2:argv.index('/usr/bin/sandbox-exec')])
+        assert 'network-outbound' not in argv[argv.index('-p')+1]
         scratch = Path(env['TMPDIR'])
         assert env['HOME'] == env['XDG_RUNTIME_DIR'] == str(scratch)
         assert scratch.stat().st_mode & 0o777 == 0o700
@@ -60,13 +118,13 @@ def test_selected_launcher_and_target_are_literal_reads(alternate_python):
 
 
 def test_selected_launcher_cannot_read_a_private_target(alternate_python, tmp_path):
-    config, accepted, launcher, _ = alternate_python
+    config, accepted, launcher, _, launch = alternate_python
     private = tmp_path / 'instance/private'
     private.touch(mode=0o700)
     launcher.unlink()
     launcher.symlink_to(private)
     with pytest.raises(experiments.UnsupportedExecution, match='overlaps private controls'):
-        mac_command.local_python(config, accepted, accepted['command'], accepted['cwd'])
+        launch(config, accepted, accepted['command'], accepted['cwd'])
 
 
 def test_view_cleanup_error_preserves_preparation_failure(local_case, monkeypatch):

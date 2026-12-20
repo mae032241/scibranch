@@ -2481,7 +2481,11 @@ def _mac_bridge(work, digest, parent, ready):
                            work, docker_only, None, None)
     if server.config_sha256 != digest:
         raise ValueError('Original macOS bridge configuration changed')
-    server.launch = mac_launcher(server.configuration['execution_interface']['executor'])
+    executor = server.configuration['execution_interface']['executor']
+    server.launch = mac_launcher(executor)
+    if executor == 'local_execution:command':
+        from .mac_command import bind_local_python
+        server.launch = bind_local_python(server.record, server.work, server.configuration['native_attempt'])
     server.diagnostic_clean=public_output.cleaner(server.root)
     _bridge_process(server,initial,int(parent),int(ready))
 

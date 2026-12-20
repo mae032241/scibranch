@@ -1936,7 +1936,7 @@ def run_native(root: Path, step: int, attempt=0):
             turn_input_context=backend.begin_turn_input(root,job,work,attempt,
                 task_ref=intent['task_ref'],base=settings)
             view_sources=shared_input_views.load_source_facts(root,job,work,
-                native=native_facts,policy=settings,context=view_context,
+                native=native_facts,policy=role_settings,context=view_context,
                 include_wake=namespace_launcher is None,author_facts=author_context_facts,
                 material_sources=producer_sources,
                 input_policy=author_context_facts['input_policy'] if author_context_facts is not None else task_policy)

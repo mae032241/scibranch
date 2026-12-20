@@ -177,7 +177,24 @@ def _retained_script(config, accepted, work, command, cwd):
     return run, script, read, views._exact(run / 'artifacts')
 
 
-def local_python(config, accepted, command, cwd):
+def bind_local_python(record, work, attempt):
+    """Acquire one attempt's launch policy in the fresh bridge interpreter."""
+    from functools import partial
+    from . import contracts, experiments
+    path = record / 'native-execution-permissions.json'
+    if not os.path.lexists(path):
+        # Standalone receivers without a native grant have no outbound
+        # network or alternate interpreter authority.
+        return local_python
+    permissions = contracts.read(contracts.regular(path))
+    if (permissions.get('executor') != 'local_execution:command'
+            or permissions.get('native_attempt') != attempt or permissions.get('workspace') != str(work)
+            or type(permissions.get('experiment_network', False)) is not bool):
+        raise experiments.IntegrityError('Local permissions differ from the original native attempt')
+    return partial(local_python, permissions=permissions)
+
+
+def local_python(config, accepted, command, cwd, *, permissions=None):
     """Run only an accepted Python invocation with its own isolated input view."""
     import tempfile
     from . import (code_versions, contracts, experiment_client, experiments, local_experiments,
@@ -194,18 +211,16 @@ def local_python(config, accepted, command, cwd):
             else experiment_client.root_for_configuration(frozen))
     step = config['scope']['step']
     work = views._exact(contracts.workspace(root, step))
+    if permissions is not None and (accepted.get('native_attempt') != permissions['native_attempt']
+                                    or permissions['workspace'] != str(work)):
+        raise experiments.IntegrityError('Local command differs from the original native attempt')
     bindings = mac_input_view.registered_sources(root, work)
     inputs = set(bindings.values())
     if argv[0] == sys.executable:
         libraries = python_environment()
     else:
-        from . import execution
-        attempt = accepted['native_attempt']
-        record = execution.record(root, step, attempt['number'])
-        permissions = contracts.read(contracts.regular(record / 'native-execution-permissions.json'))
-        runtime = permissions['experiment_python']
-        if (permissions['native_attempt'] != attempt or permissions['workspace'] != str(work)
-                or runtime['run_argv'] != argv):
+        runtime = (permissions or {}).get('experiment_python')
+        if not runtime or runtime['run_argv'] != argv:
             raise experiments.IntegrityError('Experiment Python differs from its frozen attempt')
         libraries = python_environment([views._exact(path) for path in runtime['runtime_roots']])
     # A launcher may live outside both prefixes. Preserve the venv spelling
@@ -272,7 +287,8 @@ def local_python(config, accepted, command, cwd):
             raise UnsupportedExecution('Experiment artifacts must be separate from the inputs')
         outputs = ({output / 'project' / name for name in project['outputs']} if project else {output})
         prefix = command_prefix(read={view, *read, work / 'inputs', *inputs, *libraries},
-                                read_files=programs, write={*outputs, scratch}, protected=(), experiment=True)
+                                read_files=programs, write={*outputs, scratch}, protected=(), experiment=True,
+                                network=(permissions or {}).get('experiment_network') is True)
         invocation = [*argv, '-B', '-E', '-s', str(script), *command[len(argv)+1:]]
         argv = ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', f'HOME={scratch}', f'TMPDIR={scratch}',
                 f'XDG_RUNTIME_DIR={scratch}', 'PYTHONDONTWRITEBYTECODE=1', 'LANG=en_US.UTF-8',
