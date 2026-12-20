@@ -10,12 +10,16 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
+        os: [ubuntu-latest]
         python-version: ["3.10", "3.12"]
+        include:
+          - os: macos-latest
+            python-version: "3.12"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -23,6 +27,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - name: System dependencies
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y poppler-utils bubblewrap
       - name: Install packages
         run: |
@@ -32,11 +37,27 @@ jobs:
           python -m pip install -e plugins/tcad_artifact
           python -m pip install -r skills/curve-analysis/requirements.txt -r skills/scientific-paper-evidence/requirements.txt
       - name: Source and process lifecycle tests
+        if: runner.os == 'Linux'
         run: python scripts/run_tests.py --config scripts/test_resources_ci.json --lane functional --per-file --output .test-evidence/ci-functional
+      - name: macOS host and bridge regression tests
+        if: runner.os == 'macOS'
+        run: |
+          python scripts/run_tests.py --config scripts/test_resources_ci.json --lane functional --per-file \
+            --output .test-evidence/ci-macos \
+            tests/operations/test_mac_release.py \
+            tests/research_loop/test_mac_codex_scope.py \
+            tests/research_loop/test_mac_command.py \
+            tests/research_loop/test_mac_group.py \
+            tests/research_loop/test_mac_input_view.py \
+            tests/research_loop/test_mac_instance_archive.py \
+            tests/research_loop/test_mac_local_command.py \
+            tests/research_loop/test_mac_pi_host.py \
+            tests/research_loop/test_local_input_sources.py::test_mac_python_bridge_executes_without_inheriting_host_access \
+            tests/research_loop/test_native_app_server.py::test_mac_codex_symlink_keeps_launcher_and_grants_resolved_target
       - name: Upload test logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: tests-${{ matrix.python-version }}
+          name: tests-${{ matrix.os }}-${{ matrix.python-version }}
           path: .test-evidence/ci-*
           include-hidden-files: true
