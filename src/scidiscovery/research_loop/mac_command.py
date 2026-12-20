@@ -312,6 +312,19 @@ def local_python(config, accepted, command, cwd, *, permissions=None):
             if not python.is_cellar_library(library) or not library.is_file():
                 raise UnsupportedExecution('Selected Python library is unavailable')
             programs.add(library)
+        for name, target in capture.get('runtime_aliases', {}).items():
+            alias, library = Path(name), Path(target)
+            if target not in capture['runtime_files']:
+                raise experiments.IntegrityError('Python library alias has no frozen target')
+            formula_version, opt, directory = python.cellar_paths(library)
+            if (alias.parent not in (library.parent, directory) or alias.suffix != '.dylib'
+                    or alias.resolve() != library):
+                raise experiments.IntegrityError('Python library alias differs from its frozen attempt')
+            if alias.parent == directory:
+                if not opt.is_symlink() or opt.resolve() != formula_version:
+                    raise experiments.IntegrityError('Python formula link differs from its frozen attempt')
+                programs.add(opt)
+            programs.add(alias)
     if any(p in (Path('/'), Path.home()) or root.is_relative_to(p) or p.is_relative_to(root)
            for p in libraries | programs):
         raise UnsupportedExecution('Python runtime overlaps private controls')

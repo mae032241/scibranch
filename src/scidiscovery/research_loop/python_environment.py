@@ -144,6 +144,31 @@ def is_cellar_library(path):
         and parts[2] == 'lib' for cellar in _CELLARS)
 
 
+def cellar_paths(library):
+    """Return the version directory, formula link and equivalent opt library directory."""
+    cellar = next(root for root in _CELLARS if library.is_relative_to(root))
+    formula, version, *rest = library.relative_to(cellar).parts
+    opt = cellar.parent / 'opt' / formula
+    return cellar / formula / version, opt, opt.joinpath(*rest[:-1])
+
+
+def darwin_library_aliases(files):
+    """dyld reports resolved images, but it opens their versioned install names."""
+    aliases = {}
+    for name in files:
+        library = Path(name)
+        version, opt, directory = cellar_paths(library)
+        linked = opt.is_symlink() and opt.resolve() == version
+        if linked:
+            aliases[str(directory / library.name)] = name
+        for path in library.parent.iterdir():
+            if path.suffix == '.dylib' and path.is_symlink() and path.resolve() == library:
+                aliases[str(path)] = name
+                if linked:
+                    aliases[str(directory / path.name)] = name
+    return aliases
+
+
 def _probe(prefix, request, *, deadline, plugin_id):
     """Bound both pipes and lifetime, and stop the probe's entire process group."""
     from scidiscovery.plugin_runtime.collection import _close_session, _exited

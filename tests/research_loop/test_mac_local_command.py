@@ -533,6 +533,13 @@ def test_local_runtime_binds_launcher_and_literal_dylib(local_case, monkeypatch,
     library = cellar / 'openssl/1/lib/libssl.dylib'
     library.parent.mkdir(parents=True)
     library.touch()
+    alias = library.with_name('libssl.1.dylib')
+    alias.symlink_to(library.name)
+    other = library.with_name('unrelated.dylib')
+    other.touch()
+    opt = tmp_path / 'opt/openssl'
+    opt.parent.mkdir()
+    opt.symlink_to('../Cellar/openssl/1')
     monkeypatch.setattr(python, '_CELLARS', (cellar,))
     monkeypatch.setattr(python, 'runtime_roots', lambda _: [sys.base_prefix])
     monkeypatch.setattr(python, 'darwin_runtime_files', lambda *args: [str(library)])
@@ -543,14 +550,20 @@ def test_local_runtime_binds_launcher_and_literal_dylib(local_case, monkeypatch,
         profile = argv[argv.index('-p') + 1]
         parameters = {path: name for name, path in
                       (item[2:].split('=', 1) for item in argv if item.startswith('-D'))}
-        assert f'(literal (param "{parameters[str(library)]}"))' in profile
-        for path in (library, library.parent, cellar):
+        for path in (library, alias, opt, opt / 'lib' / alias.name, opt / 'lib' / library.name):
+            assert f'(literal (param "{parameters[str(path)]}"))' in profile
+        assert str(other) not in parameters
+        for path in (library, library.parent, cellar, opt, opt / 'lib'):
             assert f'(subpath (param "{parameters[str(path)]}"))' not in profile
         scratch = next(item.partition('=')[2] for item in argv if item.startswith('TMPDIR='))
         assert f'(allow network* (subpath (param "{parameters[scratch]}")))' in profile
         assert 'remote tcp' not in profile
     finally:
         finish(0, True, True)
+    alias.unlink()
+    alias.symlink_to(other.name)
+    with pytest.raises(experiments.IntegrityError, match='library alias'):
+        launch(subject.config, accepted, accepted['command'], accepted['cwd'])
     launcher.unlink()
     launcher.symlink_to(sys.executable)
     with pytest.raises(experiments.IntegrityError, match='launcher target'):

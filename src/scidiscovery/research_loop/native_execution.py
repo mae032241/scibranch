@@ -290,10 +290,11 @@ def prepare_from_facts(root, step, record, work, home, args, *, resume_position,
             target = Path(argv[0]).resolve()
             try:
                 files = python_environment.darwin_runtime_files(argv[0], target, experiment_python['runtime_roots'])
-            except PluginConfigurationError as error:
+                aliases = python_environment.darwin_library_aliases(files)
+            except (PluginConfigurationError, OSError) as error:
                 raise e.UnsupportedExecution('Cannot capture Homebrew Python libraries for this native attempt') from error
             value['experiment_python'] = experiment_python
-            value['experiment_runtime'] = dict(launcher_target=str(target), runtime_files=files)
+            value['experiment_runtime'] = dict(launcher_target=str(target), runtime_files=files, runtime_aliases=aliases)
             value['experiment_local_ipc'] = True
             # The bridge must be able to retire a leaked name after group cleanup.
             value['experiment_named_shm'] = find_spec('_posixshmem') is not None
