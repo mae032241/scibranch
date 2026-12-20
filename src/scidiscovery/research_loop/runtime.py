@@ -21,6 +21,7 @@ from . import host_clock
 from . import budget, contracts, execution
 
 _CAPABILITY_CHANNEL = None
+_DARWIN_BIRTH = 'darwin_kinfo_proc_us'
 
 
 def _capability_channel():
@@ -44,7 +45,8 @@ def _capability_channel():
 def process_identity(pid, task_ref, *, session_child=False):
     if sys.platform == "darwin":
         from .darwin_process import snapshot
-        return dict(snapshot(pid, session_child=session_child), boot_id=host_clock.boot_id(), task_ref=task_ref)
+        return dict(snapshot(pid, session_child=session_child), boot_id=host_clock.boot_id(),
+                    start_ticks_source=_DARWIN_BIRTH, task_ref=task_ref)
     # comm may contain spaces and parentheses; fields follow its final ')'.
     fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
     return dict(pid=pid, boot_id=host_clock.boot_id(),
@@ -235,6 +237,17 @@ def _darwin_group_boot_valid(identity, current):
         return False
 
 
+def _replacement_session(original, current):
+    # A new setsid leader cannot occupy the original PGID until that group
+    # is gone. Older receipts may contain observer-adjusted creation times.
+    return (original.get('start_ticks_source') == _DARWIN_BIRTH
+            and _bound_group_identity(current, original['task_ref'])
+            and current.get('start_ticks_source') == _DARWIN_BIRTH
+            and current['boot_id'] == original['boot_id'] and current['pid'] == original['pid']
+            and current.get('state') in ('R', 'S', 'I', 'T')
+            and current['start_ticks'] != original['start_ticks'])
+
+
 def _group_resolution(identity, task_ref):
     """Resolve an invalid or past owner before touching reusable numeric IDs."""
     if not _bound_group_identity(identity, task_ref):
@@ -248,6 +261,13 @@ def _group_resolution(identity, task_ref):
             return 'cleanup_unknown'
         if identity['boot_id'] != current:
             return 'observed_group_cleaned'
+        if identity.get('start_ticks_source') == _DARWIN_BIRTH:
+            try:
+                leader = process_identity(identity['pid'], task_ref)
+            except (OSError, ValueError):
+                return None  # The original group may still have descendants.
+            if _replacement_session(identity, leader):
+                return 'observed_group_cleaned'
     return None
 
 
@@ -256,15 +276,15 @@ def bound_group_stopped(identity, task_ref):
     resolved = _group_resolution(identity, task_ref)
     if resolved is not None:
         return resolved == 'observed_group_cleaned'
-    if process_matches(identity,task_ref):
-        return False
     if sys.platform == 'darwin':
         from .darwin_process import group_absent
+        if identity.get('start_ticks_source') != _DARWIN_BIRTH and process_matches(identity,task_ref):
+            return False
         try:
             return group_absent(identity['pgid'])
         except (OSError, ValueError):
             return False
-    return not _observed_group_members(identity)
+    return not process_matches(identity,task_ref) and not _observed_group_members(identity)
 
 
 def probe_interruption(record, binding, *, current_boot):
@@ -295,6 +315,7 @@ def probe_owned_processes(receipts, binding, *, current_boot):
     if not isinstance(receipts,dict) or not receipts:
         return dict(status='unknown',reason='original_process_receipt_unavailable')
     observed={}
+    replaced = set()
     for name,identity in receipts.items():
         if (not _bound_group_identity(identity,binding)
                 or sys.platform == 'darwin' and not _darwin_group_boot_valid(identity, current_boot)):
@@ -317,6 +338,8 @@ def probe_owned_processes(receipts, binding, *, current_boot):
                 for key in ('pid','start_ticks','pgid','sid','ppid')):
             return dict(status='unknown',reason='original_process_probe_invalid')
         observed[name]=('zombie' if current['state']=='Z' else 'dead') if same else 'reused'
+        if sys.platform == 'darwin' and _replacement_session(identity, current):
+            replaced.add(name)
     if len({identity['boot_id'] for identity in receipts.values()}) != 1:
         return dict(status='unknown',reason='original_process_boots_disagree')
     # A reboot positively excludes all processes from that boot. Same-boot
@@ -325,7 +348,7 @@ def probe_owned_processes(receipts, binding, *, current_boot):
     if same_boot and sys.platform == 'darwin':
         from .darwin_process import group_absent
         try:
-            if not all(group_absent(identity['pgid']) for identity in receipts.values()):
+            if not all(group_absent(identity['pgid']) for name, identity in receipts.items() if name not in replaced):
                 return dict(status='unknown',reason='original_group_members_remain')
         except (OSError, ValueError):
             return dict(status='unknown',reason='original_group_probe_unavailable')

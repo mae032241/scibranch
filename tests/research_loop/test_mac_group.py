@@ -5,6 +5,57 @@ import pytest
 from scidiscovery.research_loop import budget, runtime
 
 
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin detached session reuse')
+@pytest.mark.parametrize('case', ['later', 'earlier', 'legacy', 'unrecognized', 'other_group',
+                                  'other_session', 'zombie', 'same', 'denied', 'partial'])
+def test_reuse_requires_live_replacement_session_not_just_a_different_birth(monkeypatch, case):
+    from scidiscovery.research_loop import darwin_process as dp
+
+    boot = 'bc834bf0-8874-43a1-9ded-8d3bdd17b154'
+    monkeypatch.setattr(runtime.host_clock, 'boot_id', lambda: boot)
+    facts = dict(pid=42, pgid=42, sid=42, ppid=2, start_ticks=100, state='S')
+    monkeypatch.setattr(dp, 'snapshot', lambda pid, **kw: facts.copy())
+    owner = runtime.process_identity(42, 'operation')
+    if case == 'legacy':
+        owner.pop('start_ticks_source', None)
+    if case == 'unrecognized':
+        owner['start_ticks_source'] = 'different-clock'
+    facts.update(start_ticks=50 if case == 'earlier' else 200)
+    if case == 'same':
+        facts['start_ticks'] = 100
+    if case == 'other_group':
+        facts['pgid'] = 43
+    if case == 'other_session':
+        facts['sid'] = 43
+    if case == 'zombie':
+        facts['state'] = 'Z'
+    if case == 'partial':
+        facts.pop('ppid')
+    if case == 'denied':
+        def denied(*args, **kwargs):
+            raise PermissionError
+        monkeypatch.setattr(dp, 'snapshot', denied)
+    replaced = case in {'earlier', 'later'}
+    def forbidden(*args):
+        pytest.fail('must not signal a replacement or scan its members')
+    monkeypatch.setattr(runtime.os, 'kill', forbidden)
+    monkeypatch.setattr(runtime.os, 'killpg', forbidden)
+    monkeypatch.setattr(dp, 'group_absent', lambda pgid: False)
+    assert runtime.bound_group_stopped(owner, 'operation') is replaced
+    assert budget._delivery_group_live(owner) is not replaced
+    proof = runtime.probe_owned_processes({'runner': owner}, 'operation', current_boot=boot)
+    if replaced:
+        assert proof['status'] == 'stopped' and proof['observed'] == {'runner': 'reused'}
+        monkeypatch.setattr(runtime, '_observed_group_members', forbidden)
+        assert runtime.cleanup_owned_group(owner) == 'observed_group_cleaned'
+        assert runtime.stop_bound_group(owner, 'operation') == 'observed_group_cleaned'
+        missing = dict(owner, pid=43, pgid=43, sid=43)
+        assert runtime.probe_owned_processes({'runner': owner, 'native': missing},
+            'operation', current_boot=boot)['status'] == 'unknown'
+    else:
+        assert proof['status'] == ('running' if case == 'same' else 'unknown')
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin group probe")
 @pytest.mark.parametrize('absent', [True, False, None])
 def test_darwin_delivery_recovery_requires_positive_absence(monkeypatch, absent):
