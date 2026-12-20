@@ -1,4 +1,5 @@
 """Mutable observations and retained scientific originals have distinct custody."""
+import os
 from pathlib import Path
 
 import pytest
@@ -49,7 +50,6 @@ def test_unchanged_metadata_reuses_one_original_across_three_nodes(scene,tmp_pat
 
 @pytest.mark.parametrize('change',['in_place','atomic_replace'])
 def test_changed_metadata_gets_new_original_and_keeps_old_bytes(scene,tmp_path,monkeypatch,change):
-    import os
     from scidiscovery.research_loop import shared_originals
     metadata_observer(scene,tmp_path)
     live=scene/'fact.json';live.write_bytes(b'first')
@@ -79,6 +79,14 @@ def test_changed_metadata_gets_new_original_and_keeps_old_bytes(scene,tmp_path,m
     for proof in (first,second):history._validate_proof(scene,proof)
 
 
+def _rewrite_retained(scene, proof):
+    retained = scene / proof['snapshot']
+    retained.chmod(0o600)
+    retained.write_bytes(b'other')
+    # Same-size in-place writes can share a timestamp on a coarse clock.
+    os.utime(retained, ns=(retained.stat().st_atime_ns, proof['file_stat'][3] + 1_000_000_000))
+
+
 def test_capture_rejects_corrupt_original_before_reusing_unchanged_metadata(scene,tmp_path,monkeypatch):
     from scidiscovery.research_loop import accepted_budget,execution,shared_originals
     metadata_observer(scene,tmp_path)
@@ -89,7 +97,7 @@ def test_capture_rejects_corrupt_original_before_reusing_unchanged_metadata(scen
     c.write(execution.raw(scene,2),dict(summary='Unsealed component observation'))
     inventory=c.CurrentInventory(scene,job,execution.origin(scene,2),0,[],{},
         policy=c.settings(scene),head=accepted_budget.read(scene))
-    retained=scene/proof['snapshot'];retained.chmod(0o600);retained.write_bytes(b'other')
+    _rewrite_retained(scene, proof)
     def no_copy(*args,**kwargs):
         raise AssertionError('A damaged retained original must not be replaced by a fresh copy')
     monkeypatch.setattr(shared_originals,'retain',no_copy)
@@ -105,8 +113,7 @@ def test_small_live_original_survives_same_size_atomic_replacement(scene):
     history._validate_proof(scene,proof)
     assert proof['snapshot']!='live.json'
     assert (scene/proof['snapshot']).read_bytes()==b'first'
-    retained=scene/proof['snapshot']
-    retained.chmod(0o600);retained.write_bytes(b'other')
+    _rewrite_retained(scene, proof)
     with pytest.raises(history.ObserverIntegrityError,match='Archived observer original changed'):
         history._validate_proof(scene,proof)
 

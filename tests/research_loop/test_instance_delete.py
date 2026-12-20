@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from scidiscovery.research_loop import (accepted_budget, budget, contracts as c, controller,
+from scidiscovery.research_loop import (accepted_budget, atomic_files, budget, contracts as c, controller,
     fork_service, fork_sources, instance_archive as archive, instance_delete as deletion,
     instance_owner as owner, protocol, runtime)
 from test_history_handoff import finish
@@ -751,6 +751,41 @@ def test_mounted_target_or_descendant_rejects_before_retirement(instance, monkey
     assert not (instance / owner.RETIREMENT).exists()
 
 
+def _guard_disposal_modes(monkeypatch):
+    # Publishing deletion records sets permissions on fresh temporary files.
+    # Permissions on existing inodes may change only for directories.
+    chmod, fchmod = os.chmod, os.fchmod
+    temporary = atomic_files._temporary
+    outputs = set()
+
+    @contextmanager
+    def track_output(path):
+        with temporary(path) as (name, output):
+            fd = output.fileno()
+            outputs.add(fd)
+            try:
+                yield name, output
+            finally:
+                outputs.remove(fd)
+
+    def directory_chmod(path, mode, **options):
+        info = os.stat(path, dir_fd=options.get('dir_fd'), follow_symlinks=False)
+        assert stat.S_ISDIR(info.st_mode), 'Disposal attempted chmod on a shared regular inode'
+        return chmod(path, mode, **options)
+
+    def guarded_fchmod(fd, mode):
+        info = os.fstat(fd)
+        if fd in outputs:
+            assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+        else:
+            assert stat.S_ISDIR(info.st_mode), 'Disposal attempted fchmod on a shared regular inode'
+        return fchmod(fd, mode)
+
+    monkeypatch.setattr(atomic_files, '_temporary', track_output)
+    monkeypatch.setattr(os, 'chmod', directory_chmod)
+    monkeypatch.setattr(os, 'fchmod', guarded_fchmod)
+
+
 @pytest.mark.parametrize('directory_mode', [0o500, 0o555])
 def test_readonly_directory_cleanup_never_changes_shared_regular_inode(instance, tmp_path, monkeypatch, directory_mode):
     directory = instance / 'private-readonly/nested'
@@ -763,20 +798,7 @@ def test_readonly_directory_cleanup_never_changes_shared_regular_inode(instance,
     directory.chmod(directory_mode)
     directory.parent.chmod(directory_mode)
     before = survivor.stat()
-    chmod = os.chmod
-    fchmod = os.fchmod
-
-    def directory_chmod(path, mode, **options):
-        info = os.stat(path, dir_fd=options.get('dir_fd'), follow_symlinks=False)
-        assert stat.S_ISDIR(info.st_mode), 'Disposal attempted chmod on a shared regular inode'
-        return chmod(path, mode, **options)
-
-    def directory_fchmod(fd, mode):
-        assert stat.S_ISDIR(os.fstat(fd).st_mode), 'Disposal attempted fchmod on a shared regular inode'
-        return fchmod(fd, mode)
-
-    monkeypatch.setattr(os, 'chmod', directory_chmod)
-    monkeypatch.setattr(os, 'fchmod', directory_fchmod)
+    _guard_disposal_modes(monkeypatch)
     request = _request(instance)
     with pytest.raises(deletion.DeleteError):
         deletion.delete_instance(instance, **dict(request, settings_ref=dict(path='/fixture/settings.json')))
@@ -1077,7 +1099,6 @@ def test_delete_removes_own_git_and_exports_without_reading_external_inputs_or_n
         source.unlink()
     request = _request(instance)
     open_file, scandir = Path.open, os.scandir
-    chmod, fchmod = os.chmod, os.fchmod
 
     def guarded_open(path, *args, **options):
         assert path not in {source, sentinel}, 'Deletion read an external scientific body'
@@ -1088,19 +1109,10 @@ def test_delete_removes_own_git_and_exports_without_reading_external_inputs_or_n
             assert Path(path) not in {tmp_path, neighbor}, 'Deletion searched outside its selected instance'
         return scandir(path)
 
-    def directory_chmod(path, mode, **options):
-        assert stat.S_ISDIR(os.stat(path, dir_fd=options.get('dir_fd'), follow_symlinks=False).st_mode)
-        return chmod(path, mode, **options)
-
-    def directory_fchmod(descriptor, mode):
-        assert stat.S_ISDIR(os.fstat(descriptor).st_mode)
-        return fchmod(descriptor, mode)
-
     with monkeypatch.context() as patch:
         patch.setattr(Path, 'open', guarded_open)
         patch.setattr(os, 'scandir', guarded_scandir)
-        patch.setattr(os, 'chmod', directory_chmod)
-        patch.setattr(os, 'fchmod', directory_fchmod)
+        _guard_disposal_modes(patch)
         result = deletion.delete_instance(instance, **request)
         assert deletion.delete_instance(instance, **request) == result
     assert result['status'] == 'instance_deleted'

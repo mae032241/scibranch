@@ -31,7 +31,11 @@ def test_isolated_host_uses_only_selected_thin_package(tmp_path, monkeypatch):
 def test_local_bridge_uses_only_frozen_attempt_network(local_case, monkeypatch, network):
     from scidiscovery.research_loop import backends, native_execution, python_environment, worker_execution_bridge as bridge
     from types import SimpleNamespace
-    monkeypatch.setattr(native_execution.sys, 'platform', 'darwin')
+    # Only preparation selects the macOS permissions branch. Keep actual
+    # filesystem sync and shared-memory operations on the test host's OS.
+    host = native_execution.sys
+    monkeypatch.setattr(native_execution, 'sys', SimpleNamespace(
+        platform='darwin', executable=host.executable, prefix=host.prefix, base_prefix=host.base_prefix))
     monkeypatch.setattr(python_environment, 'darwin_runtime_files', lambda *args: [])
     subject, accepted, _, _ = local_case
     work = Path(accepted['cwd'])
