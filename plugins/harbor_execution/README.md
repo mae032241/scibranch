@@ -393,6 +393,10 @@ qualification or a scientific/model-to-verifier end-to-end result.
 
 ### macOS host checks
 
+Use native `linux/arm64` work and grading images on Apple Silicon.
+Harbor runs under `linux/amd64` translation on macOS are unsupported.
+Run amd64-only tasks on a native amd64 Linux host.
+
 Install the optional Harbor dependency in the SciBranch environment. Use a
 writable native login directory and select the local Colima Docker context.
 Linux supervisors adopt orphaned descendants. macOS supervisors track observed

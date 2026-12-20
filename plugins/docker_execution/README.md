@@ -2,6 +2,10 @@
 
 Install this plugin to run SciDiscovery experiments in an already-running Docker container. SciDiscovery freezes the Worker's code on the host, copies it into a per-call scratch directory in the selected container, and retains the results on the host. The Assessor reviews those retained originals. The operator owns the container lifecycle and its scientific dependencies.
 
+On macOS, use a native container image. On Apple Silicon, select
+`linux/arm64`. Running `linux/amd64` under translation on macOS is
+unsupported. If a task requires amd64, use a native amd64 Linux host.
+
 ## Install
 
 From the checkout, with a [prepared host Python environment](../../docs/INSTALL.md):
@@ -56,8 +60,8 @@ values. The runner receives its own boot ID and Linux uptime plus the host
 allowance remaining after sampling. Independent suspension or drift can
 separate these clocks after dispatch. Collection uses the original host
 clock. A protected Python probe terminated by SIGSYS reports `probe_sigsys`.
-Check syscall and seccomp support on the original runtime, particularly
-for translated amd64 images. The runner never retries without protection.
+Check syscall and seccomp support on the original runtime. The runner
+never retries without protection.
 If Linux rejects `PR_SET_CHILD_SUBREAPER`, the Python runner reports
 `subreaper_unavailable` before starting the entry script. The original
 call retains empty output streams and a failed receipt with no child exit

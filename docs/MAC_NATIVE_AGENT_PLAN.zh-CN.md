@@ -180,6 +180,8 @@ M3 验收覆盖明确声明权限的 external W 子集。保留原 CODEX_HOME，
 
 #### M5 本机 Worker 与 Colima
 
+macOS 不支持转译执行 `linux/amd64` 镜像。Apple Silicon 上的 Docker 实验、Harbor 工作容器和评分容器均使用原生 `linux/arm64` 镜像。仅提供 amd64 镜像的任务应安排在原生 amd64 Linux 主机上。已提交的调用按原回执对账，禁止自动换架构重跑。
+
 在 macOS 上保留本机 Agent 和主控，用现有 `docker_execution:experiment` 插件运行科学代码。M5 首先覆盖明确配置的普通 Worker，保留原生 Linux 路径。后续本机 Python 执行范围见 M7。
 
 1. 操作者指定运行中的容器完整 ID、解释器和独立临时根。容器的生命周期、资源限制、只读输入和网络策略由操作者管理。配置示例见 [Docker 执行器](../plugins/docker_execution/README.md)。跨系统使用默认剩余时间预算，不把 Mac 的启动 UUID 当作 Linux 容器的启动 UUID。
