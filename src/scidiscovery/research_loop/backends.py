@@ -494,10 +494,11 @@ def selected(settings, *, schema_transport=None, role=None, job=None):
 
 def _toml(value):
     if isinstance(value,dict):
-        return '{'+','.join(json.dumps(k)+'='+_toml(v) for k,v in value.items())+'}'
+        return '{'+','.join(_toml(k)+'='+_toml(v) for k,v in value.items())+'}'
     if isinstance(value,(list,tuple)):
         return '['+','.join(_toml(item) for item in value)+']'
-    return json.dumps(value, ensure_ascii=False)
+    # JSON's ASCII-only form emits surrogate pairs, which TOML rejects.
+    return json.dumps(value, ensure_ascii=False).replace('\x7f', '\\u007f')
 
 
 def _usage(value):
@@ -978,14 +979,14 @@ class Codex(Backend):
         configs = []
         for field,key in (('reasoning_effort','model_reasoning_effort'),('service_tier','service_tier')):
             if profile.get(field) is not None:
-                configs.extend(['-c',key+'='+json.dumps(profile[field])])
+                configs.extend(['-c',key+'='+_toml(profile[field])])
         args = [*self.launcher,'exec','--json','--output-last-message',str(pending),
                 '--model',profile['model'],*configs,'--sandbox',(self.options or {}).get('workspace','workspace-write'),'-C',str(work),'-']
         if self.standard or self.options is not None:
             extra = ['--skip-git-repo-check',
                      '-c','project_doc_max_bytes=0','-c','features.multi_agent='+str((self.options or {}).get('subagents',False)).lower(),
                      '-c','features.fast_mode='+str((self.options or {}).get('features',{}).get('fast_mode',False)).lower(),
-                     '-c','approval_policy="never"','-c','developer_instructions='+json.dumps(instruction)]
+                     '-c','approval_policy="never"','-c','developer_instructions='+_toml(instruction)]
             if self.active_schema_transport=='native_flag':extra.extend(['--output-schema',str(schema)])
             if self.options is not None:
                 # Framework settings are one declaration; auth remains in the
@@ -1009,7 +1010,7 @@ class Codex(Backend):
         # environment. Bind only PATH; the declared access policy is unchanged.
         if not self.standard and self.options is None:return args
         position=len(self.launcher)+1
-        extra=['-c','shell_environment_policy.set.PATH='+json.dumps(path)]
+        extra=['-c','shell_environment_policy.set.PATH='+_toml(path)]
         if launcher is not None:
             args=self._experiment_tool_registration(args, launcher=launcher,
                 review_probe=review_probe,extract_probe=extract_probe,
@@ -1141,7 +1142,7 @@ class Codex(Backend):
                     continue
                 configs.extend(['-c',args[index+1]])
         for flag,key in (('--sandbox','sandbox_mode'),('--model','model')):
-            if flag in args:configs.extend(['-c',key+'='+json.dumps(args[args.index(flag)+1])])
+            if flag in args:configs.extend(['-c',key+'='+_toml(args[args.index(flag)+1])])
         # app-server does not accept exec's --ignore-user-config flag. The
         # metadata-only namespace applies its equivalent exact file overlay.
         return [*self.launcher,'-C',str(work),*configs,'app-server','--stdio']

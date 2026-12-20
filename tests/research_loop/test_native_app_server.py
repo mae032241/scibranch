@@ -695,7 +695,7 @@ def test_codex_same_thread_role_bytes_and_current_turn_scope(tmp_path,route,delt
         if intent:args,_=backend.resume(args,dict(model='fixture'),work,work/'result',schema_path,dict(thread_id='thread-one'))
         declaration=rpc.invocation(args)
         assert declaration['config']['developer_instructions']==instruction
-        assert declaration['command'].count('developer_instructions='+json.dumps(instruction))==1
+        assert declaration['command'].count('developer_instructions='+json.dumps(instruction, ensure_ascii=False))==1
         sent=[]
         transport=rpc.Transport(declaration,emit=lambda event:None,send=sent.append)
         transport.receive(dict(id=1,result={}),prompt)
@@ -1988,24 +1988,26 @@ def test_mac_codex_symlink_keeps_launcher_and_grants_resolved_target(tmp_path, m
     plan = access_plan.AccessPlan((), None, (work / 'work',), (), ())
     monkeypatch.setattr(mac_input_view, 'task_view', lambda *a, **kw: nullcontext((plan, ())))
     context = Deadline(10)
+    probes = []
+
+    def inventory(argv, directory, env, *, method, **kwargs):
+        assert env['CODEX_HOME'] == str(home) and directory == work
+        probes.append((argv[0], method))
+        if method == 'skills/list':
+            return dict(data=[dict(cwd=str(work), errors=[], skills=[])])
+        if method == 'hooks/list':
+            from test_budget_notice import hook_metadata
+            return hook_metadata(work, declared=budget_notice.definition(work, 0))
+        return dict(config=dict(mcp_servers={}))
+
+    monkeypatch.setattr(budget_notice, '_metadata_request', inventory)
     facts = mac_codex.launch_facts(backend, dict(root=root, work=work, job={}, native={}),
                                    home=home, args=args, code_mounts=[], context=context)
     if legacy:
         command = backend.wrap_launch(args, facts)
+        assert probes == [(str(launcher), 'skills/list')]
     else:
         backend.stage_notice(work)
-        probes = []
-
-        def inventory(argv, directory, env, *, method, **kwargs):
-            probes.append((argv[0], method))
-            if method == 'skills/list':
-                return dict(data=[dict(cwd=str(work), errors=[], skills=[])])
-            if method == 'hooks/list':
-                from test_budget_notice import hook_metadata
-                return hook_metadata(work, declared=budget_notice.definition(work, 0))
-            return dict(config=dict(mcp_servers={}))
-
-        monkeypatch.setattr(budget_notice, '_metadata_request', inventory)
         command, _ = backend.prepare_launch(args, work, 0, {}, facts, context)
         assert probes == [(str(launcher), method) for method in ('config/read', 'skills/list', 'hooks/list')]
         command = command[command.index('--')+1:]

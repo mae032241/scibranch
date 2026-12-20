@@ -15,6 +15,7 @@ from .native_app_server import NATIVE_PROFILE as PROFILE
 
 def permission_flags(work, targets, plan, *, executable, network, skills=()):
     """Serialize exact grants only. No user configuration or shell interpolation."""
+    from .backends import _toml
     work = views._exact(work)
     binary = views._exact(executable)
     if type(network) is not bool or not stat.S_ISREG(binary.stat().st_mode):
@@ -35,9 +36,8 @@ def permission_flags(work, targets, plan, *, executable, network, skills=()):
         rules[str(work / '.agents')] = 'deny'
     if any(any(char in key for char in '*?[]') for key in rules):
         raise UnsupportedExecution('Permission paths must be literal')
-    table = ','.join(json.dumps(key, ensure_ascii=False)+'='+json.dumps(value)
-                     for key, value in sorted(rules.items()))
-    return ['-c', f'permissions.{PROFILE}.filesystem={{{table}}}',
+    table = _toml(dict(sorted(rules.items())))
+    return ['-c', f'permissions.{PROFILE}.filesystem={table}',
             '-c', f'permissions.{PROFILE}.network.enabled={json.dumps(network)}',
             '-c', 'default_permissions='+json.dumps(PROFILE)]
 
@@ -50,19 +50,18 @@ def prepare(sources, *, code_mounts, options, executable, context=None, skills=(
         raise UnsupportedExecution('Codex skills differ from the assigned task')
     if options['workspace'] == 'read-only' and options['network']:
         raise UnsupportedExecution('Unsupported read-only Codex network policy')
+    runtime = set()
+    if sources['native'].get('experiment_launcher') is not None:
+        # The Docker CLI and its socket remain with the host bridge.
+        runtime = {Path(sys.base_prefix).resolve(), *views.experiment_import_roots()}
+        if any(p in (Path('/'), Path.home()) or sources['root'].is_relative_to(p)
+               or p.is_relative_to(sources['root']) for p in runtime):
+            raise UnsupportedExecution('The exp runtime overlaps the private instance')
+    extra = (*sorted(runtime), *(Path(row['path']).parent for row in skills))
     with mac_input_view.task_view(sources, code_mounts=code_mounts, options=options,
+                                  runtime_targets=(*extra, executable), codex_home=home,
                                   context=context) as (plan, targets):
-        if sources['native'].get('experiment_launcher') is not None:
-            # The thin exp client needs the interpreter and installed package.
-            # The Docker CLI and its socket remain with the host bridge.
-            runtime = {Path(sys.base_prefix).resolve(), *views.experiment_import_roots()}
-            if any(p in (Path('/'), Path.home()) or sources['root'].is_relative_to(p)
-                   or p.is_relative_to(sources['root']) for p in runtime):
-                raise UnsupportedExecution('The exp runtime overlaps the private instance')
-            targets = (*targets, *sorted(runtime))
-        targets = (*targets, *(Path(row['path']).parent for row in skills))
-        plan = mac_input_view.additional_writes(plan, sources, targets, options, context, codex_home=home)
-        return permission_flags(sources['work'], targets, plan, executable=executable,
+        return permission_flags(sources['work'], (*targets, *extra), plan, executable=executable,
                                 network=options['network'], skills=skills)
 
 
@@ -86,8 +85,7 @@ def profile_command(args, flags, executable):
             index += 1
             result.append(args[index])
         index += 1
-    native_app_server.invocation(result)
-    return result
+    return result, native_app_server.invocation(result)['command']
 
 
 def _check_home(home):
@@ -103,11 +101,12 @@ def _check_home(home):
             settings = tomllib.load(stream)
     except (ValueError, RecursionError):
         raise UnsupportedExecution('Invalid Codex config.toml') from None
-    supported = {'model', 'approval_policy', 'sandbox_mode', 'sandbox_workspace_write', 'notify',
+    supported = {'model', 'model_reasoning_effort', 'approval_policy', 'sandbox_mode', 'sandbox_workspace_write', 'notify',
                  'mcp_servers', 'plugins', 'marketplaces', 'projects', 'service_tier', 'tui', 'notice',
                  'features'}
     features = settings.get('features', {})
     if (settings.keys() - supported or not isinstance(features, dict)
+            or settings.get('sandbox_mode') not in (None, 'workspace-write', 'read-only')
             or features.keys() - {'apps', 'plugins', 'multi_agent', 'fast_mode'}):
         raise UnsupportedExecution('Unsupported inherited settings in Codex config.toml')
 
@@ -203,8 +202,16 @@ def launch_facts(backend, sources, *, home, args, code_mounts, context):
                     executable=binary.resolve(strict=True), context=context, home=home)
     if legacy:
         try:
+            from . import turn_input
+            command, inventory = profile_command(args, flags, binary)
+            # Retained exec has no hook preflight. Inspect the same CLI and
+            # workspace before returning an executable command, even with no
+            # requested skills. This RPC starts neither a thread nor a turn.
+            env = dict(os.environ, CODEX_HOME=str(home))
+            env.pop(turn_input.ENV, None)
+            _check_skills(inventory, sources['work'], env, skills, min(15, context.remaining_seconds()))
             return dict(enforcement='mac_codex_exec', release_view=mac_input_view.retire,
-                        command=profile_command(args, flags, binary))
+                        command=command)
         except BaseException:
             mac_input_view.retire(sources['root'], sources['work'])
             raise
@@ -228,7 +235,7 @@ def report_preflight(diagnostic, error):
 
 def launch(backend, args, work, attempt, env, facts, context, *, diagnostic=None):
     """Require the verified hook transport. Never fall through to bare exec."""
-    from . import budget_notice, native_app_server, turn_input
+    from . import budget_notice, turn_input
     from .backends import _verify_budget_helper
     _check_home(facts['home'])
     binary = facts['binary']
@@ -236,10 +243,9 @@ def launch(backend, args, work, attempt, env, facts, context, *, diagnostic=None
     env['CODEX_HOME'] = str(facts['home'])
     env.pop(turn_input.ENV, None)
     _verify_budget_helper(work)
-    scoped = profile_command(args, facts['flags'], binary)
+    scoped, probe = profile_command(args, facts['flags'], binary)
     # The probe never starts a thread. The final server independently checks
     # its own configuration before either thread/start or thread/resume.
-    probe = native_app_server.invocation(scoped)['command']
     config = budget_notice.read_config(probe, work, env, timeout=min(15, context.remaining_seconds()))
     scoped[2:2] = _disable_services(config)
     hooks = budget_notice.definition(work, attempt)

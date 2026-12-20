@@ -68,6 +68,10 @@ def _source_id(path):
     info = views._exact(path).lstat()
     if stat.S_ISDIR(info.st_mode):
         return [info.st_dev, info.st_ino]
+    return _file_id(info)
+
+
+def _file_id(info):
     if not stat.S_ISREG(info.st_mode):
         raise ValueError('Input source must be an ordinary file or directory')
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
@@ -244,36 +248,66 @@ def _index_files(directory, context):
             yield path
 
 
+def _load_indexes(store, prefix, context, *, allow_shared=False):
+    record = contracts.read(contracts.regular(views._exact(store / 'index.json')))
+    actual = {}
+    for path in _index_files(store, context):
+        info = path.lstat()
+        if not allow_shared and info.st_nlink != 1:
+            raise ValueError('Frozen history index has a hard link')
+        actual[str(path.relative_to(store))] = _file_id(info)
+    if record != dict(prefix=prefix, files=actual):
+        raise ValueError('Frozen history indexes changed')
+    return actual
+
+
+def _copy_indexes(store, prefix, source, files, context):
+    """Publish independent read-only inodes, including across volumes."""
+    store.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=store.parent) as temporary:
+        stage = Path(temporary)
+        frozen = {}
+        for name, identity in files:
+            target = stage / name
+            atomic_files.copy_original(source / name, target, size_bytes=identity[2], context=context)
+            frozen[name] = _source_id(target)
+        record = dict(prefix=prefix, files=frozen)
+        atomic_files.publish_bytes(stage / 'index.json', json.dumps(record, sort_keys=True).encode())
+        atomic_files.rename_exclusive(stage, store)
+        fsync_directory(store.parent)
+    return frozen
+
+
 def _frozen_indexes(root, work, prefix, public, context):
     """Pin index generations under the same ledger lock as the publisher."""
     from . import accepted_budget, budget
-    store = views._exact(views._binding(root, work).parent / 'mac-history')
-    if not store.exists():
+    parent = views._binding(root, work).parent
+    store = views._exact(parent / 'mac-history-v2')
+    legacy = parent / 'mac-history'
+    if store.exists():
+        files = _load_indexes(store, prefix, context)
+    elif os.path.lexists(legacy):
+        # Never retarget a live registration or replace its original receipt.
+        # A retired legacy view may be the only copy of a non-head generation.
+        registration = views._exact(parent / 'mac-inputs')
+        active = os.path.lexists(registration / 'ready') and not os.path.lexists(registration / 'retiring')
+        files = _load_indexes(views._exact(legacy), prefix, context, allow_shared=not active)
+        if active:
+            store = legacy
+        else:
+            if registration.exists():
+                retire(root, work, legacy_indexes=legacy)
+            files = _copy_indexes(store, prefix, legacy, files.items(), context)
+    else:
         with budget._ledger_writer(root, context=context) as base:
             if (os.path.lexists(root / accepted_prefix.PENDING)
                     or accepted_budget.load(root, base=base)['prefix'] != prefix):
                 raise ValueError('Cannot freeze indexes from a different history prefix')
-            store.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=store.parent) as temporary:
-                stage = Path(temporary)
-                files = {}
-                for source in _index_files(public, context):
-                    relative = source.relative_to(public)
-                    target = stage / relative
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    os.link(source, target, follow_symlinks=False)
-                    files[str(relative)] = _source_id(target)
-                record = dict(prefix=prefix, files=files)
-                atomic_files.publish_bytes(stage / 'index.json', json.dumps(record, sort_keys=True).encode())
-                stage.rename(store)
-                fsync_directory(store.parent)
-    record = contracts.read(contracts.regular(views._exact(store / 'index.json')))
-    actual = {str(path.relative_to(store)): _source_id(path) for path in _index_files(store, context)}
-    if record != dict(prefix=prefix, files=actual):
-        raise ValueError('Frozen history indexes changed')
-    for name in ('breadth-table.json', 'entities'):
-        if (store / name).exists():
-            yield views.InputBinding(work / 'inputs/history' / name, store / name, 'history_index')
+            originals = ((str(path.relative_to(public)), _file_id(path.lstat()))
+                         for path in _index_files(public, context))
+            files = _copy_indexes(store, prefix, public, originals, context)
+    for name in sorted({Path(path).parts[0] for path in files}):
+        yield views.InputBinding(work / 'inputs/history' / name, store / name, 'history_index')
 
 
 def prepare(sources, plan, *, context=None):
@@ -397,7 +431,7 @@ def _check_registered_material(record, work, path, original, *, allow_missing, p
         _check_link(path, record['links'][str(path)], source)
 
 
-def retire(root, work):
+def retire(root, work, *, legacy_indexes=None):
     """Release verified links before export cleanup, only after readers have stopped.
 
     Keep the per-job index snapshot for later attempts. Never descend into a
@@ -420,7 +454,17 @@ def retire(root, work):
     started = os.path.lexists(marker)
     if started:
         contracts.regular(views._exact(marker))
-    else:
+    incomplete = not os.path.lexists(store / 'ready')
+    if incomplete:
+        # A legacy publication can be interrupted between any two link moves.
+        # Withdraw it under the lease without ever publishing a ready marker.
+        table = work / 'inputs/history/breadth-table.json'
+        if (legacy_indexes is None or str(table) not in sources
+                or sources[str(table)][0] != str(legacy_indexes / table.name)):
+            raise ValueError('Cannot retire an incomplete input view')
+        if set(record['links']) != {name for name, (source, _) in sources.items() if name != source}:
+            raise ValueError('Incomplete input registration changed')
+    elif not started:
         contracts.regular(views._exact(store / 'ready'))
     observed = _inventory(base, set(paths), directories)
     expected = record['directories']
@@ -430,16 +474,26 @@ def retire(root, work):
     if observed != expected:
         raise ValueError('Workspace changed before input retirement')
     links = []
-    for path in paths:
+    staged = set()
+    for i, path in enumerate(paths):
         target, identity = sources[str(path)]
         source = Path(target)
         if identity != _source_id(source):
             raise ValueError('Original changed before input retirement')
-        if source == path or (started and not os.path.lexists(path)):
+        if source == path:
             continue
         link_id = record['links'][str(path)]
+        if incomplete and os.path.lexists(store / str(i)):
+            if os.path.lexists(path):
+                raise ValueError('Input destination already occupied')
+            path = store / str(i)
+            staged.add(path)
+        elif started and not os.path.lexists(path):
+            continue
         _check_link(path, link_id, source)
         links.append((path, link_id, source))
+    if incomplete and set(store.iterdir()) - staged - {store / 'bindings.json', marker}:
+        raise ValueError('Unexpected staged input')
     if not started:
         atomic_files.publish_bytes(marker, b'')
     for path, link_id, source in links:
@@ -460,20 +514,31 @@ def retire(root, work):
 
 
 def _check_writes(plan, context):
-    """A writable hard link may alias a protected original outside the task."""
+    """Every name of a writable inode must itself be writable by this task."""
     inventory = views._Inventory(context)
     inventory.observe_links = True
+    readonly = (*plan.protected, *plan.live_readonly)
+    links = {}
     for slot in plan.write_slots:
         views._identity(slot)
-        for path, _ in inventory.walk(slot):
-            if inventory.link_facts[path] > 1 and path not in plan.protected and not any(
-                    path.is_relative_to(root) for root in plan.live_readonly):
-                raise UnsupportedExecution('A writable slot contains an unqualified hard link')
+        for path, identity in inventory.walk(slot):
+            count = inventory.link_facts[path]
+            if count == 1 or any(path.is_relative_to(root) for root in readonly):
+                continue
+            expected, names = links.setdefault(identity, (count, set()))
+            if count != expected:
+                raise UnsupportedExecution('Writable hard link count changed during inventory')
+            # Overlapping slots and alternate mount paths can visit one entry twice.
+            parent = path.parent.stat()
+            names.add((parent.st_dev, parent.st_ino, path.name))
+    if any(len(names) != count for count, names in links.values()):
+        raise UnsupportedExecution('A writable slot contains an unqualified hard link')
 
 
 def additional_writes(plan, sources, targets, options, context, *, codex_home=None):
     roots = options.get('sandbox_workspace_write', {}).get('writable_roots', [])
     if not roots:
+        _check_writes(plan, context)
         return plan
     job = sources['job']
     if options['workspace'] != 'workspace-write' or job.get('formal_review') or sources.get('author'):
@@ -496,8 +561,9 @@ def additional_writes(plan, sources, targets, options, context, *, codex_home=No
         if (not path.is_dir() or overlaps_system(key) or home_key.is_relative_to(key)
                 or any(p.is_relative_to(key) or key.is_relative_to(p) for p in protected_keys)):
             raise UnsupportedExecution('Additional writable directory overlaps a protected location')
-    _check_writes(replace(plan, write_slots=extra), context)
-    return replace(plan, write_slots=(*plan.write_slots, *extra))
+    plan = replace(plan, write_slots=(*plan.write_slots, *extra))
+    _check_writes(plan, context)
+    return plan
 
 
 def managed_executor(job, policy):
@@ -515,7 +581,7 @@ def managed_executor(job, policy):
 
 
 @contextmanager
-def task_view(sources, *, code_mounts, options, context=None):
+def task_view(sources, *, code_mounts, options, context=None, runtime_targets=(), codex_home=None):
     """Prepare one task under its owner lease, retiring failures before launch."""
     from . import access_plan, budget_notice
     job, work = sources['job'], sources['work']
@@ -572,7 +638,9 @@ def task_view(sources, *, code_mounts, options, context=None):
         views._exact(slot).mkdir(mode=0o700, exist_ok=True)
     entries = prepare(sources, plan, context=context)
     try:
-        targets = _read_targets(work, entries, plan, context)
+        targets = _read_targets(work, entries, plan)
+        plan = additional_writes(plan, sources, (*targets, *runtime_targets), options, context,
+                                 codex_home=codex_home)
         yield plan, targets
         views._observe_dynamic_binding(sources['root'], work, binding)
     except BaseException:
@@ -580,11 +648,10 @@ def task_view(sources, *, code_mounts, options, context=None):
         raise
 
 
-def _read_targets(work, entries, plan, context):
+def _read_targets(work, entries, plan):
     if any(path == work or not path.is_relative_to(work) or '..' in path.parts
            for path in (*plan.write_slots, *plan.live_readonly, *plan.protected)):
         raise UnsupportedExecution('Workspace rule is outside the assigned node')
-    _check_writes(plan, context)
     targets = set()
     for entry in entries:
         source = views._exact(entry.source)

@@ -1,9 +1,10 @@
 """Codex discovery and preflight boundaries without a native process."""
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
-from scidiscovery.research_loop import budget_notice, mac_codex
+from scidiscovery.research_loop import backends, budget_notice, mac_codex, native_app_server
 
 
 SELECTED = dict(name='alpha', path='/library/alpha/SKILL.md')
@@ -52,3 +53,63 @@ def test_preflight_diagnostic_is_bounded_and_redacted(error):
     assert message.startswith(prefix + type(error).__name__.encode() + b': ')
     assert b'private' not in message and len(message) <= len(prefix) + 1025
     assert message.endswith(b'\n') and message.count(b'\n') == 1
+
+
+@pytest.mark.parametrize('resume', [False, True])
+def test_retained_exec_releases_view_on_unselected_personal_skill(tmp_path, monkeypatch, resume):
+    from scidiscovery.research_loop import turn_input
+    root = tmp_path.resolve()
+    home, work, program = root / 'home', root / 'task', root / 'codex'
+    home.mkdir()
+    work.mkdir()
+    program.touch(mode=0o700)
+    backend = backends.Codex(dict(native_launcher_argv=[str(program)]), schema_transport='prompt')
+    profile = dict(model='fixture')
+    args = backend.launch(profile, work, root / 'pending', None, 'fixture')
+    if resume:
+        args, _ = backend.resume(args, profile, work, root / 'pending', None, dict(thread_id='old'))
+    flags = mac_codex.permission_flags(work, (), SimpleNamespace(write_slots=(), protected=(),
+        live_readonly=(), inputs=()), executable=program, network=False)
+    released = []
+    monkeypatch.setattr(mac_codex, 'prepare', lambda *a, **kw: flags)
+    monkeypatch.setattr(mac_codex.mac_input_view, 'retire', lambda *paths: released.append(paths))
+    monkeypatch.setenv(turn_input.ENV, 'private')
+    def inventory(argv, cwd, env, *, method, **kwargs):
+        assert method == 'skills/list' and cwd == work
+        assert argv[0] == str(program) and argv[-2:] == ['app-server', '--stdio']
+        assert 'resume' not in argv and '--dangerously-bypass-hook-trust' not in argv
+        assert env['CODEX_HOME'] == str(home) and turn_input.ENV not in env
+        return dict(data=[dict(cwd=str(work), errors=[], skills=[dict(REPO, scope='user')])])
+    monkeypatch.setattr(budget_notice, '_metadata_request', inventory)
+    with pytest.raises(mac_codex.UnsupportedExecution, match='discover'):
+        mac_codex.launch_facts(backend, dict(root=root, work=work, job={}), home=home,
+            args=args, code_mounts=[], context=SimpleNamespace(remaining_seconds=lambda: 10))
+    assert released == [(root, work)]
+
+
+def test_home_accepts_reasoning_preference_but_rejects_unrestricted_sandbox(tmp_path):
+    home = tmp_path.resolve()
+    config = home / 'config.toml'
+    config.write_text('model_reasoning_effort="high"\nsandbox_mode="read-only"')
+    mac_codex._check_home(home)
+    config.write_text('sandbox_mode="danger-full-access"')
+    with pytest.raises(mac_codex.UnsupportedExecution, match='config.toml'):
+        mac_codex._check_home(home)
+
+
+@pytest.mark.parametrize('resume', [False, True])
+def test_codex_unicode_overrides_are_literal_utf8_toml(tmp_path, resume):
+    backend = backends.Codex(dict(native_launcher_argv=['codex'],
+        native_options=backends._native_options({})), schema_transport='prompt')
+    instruction = '复核🧪' * 2048 + '\x7f'
+    path = '/路径/🧪'
+    profile = dict(model='fixture')
+    args = backend.launch(profile, tmp_path, tmp_path / 'pending', None, instruction)
+    args = backend.experiment_tool_path(args, path)
+    if resume:
+        args, _ = backend.resume(args, profile, tmp_path, tmp_path / 'pending', None, dict(thread_id='old'))
+    config = native_app_server.invocation(args)['config']
+    assert config['developer_instructions'] == instruction
+    assert config['shell_environment_policy']['set']['PATH'] == path
+    parameter, = [item for item in args if item.startswith('developer_instructions=')]
+    assert len(parameter.encode()) < len(instruction.encode()) + 40

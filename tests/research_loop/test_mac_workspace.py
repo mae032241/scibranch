@@ -79,7 +79,10 @@ def test_real_worker_reopens_its_own_indexes(worker):
     base = facts['work'] / 'inputs'
     table = base / 'history/breadth-table.json'
     initial = table.read_bytes()
-    assert table.samefile(public / table.name)
+    frozen_entity = base / 'history/entities/work/key-test/value.json'
+    for frozen, original in ((table, public / table.name), (frozen_entity, entity)):
+        assert frozen.read_bytes() == original.read_bytes() and not frozen.samefile(original)
+        assert frozen.stat().st_mode & 0o777 == 0o400
     assert (base / 'global/objective.md').read_text().startswith('Test a revised')
     parent = base / 'parents/001/conclusion.json'
     assert parent.samefile(facts['root'] / 'native-evidence/001/science-output.json')
@@ -88,8 +91,25 @@ def test_real_worker_reopens_its_own_indexes(worker):
     c.write(public / table.name, {'generation': 2})
     c.write(entity, {'generation': 2})
     assert mac_input_view.prepare(facts, plan) == entries
-    assert c.read(base / 'history/entities/work/key-test/value.json') == {'generation': 1}
+    mac_input_view.retire(facts['root'], facts['work'])
+    c.write(facts['root'] / accepted_prefix.PENDING, {})
+    assert mac_input_view.prepare(facts, plan) == entries
+    assert c.read(frozen_entity) == {'generation': 1}
     assert table.read_bytes() == initial and not table.samefile(public / table.name)
+
+
+@pytest.mark.parametrize('name', ['breadth-table.json', 'entities/work/key-test/value.json'])
+def test_history_index_mutation_cannot_change_public_bytes(worker, name):
+    facts, plan = worker
+    original = plan.history.root / name
+    c.write(original, {'generation': 1})
+    mac_input_view.prepare(facts, plan)
+    frozen = facts['work'] / 'inputs/history' / name
+    frozen.chmod(0o600)
+    frozen.write_bytes(b'changed')
+    assert c.read(original) == {'generation': 1}
+    with pytest.raises(ValueError, match='Frozen history indexes changed'):
+        mac_input_view.prepare(facts, plan)
 
 
 def test_unfinished_publication_cannot_supply_a_new_snapshot(worker):
@@ -1286,8 +1306,11 @@ def test_author_rebuilds_incomplete_view_without_opening_it_to_execution(worker,
                                      cleanup=None, bridge_stopped=True, work=work)
 
     with monkeypatch.context() as patch:
-        def interrupt(*args):
-            raise InterruptedError()
+        move = atomic_files.rename_exclusive
+        def interrupt(stage, destination):
+            if stage.is_symlink() and destination.is_relative_to(work):
+                raise InterruptedError()
+            move(stage, destination)
         patch.setattr(atomic_files, 'rename_exclusive', interrupt)
         with pytest.raises(InterruptedError):
             mac_input_view.prepare(facts, plan)
@@ -1436,6 +1459,42 @@ def test_custom_launcher_pins_output_and_treats_paths_as_data(worker, tmp_path):
     result['release_view'](facts['root'], facts['work'])
 
 
+def test_codex_binary_cannot_be_an_additional_writable_alias(worker, tmp_path):
+    from scidiscovery.research_loop import mac_codex
+    from scidiscovery.research_loop.experiments import UnsupportedExecution
+    facts, _ = worker
+    extra = tmp_path / 'bin'
+    extra.mkdir()
+    binary = extra / 'codex'
+    binary.touch(mode=0o700)
+    (facts['work'] / 'artifacts/alias').hardlink_to(binary)
+    options = dict(workspace='workspace-write', network=False,
+                   sandbox_workspace_write=dict(writable_roots=[str(extra)]))
+    with pytest.raises(UnsupportedExecution, match='protected'):
+        mac_codex.prepare(facts, code_mounts=[], executable=binary, options=options)
+
+
+def test_writable_alias_across_workspace_and_additional_root(worker, tmp_path):
+    from scidiscovery.research_loop.experiments import UnsupportedExecution
+    facts, _ = worker
+    extra = tmp_path / 'extra'
+    extra.mkdir()
+    draft = facts['work'] / 'artifacts/draft'
+    draft.touch()
+    (extra / 'second').hardlink_to(draft)
+    options = dict(workspace='workspace-write', sandbox_workspace_write=dict(writable_roots=[str(extra)]))
+    with mac_input_view.task_view(facts, code_mounts=[], options=options) as (plan, targets):
+        assert extra in plan.write_slots and draft.parent in plan.write_slots
+        assert extra not in targets
+    with pytest.raises(UnsupportedExecution, match='protected'):
+        with mac_input_view.task_view(facts, code_mounts=[], options=options, runtime_targets=(extra,)):
+            pytest.fail('Granted a protected runtime root')
+    (tmp_path / 'outside').hardlink_to(draft)
+    with pytest.raises(UnsupportedExecution, match='hard link'):
+        with mac_input_view.task_view(facts, code_mounts=[], options=options):
+            pytest.fail('Granted a writable alias of an external file')
+
+
 @pytest.mark.skipif(sys.platform != 'darwin', reason='macOS host path comparison')
 def test_additional_write_rejects_project_name_alias(worker, tmp_path):
     from scidiscovery.research_loop import experiments
@@ -1573,8 +1632,8 @@ def test_explicit_additional_write_is_scoped(worker, tmp_path):
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='macOS retained exec transport')
 @pytest.mark.parametrize('resume', [False, True])
-def test_retained_exec_preserves_transport_and_scopes_permissions(worker, tmp_path, resume):
-    from scidiscovery.research_loop import backends, native_app_server
+def test_retained_exec_preserves_transport_and_scopes_permissions(worker, tmp_path, resume, monkeypatch):
+    from scidiscovery.research_loop import backends, budget_notice, native_app_server
     from scidiscovery.research_loop.storage_policy import Deadline
     facts, _ = worker
     work = facts['work']
@@ -1584,6 +1643,8 @@ def test_retained_exec_preserves_transport_and_scopes_permissions(worker, tmp_pa
     home.mkdir()
     backend = backends.Codex(dict(native_launcher_argv=[str(binary)], native_options=None),
                              schema_transport='prompt')
+    monkeypatch.setattr(budget_notice, '_metadata_request',
+        lambda *args, **kwargs: dict(data=[dict(cwd=str(work), errors=[], skills=[])]))
     profile = dict(model='fixture')
     pending = tmp_path / 'pending'
     args = backend.launch(profile, work, pending, None, 'test')

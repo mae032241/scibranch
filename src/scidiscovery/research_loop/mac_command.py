@@ -126,8 +126,8 @@ def command_facts(launcher, options, sources, args, *, output, code_mounts, cont
     if any(path in (Path('/'), Path.home()) or sources['root'].is_relative_to(path)
            or path.is_relative_to(sources['root']) for path in runtime):
         raise UnsupportedExecution('Command runtime overlaps the private instance')
-    with mac_input_view.task_view(sources, code_mounts=code_mounts, options=options, context=context) as (plan, targets):
-        plan = mac_input_view.additional_writes(plan, sources, (*targets, *runtime), options, context)
+    with mac_input_view.task_view(sources, code_mounts=code_mounts, options=options,
+                                  runtime_targets=runtime, context=context) as (plan, targets):
         hidden = [work / name for name in ('.git', '.agents', '.codex', '.pi', '.aws')]
         if sources['author'] is not None:
             hidden.append(work / 'science-task.json')

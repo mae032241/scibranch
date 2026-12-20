@@ -102,6 +102,97 @@ def layout(history):
     return root, work, entries
 
 
+@pytest.fixture
+def legacy_view(layout, history):
+    root, work, entries = layout
+    prefix = accepted_prefix.for_job(history['job'])
+    public = preview(history).history.root
+    legacy = views._binding(root, work).parent / 'mac-history'
+    legacy.mkdir(parents=True)
+    name = 'breadth-table.json'
+    original = public / name
+    saved = legacy / name
+    saved.hardlink_to(original)
+    write(legacy / 'index.json', dict(prefix=prefix, files={name: mac_input_view._source_id(saved)}))
+    logical = work / 'inputs/history' / name
+    binding = views.InputBinding(logical, saved, 'history_index')
+    return root, work, entries, prefix, public, binding
+
+
+@pytest.mark.parametrize('interrupted', [False, True])
+def test_legacy_indexes_are_detached_only_after_retirement(legacy_view, interrupted):
+    root, work, entries, prefix, public, binding = legacy_view
+    logical, saved = binding.destination, binding.source
+    legacy, original = saved.parent, public / saved.name
+    mac_input_view.prepare_links(root, work, [*entries, binding])
+    with pytest.raises(ValueError, match='hard link'):
+        list(mac_input_view._frozen_indexes(root, work, prefix, public, None))
+    assert logical.samefile(original)
+    before = saved.read_bytes()
+    if interrupted:
+        (legacy.parent / 'mac-inputs/retiring').touch()
+    else:
+        mac_input_view.retire(root, work)
+        original.unlink()
+        write(original, {'generation': 2})
+    write(root / accepted_prefix.PENDING, {})
+    with pytest.raises(ValueError, match='Frozen history indexes changed'):
+        list(mac_input_view._frozen_indexes(root, work, dict(prefix, cutoff=42), public, None))
+    detached, = mac_input_view._frozen_indexes(root, work, prefix, public, None)
+    assert not mac_input_view.registered(root, work)
+    assert detached.source.read_bytes() == saved.read_bytes() == before
+    assert not detached.source.samefile(saved)
+    assert list(mac_input_view._frozen_indexes(root, work, prefix, public, None)) == [detached]
+
+
+@pytest.mark.parametrize('damage', [None, 'staged', 'published'])
+def test_legacy_unfinished_publication_migrates_without_ready(legacy_view, monkeypatch, damage):
+    root, work, entries, prefix, public, binding = legacy_view
+    registration = binding.source.parent.parent / 'mac-inputs'
+    move = mac_input_view.atomic_files.rename_exclusive
+    def interrupt(stage, path):
+        if path == binding.destination:
+            raise InterruptedError()
+        move(stage, path)
+    with monkeypatch.context() as patch:
+        patch.setattr(mac_input_view.atomic_files, 'rename_exclusive', interrupt)
+        with pytest.raises(InterruptedError):
+            mac_input_view.prepare_links(root, work, [*entries, binding])
+    published = work / 'inputs/global/objective.md'
+    staged = next(path for path in registration.iterdir() if path.is_symlink()
+                  and path.readlink() == binding.source)
+    assert published.is_symlink() and not (registration / 'ready').exists()
+    with pytest.raises(ValueError, match='Inactive'):
+        mac_input_view.registered_sources(root, work)
+    if damage:
+        path = staged if damage == 'staged' else published
+        path.rename(root / 'saved-link')
+        path.symlink_to((root / 'saved-link').readlink())
+        with pytest.raises(ValueError, match='link changed'):
+            list(mac_input_view._frozen_indexes(root, work, prefix, public, None))
+        assert published.is_symlink() and staged.is_symlink()
+        assert not (registration / 'retiring').exists()
+        return
+    sync = mac_input_view.fsync_directory
+    def interrupt_retirement(directory):
+        if directory == published.parent:
+            raise InterruptedError()
+        sync(directory)
+    with monkeypatch.context() as patch:
+        patch.setattr(mac_input_view, 'fsync_directory', interrupt_retirement)
+        with pytest.raises(InterruptedError):
+            list(mac_input_view._frozen_indexes(root, work, prefix, public, None))
+    assert (registration / 'retiring').exists() and not (registration / 'ready').exists()
+    with pytest.raises(ValueError, match='Inactive'):
+        mac_input_view.registered_sources(root, work)
+    detached, = mac_input_view._frozen_indexes(root, work, prefix, public, None)
+    assert not registration.exists() and not published.is_symlink()
+    assert binding.source.samefile(public / binding.source.name)
+    mac_input_view.prepare_links(root, work, [*entries, detached])
+    assert mac_input_view.registered_sources(root, work)[binding.destination] == detached.source
+    assert not binding.destination.samefile(binding.source)
+
+
 def test_links_keep_existing_files_and_reopen_without_duplicating_data(layout):
     root, work, entries = layout
     catalogue = entries[-2].source
@@ -229,6 +320,35 @@ def test_registered_link_cannot_have_another_name(layout):
     with pytest.raises(ValueError, match='link changed'):
         mac_input_view.retire(root, work)
     assert path.is_symlink()
+
+
+@pytest.mark.parametrize('readonly', ['protected', 'live_readonly'])
+def test_write_inventory_counts_only_distinct_writable_names(tmp_path, readonly):
+    work = tmp_path / 'work'
+    nested = work / 'nested'
+    nested.mkdir(parents=True)
+    artifacts = tmp_path / 'artifacts'
+    artifacts.mkdir()
+    control = work / 'control'
+    control.mkdir()
+    plan = access_plan.AccessPlan(inputs=(), history=None, write_slots=(work, nested, artifacts),
+                                  protected=(control,) if readonly == 'protected' else (),
+                                  live_readonly=(control,) if readonly == 'live_readonly' else ())
+    original = tmp_path / 'original'
+    original.touch()
+    (control / 'read-only').hardlink_to(original)
+    first = nested / 'draft'
+    first.touch()
+    (artifacts / 'second').hardlink_to(first)
+    mac_input_view._check_writes(plan, None)
+    # Visiting nested twice must not stand in for the third, protected name.
+    alias = control / 'alias'
+    alias.hardlink_to(first)
+    with pytest.raises(UnsupportedExecution, match='hard link'):
+        mac_input_view._check_writes(plan, None)
+    alias.rename(tmp_path / 'external')
+    with pytest.raises(UnsupportedExecution, match='hard link'):
+        mac_input_view._check_writes(plan, None)
 
 
 def test_project_slots_cannot_alias_other_draft_paths(layout):
