@@ -138,6 +138,14 @@ def _manifest(request, paths=None):
         qualification='Exact local directory delivery only; no scientific or external submission qualification.')
 
 
+def _matches_original(source, delivered):
+    with source.open('rb') as original, delivered.open('rb') as copy:
+        while block := original.read(1024 * 1024):
+            if copy.read(len(block)) != block:
+                return False
+        return not copy.read(1)
+
+
 def _write(path, data):
     with path.open('xb') as stream:
         stream.write(data);stream.flush();os.fsync(stream.fileno())
@@ -178,6 +186,9 @@ def leaf(request, *, paths=None, target=None):
             diagnostic = 'Delivered manifest differs from the exact original operation manifest'
         elif not all(_file_size(destination / name) == digest['size_bytes'] for name, digest in manifest['objects'].items()):
             diagnostic = 'A delivered object size differs from the exact original manifest'
+        elif request['phase'] == 'confirm' and not all(
+                _matches_original(_input(name, paths), destination / name) for name in manifest['objects']):
+            diagnostic = 'Delivered content differs from the exact original object'
         else:
             return dict(reply, status='confirmed', note='exact_local_directory_delivery_confirmed')
     except (OSError, ValueError) as error:

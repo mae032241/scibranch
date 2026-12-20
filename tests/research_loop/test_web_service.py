@@ -51,6 +51,23 @@ def test_missing_identity_reports_start_failure_and_restores_handlers(tmp_path, 
             pass
 
 
+def test_locked_owner_probe_failure_never_reports_stopped_or_signals(tmp_path, monkeypatch, capsys):
+    def denied():
+        raise PermissionError('boot identity unavailable')
+
+    web_service._write(tmp_path, dict(pid=os.getpid(), status='running', url='private-url'))
+    monkeypatch.setattr(web_service.host_clock, 'boot_id', denied)
+    monkeypatch.setattr(web_service, '_terminate', lambda *_: pytest.fail('unverified owner signalled'))
+    with (tmp_path / 'service.lock').open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for action in ('status', 'stop', 'start'):
+            assert app_cli.main(['web', action, '--state-dir', str(tmp_path)]) == 1
+            output = capsys.readouterr()
+            assert not output.out and 'boot identity unavailable' in output.err
+            assert 'private-url' not in output.err
+    assert web_service.status(state_dir=tmp_path) == {'status': 'stopped'}
+
+
 def test_status_and_stop_do_not_create_state(tmp_path):
     state = tmp_path / 'absent'
     assert web_service.status(state_dir=state) == {'status': 'stopped'}
@@ -93,6 +110,17 @@ def test_stop_waits_for_unpublished_startup_lock(tmp_path, monkeypatch, outcome)
             assert terminated == ([owner] if outcome == 'publish' else [])
         finally:
             lock.close()
+
+
+def test_locked_unpublished_or_incomplete_owner_is_pending(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(web_service, '_identity', lambda pid: dict(pid=pid, boot_id='boot', start_ticks=1))
+    with (tmp_path / 'service.lock').open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert web_service.status(state_dir=tmp_path) == {'status': 'pending'}
+        web_service._write(tmp_path, dict(pid=os.getpid(), status='running', url='private-url'))
+        assert app_cli.main(['web', 'status', '--state-dir', str(tmp_path)]) == 1
+        output = capsys.readouterr()
+        assert not output.out and 'not yet verified' in output.err and 'private-url' not in output.err
 
 
 def test_stop_reports_unresolved_startup_instead_of_success(tmp_path, monkeypatch):

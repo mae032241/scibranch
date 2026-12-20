@@ -514,6 +514,90 @@ def test_legacy_managed_directory_requires_exact_accepted_step(instance, directo
     assert records.is_dir()
 
 
+@pytest.mark.parametrize('fault', [None, 'live', 'task', 'operation', 'phase', 'action', 'orphan',
+    'lost_reply', 'lost_promote', 'residual_group', 'different_confirmation'])
+def test_delete_after_confirm_requires_original_action_process(instance, monkeypatch, fault):
+    operation = 'a' * 64
+    identity = dict(task_ref=operation, pid=42, pgid=42, sid=42, ppid=2, start_ticks=3, boot_id='fixture')
+    artifact = dict(path='exact-object')
+    binding = dict(candidate_id='original', source=dict(objects=dict(artifact=artifact)))
+    interrupted = fault in ('lost_reply', 'lost_promote', 'residual_group', 'different_confirmation')
+    for kind, phases in [('submit', ('audit', 'promote')), ('confirm', ('confirm',))]:
+        if kind == 'confirm' and fault == 'different_confirmation':
+            operation = 'b' * 64
+        with budget._ledger_writer(instance):
+            events, _ = budget._events(instance)
+            intent = accepted_budget.append_budget_event(instance, events, kind='action_intent',
+                action_id=f'action-{len(events)+1:06d}', action_kind=kind, operation_id=operation, binding=binding)
+        for phase in phases:
+            if phase == 'promote' and fault == 'lost_promote':
+                continue
+            budget.action_process(instance, intent, phase, dict(identity, task_ref=operation))
+        if interrupted and kind == 'submit':
+            continue
+        budget.action_outcome(instance, intent, dict(status='unknown' if kind == 'submit' else 'confirmed',
+            operation_id=operation, candidate_id='original', artifact_ref=artifact, note='fixture', cleanup_confirmed=True))
+    path = instance / 'host-delivery/action-processes' / (intent['action_id'] + '-confirm.json')
+    record = c.read(path)
+    if fault in ('task', 'operation'):
+        record['identity']['task_ref'] = 'b' * 64
+        if fault == 'operation':
+            record['operation_id'] = 'b' * 64
+    if fault == 'phase':
+        record['phase'] = 'promote'
+    if fault == 'action':
+        record['action_id'] = 'action-000001'
+    if fault == 'orphan':
+        record['action_id'] = 'action-999999'
+    if fault in ('phase', 'orphan'):
+        path.unlink()
+        path = path.with_name(record['action_id'] + '-' + record['phase'] + '.json')
+    if fault in ('task', 'operation', 'phase', 'action', 'orphan'):
+        c.write(path, record)
+    monkeypatch.setattr(budget, '_delivery_group_live', lambda process: fault in ('live', 'residual_group'))
+    if fault in (None, 'lost_reply'):
+        assert deletion.delete_instance(instance, **_request(instance))['status'] == 'instance_deleted'
+    else:
+        before = _retained(instance)
+        with pytest.raises(archive.files.ArchiveError, match='process|Delivery owner is unresolved'):
+            deletion.delete_instance(instance, **_request(instance))
+        _assert_retained(instance, before)
+
+
+@pytest.mark.parametrize('kind', ['candidate', 'retry', 'replay'])
+def test_delete_binds_audit_and_replay_process_to_original(instance, monkeypatch, kind):
+    from scidiscovery.research_loop import experiments as e
+    operation = 'a' * 64
+    if kind == 'replay':
+        call = _stopped_managed_call(instance)['terminal'].parent
+        operation = call.name
+        path = call / 'engineering-check.process.json'
+        intent = call / 'engineering-check.intent.json'
+        c.write(intent, dict(accepted_ref=e.proof(call / 'accepted.json')))
+        c.write(call / 'engineering-check.outcome.json', dict(intent_ref=e.proof(intent),
+            result=dict(cleanup_confirmed=True)))
+        receipt = dict(phase='replay')
+    else:
+        directory = (instance / 'native-evidence/001/candidate-audit' if kind == 'candidate'
+                     else instance / 'host-delivery/audit-recovery' / operation)
+        path = directory / 'process.json'
+        intent = directory / 'intent.json'
+        c.write(intent, dict(operation_id=operation, action_id=operation, action_kind='audit'))
+        receipt = dict(phase='audit')
+        if kind == 'candidate':
+            receipt['operation_id'] = operation
+    monkeypatch.setattr(budget, '_delivery_group_live', lambda process: False)
+    identity = dict(task_ref=operation, pid=42, pgid=42, sid=42, ppid=2, start_ticks=3, boot_id='fixture')
+    c.write(path, dict(receipt, identity=dict(identity, task_ref='different')))
+    if kind != 'replay':
+        c.write(directory / 'outcome.json', dict(intent_ref=c.record_ref(intent), process_ref=c.record_ref(path),
+            cleanup_confirmed=True))
+    with pytest.raises(archive.files.ArchiveError, match='process identity'):
+        deletion.delete_instance(instance, **_request(instance))
+    c.write(path, dict(receipt, identity=identity))
+    assert deletion.delete_instance(instance, **_request(instance))['status'] == 'instance_deleted'
+
+
 @pytest.mark.parametrize('fault', ['pending_native', 'cleanup_unknown', 'live_process',
     'watchdog_unknown', 'managed_unknown', 'preaccept', 'delivery_cleanup_unknown'])
 def test_unknown_or_live_originals_never_cancel_or_reset_budget(instance, monkeypatch, fault):

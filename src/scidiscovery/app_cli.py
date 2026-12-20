@@ -24,6 +24,8 @@ def main(argv=None):
     try:
         if args.action == 'status':
             result = web_service.status(state_dir=args.state_dir)
+            if result['status'] == 'pending':
+                raise RuntimeError('Web service lock is held, but its running owner is not yet verified')
             print(result['url'] if result['status'] == 'running' else 'Web service is stopped.')
         elif args.action == 'stop':
             web_service.stop(state_dir=args.state_dir)

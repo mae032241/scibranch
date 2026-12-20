@@ -32,6 +32,26 @@ def _request(tmp_path):
                 dict(label='scid-current-protocol', path=str(source), size_bytes=source.stat().st_size)])
 
 
+def test_confirmation_checks_same_size_replacement_without_republishing(tmp_path):
+    _, request = _request(tmp_path)
+    selected = tmp_path / 'result'
+    original = b'a' * (1024 * 1024) + b'b'
+    selected.write_bytes(original)
+    request['object_refs']['outputs/result'] = dict(path=str(selected), size_bytes=len(original))
+    target = Path(request['target']['directory'])
+    paths = {'artifact': tmp_path / 'original', 'outputs/result': selected}
+    assert adapter.leaf(request, paths=paths, target=target)['status'] == 'confirmed'
+    delivered = target / request['operation_id'] / 'outputs/result'
+    replaced = original[:-1] + b'c'
+    delivered.write_bytes(replaced)
+    confirm = dict(request, phase='confirm')
+    result = adapter.leaf(confirm, paths=paths, target=target)
+    assert result['status'] == 'unknown' and 'content differs' in result['diagnostic']
+    assert delivered.read_bytes() == replaced and selected.read_bytes() == original
+    delivered.write_bytes(original)
+    assert adapter.leaf(confirm, paths=paths, target=target)['status'] == 'confirmed'
+
+
 def test_darwin_launcher_replaces_environment_and_working_directory(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, 'platform', 'darwin')
     spec, request = _request(tmp_path)

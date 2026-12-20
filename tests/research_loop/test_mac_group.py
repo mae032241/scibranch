@@ -313,6 +313,61 @@ def test_boot_boundary_precedes_numeric_group_operations(monkeypatch, case):
     assert probe['status'] == ('stopped' if previous else 'unknown')
 
 
+@pytest.mark.parametrize('case', ['stopped', 'residual', 'member_denied', 'table_denied', 'absent', 'forked', 'forked_zombie', 'denied'])
+def test_delete_requires_observed_linux_delivery_group_absence(monkeypatch, case):
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import instance_archive as archive
+
+    def group(pgid, number):
+        assert (pgid, number) == (42, 0)
+        if case == 'absent':
+            raise ProcessLookupError
+        if case == 'denied':
+            raise PermissionError
+
+    listings = iter((['43'], ['43', '44'] if case == 'forked_zombie' else ['43']))
+
+    def pids(directory):
+        assert directory == '/proc' and case not in ('absent', 'denied')
+        if case == 'table_denied':
+            raise PermissionError
+        return next(listings)
+
+    def member(pid, task):
+        assert task == 'operation'
+        if case == 'forked_zombie':
+            return dict(pgid=42, sid=42, state='Z' if pid == 43 else 'S')
+        assert pid == 43
+        if case == 'member_denied':
+            raise PermissionError
+        if case == 'forked':
+            raise ProcessLookupError(3, 'member exited after forking')
+        return dict(pgid=42, sid=42, state='Z' if case == 'stopped' else 'S')
+
+    monkeypatch.setattr(budget, 'sys', SimpleNamespace(platform='linux'))
+    monkeypatch.setattr(budget, 'os', SimpleNamespace(listdir=pids, killpg=group))
+    monkeypatch.setattr(runtime.host_clock, 'boot_id', lambda: 'current')
+    monkeypatch.setattr(runtime, 'process_matches', lambda *_: False)
+    monkeypatch.setattr(runtime, 'process_identity', member)
+    identity = dict(pid=42, pgid=42, sid=42, ppid=2, start_ticks=2, task_ref='operation', boot_id='current')
+    if case in ('stopped', 'absent'):
+        archive._dead_operation(identity, 'operation')
+    else:
+        with pytest.raises(archive.files.ArchiveError, match='process group'):
+            archive._dead_operation(identity, 'operation')
+
+
+@pytest.mark.parametrize('platform', ['darwin', 'linux'])
+def test_delivery_same_boot_reserved_group_is_never_probed(monkeypatch, platform):
+    from types import SimpleNamespace
+    monkeypatch.setattr(budget, 'sys', SimpleNamespace(platform=platform))
+    monkeypatch.setattr(runtime, 'sys', budget.sys)
+    monkeypatch.setattr(runtime.host_clock, 'boot_id', lambda: 'current')
+    monkeypatch.setattr(runtime, 'process_matches', lambda *_: pytest.fail('Reserved group probed'))
+    identity = dict(pid=1, pgid=1, sid=1, ppid=2, start_ticks=2, task_ref='operation', boot_id='current')
+    assert budget._delivery_group_live(identity)
+
+
 @pytest.mark.parametrize('platform', ['darwin', 'linux'])
 def test_previous_boot_excludes_local_delivery_writer_but_not_unsettled_operation(tmp_path, monkeypatch, platform):
     import uuid

@@ -38,20 +38,24 @@ def state_directory(value=None):
 
 
 def _identity(pid):
+    if type(pid) is not int or pid <= 0:
+        raise ValueError('Invalid Web service PID')
+    boot = host_clock.boot_id()
     try:
-        boot = host_clock.boot_id()
         if sys.platform == "darwin":
             from .darwin_process import snapshot
-            record = snapshot(int(pid))
+            record = snapshot(pid)
             if record['state'] in {'Z', 'X'}:
                 return None
-            return dict(pid=int(pid), boot_id=boot, start_ticks=record['start_ticks'])
-        fields = Path(f'/proc/{int(pid)}/stat').read_text().rsplit(')', 1)[1].split()
+            return dict(pid=pid, boot_id=boot, start_ticks=record['start_ticks'])
+        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
         if fields[0] in {'Z', 'X'}:
             return None
-        return dict(pid=int(pid), boot_id=boot, start_ticks=int(fields[19]))
-    except (OSError, ValueError, IndexError):
+        return dict(pid=pid, boot_id=boot, start_ticks=int(fields[19]))
+    except (FileNotFoundError, ProcessLookupError):
         return None
+    except IndexError as error:
+        raise ValueError('Incomplete Web service process identity') from error
 
 
 def _same_process(record):
@@ -73,7 +77,7 @@ def _read(directory):
         finally:
             os.close(fd)
         return value if isinstance(value, dict) else None
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return None
 
 
@@ -92,7 +96,7 @@ def _write(directory, record):
 def _locked(directory):
     try:
         fd = _open(directory / 'service.lock', os.O_RDWR)
-    except OSError:
+    except FileNotFoundError:
         return False
     try:
         try:
@@ -107,11 +111,13 @@ def _locked(directory):
 def status(*, state_dir=None):
     """Inspect existing state without creating directories, locks or credentials."""
     directory = state_directory(state_dir)
+    if not _locked(directory):
+        return dict(status='stopped')
     record = _read(directory)
     if (record and record.get('status') == 'running' and isinstance(record.get('url'), str)
-            and _same_process(record) and _locked(directory)):
+            and _same_process(record)):
         return record
-    return dict(status='stopped')
+    return dict(status='pending')
 
 
 def _event(directory, event, error=None):
@@ -174,8 +180,8 @@ def stop(*, state_dir=None):
         if record['status'] == 'running':
             _terminate(record)
             return dict(status='stopped')
-        if not _locked(directory):
-            return dict(status='stopped')
+        if record['status'] == 'stopped':
+            return record
         if time.monotonic() >= deadline:
             raise RuntimeError('Web service startup is unresolved; stop could not confirm shutdown')
         time.sleep(.05)
@@ -219,12 +225,14 @@ def _run(directory, workspace, port, ready_fd=None):
     finally:
         if ready_fd is not None:
             os.close(ready_fd)
-        current = _read(directory)
-        if published and current and all(current.get(key) == value for key, value in owner.items()):
-            _write(directory, dict(owner, status='stopped'))
-        _event(directory, 'stopped')
-        for number, handler in old_signals.items():
-            signal.signal(number, handler)
+        try:
+            current = _read(directory) if published else None
+            if current and all(current.get(key) == value for key, value in owner.items()):
+                _write(directory, dict(owner, status='stopped'))
+            _event(directory, 'stopped')
+        finally:
+            for number, handler in old_signals.items():
+                signal.signal(number, handler)
     return dict(status='stopped')
 
 
@@ -257,7 +265,6 @@ def start(*, workspace=None, port=None, state_dir=None, foreground=False):
             return _run(directory, selected, port or 0)
         reader, writer = os.pipe()
         child = None
-        identity = None
         try:
             child = subprocess.Popen([sys.executable, '-m', __name__, '--child',
                 '--workspace', str(selected), '--state-dir', str(directory),
@@ -266,7 +273,6 @@ def start(*, workspace=None, port=None, state_dir=None, foreground=False):
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             os.close(writer)
             writer = None
-            identity = _identity(child.pid)
             pending = b''
             deadline = time.monotonic() + START_TIMEOUT
             while b'\n' not in pending and time.monotonic() < deadline:
@@ -282,9 +288,12 @@ def start(*, workspace=None, port=None, state_dir=None, foreground=False):
         except BaseException:
             if child is not None:
                 # This exact child belongs to this start, even before publication.
-                if identity is not None:
-                    _terminate(identity)
-                child.wait(timeout=2)
+                child.terminate()
+                try:
+                    child.wait(timeout=STOP_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=2)
             raise
         finally:
             os.close(reader)

@@ -1180,19 +1180,12 @@ def execution_blocked(root, *, ignore_operation=None, include_managed=True):
             return True
         if outcome is None:
             paths = list((root / 'host-delivery/action-processes').glob(action['intent']['action_id'] + '-*.json'))
-            final_phase = 'promote' if action['intent']['action_kind'] == 'submit' else 'confirm'
-            if not any(path.name == action['intent']['action_id'] + '-' + final_phase + '.json' for path in paths):
+            if final_process_name(action['intent']) not in {path.name for path in paths}:
                 return True  # Popen/identity persistence window is truly unknown.
             for path in paths:
                 record = contracts.read(contracts.regular(path))
-                identity = record.get('identity', {})
-                if not isinstance(identity, dict):
-                    return True
-                if (record.get('action_id') != action['intent']['action_id'] or record.get('operation_id') != action['intent']['operation_id']
-                        or record.get('phase') not in {'audit', 'promote', 'confirm'}
-                        or path.name != action['intent']['action_id'] + '-' + record['phase'] + '.json'
-                        or identity.get('task_ref') != action['intent']['operation_id']
-                        or _delivery_group_live(identity)):
+                if (not action_process_matches(action['intent'], path.name, record)
+                        or _delivery_group_live(record['identity'])):
                     return True
     unresolved = state['unresolved_operation_count']
     if ignore_operation is not None:
@@ -1270,23 +1263,45 @@ def _delivery_group_live(identity):
         current = host_clock.boot_id()
     except (OSError, ValueError):
         return True
-    if identity['boot_id'] != current:
-        # Both kernels publish canonical boot UUIDs. A malformed receipt
-        # cannot prove a reboot or authorize probing a reused numeric ID.
-        return not runtime._group_boot_valid(identity, current)
-    if runtime.process_matches(identity, identity['task_ref']):
+    if not runtime._group_boot_valid(identity, current):
         return True
-    for path in Path('/proc').glob('[0-9]*'):
+    if identity['boot_id'] != current:
+        return False
+    # Signal zero checks the whole original group without signalling it.
+    # A /proc listing alone can miss a child forked after enumeration.
+    try:
+        os.killpg(identity['pgid'], 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError):
+        return True
+    # Only a positively observed zombie-only group is harmless. Recheck
+    # newcomers once: a dying member can fork between listdir and stat.
+    observed = set()
+    zombie = False
+    for recheck in (False, True):
         try:
-            member = runtime.process_identity(int(path.name), identity['task_ref'])
-        except OSError as error:
-            if error.errno in {errno.ENOENT, errno.ESRCH}:
+            pids = set(os.listdir('/proc')) - observed
+        except OSError:
+            return True
+        for pid in pids:
+            if not pid.isdecimal():
                 continue
-            return True  # An unobservable member is not cleanup proof.
-        except (ValueError, IndexError, KeyError, TypeError):
+            try:
+                member = runtime.process_identity(int(pid), identity['task_ref'])
+            except OSError as error:
+                if not recheck and error.errno in {errno.ENOENT, errno.ESRCH}:
+                    continue
+                return True
+            except (ValueError, IndexError, KeyError, TypeError):
+                return True
+            if member['sid'] == identity['sid'] and member['pgid'] == identity['pgid']:
+                if recheck or member['state'] != 'Z':
+                    return True
+                zombie = True
+        if not zombie:
             return True
-        if member['state'] != 'Z' and member['sid'] == identity['sid'] and member['pgid'] == identity['pgid']:
-            return True
+        observed.update(pids)
     return False
 
 
@@ -3019,10 +3034,28 @@ def _validate_action_result(intent, result):
         raise ValueError('Delivery result differs from its exact accepted candidate and artifact')
 
 
+def final_process_name(intent):
+    phase = 'promote' if intent['action_kind'] == 'submit' else 'confirm'
+    return intent['action_id'] + '-' + phase + '.json'
+
+
+def _action_phase_matches(intent, phase, identity):
+    return (isinstance(identity, dict) and identity.get('task_ref') == intent['operation_id']
+        and (intent['action_kind'] == 'submit' and phase in ('audit', 'promote')
+             or intent['action_kind'] == 'confirm' and phase == 'confirm'))
+
+
+def action_process_matches(intent, name, record):
+    return (isinstance(record, dict) and record.get('action_id') == intent['action_id']
+        and record.get('operation_id') == intent['operation_id']
+        and _action_phase_matches(intent, record.get('phase'), record.get('identity'))
+        and name == intent['action_id'] + '-' + record['phase'] + '.json')
+
+
 def action_process(root, intent, phase, identity):
     from .protocol import require_current
     require_current(root)
-    if phase not in {'audit', 'promote', 'confirm'} or identity['task_ref'] != intent['operation_id']:
+    if not _action_phase_matches(intent, phase, identity):
         raise ValueError('Delivery process differs from its exact action phase')
     path = root / 'host-delivery/action-processes' / (intent['action_id'] + '-' + phase + '.json')
     if path.exists() or path.is_symlink():

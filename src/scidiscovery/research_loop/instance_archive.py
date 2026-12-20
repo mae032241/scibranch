@@ -299,6 +299,16 @@ def _dead(identity, binding):
         raise files.ArchiveError('An original process is still active')
 
 
+def _dead_operation(identity, operation):
+    """Delivery leaves launch in a new session bound to the original operation."""
+    from . import budget
+    if (not isinstance(operation, str) or not operation
+            or not isinstance(identity, dict) or identity.get('task_ref') != operation):
+        raise files.ArchiveError('Original operation process identity is incomplete')
+    if budget._delivery_group_live(identity):
+        raise files.ArchiveError('Original process group is active or unobserved')
+
+
 def canonical_native_attempt(relative):
     parts = relative.parts
     if len(parts) != 1 and not (len(parts) == 3 and parts[1] == 'continuations'):
@@ -309,7 +319,7 @@ def canonical_native_attempt(relative):
 
 def _quiescent(root, *, head):
     """Only retained original facts; no plugin factory, query, snapshot or grant."""
-    from . import budget, contracts as c, experiments as e, experiment_client, submission_ledger
+    from . import accepted_budget, budget, contracts as c, experiments as e, experiment_client, submission_ledger
     for name in ('runner-process.json', 'native-process.json', 'watchdog-process.json'):
         for path in (root / 'native-evidence').glob('*/**/' + name):
             if not path.with_name('native-intent.json').exists():
@@ -375,10 +385,21 @@ def _quiescent(root, *, head):
                 if (call / 'process.json').exists():
                     _dead(_read(call / 'process.json'), c.record_ref(call / 'accepted.json'))
             replay = call / 'engineering-check.intent.json'
+            process = call / 'engineering-check.process.json'
             if replay.exists():
                 result = _read(call / 'engineering-check.outcome.json')
-                if result.get('intent_ref') != c.record_ref(replay) or result.get('result', {}).get('cleanup_confirmed') is not True:
+                proof = e.proof(replay)
+                if (result.get('intent_ref') not in (proof, dict(path=proof['path']))
+                        or result.get('result', {}).get('cleanup_confirmed') is not True):
                     raise files.ArchiveError('Engineering replay has unconfirmed cleanup')
+                if process.exists():
+                    receipt = _read(process)
+                    if (accepted.get('call_id') != call.name or receipt.get('phase') != 'replay'
+                            or _read(replay).get('accepted_ref') != verified['accepted']):
+                        raise files.ArchiveError('Engineering replay lost its original call or phase')
+                    _dead_operation(receipt.get('identity'), call.name)
+            elif process.exists():
+                raise files.ArchiveError('Engineering replay process has no original intent')
             scope = accepted.get('scope')
             if isinstance(scope, dict) and type(scope.get('step')) is int:
                 terminal_calls.add((scope['step'], call / 'accepted.json'))
@@ -403,35 +424,81 @@ def _quiescent(root, *, head):
                  / 'calls' / allocation['call_id'] / 'accepted.json').exists()):
             raise files.ArchiveError('Pre-accept preparation cannot be proved inactive')
     # The final ledger lock fences the fresh mutable disposition observation.
-    state = budget.closeout_state(root)
-    if (state['unresolved_operations'] or state['begin'] is not None
-            and state['begin']['stop_reason'] == 'delivery_cleanup_unknown'
-            or any(row['outcome'] is None or row['outcome']['result'].get('cleanup_confirmed') is not True
-                   for row in state['actions'])):
+    events, _ = budget._events(root)
+    state = budget.closeout_state(root, events=events)
+    if (state['unresolved_operation_count'] or state['begin'] is not None
+            and state['begin']['stop_reason'] == 'delivery_cleanup_unknown'):
         raise files.ArchiveError('Delivery owner is unresolved')
-    pairs = [(path, path.with_name('outcome.json'))
-             for path in (root / 'host-delivery/audit-recovery').glob('*/intent.json')]
-    pairs += [(path, path.with_name(path.name.replace('.intent.json', '.outcome.json')))
-              for path in (root / 'host-delivery/selection').rglob('*.intent.json')]
-    pairs += [(path, path.with_name('outcome.json'))
-              for path in (root / 'native-evidence').glob('*/candidate-audit/intent.json')]
-    for intent, outcome in pairs:
+    actions = {row['intent']['action_id']: row for row in state['actions']}
+    stopped = set()
+    for path in (root / 'host-delivery/action-processes').glob('*.json'):
+        action_id = path.stem.rpartition('-')[0]
+        if not re.fullmatch(r'action-[0-9]{6,}', action_id):
+            raise files.ArchiveError('Invalid delivery action process name')
+        # Closeout exposes only the current first and last actions. Older
+        # receipts still belong to their own accepted action and outcome.
+        if action_id not in actions:
+            actions[action_id] = accepted_budget.action(root, action_id, head=events.state)
+        action = actions[action_id]
+        record = _read(path)
+        if not action or not budget.action_process_matches(action['intent'], path.name, record):
+            raise files.ArchiveError('Delivery process lost its exact accepted action or phase')
+        _dead_operation(record['identity'], action['intent']['operation_id'])
+        stopped.add(path.name)
+    # A later confirmation can settle a lost reply, but cannot establish
+    # that the original launch reached its final phase or its group stopped.
+    confirmed = set()
+    for row in sorted(actions.values(), key=lambda item: item['intent']['seq'], reverse=True):
+        intent, outcome = row['intent'], row['outcome']
+        operation = intent['operation_id']
+        if outcome is None:
+            if operation not in confirmed or budget.final_process_name(intent) not in stopped:
+                raise files.ArchiveError('Delivery process lacks a settled original launch')
+            continue
+        result = outcome['result']
+        if (outcome['action_id'] != intent['action_id'] or result['operation_id'] != operation
+                or result.get('cleanup_confirmed') is not True):
+            raise files.ArchiveError('Delivery owner is unresolved')
+        if intent['action_kind'] == 'confirm' and result['status'] == 'confirmed':
+            confirmed.add(operation)
+    pairs = [(path, path.with_name(path.name.replace('.intent.json', '.outcome.json')), 'selection')
+             for path in (root / 'host-delivery/selection').rglob('*.intent.json')]
+    for kind, directories in (
+            ('retry', (root / 'host-delivery/audit-recovery').glob('*')),
+            ('candidate', (root / 'native-evidence').glob('*/candidate-audit'))):
+        for directory in directories:
+            intent = directory / 'intent.json'
+            if intent.exists():
+                pairs.append((intent, directory / 'outcome.json', kind))
+            elif (directory / 'process.json').exists():
+                raise files.ArchiveError('Audit process has no original intent')
+    for intent, outcome, kind in pairs:
         if not outcome.exists():
             raise files.ArchiveError('Accepted delivery/audit intent has no outcome')
         value = _read(outcome)
-        if value.get('intent_ref', c.record_ref(intent)) != c.record_ref(intent) or value.get('result', value).get('cleanup_confirmed') is not True:
+        reference = c.record_ref(intent)
+        if value.get('intent_ref', reference) != reference or value.get('result', value).get('cleanup_confirmed') is not True:
             raise files.ArchiveError('Delivery/audit cleanup is unconfirmed')
+        if kind == 'selection':
+            continue
+        process = intent.with_name('process.json')
+        process_ref = c.record_ref(process) if process.exists() else None
+        if value.get('process_ref') != process_ref:
+            raise files.ArchiveError('Audit outcome lost its original process')
+        if process_ref is None:
+            continue
+        original = _read(intent)
+        operation = original.get('operation_id')
+        record = _read(process)
+        if (record.get('phase') != 'audit'
+                or kind == 'candidate' and (original.get('action_kind') != 'audit'
+                    or original.get('action_id') != operation or record.get('operation_id') != operation)
+                or kind == 'retry' and process.parent.name != operation):
+            raise files.ArchiveError('Audit process lost its original operation or phase')
+        _dead_operation(record.get('identity'), operation)
     for path in (root / 'host-delivery/preparation').glob('*.json'):
         if _read(path).get('cleanup_confirmed') is not True:
             raise files.ArchiveError('Delivery source preparation cleanup is unknown')
-    process_paths = list((root / 'host-delivery/action-processes').glob('*.json'))
-    process_paths += list((root / 'host-delivery/audit-recovery').glob('*/process.json'))
-    process_paths += list((root / 'native-evidence').glob('*/candidate-audit/process.json'))
-    for records in managed_roots:
-        process_paths += list((records / 'calls').glob('*/engineering-check.process.json'))
-    for path in process_paths:
-        identity = _read(path)['identity']
-        _dead(identity, identity.get('task_ref'))
 
 
 def _publish(stage, output):
