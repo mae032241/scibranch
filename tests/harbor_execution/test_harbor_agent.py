@@ -1303,3 +1303,67 @@ def test_path_only_template_entry_retains_existing_file_requirement(entry, tmp_p
     with pytest.raises(ValueError, match="accepted TOML original text"):
         entry.SciDiscoveryHarborAgent(logs_dir=tmp_path / "accepted-logs",
             config_template=missing, config_template_text=b"not text")
+
+
+@pytest.mark.parametrize('mode', ['logged', 'captured', 'native'])
+@pytest.mark.parametrize('error', [ProcessLookupError, PermissionError])
+def test_transport_cleanup_preserves_original_timeout(entry, tmp_path, monkeypatch, mode, error):
+    from harbor_execution import process_guard
+    calls = []
+    class Process:
+        pid = 1234
+        returncode = None
+        stdout = stderr = types.SimpleNamespace(read=AsyncMock(return_value=b''))
+
+        async def wait(self):
+            calls.append('wait')
+            if len(calls) == 1:
+                raise TimeoutError('original timeout')
+            self.returncode = -9
+
+        def kill(self):
+            calls.append('kill')
+
+    def denied(pid, number):
+        assert pid == 1234
+        calls.append('group')
+        raise error
+
+    launch = AsyncMock(return_value=Process())
+    monkeypatch.setattr(entry.asyncio, 'create_subprocess_exec', launch)
+    monkeypatch.setattr(process_guard, 'sys', types.SimpleNamespace(platform='darwin'))
+    monkeypatch.setattr(entry.os, 'killpg', denied)
+    if mode == 'native':
+        spec = importlib.util.spec_from_file_location('harbor_execution._native_transport_test',
+                                                     ENTRY.with_name('native_agent.py'))
+        native = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(native)
+        command = native.command(['fixture'])
+    else:
+        command = entry._command(['fixture'], output=tmp_path/'log' if mode == 'logged' else None)
+    with pytest.raises(TimeoutError, match='original timeout'):
+        asyncio.run(command)
+    launch.assert_awaited_once()
+    assert calls == ['wait', 'group'] + (['kill'] if error is PermissionError else []) + ['wait']
+
+
+def test_transport_timeout_does_not_wait_forever_for_inherited_pipe(entry, monkeypatch, capsys):
+    from harbor_execution import process_guard
+    waits = []
+    async def wait():
+        waits.append('waiting')
+        await asyncio.Event().wait()
+
+    process = types.SimpleNamespace(pid=1234, returncode=None, wait=wait,
+        stdout=types.SimpleNamespace(read=AsyncMock(return_value=b'')),
+        stderr=types.SimpleNamespace(read=AsyncMock(return_value=b'')))
+    launch = AsyncMock(return_value=process)
+    monkeypatch.setattr(entry.asyncio, 'create_subprocess_exec', launch)
+    monkeypatch.setattr(process_guard.os, 'killpg', lambda pid, sig: None)
+    async def run():
+        with pytest.raises(asyncio.TimeoutError):
+            await entry._command(['fixture'], timeout=.02)
+    asyncio.run(asyncio.wait_for(run(), 5))
+    launch.assert_awaited_once()
+    assert waits == ['waiting', 'waiting']
+    assert 'cleanup unconfirmed' in capsys.readouterr().err

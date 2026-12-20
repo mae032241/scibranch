@@ -15,7 +15,6 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
-import signal
 import sys
 import tarfile
 import threading
@@ -34,6 +33,7 @@ from scidiscovery.research_loop.host_clock import boot_id, boottime
 from scidiscovery.research_loop.storage_policy import Deadline
 
 from . import supported_host
+from .process_guard import stop_transport
 from .tbs_holdout_profiles import HOLDOUT12_PROFILES
 
 
@@ -694,9 +694,7 @@ async def _command(argv, *, timeout=30, output=None, env=None):
             try:
                 await asyncio.wait_for(process.wait(), timeout)
             except BaseException:
-                if process.returncode is None:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    await process.wait()
+                await stop_transport(process)
                 raise
         if process.returncode:
             raise RuntimeError("host command failed; see private command log")
@@ -717,9 +715,7 @@ async def _command(argv, *, timeout=30, output=None, env=None):
         stdout, stderr, _ = await asyncio.wait_for(asyncio.gather(
             read_bounded(process.stdout), read_bounded(process.stderr), process.wait()), timeout)
     except BaseException:
-        if process.returncode is None:
-            os.killpg(process.pid, signal.SIGKILL)
-            await process.wait()
+        await stop_transport(process)
         raise
     if process.returncode:
         raise _HostCommandError(process.returncode, stdout.decode(errors="replace"),

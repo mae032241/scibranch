@@ -6,6 +6,7 @@ Darwin supervision is restricted to the host and observes process metadata.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import ctypes
 import json
 import math
@@ -97,6 +98,30 @@ def reap_adopted():
             return
 
 
+async def stop_transport(process):
+    """Stop one detached asyncio command after a transport failure."""
+    if process.returncode is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        if sys.platform != 'darwin':
+            raise
+        # A zombie-only group can deny signals before the child watcher
+        # publishes its status. The direct child may already be gone too.
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+    try:
+        # A pipe retained by a descendant can delay asyncio's wait callback.
+        await asyncio.wait_for(process.wait(), timeout=3)
+    except asyncio.TimeoutError:
+        print("Host transport cleanup unconfirmed after kill", file=sys.stderr)
+
+
 def poll_session(process):
     if sys.platform == 'darwin':
         from scidiscovery.research_loop.darwin_process import poll_session as poll
@@ -138,7 +163,10 @@ class DarwinChildren:
         self.next_sample = now + .25
         # Process objects retain birth time and recheck it before signalling.
         # Retain observed children even if an intermediate parent exits.
-        self.peers.update(self.owner.children(recursive=True))
+        try:
+            self.peers.update(self.owner.children(recursive=True))
+        except psutil.AccessDenied:
+            return False  # Still signal retained peers, but do not certify this scan.
         if len(self.peers) > MAX_PROCESSES:
             raise RuntimeError("native process snapshot exceeds its count bound")
         for peer in tuple(self.peers):
@@ -147,18 +175,32 @@ class DarwinChildren:
                     self.peers.discard(peer)
             except psutil.NoSuchProcess:
                 self.peers.discard(peer)
+            except psutil.AccessDenied:
+                pass  # Keep the observed peer until it is known to have stopped.
+        return True
 
     def stop(self, child, number):
         import psutil
-        from scidiscovery.research_loop.darwin_process import group_absent
-        self.observe(force=True)
+        from scidiscovery.research_loop.darwin_process import group_absent, owns_child
+        observed = self.observe(force=True)
+        if not observed and child.returncode is None and owns_child(child.pid):
+            # The first scan can fail before even the leader was recorded.
+            try:
+                os.killpg(child.pid, number)
+            except (ProcessLookupError, PermissionError):
+                pass  # Still unconfirmed until a successful scan and group probe.
         for peer in self.peers:
             try:
                 peer.send_signal(number)
-            except psutil.NoSuchProcess:
-                pass
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass  # The next observation must confirm disappearance.
         # Never signal a stale numeric group after losing the leader.
-        return child.returncode is not None and not self.peers and group_absent(child.pid)
+        if not observed or child.returncode is None or self.peers:
+            return False
+        try:
+            return group_absent(child.pid)
+        except PermissionError:
+            return False  # EPERM can outlast the leader. Only ESRCH proves absence.
 
 
 def host_children():

@@ -14,7 +14,6 @@ import math
 import os
 from pathlib import Path
 import re
-import signal
 import sys
 import time
 
@@ -22,7 +21,7 @@ from harbor.agents.base import BaseAgent
 from harbor.environments.docker.docker import DockerEnvironment
 
 from . import supported_host
-from .process_guard import COMMAND_MAX_SECONDS, atomic_json
+from .process_guard import COMMAND_MAX_SECONDS, atomic_json, stop_transport
 from .task_mcp import call_original, registered_calls
 
 
@@ -115,9 +114,7 @@ async def command(argv, *, timeout=30, env=None):
         stdout, stderr, _ = await asyncio.wait_for(asyncio.gather(
             read_bounded(process.stdout), read_bounded(process.stderr), process.wait()), timeout)
     except BaseException:
-        if process.returncode is None:
-            os.killpg(process.pid, signal.SIGKILL)
-            await process.wait()
+        await stop_transport(process)
         raise
     if process.returncode != 0:
         raise RuntimeError("native transport command failed; no automatic retry is permitted")

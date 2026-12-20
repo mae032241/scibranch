@@ -58,3 +58,74 @@ def test_unobserved_group_never_confirms_cleanup(monkeypatch):
     monkeypatch.setattr(darwin_process, 'group_absent', lambda pid: False)
     tracker = process_guard.host_children()
     assert not tracker.stop(SimpleNamespace(returncode=0, pid=1234), signal.SIGTERM)
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin group visibility')
+def test_group_denial_requires_later_positive_absence(monkeypatch):
+    from types import SimpleNamespace
+    import psutil
+    from scidiscovery.research_loop import darwin_process
+
+    def denied(pgid):
+        raise PermissionError
+
+    monkeypatch.setattr(psutil.Process, 'children', lambda *args, **kwargs: [])
+    tracker = process_guard.host_children()
+    child = SimpleNamespace(returncode=0, pid=1234)
+    monkeypatch.setattr(darwin_process, 'group_absent', denied)
+    assert not tracker.stop(child, signal.SIGKILL)
+    monkeypatch.setattr(darwin_process, 'group_absent', lambda pid: True)
+    assert tracker.stop(child, signal.SIGKILL)
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin peer observation')
+@pytest.mark.parametrize('phase', ['status', 'send'])
+def test_inaccessible_peer_cannot_confirm_cleanup(monkeypatch, phase):
+    from types import SimpleNamespace
+    import psutil
+    from scidiscovery.research_loop import darwin_process
+
+    class Peer:
+        def is_running(self):
+            return True
+
+        def status(self):
+            if phase == 'status':
+                raise psutil.AccessDenied(42)
+            return psutil.STATUS_RUNNING
+
+        def send_signal(self, number):
+            raise psutil.AccessDenied(42)
+
+    peer = Peer()
+    monkeypatch.setattr(psutil.Process, 'children', lambda *args, **kwargs: [peer])
+    monkeypatch.setattr(darwin_process, 'group_absent', lambda pid: True)
+    tracker = process_guard.host_children()
+    assert not tracker.stop(SimpleNamespace(returncode=0, pid=1234), signal.SIGKILL)
+    assert peer in tracker.peers
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin peer observation')
+def test_denied_descendant_scan_must_be_rechecked(monkeypatch):
+    from types import SimpleNamespace
+    import psutil
+    from scidiscovery.research_loop import darwin_process
+
+    def children(owner, *, recursive=False):
+        if recursive:
+            raise psutil.AccessDenied(42)
+        return []
+
+    monkeypatch.setattr(psutil.Process, 'children', children)
+    monkeypatch.setattr(darwin_process, 'group_absent', lambda pid: True)
+    tracker = process_guard.host_children()
+    child = SimpleNamespace(returncode=None, pid=1234)
+    signals = []
+    monkeypatch.setattr(darwin_process, 'owns_child', lambda pid: pid == child.pid)
+    monkeypatch.setattr(os, 'killpg', lambda pid, sig: signals.append((pid, sig)))
+    assert not tracker.stop(child, signal.SIGTERM)
+    child.returncode = -signal.SIGTERM
+    assert not tracker.stop(child, signal.SIGKILL)
+    assert signals == [(child.pid, signal.SIGTERM)]
+    monkeypatch.setattr(psutil.Process, 'children', lambda *args, **kwargs: [])
+    assert tracker.stop(child, signal.SIGKILL)
