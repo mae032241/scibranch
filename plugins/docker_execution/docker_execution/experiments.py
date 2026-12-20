@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import math
@@ -650,7 +651,10 @@ class DockerExecution:
             raise e.IntegrityError("Retained transfer destination changed")
         # Only atomic, sealed final names are completed transfer facts. A retry
         # reuses that original; incomplete parts never become scientific files.
-        if not destination.exists():
+        if destination.exists():
+            if destination.name not in os.listdir(destination.parent) or destination.is_dir():
+                raise FileInvalid("Retained output does not match its original name")
+        else:
             with storage.mutation(self.records.storage_root(), 0, policy=self.config.get("storage_policy"),
                     context=context, target=destination):
                 timeout = self._collection_remaining(context, total_deadline)
@@ -663,6 +667,58 @@ class DockerExecution:
         retained[relative] = item
         inventory.file(item["size_bytes"])
         return item
+
+    def _declared_outputs(self, rows, output_root, author_diagnostics, context):
+        # Reserve names on the destination volume before any download. Even
+        # missing files (including CLI-only result.json) must keep their slot
+        # on retry. Exclusive creation applies the volume's actual case and
+        # Unicode rules without treating a placeholder as a retained original.
+        selected = []
+        with tempfile.TemporaryDirectory(dir=output_root.parent, prefix="") as temporary:
+            root = Path(temporary)
+            (root / "result.json").touch(exist_ok=False)
+            directories = set()
+            attempted = {"result.json"}
+            for index, row in enumerate(rows if isinstance(rows, list) else []):
+                context.remaining_seconds()
+                field = "outputs[" + str(index) + "]"
+                if index >= self.config["max_output_files"]:
+                    author_diagnostics.append(dict(field=field, code="declared_output_count_limit"))
+                    continue
+                name = row.get("path") if isinstance(row, dict) else None
+                if not isinstance(name, str):
+                    continue
+                path = PurePosixPath(name)
+                try:
+                    safe = ("\0" not in name and "\\" not in name and not path.is_absolute()
+                        and ".." not in path.parts and path.as_posix() == name and len(path.parts) >= 2
+                        and path.parts[0] == "artifacts" and len(name.encode("utf-8")) <= 4096
+                        and all(len(part.encode("utf-8")) <= 255 for part in path.parts))
+                except UnicodeError:
+                    safe = False
+                if not safe:
+                    author_diagnostics.append(dict(field=field, code="declared_output_path_invalid"))
+                    continue
+                relative = PurePosixPath(*path.parts[1:]).as_posix()
+                if relative in attempted:
+                    continue
+                attempted.add(relative)
+                try:
+                    parent = root
+                    for part in path.parts[1:-1]:
+                        parent /= part
+                        if parent not in directories:
+                            parent.mkdir()
+                            directories.add(parent)
+                    (parent / path.name).touch(exist_ok=False)
+                except OSError as error:
+                    if error.errno not in (errno.EEXIST, errno.ENAMETOOLONG):
+                        raise
+                    code = "declared_output_path_conflict" if error.errno == errno.EEXIST else "declared_output_path_invalid"
+                    author_diagnostics.append(dict(field=field, code=code))
+                    continue
+                selected.append((field, name, relative))
+        return selected
 
     def _completion(self, accepted, native):
         call_id = accepted["call_id"]
@@ -743,37 +799,7 @@ class DockerExecution:
                     author_diagnostics.extend(merge_diagnostics)
             if result is None:
                 rows = value.get("outputs", []) if isinstance(value, dict) else []
-                names = set()
-                attempted = set()
-                for index, row in enumerate(rows if isinstance(rows, list) else []):
-                    field = "outputs[" + str(index) + "]"
-                    if index >= self.config["max_output_files"]:
-                        author_diagnostics.append(dict(field=field, code="declared_output_count_limit"))
-                        continue
-                    name = row.get("path") if isinstance(row, dict) else None
-                    if not isinstance(name, str):
-                        continue
-                    path = PurePosixPath(name)
-                    try:
-                        safe = ("\0" not in name and "\\" not in name and not path.is_absolute()
-                            and ".." not in path.parts and path.as_posix() == name and len(path.parts) >= 2
-                            and path.parts[0] == "artifacts" and len(name.encode("utf-8")) <= 4096
-                            and all(len(part.encode("utf-8")) <= 255 for part in path.parts))
-                    except UnicodeError:
-                        safe = False
-                    if not safe:
-                        author_diagnostics.append(dict(field=field, code="declared_output_path_invalid"))
-                        continue
-                    relative = PurePosixPath(*path.parts[1:]).as_posix()
-                    if relative in attempted or relative == "result.json":
-                        continue
-                    attempted.add(relative)
-                    if any(PurePosixPath(relative).is_relative_to(PurePosixPath(other))
-                            or PurePosixPath(other).is_relative_to(PurePosixPath(relative))
-                            for other in names | {"result.json"}):
-                        author_diagnostics.append(dict(field=field, code="declared_output_path_conflict"))
-                        continue
-                    names.add(relative)
+                for field, name, relative in self._declared_outputs(rows, output_root, author_diagnostics, context):
                     try:
                         item = self._transfer(accepted, "work/" + name, output_root / relative,
                             retained, context, inventory, total_deadline)
@@ -782,6 +808,11 @@ class DockerExecution:
                         continue
                     except FileInvalid:
                         author_diagnostics.append(dict(field=field, code="declared_output_file_invalid"))
+                        continue
+                    except OSError as error:
+                        if error.errno != errno.ENAMETOOLONG:
+                            raise
+                        author_diagnostics.append(dict(field=field, code="declared_output_path_invalid"))
                         continue
                     outputs.append(dict(item, name=relative))
                 result = LocalExecution.parse_result(value, outputs)

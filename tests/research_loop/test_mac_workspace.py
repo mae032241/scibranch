@@ -453,6 +453,49 @@ def test_previous_context_publication_requires_original_and_no_readers(worker, m
     mac_input_view.retire(root, work)
 
 
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin inherited assessment display')
+def test_fork_previous_assessment_binds_original_before_public_display(scene, tmp_path, monkeypatch):
+    from scidiscovery.research_loop import controller, fork_runtime, fork_service
+    from test_history_handoff import source
+
+    source(scene)
+    # Reproduce a retained A -> E -> A route from before ordinary assessments
+    # were restricted to advice. The child uses the current fork contract.
+    with monkeypatch.context() as patch:
+        patch.setattr(c.guidance, 'advisory_assessment', lambda job: False)
+        _, _, prior = finish(scene, 3, 'A', [2], action='extract')
+    question = c.read(prior / 'science-output.json')['route_reason']
+    c.build_job(scene, 4, 'E', [3], question, dict(role='A', step=3))
+    finish(scene, 4, 'E', [3])
+    c.build_job(scene, 5, 'A', [3, 4], question)
+    with controller._writer(scene):
+        pass
+    child = tmp_path / 'child'
+    limits = dict(max_tokens=1000, max_seconds=60, max_steps=4)
+    preview = fork_service.preview(scene, 5, child, budget=limits)
+    fork_service.create(scene, 5, child, budget=limits, expected_preview_id=preview['preview_id'],
+                        operation_id='mac-assessment-view')
+    job = fork_runtime.build_selected_job(child, 5)
+    name = job['assessment_handoff']['previous_a']['original']
+    work = c.workspace(child, 5)
+    facts = views.load_source_facts(child, job, work)
+    raw = prior / 'science-output.json'
+    assert facts['material_paths'][name].samefile(raw)
+    with mac_input_view.task_view(facts, code_mounts=[], options=dict(workspace='workspace-write')) as (plan, _):
+        assert (work / name).samefile(raw)
+        assert (work / name).resolve().is_relative_to(plan.history.root)
+        c._validate_inputs(child, work, job)
+    mac_input_view.retire(child, work)
+    original = raw.rename(prior / 'original.saved')
+    try:
+        raw.write_bytes(original.read_bytes())
+        with pytest.raises(ValueError, match='identity changed|accepted original'):
+            altered = views.load_source_facts(child, job, work)
+            mac_input_view.prepare(altered, access_plan.preview(altered, workspace='workspace-write', code_mounts=[]))
+    finally:
+        original.replace(raw)
+
+
 def test_rejects_wrong_public_conclusion(worker):
     facts, plan = worker
     node, = mac_input_view.history_nodes(facts, plan)
@@ -1988,6 +2031,57 @@ def test_additional_write_protects_canonical_controls(worker, tmp_path, monkeypa
     with pytest.raises(experiments.UnsupportedExecution, match='protected'):
         kwargs = dict(codex_home=actual) if location == 'active-codex' else {}
         mac_input_view.additional_writes(plan, facts, (), options, None, **kwargs)
+
+
+@pytest.mark.parametrize('reader', ['runner', 'local', 'absent', 'wrong-owner', 'unconfirmed'])
+def test_ready_project_view_retires_only_after_its_readers_stop(worker, tmp_path, monkeypatch, reader):
+    from scidiscovery.research_loop import experiment_client, host_clock, mac_project, project_layout, runtime
+
+    facts, _ = worker
+    root, work = facts['root'], facts['work']
+    base = tmp_path / 'base'
+    base.mkdir()
+    layout = dict(base_root=str(base), editable=['src'], scratch=['nested/build', 'cache'], outputs=[],
+                  base_identity=dict(object_format='sha1', commit='a' * 40))
+    monkeypatch.setattr(project_layout, 'verify_base', lambda *a, **kw: None)
+    facts['job'] = dict(facts['job'], project=layout)
+    facts['policy'] = dict(project=layout, execution_config=dict(executor='local_execution:command'))
+    (work / 'project/src').mkdir(parents=True)
+    options = dict(workspace='workspace-write')
+    link = work / 'inputs/project/cache'
+    with mac_input_view.task_view(facts, code_mounts=[], options=options):
+        (link / 'old').write_text('keep')
+    old = link.readlink()
+    first = facts['native']['record']
+    binding = c.record_ref(root / 'jobs/002.json')
+    boot = host_clock.boot_id()
+    receipt = dict(pid=999991, pgid=999991, sid=999991, start_ticks=1, ppid=1, boot_id=boot, task_ref=binding)
+    c.write(first / 'runner-process.json', receipt)
+    if reader != 'unconfirmed':
+        c.write(first / 'native-process.json', dict(receipt, task_ref={} if reader == 'wrong-owner' else binding))
+    monkeypatch.setattr(runtime, 'process_identity', lambda *a: dict(receipt, state='R' if reader == 'runner' else 'Z'))
+    if sys.platform == 'darwin':
+        from scidiscovery.research_loop import darwin_process
+        monkeypatch.setattr(darwin_process, 'group_absent', lambda pgid: True)
+    call = experiment_client._record_directory_from_facts(root, 2, facts['job']) / 'calls/original'
+    if reader == 'local':
+        c.write(call / 'process.json', dict(receipt, task_ref=dict(path=str(call / 'accepted.json'))))
+        monkeypatch.setattr(runtime, 'bound_group_stopped', lambda *a: False)
+    current = first / 'continuations/001'
+    facts['native'].update(record=current, records=(first, current), intent=dict(attempt=1))
+    if reader != 'absent':
+        with pytest.raises(ValueError, match='Cannot retire project inputs'):
+            with mac_input_view.task_view(facts, code_mounts=[], options=options):
+                pytest.fail('A live or unverified reader lost its view')
+        assert link.readlink() == old
+        assert mac_input_view.active_registration(root, work)
+    else:
+        with mac_input_view.task_view(facts, code_mounts=[], options=options):
+            for slot in layout['scratch']:
+                assert (work / 'inputs/project' / slot).samefile(mac_project.scratch_root(work, 1) / slot)
+            assert not (link / 'old').exists()
+        mac_input_view.retire(root, work)
+    assert (old / 'old').read_text() == 'keep'
 
 
 @pytest.mark.parametrize('role,execute', [

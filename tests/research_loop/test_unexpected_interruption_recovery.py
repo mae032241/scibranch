@@ -386,6 +386,62 @@ else:
     controller.prepare(root,goal,public,[sys.executable,str(launcher)],native_backend='protocol',experiment_mode='external',
         max_tokens=10000,max_seconds=120,max_steps=6,model='fixture-no-model',reasoning_effort='high',search_policy=None,
         node_budget_policy={role:dict(max_observed_tokens=1000,max_seconds=20) for role in 'HWAE'})
+    _crash_and_reenter(root, monkeypatch, spawn_gap, expected_tokens=14)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin registered project inputs')
+def test_ready_project_runner_loss_reenters_with_fresh_scratch_and_seals(tmp_path, monkeypatch):
+    from test_pi_backend_v2 import FAKE_RPC, OPTIONS, PROFILE, TOKENS
+    from test_project_lifecycle import _base
+    from scidiscovery.research_loop import mac_input_view
+
+    agent = tmp_path / 'agent'
+    agent.mkdir()
+    monkeypatch.setenv('PI_CODING_AGENT_DIR', str(agent))
+    # Use the synthetic Pi RPC/session peer with a project checkpoint in
+    # place of its Linux-only readonly namespace probe.
+    before, rest = FAKE_RPC.split('  # Real readonly negative controls:')
+    _, after = rest.split('  # Native persists the session/user boundary')
+    peer = before + r'''
+  auth=pathlib.Path(os.environ['PI_CODING_AGENT_DIR'])
+  marker=work/'work/original-checkpoint'
+  build=work/'inputs/project/build'
+  with (work/'work/launches').open('a') as stream:stream.write('launch\n')
+  if not marker.exists():
+   import time
+   (build/'original').write_text('retain')
+   marker.write_text('partial original W work')
+   time.sleep(60)
+   raise AssertionError('Original was not stopped')
+  assert marker.read_text()=='partial original W work'
+  assert not (build/'original').exists()
+  (build/'successor').write_text('fresh')
+  # Native persists the session/user boundary''' + after
+    payload = dict(summary='Recovered same W', scientific_result='Retained partial work.',
+                   limitations=['Synthetic transport only.'], implementation_selection=None,
+                   mechanism_findings=None, stage_intent='review',
+                   consultation_question='What evidence remains missing beyond the retained checkpoint?')
+    launcher = tmp_path / 'fake-pi'
+    launcher.write_text(peer.replace("os.environ['PI_FIXTURE_FINAL']", repr(json.dumps(payload))))
+    launcher.chmod(0o700)
+    public = tmp_path / 'public'
+    public.mkdir()
+    goal = public / 'goal'
+    goal.write_text('Exercise interrupted project recovery only.')
+    root = tmp_path / 'instance'
+    controller.prepare(root, goal, public, [str(launcher)], native_backend='pi', experiment_mode='external',
+        max_tokens=10000, max_seconds=120, max_steps=6, **PROFILE, search_policy=None,
+        native_options=dict(OPTIONS, workspace='workspace-write'), project=_base(tmp_path),
+        node_budget_policy={role: dict(max_observed_tokens=1000, max_seconds=20) for role in 'HWAE'})
+    _crash_and_reenter(root, monkeypatch, False, expected_tokens=TOKENS['input_tokens'] + TOKENS['output_tokens'])
+    work = c.workspace(root, 1)
+    assert (work / 'project-scratch-000/build/original').read_text() == 'retain'
+    assert (work / 'project-scratch-001/build/successor').read_text() == 'fresh'
+    assert not mac_input_view.registered(root, work)
+
+
+def _crash_and_reenter(root, monkeypatch, spawn_gap, *, expected_tokens):
     c.build_job(root,1,'W',[])
     c.write(root/'host-started.json',budget.clock_stamp());budget.transition(root,'advance','unexpected recovery fixture')
     record=execution.origin(root,1);binding=dict(path=str(root/'jobs/001.json'))
@@ -403,8 +459,11 @@ else:
     thread=threading.Thread(target=crash_runner,daemon=True)
     with fixture_cleanup(record),controller._writer(root),_transport_guard(25):
         thread.start()
-        with pytest.raises((RuntimeError,ValueError)):native.execute_native(root,1)
-        thread.join(3);assert not thread.is_alive() and not errors
+        with pytest.raises((RuntimeError, ValueError)) as interrupted:
+            native.execute_native(root, 1)
+        thread.join(3)
+        assert not thread.is_alive() and not errors, (str(interrupted.value), errors,
+            (record/'runner.stderr').read_text()[-1200:] if (record/'runner.stderr').exists() else '')
         until=time.monotonic()+5
         while True:
             probe=runtime.probe_interruption(record,binding,current_boot=budget.clock_stamp()['boot_id'])
@@ -427,6 +486,6 @@ else:
     intent=c.read(successor/'native-intent.json')
     assert intent['context_mode']=='new_context' and intent['explicit_recovery'] is True
     assert not (record/'native-outcome.json').exists() and not (record/'usage.json').exists()
-    assert native.usage(root)['observed_tokens']==14 and 1 in native.usage(root)['unknown_steps']
+    assert native.usage(root)['observed_tokens']==expected_tokens and 1 in native.usage(root)['unknown_steps']
     assert (c.workspace(root,1)/'work/launches').read_text()=='launch\nlaunch\n'
     assert {path:path.read_bytes() for path in originals}==originals

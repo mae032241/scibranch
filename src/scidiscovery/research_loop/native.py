@@ -369,6 +369,14 @@ def _same_thread_updates(job, requester_job, delivered_guidance, *, reuse_prior=
     return update
 
 
+def _probe_workspace_allowed(permissions):
+    workspace = permissions.get('effective', {}).get('workspace')
+    if workspace == 'host' and permissions.get('enforcement', {}).get('workspace') == 'mac_pi_host':
+        # Host access is not permission to add tools to a declared read-only task.
+        return permissions['requested']['workspace'] == 'workspace-write'
+    return workspace in {'workspace-write', 'danger-full-access'}
+
+
 def _review_probe_intent(job, intent, *, author=False, final_return=False):
     """Only an ordinary frozen final delivery review may receive this surface."""
     from . import delivery_review
@@ -1415,8 +1423,7 @@ def run_native(root: Path, step: int, attempt=0):
     output_repair=intent.get('output_repair') is not None
     review_probe=_review_probe_intent(job,intent,author=is_author,final_return=final_return is not None)
     extract_probe=_extract_probe_intent(job,intent,author=is_author,final_return=final_return is not None)
-    if (review_probe or extract_probe) and initial_backend.permissions(role_settings).get('effective',{}).get('workspace') not in {
-            'workspace-write','danger-full-access'}:
+    if (review_probe or extract_probe) and not _probe_workspace_allowed(initial_backend.permissions(role_settings)):
         review_probe=False;extract_probe=False
     # Retained outputs and the original client remain available for reading;
     # output-only repair must not renew an active client or expose its bridge.

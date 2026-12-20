@@ -221,16 +221,18 @@ def bind_local_python(record, work, attempt):
     if not os.path.lexists(path):
         # Standalone receivers without a native grant have no outbound
         # network or alternate interpreter authority.
-        return local_python
+        return partial(local_python, managed=True)
     permissions = contracts.read(contracts.regular(path))
     if (permissions.get('executor') != 'local_execution:command'
             or permissions.get('native_attempt') != attempt or permissions.get('workspace') != str(work)
             or type(permissions.get('experiment_network', False)) is not bool
+            or type(permissions.get('experiment_tmpdir_write', True)) is not bool
             or type(permissions.get('experiment_local_ipc', False)) is not bool
             or type(permissions.get('experiment_named_shm', False)) is not bool
+            or (permissions.get('experiment_local_ipc') and not permissions.get('experiment_tmpdir_write', True))
             or (permissions.get('experiment_named_shm') and not permissions.get('experiment_local_ipc'))):
         raise experiments.IntegrityError('Local permissions differ from the original native attempt')
-    return partial(local_python, permissions=permissions)
+    return partial(local_python, managed=True, permissions=permissions)
 
 
 SHM_PENDING = '.mac-shm-pending'
@@ -246,6 +248,35 @@ def _retire_shm(directory, name, *, unlink):
         with suppress(FileNotFoundError):
             _posixshmem.shm_unlink('/' + name)
     (directory / SHM_PENDING).unlink()
+
+
+def discard_unreleased_marker(directory, accepted):
+    """Under the original writer lease, retire only a legacy pre-launch marker."""
+    from . import experiments
+    # Older launchers created empty log sinks before the marker. They could
+    # not release stdin before durable process publication. Recheck under
+    # the lease, distinguishing missing receipts from unreadable ones.
+    for name in ('process.json', 'terminal.json', 'completed.json', 'execution-observation.json'):
+        try:
+            (directory / name).lstat()
+        except FileNotFoundError:
+            continue
+        raise experiments.IntegrityError('Local launch evidence conflicts with an unreleased marker')
+    # Local lookup can publish the original handle even while startup is
+    # unknown. Preserve it, and reject a handle for any other call.
+    if (os.path.lexists(directory / 'submission.json')
+            and experiments.external_for_accepted(directory, accepted) != directory.name):
+        raise experiments.IntegrityError('Local lookup belongs to another call')
+    for stream in ('stdout.raw', 'stderr.raw'):
+        path = directory / stream
+        experiments.read(path, limit=0)
+        if not path.stat().st_mode & 0o200:
+            raise experiments.IntegrityError('Local output already sealed')
+    pending = directory / SHM_PENDING
+    if not re.fullmatch(rb'scid-[0-9a-f]{24}', experiments.read(pending, limit=29)):
+        raise experiments.IntegrityError('Invalid unreleased shared memory marker')
+    # No process binding exists. Never use this name to unlink an OS object.
+    pending.unlink()
 
 
 def recover_shm(directory, identity):
@@ -267,7 +298,7 @@ def recover_shm(directory, identity):
     _retire_shm(directory, raw.decode('ascii'), unlink=identity['boot_id'] == current)
 
 
-def local_python(config, accepted, command, cwd, *, permissions=None):
+def local_python(config, accepted, command, cwd, *, permissions=None, managed=False):
     """Run only an accepted Python invocation with its own isolated input view."""
     import tempfile
     from . import (code_versions, contracts, experiment_client, experiments, local_experiments,
@@ -343,6 +374,7 @@ def local_python(config, accepted, command, cwd, *, permissions=None):
     try:
         scratch = view / 'tmp'
         scratch.mkdir(mode=0o700)
+        writable = {scratch} if grants.get('experiment_tmpdir_write', True) else set()
         project = None
         if version:
             project = job.get('project')
@@ -365,8 +397,10 @@ def local_python(config, accepted, command, cwd, *, permissions=None):
             if project:
                 from . import mac_project
                 run = view / 'project'
-                read = mac_project.experiment(project, run, export, output, scratch,
+                project_scratch = view / 'project-scratch'
+                read = mac_project.experiment(project, run, export, output, project_scratch,
                                               worker_execution_bridge.operation_context())
+                writable.update(project_scratch / name for name in project['scratch'])
                 script = run / version['entry']
             else:
                 run = view / runtime.relative_to(work)
@@ -381,6 +415,11 @@ def local_python(config, accepted, command, cwd, *, permissions=None):
                         raise experiments.IntegrityError('Scientific code snapshots require their accepted experiment directory')
                     facts = experiment_client.expand_client_facts(root, work, job)
                     read.update(_snapshot_files(frozen, runtime, run, files, facts=facts))
+                # Never grant writes over a projected material or its parents.
+                # An existing work slot here can only come from a snapshot.
+                if runtime != work and not os.path.lexists(run / 'work'):
+                    (run / 'work').mkdir(mode=0o700)
+                    writable.add(run / 'work')
                 (run / 'artifacts').symlink_to(output)
         else:
             run, script, read, output = _retained_script(frozen, accepted, work, command, cwd)
@@ -407,23 +446,23 @@ def local_python(config, accepted, command, cwd, *, permissions=None):
             raise UnsupportedExecution('Experiment artifacts must be separate from the inputs')
         outputs = ({output / 'project' / name for name in project['outputs']} if project else {output})
         prefix = command_prefix(read={view, *read, work / 'inputs', *inputs, *libraries},
-                                read_files=programs, write={*outputs, scratch}, protected=(), experiment=True,
+                                read_files=programs, write=outputs | writable, experiment=True,
+                                protected=() if scratch in writable else (scratch,),
                                 ipc_directory=scratch if ipc else None, shm_name=shm_name,
                                 network=grants.get('experiment_network') is True)
         invocation = [*argv, '-B', '-E', '-s', str(script), *command[len(argv)+1:]]
         bootstrap = 'umask 077; exec "$@"'
-        if shm_name is not None:
-            # The bridge sends one newline after publishing the group/name binding.
-            # EOF (including bridge death) must never start the experiment.
+        wait_for_receipt = managed or shm_name is not None
+        if wait_for_receipt:
+            # The bridge sends one newline after process.json and any SHM
+            # marker are durable. EOF must never start the experiment.
             bootstrap = 'read -r && exec </dev/null || exit 125; ' + bootstrap
         argv = ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', f'HOME={scratch}', f'TMPDIR={scratch}',
                 f'XDG_RUNTIME_DIR={scratch}', 'PYTHONDONTWRITEBYTECODE=1', 'LANG=en_US.UTF-8',
                 *([f'SCIBRANCH_SHM_NAME={shm_name}'] if shm_name else []),
                 *prefix, '/bin/bash', '--noprofile', '--norc', '-c', bootstrap, 'scid-local', *invocation]
         if shm_name is not None:
-            from . import atomic_files
             directory = experiments.Records(frozen).directory(accepted['call_id'])
-            atomic_files.publish_bytes(directory / SHM_PENDING, shm_name.encode('ascii'))
     except BaseException as error:
         try:
             shutil.rmtree(view)
@@ -431,15 +470,25 @@ def local_python(config, accepted, command, cwd, *, permissions=None):
             raise error from cleanup_error
         raise
 
+    published = False
+
+    def publish_shm():
+        nonlocal published
+        from . import atomic_files
+        atomic_files.publish_bytes(directory / SHM_PENDING, shm_name.encode('ascii'))
+        published = True
+
     def finish(returncode, cleanup, complete):
         if not cleanup:
             return
         try:
             # A terminated resource tracker may leave a named object behind.
-            if shm_name is not None:
+            if published:
                 _retire_shm(directory, shm_name, unlink=returncode is not None)
         finally:
             shutil.rmtree(view)
+    finish.wait_for_receipt = wait_for_receipt
     if shm_name is not None:
         finish.mac_shm_binding = _shm_binding(directory, shm_name)
+        finish.publish_shm = publish_shm
     return argv, str(run), finish

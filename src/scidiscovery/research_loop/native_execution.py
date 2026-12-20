@@ -295,9 +295,14 @@ def prepare_from_facts(root, step, record, work, home, args, *, resume_position,
                 raise e.UnsupportedExecution('Cannot capture Homebrew Python libraries for this native attempt') from error
             value['experiment_python'] = experiment_python
             value['experiment_runtime'] = dict(launcher_target=str(target), runtime_files=files, runtime_aliases=aliases)
-            value['experiment_local_ipc'] = True
+            # TMPDIR is a call-private grant, independent of the host /tmp
+            # grant (which is never exposed). Local IPC needs writable TMPDIR.
+            sandbox = options.get('sandbox_workspace_write', {})
+            writable_tmp = not sandbox.get('exclude_tmpdir_env_var', False)
+            value['experiment_tmpdir_write'] = writable_tmp
+            value['experiment_local_ipc'] = writable_tmp
             # The bridge must be able to retire a leaked name after group cleanup.
-            value['experiment_named_shm'] = find_spec('_posixshmem') is not None
+            value['experiment_named_shm'] = writable_tmp and find_spec('_posixshmem') is not None
         value['executor'] = executor
         _save_permissions(snapshot, value)
         return list(args), worker_execution_bridge.mac_launcher(

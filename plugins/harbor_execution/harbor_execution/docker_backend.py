@@ -13,7 +13,6 @@ class DockerBackend(_DockerBackend):
     _forbidden_scratch_roots = frozenset({PurePosixPath("/app")})
     _scratch_error = "execution scratch must be absolute and outside /app"
     _user_error = "Harbor Docker execution currently supports only the original root effective user"
-    _transfer_suffix = ".harbor-part"
     _temporary_prefix = "scid-harbor-runner-"
 
     @staticmethod

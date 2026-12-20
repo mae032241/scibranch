@@ -210,7 +210,10 @@ def _observed_group_members(child):
             member=process_identity(pid,child['task_ref'])
             if (member['pgid']==child['pgid'] and member['sid']==child['sid']
                     and member['boot_id']==child['boot_id']
-                    and member['start_ticks']>=child['start_ticks'] and member['state']!='Z'):
+                    # Darwin birth times use wall time. Callers recheck the exact
+                    # live leader before signalling members of its session.
+                    and (sys.platform == 'darwin' or member['start_ticks']>=child['start_ticks'])
+                    and member['state'] not in {'Z', 'X', 'x'}):
                 members.append(member)
         except (OSError,ValueError,IndexError):pass
     return members

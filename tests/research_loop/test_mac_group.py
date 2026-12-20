@@ -349,3 +349,20 @@ def test_previous_boot_excludes_local_delivery_writer_but_not_unsettled_operatio
     state['unresolved_operation_count'] = 1
     path.unlink()
     assert budget.execution_blocked(tmp_path, ignore_operation='operation', include_managed=False)
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin birth timestamps')
+def test_watchdog_does_not_drop_child_born_after_clock_rollback(monkeypatch):
+    import psutil
+    leader = dict(pid=701, pgid=701, sid=701, task_ref='original', boot_id='boot', start_ticks=200, state='S')
+    peers = {701: leader, 702: dict(leader, pid=702, start_ticks=100),
+             703: dict(leader, pid=703, sid=703), 704: dict(leader, pid=704, state='Z')}
+    monkeypatch.setattr(psutil, 'pids', lambda: list(peers))
+    monkeypatch.setattr(runtime, 'process_identity', lambda pid, ref: peers[pid])
+    signalled = []
+    monkeypatch.setattr(runtime.os, 'kill', lambda pid, sig: signalled.append(pid))
+    assert runtime.signal_observed_group(leader) == 'observed_group_signalled'
+    assert signalled == [701, 702]
+    peers[701] = dict(leader, start_ticks=500)
+    assert runtime.signal_observed_group(leader) == 'cleanup_unknown'
+    assert signalled == [701, 702]

@@ -453,7 +453,7 @@ class LocalExecution:
                 command,cwd,finish=worker_execution_bridge.local_process_launch(self.config,accepted,command,cwd,
                     operation_context=storage.Deadline(max(.001,deadline-time.monotonic())))
                 binding = getattr(finish, 'mac_shm_binding', None) if sys.platform == 'darwin' else None
-                waiting_for_receipt = binding is not None
+                waiting_for_receipt = sys.platform == 'darwin' and getattr(finish, 'wait_for_receipt', False)
                 from . import shared_input_views
                 launch_error = None
                 try:
@@ -469,9 +469,13 @@ class LocalExecution:
                     with process.stdin if waiting_for_receipt else nullcontext():
                         identity=runtime.process_identity(process.pid,dict(path=str(directory/'accepted.json')), session_child=True)
                         if execution_deadline is not None:identity['execution_deadline']=execution_deadline
-                        if waiting_for_receipt:
+                        if binding is not None:
                             identity['mac_shm_binding'] = binding
                         self.records.publish(call_id,'process.json',identity)
+                        if binding is not None:
+                            # A crash can leave a marker only after its owner
+                            # is durable. The child is still blocked on stdin.
+                            finish.publish_shm()
                         if waiting_for_receipt and not expired():
                             waiting_for_receipt = False
                             try:
@@ -1002,9 +1006,16 @@ def cleanup(root,job,*,watchdog=False):
                 stopped = value.get('cleanup_confirmed') is True
                 if stopped and not pending:continue
             process=directory/'process.json'
-            if not process.exists():result='cleanup_unknown';continue
+            if not process.exists():
+                result='cleanup_unknown'
+                if pending:
+                    with records.lease('local-writer-'+directory.name+'.lock'):
+                        mac_command.discard_unreleased_marker(directory, accepted)
+                continue
             identity=json.loads(e.read(process));key=dict(path=str(directory/'accepted.json'))
             if (not isinstance(identity, dict) or identity.get('task_ref') != key
+                    or any(type(identity.get(field)) is not int or identity[field] <= 1
+                           for field in ('pid', 'pgid', 'sid'))
                     or identity.get('pgid') != identity.get('pid') or identity.get('sid') != identity.get('pid')):
                 raise e.IntegrityError('Local cleanup process binding differs')
             if not stopped:
@@ -1014,7 +1025,7 @@ def cleanup(root,job,*,watchdog=False):
                 retire.append((directory, identity, stopped))
             elif not stopped:
                 result='cleanup_unknown'
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, KeyError, TypeError) as error:
             _report_cleanup_error(directory, error)
             result='cleanup_unknown'
     # Signal all groups before waiting for SIGKILL to take effect. One shared
@@ -1030,7 +1041,7 @@ def cleanup(root,job,*,watchdog=False):
             else:
                 with records.lease('local-writer-'+directory.name+'.lock'):
                     _retire_stopped_shm(directory, identity)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, KeyError, TypeError) as error:
             # Leave this name pending without abandoning the remaining calls.
             _report_cleanup_error(directory, error)
             result='cleanup_unknown'

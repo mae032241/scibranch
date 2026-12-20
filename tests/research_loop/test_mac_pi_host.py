@@ -29,6 +29,8 @@ def test_host_pi_frozen_and_public_permissions_precede_launch(monkeypatch, works
         subagents=False, resource_mode=mode)
     settings = backends.configuration('pi', ['pi'], options)
     permissions = settings['native_permissions']
+    from scidiscovery.research_loop import native
+    assert native._probe_workspace_allowed(permissions) is (workspace == 'workspace-write')
     assert permissions['requested']['workspace'] == workspace
     assert permissions['effective']['workspace'] == 'host'
     assert permissions['effective']['subagents'] is (None if mode == 'configured' else False)

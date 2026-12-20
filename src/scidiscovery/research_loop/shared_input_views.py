@@ -756,6 +756,11 @@ def _input_rows(job):
         *job.get('direct_refs', []), *job.get('direct_materials', []),
         *job.get('history', {}).get('execution_recovery_materials', []),
         *[item['material'] for item in job.get('selected_inputs', [])]]}
+    # The previous assessment is stored alongside history navigation, but
+    # the handoff selects its exact original, including across a fork.
+    previous = job.get('assessment_handoff', {}).get('previous_a')
+    if previous is not None:
+        current.add(previous['original'])
     for row in experiment_client._input_rows(job):
         yield row, row['path'] not in current and history.get(row['path']) == row
 

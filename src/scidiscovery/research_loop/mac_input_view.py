@@ -190,7 +190,7 @@ def _staged_directories(store, created, identities):
             yield directory, staged
 
 
-def prepare_links(root, work, entries, *, attempt=0):
+def prepare_links(root, work, entries, *, attempt=0, project_owner=None):
     """Publish under the node lease, before launching any untrusted process.
 
     Stage both directory and link identities before moving them. Resume the
@@ -207,7 +207,13 @@ def prepare_links(root, work, entries, *, attempt=0):
     record = None
     if store.exists():
         record = contracts.read(contracts.regular(views._exact(manifest)))
-        if os.path.lexists(store / 'retiring') or (not os.path.lexists(ready) and record['sources'] != sources):
+        retiring = os.path.lexists(store / 'retiring')
+        if retiring or record['sources'] != sources:
+            if not retiring and os.path.lexists(ready):
+                if project_owner is None:
+                    raise ValueError('Input registration differs from the accepted view')
+                from . import mac_project
+                mac_project.check_previous_readers(project_owner, record['sources'])
             _retire_links(work, store, record, legacy_indexes=None)
             record = None
     if record is None:
@@ -492,7 +498,9 @@ def prepare(sources, plan, *, context=None):
         from . import mac_project
         entries.extend(mac_project.agent_entries(sources, writable=job['role'] == 'W' and bool(plan.write_slots),
                                                  context=context))
-    prepare_links(root, work, entries, attempt=sources['native']['intent'].get('attempt', 0))
+    attempt = sources['native']['intent'].get('attempt', 0)
+    prepare_links(root, work, entries, attempt=attempt,
+                  project_owner=sources if attempt and job.get('project') and job['project']['scratch'] else None)
     return tuple(entries)
 
 

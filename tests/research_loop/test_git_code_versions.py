@@ -30,6 +30,20 @@ def test_host_git_uses_only_fixed_search_paths(monkeypatch, platform):
     assert paths == [expected]
 
 
+@pytest.mark.parametrize('installed', [False, True])
+def test_mac_git_shim_requires_selected_developer_tools(monkeypatch, installed):
+    monkeypatch.setattr(host_git, 'sys', SimpleNamespace(platform='darwin'))
+    monkeypatch.setattr(shutil, 'which', lambda *a, **kw: '/usr/bin/git')
+    monkeypatch.setattr(os, 'access', lambda path, mode: path == '/Xcode/Developer/usr/bin/git')
+
+    def select(argv, **kwargs):
+        assert argv == ['/usr/bin/xcode-select', '--print-path']
+        return SimpleNamespace(returncode=0 if installed else 2, stdout=b'/Xcode/Developer\n')
+
+    monkeypatch.setattr(host_git.subprocess, 'run', select)
+    assert host_git.executable() == ('/usr/bin/git' if installed else None)
+
+
 @pytest.mark.parametrize('prefix', ['/opt/homebrew', '/usr/local'])
 def test_homebrew_git_reaches_both_consumers_without_expanding_child_path(tmp_path, monkeypatch, prefix):
     from scidiscovery.research_loop import code_versions, project_layout

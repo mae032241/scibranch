@@ -91,7 +91,8 @@ def test_python_environment_grants_venv_and_uv_installation(tmp_path, monkeypatc
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin execution policy')
-def test_mac_python_uses_frozen_code_and_call_output(local_scene, monkeypatch):
+@pytest.mark.parametrize('bound_work', [False, True])
+def test_mac_python_uses_frozen_code_and_call_output(local_scene, monkeypatch, bound_work):
     from scidiscovery.research_loop import mac_input_view, mac_command, shared_input_views as views
     from scidiscovery.research_loop.local_experiments import artifact_directory
     root, job, config, path = local_scene
@@ -112,7 +113,9 @@ def test_mac_python_uses_frozen_code_and_call_output(local_scene, monkeypatch):
         output.mkdir(parents=True)
         body = {key: value for key, value in config.items() if key != 'execution_interface'}
         # Exercise the same per-material observation for two accepted snapshots.
-        for name in ('first.dat', 'second.dat'):
+        first = 'work/first.dat' if bound_work else 'first.dat'
+        for name in (first, 'second.dat'):
+            (directory/name).parent.mkdir(exist_ok=True)
             (directory/name).write_text(name)
             accepted['snapshot_files'].append(dict(e.proof(directory/name), name=name))
         original_read = c.read
@@ -134,6 +137,13 @@ def test_mac_python_uses_frozen_code_and_call_output(local_scene, monkeypatch):
             assert (Path(cwd) / 'artifacts').samefile(output)
             assert (Path(cwd)/'second.dat').samefile(directory/'second.dat')
             assert (Path(cwd) / '../../inputs/global/objective.md').is_file()
+            slot = Path(cwd) / 'work'
+            assert slot.is_dir() and (Path(cwd) / first).samefile(directory / first)
+            params = {path: key for key, path in
+                      (item[2:].split('=', 1) for item in command if item.startswith('-D'))}
+            writes = [line for line in command[command.index('-p')+1].splitlines()
+                      if line.startswith('(allow file-read* file-write*')]
+            assert any(f'(subpath (param "{params.get(str(slot))}"))' in line for line in writes) is not bound_work
         finally:
             finish_call(0, True, True)
         assert not Path(cwd).exists() and output.is_dir()
@@ -148,7 +158,9 @@ def test_mac_python_bridge_executes_without_inheriting_host_access(local_scene, 
     from scidiscovery.research_loop.local_experiments import artifact_directory
     root, job, config, path = local_scene
     work = c.workspace(root, 2)
-    _, script = authored(root)
+    runtime, script = authored(root)
+    sibling = root.parent / 'public/unbound.txt'
+    sibling.write_text('unbound material')
     monkeypatch.setenv('SCID_FIXTURE_PRIVATE', 'must not reach the experiment')
     script.write_text('''import json, os, sys
 from pathlib import Path
@@ -159,12 +171,14 @@ assert os.environ['PYTHONDONTWRITEBYTECODE'] == '1' and sys.dont_write_bytecode
 assert Path(os.environ['XDG_RUNTIME_DIR']).stat().st_mode & 0o777 == 0o700
 objective = Path("../../inputs/global/objective.md")
 assert "supplied experiment" in objective.read_text()
-try:
-    Path(sys.argv[1]).read_bytes()
-except PermissionError:
-    pass
-else:
-    raise RuntimeError("private settings readable")
+for path in (sys.argv[1], sys.argv[3]):
+    try:
+        Path(path).read_bytes()
+    except PermissionError:
+        continue
+    raise RuntimeError("unbound file readable")
+Path("work/scratch").write_text("scratch")
+assert Path("work/scratch").read_text() == "scratch"
 try:
     objective.open("ab").close()
 except PermissionError:
@@ -186,11 +200,12 @@ Path("artifacts/result.json").write_text(json.dumps(dict(version=1, metrics=[],
         with bridge.serve(directory, path, work, launch=bridge.mac_launcher('local_execution:command')):
             result = subprocess.run([launcher, 'run', '--script', 'code/revision/run.py',
                 '--experiment-dir', 'experiments/revision', '--new-plan', '--research', research_path(root, '1'),
-                '--', str(root/'settings.json'), sys.prefix], cwd=work, timeout=30, capture_output=True, text=True)
+                '--', str(root/'settings.json'), sys.prefix, str(sibling)], cwd=work, timeout=30, capture_output=True, text=True)
             assert result.returncode == 0, (result.stdout, result.stderr)
             receipt = json.loads(result.stdout)
             assert receipt['status'] == 'known_success', receipt
             assert (artifact_directory(config, receipt['call_id']) / 'answer').read_text() == '42'
+            assert not (runtime / 'work/scratch').exists()
     mac_input_view.retire(root, work)
 
 

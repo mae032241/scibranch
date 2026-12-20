@@ -156,3 +156,31 @@ if manifest.exists():
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout)['status'] == 'confirmed', (result.stdout, result.stderr)
         assert (target / request['operation_id'] / 'artifact').read_bytes() == b'exact artifact'
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin path aliases')
+def test_delivery_protects_control_and_originals_across_aliases(tmp_path, monkeypatch):
+    # Exercise the real volume, including case-sensitive APFS on CI.
+    target = tmp_path / 'Delivery'
+    target.mkdir()
+    alias = tmp_path / 'delivery'
+    if not alias.exists():
+        alias = Path('/System/Volumes/Data') / target.relative_to('/')
+    assert alias.samefile(target)
+    for ancestor in ('/System/Volumes/Data', '/System/Volumes', '/System'):
+        with pytest.raises(ValueError, match='control root'):
+            adapter.directory_target(dict(directory=ancestor), root=target)
+    with pytest.raises(ValueError, match='control root'):
+        adapter.directory_target(dict(directory='/System/Volumes/Data/usr'), root=Path('/usr/local/example'))
+    spec = dict(directory=str(alias))
+    assert adapter.directory_target(spec, root=tmp_path / 'other') == alias
+    with pytest.raises(ValueError, match='control root'):
+        adapter.directory_target(spec, root=target / 'future-instance')
+    _, request = _request(tmp_path)
+    source = target / 'source'
+    source.touch()
+    request['object_refs']['artifact']['path'] = str(source)
+    request['target'] = spec
+    monkeypatch.setattr(adapter, '_restrict_darwin', lambda *_a, **_k: pytest.fail('scope granted'))
+    with pytest.raises(ValueError, match='selected original'):
+        adapter._darwin_leaf(request)

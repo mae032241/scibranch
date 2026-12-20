@@ -249,7 +249,7 @@ else:
             outside.kill()
 
 
-def _bind_attempt(local_case, monkeypatch, *, network):
+def _bind_attempt(local_case, monkeypatch, *, network, sandbox=None):
     from pathlib import Path
     from scidiscovery.research_loop import execution, native_execution
     subject, accepted, _, _ = local_case
@@ -262,7 +262,7 @@ def _bind_attempt(local_case, monkeypatch, *, network):
     job = dict(step=1, role='W', experiment_mode='local')
     settings = dict(experiment_mode='local', execution_config=dict(
         executor='local_execution:command', configuration=dict(run_argv=subject.config['run_argv'])),
-        native_options=dict(workspace='workspace-write', network=network))
+        native_options=dict(workspace='workspace-write', network=network, sandbox_workspace_write=sandbox or {}))
     native = dict(record=record, intent=intent, task_ref=task,
                   intent_proof=dict(path=str(record/'native-intent.json')))
     facts = dict(root=root, work=work, target=work, job=job, native=native, policy=settings)
@@ -273,6 +273,26 @@ def _bind_attempt(local_case, monkeypatch, *, network):
     launch = mac_command.bind_local_python(record, work, attempt)
     monkeypatch.setattr(worker_execution_bridge, 'local_process_launch', lambda *args, **kwargs: launch(*args))
     return launch
+
+
+@pytest.mark.process_e2e
+def test_local_excluded_tmpdir_preserves_artifact_writes(local_case, monkeypatch):
+    subject, accepted, source, receipts = local_case
+    _bind_attempt(local_case, monkeypatch, network=False, sandbox=dict(exclude_tmpdir_env_var=True))
+    source.write_text('''from pathlib import Path
+import os
+assert 'SCIBRANCH_SHM_NAME' not in os.environ
+for key in ('TMPDIR', 'HOME', 'XDG_RUNTIME_DIR'):
+    try:
+        (Path(os.environ[key]) / 'unexpected').touch()
+    except PermissionError:
+        continue
+    raise AssertionError(key)
+Path('artifacts/answer').write_text('42')
+''')
+    subject._execute('check', accepted)
+    assert receipts['terminal.json']['returncode'] == 0, (source.parent / 'stderr.raw').read_text()
+    assert (Path(accepted['cwd']) / 'artifacts/answer').read_text() == '42'
 
 
 def test_local_shm_scopes_name_and_cleanup_to_one_stopped_call(local_case, monkeypatch):
@@ -296,13 +316,15 @@ def test_local_shm_scopes_name_and_cleanup_to_one_stopped_call(local_case, monke
         profile = argv[argv.index('-p') + 1]
         assert [line for line in profile.splitlines() if 'ipc-posix' in line] == [
             '(allow ipc-posix-shm* (ipc-posix-name (param "SHM")))']
+        pending = source.parent / mac_command.SHM_PENDING
+        assert not pending.exists()
+        finish.publish_shm()
         finish(-9, False, False)
         assert Path(cwd).exists() and len(removed) == len(names)
         with pytest.raises(PermissionError, match='cannot retire name'):
             finish(-9, True, False)
         names.add(name)
         assert removed[-1] == '/' + name and not Path(cwd).exists()
-        pending = source.parent / mac_command.SHM_PENDING
         assert pending.read_text() == name and pending.stat().st_mode & 0o777 == 0o400
         identity = dict(mac_shm_binding=finish.mac_shm_binding, pid=123, pgid=123, sid=123,
                         boot_id='bbbb2222-2222-2222-2222-222222222222')
@@ -312,18 +334,34 @@ def test_local_shm_scopes_name_and_cleanup_to_one_stopped_call(local_case, monke
         assert not pending.exists() and len(removed) == len(names)
 
 
-@pytest.mark.parametrize('fault', ['identity', 'publish'])
+@pytest.mark.parametrize('fault', ['identity', 'publish', 'marker', 'excluded_tmpdir', 'legacy', 'no_grant'])
 def test_local_shm_failed_identity_never_releases_launcher(local_case, monkeypatch, fault):
     import _posixshmem
-    from scidiscovery.research_loop import runtime
-    subject, accepted, source, _ = local_case
-    _bind_attempt(local_case, monkeypatch, network=False)
+    from scidiscovery.research_loop import atomic_files, runtime
+    subject, accepted, source, receipts = local_case
+    named = fault in ('identity', 'publish', 'marker')
+    if fault in ('legacy', 'no_grant'):
+        work = Path(accepted['cwd'])
+        record = source.parent / 'attempt'
+        attempt = accepted['native_attempt'] = dict(number=0)
+        if fault == 'legacy':
+            contracts.write(record / 'native-execution-permissions.json', dict(
+                executor='local_execution:command', native_attempt=attempt, workspace=str(work),
+                experiment_local_ipc=True))
+        launch = mac_command.bind_local_python(record, work, attempt)
+        monkeypatch.setattr(worker_execution_bridge, 'local_process_launch', lambda *args, **kw: launch(*args))
+    else:
+        _bind_attempt(local_case, monkeypatch, network=False, sandbox=dict(exclude_tmpdir_env_var=not named))
     reader, writer = os.pipe()
     process = SimpleNamespace(pid=123, stdin=os.fdopen(writer, 'wb'), returncode=None,
         stdout=open(os.devnull, 'rb'), stderr=open(os.devnull, 'rb'))
     views = []
+    pending = source.parent / mac_command.SHM_PENDING
     def spawn(command, **options):
         assert options['stdin'] == subprocess.PIPE
+        assert 'read -r && exec </dev/null' in command[command.index('-c')+1]
+        assert any(arg.startswith('SCIBRANCH_SHM_NAME=') for arg in command) is named
+        assert not pending.exists()
         views.append(Path(options['cwd']))
         return process
     def fail(*args, **kwargs):
@@ -333,7 +371,17 @@ def test_local_shm_failed_identity_never_releases_launcher(local_case, monkeypat
     monkeypatch.setattr(runtime, 'stop_session', lambda child, identity: setattr(child, 'returncode', 125))
     monkeypatch.setattr(runtime, 'cleanup_owned_group', lambda identity: 'observed_group_cleaned')
     monkeypatch.setattr(_posixshmem, 'shm_unlink', lambda name: pytest.fail('unreleased name'))
-    subject.records.publish = fail
+    if fault == 'marker':
+        def fail_marker(path, data):
+            assert path == pending
+            assert receipts['process.json']['mac_shm_binding'] == mac_command._shm_binding(source.parent, data.decode())
+            raise OSError('identity unavailable')
+        monkeypatch.setattr(atomic_files, 'publish_bytes', fail_marker)
+    else:
+        def fail_process(call, filename, body):
+            assert filename == 'process.json' and ('mac_shm_binding' in body) is named
+            fail()
+        subject.records.publish = fail_process
     with os.fdopen(reader, 'rb') as gate, process.stdin, process.stdout, process.stderr:
         with pytest.raises(OSError, match='identity unavailable'):
             subject._execute('check', accepted)
@@ -342,9 +390,10 @@ def test_local_shm_failed_identity_never_releases_launcher(local_case, monkeypat
 
 
 @pytest.mark.process_e2e
-def test_local_shm_bridge_eof_never_starts_python(local_case, monkeypatch):
+@pytest.mark.parametrize('excluded', [False, True])
+def test_local_shm_bridge_eof_never_starts_python(local_case, monkeypatch, excluded):
     subject, accepted, source, _ = local_case
-    launch = _bind_attempt(local_case, monkeypatch, network=False)
+    launch = _bind_attempt(local_case, monkeypatch, network=False, sandbox=dict(exclude_tmpdir_env_var=excluded))
     source.write_text('raise AssertionError("unexpected execution")')
     command, cwd, finish = launch(subject.config, accepted, accepted['command'], accepted['cwd'])
     try:
@@ -365,6 +414,7 @@ def test_local_shm_watchdog_needs_stopped_owner(local_case, monkeypatch, tmp_pat
     request.addfinalizer(lambda: shutil.rmtree(Path(cwd).parent))
     directory = source.parent
     pending = directory / mac_command.SHM_PENDING
+    finish.publish_shm()
     name = pending.read_text()
     removed = []
     monkeypatch.setattr(_posixshmem, 'shm_unlink', removed.append)
@@ -397,7 +447,48 @@ def test_local_shm_watchdog_needs_stopped_owner(local_case, monkeypatch, tmp_pat
     assert removed == ['/' + name]
 
 
-@pytest.mark.parametrize('fault', ['missing', 'malformed', 'denied', 'binding', 'owner'])
+@pytest.mark.parametrize('conflict', [None, 'lookup', 'wrong_handle', 'sealed', 'output', 'marker', 'terminal', 'unreadable_process'])
+def test_local_shm_legacy_unreleased_marker_requires_writer_lease(local_case, monkeypatch, tmp_path, conflict):
+    import _posixshmem
+    from scidiscovery.research_loop import configuration_updates, execution, protocol
+    subject, accepted, source, _ = local_case
+    config = dict(subject.config, execution_interface=dict(executor='local_execution:command'))
+    contracts.write(tmp_path / 'experiment-config.json', config)
+    monkeypatch.setattr(execution, 'record', lambda *a: tmp_path)
+    monkeypatch.setattr(configuration_updates, 'for_job', lambda *a: {})
+    monkeypatch.setattr(protocol, 'stage_scope', lambda *a: config['scope'])
+    monkeypatch.setattr(experiments, 'load', lambda *a, **kw: None)
+    monkeypatch.setattr(experiments.Records, 'accepted', lambda self, call: self._accepted_document(self.directory(call)))
+    monkeypatch.setattr(_posixshmem, 'shm_unlink', lambda name: pytest.fail('unbound OS name'))
+    directory = source.parent
+    contracts.write(directory / 'accepted.json', dict(accepted, scope=config['scope'], local_observation_version=1))
+    pending = directory / mac_command.SHM_PENDING
+    pending.write_text('invalid' if conflict == 'marker' else 'scid-' + 'a'*24)
+    for stream in ('stdout.raw', 'stderr.raw'):
+        (directory / stream).touch()
+    if conflict == 'sealed':
+        (directory / 'stdout.raw').chmod(0o400)
+    elif conflict == 'output':
+        (directory / 'stderr.raw').write_bytes(b'error')
+    elif conflict == 'terminal':
+        contracts.write(directory / 'terminal.json', dict(call_id='check', scope=config['scope'], cleanup_confirmed=True))
+    elif conflict == 'unreadable_process':
+        (directory / 'process.json').symlink_to(directory / 'missing')
+    elif conflict in ('lookup', 'wrong_handle'):
+        handle = dict(call_id='check', scope=config['scope'], external_run_id='check' if conflict == 'lookup' else 'other')
+        contracts.write(directory / 'submission.json', handle)
+    job = dict(step=1, role='W', experiment_mode='local')
+    with experiments.Records(config).lease('local-writer-check.lock'):
+        assert local_experiments.cleanup(tmp_path, job) == 'cleanup_unknown'
+        assert pending.exists()
+    assert local_experiments.cleanup(tmp_path, job) == 'cleanup_unknown'
+    assert pending.exists() is (conflict not in (None, 'lookup'))
+    if conflict in ('lookup', 'wrong_handle'):
+        assert contracts.read(directory / 'submission.json') == handle
+    assert not (directory / 'completed.json').exists()
+
+
+@pytest.mark.parametrize('fault', ['missing', 'malformed', 'denied', 'binding', 'owner', 'null_pid', 'accepted_key', 'accepted_type'])
 def test_local_shm_cleanup_continues_after_one_damaged_call(local_case, monkeypatch, tmp_path, fault, caplog):
     import _posixshmem
     from scidiscovery.research_loop import configuration_updates, execution, host_clock, protocol, runtime
@@ -408,7 +499,11 @@ def test_local_shm_cleanup_continues_after_one_damaged_call(local_case, monkeypa
     monkeypatch.setattr(configuration_updates, 'for_job', lambda *a: {})
     monkeypatch.setattr(protocol, 'stage_scope', lambda *a: config['scope'])
     monkeypatch.setattr(experiments, 'load', lambda *a, **kw: None)
-    monkeypatch.setattr(experiments.Records, 'accepted', lambda *a: dict(local_observation_version=1))
+    def load_accepted(self, call):
+        if call == 'check' and fault in ('accepted_key', 'accepted_type'):
+            raise (KeyError if fault == 'accepted_key' else TypeError)('damaged original')
+        return dict(local_observation_version=1)
+    monkeypatch.setattr(experiments.Records, 'accepted', load_accepted)
     monkeypatch.setattr(host_clock, 'boot_id', lambda: 'current')
     stopped = []
     def stop(identity):
@@ -440,12 +535,15 @@ def test_local_shm_cleanup_continues_after_one_damaged_call(local_case, monkeypa
                 identity['mac_shm_binding'] = 'other-call'
             elif fault == 'owner':
                 identity['task_ref'] = dict(path=str(second/'accepted.json'))
+            elif fault == 'null_pid':
+                identity.update(pid=None, sid=None, pgid=None)
         contracts.write(directory / 'process.json', identity)
     job = dict(step=1, role='W', experiment_mode='local')
-    expected = 'cleanup_unknown' if fault == 'owner' else 'observed_group_cleaned'
+    expected = 'cleanup_unknown' if fault in ('owner', 'null_pid', 'accepted_key', 'accepted_type') else 'observed_group_cleaned'
     assert local_experiments.cleanup(tmp_path, job) == expected
     assert 'Local cleanup pending for check' in caplog.text
-    assert ('PermissionError' if fault == 'denied' else 'IntegrityError') in caplog.text
+    assert {'denied': 'PermissionError', 'accepted_key': 'KeyError', 'accepted_type': 'TypeError'}.get(
+        fault, 'IntegrityError') in caplog.text
     assert 'scid-' + 'a'*24 not in caplog.text
     assert stopped == [456] and removed == ['/scid-' + 'b'*24]
     assert (first / mac_command.SHM_PENDING).exists() and not (second / mac_command.SHM_PENDING).exists()

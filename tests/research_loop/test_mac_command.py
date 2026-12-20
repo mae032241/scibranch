@@ -27,8 +27,9 @@ def test_isolated_host_uses_only_selected_thin_package(tmp_path, monkeypatch):
     assert result.returncode and ('ImportError' in result.stderr or 'ModuleNotFoundError' in result.stderr)
 
 
-@pytest.mark.parametrize('network', [False, True, None])
-def test_local_bridge_uses_only_frozen_attempt_network(local_case, monkeypatch, network):
+@pytest.mark.parametrize('network,exclude_tmpdir,exclude_slash_tmp', [
+    (False, False, True), (True, True, False), (False, True, True), (None, False, False)])
+def test_local_bridge_uses_only_frozen_attempt_network(local_case, monkeypatch, network, exclude_tmpdir, exclude_slash_tmp):
     from scidiscovery.research_loop import backends, native_execution, python_environment, worker_execution_bridge as bridge
     from types import SimpleNamespace
     # Only preparation selects the macOS permissions branch. Keep actual
@@ -50,7 +51,9 @@ def test_local_bridge_uses_only_frozen_attempt_network(local_case, monkeypatch, 
         executor=executor, configuration=dict(run_argv=subject.config['run_argv'])),
         native_options=dict(workspace='workspace-write', network=not network),
         role_backends={'W': dict(native_options=None if network is None else
-                                 dict(workspace='workspace-write', network=network))})
+                                 dict(workspace='workspace-write', network=network,
+                                      sandbox_workspace_write=dict(exclude_tmpdir_env_var=exclude_tmpdir,
+                                                                   exclude_slash_tmp=exclude_slash_tmp)))})
     settings = backends.role_settings(base, job=job)
     native = dict(record=record, intent=intent, task_ref=task,
                   intent_proof=dict(path=str(record/'native-intent.json')))
@@ -70,7 +73,15 @@ def test_local_bridge_uses_only_frozen_attempt_network(local_case, monkeypatch, 
     (record/'native-execution-permissions.json').unlink()
     argv, _, finish = server.launch(subject.config, accepted, accepted['command'], accepted['cwd'])
     try:
-        assert ('network-outbound' in argv[argv.index('-p')+1]) is (network is True)
+        profile = argv[argv.index('-p')+1]
+        assert ('network-outbound' in profile) is (network is True)
+        params = {path: key for key, path in
+                  (item[2:].split('=', 1) for item in argv if item.startswith('-D'))}
+        tmp = next(arg.partition('=')[2] for arg in argv if arg.startswith('TMPDIR='))
+        writes = [line for line in profile.splitlines() if line.startswith('(allow file-read* file-write*')]
+        assert any(f'(subpath (param "{params[tmp]}"))' in line for line in writes) is not exclude_tmpdir
+        if exclude_tmpdir:
+            assert 'ipc-posix' not in profile and '(allow network*' not in profile
     finally:
         finish(0, True, True)
     accepted['native_attempt'] = dict(attempt, number=1)
@@ -79,7 +90,9 @@ def test_local_bridge_uses_only_frozen_attempt_network(local_case, monkeypatch, 
 
 
 @pytest.mark.parametrize('change', [dict(workspace='/other'), dict(native_attempt=dict(number=1)),
-                                    dict(executor='other'), dict(experiment_network=1)])
+                                    dict(executor='other'), dict(experiment_network=1),
+                                    dict(experiment_tmpdir_write=1),
+                                    dict(experiment_tmpdir_write=False, experiment_local_ipc=True)])
 def test_local_bridge_rejects_mismatched_or_invalid_grant(tmp_path, change):
     attempt = dict(number=0)
     receipt = dict(executor='local_execution:command', native_attempt=attempt,
@@ -133,7 +146,8 @@ def test_selected_launcher_and_target_are_literal_reads(alternate_python):
                 assert f'(subpath (param "{parameters[entry]}"))' not in profile
         assert 'network-outbound' not in profile
         assert argv[argv.index('/bin/bash'):] == [
-            '/bin/bash', '--noprofile', '--norc', '-c', 'umask 077; exec "$@"', 'scid-local', str(launcher),
+            '/bin/bash', '--noprofile', '--norc', '-c',
+            'read -r && exec </dev/null || exit 125; umask 077; exec "$@"', 'scid-local', str(launcher),
             '-I', '-B', '-E', '-s', accepted['command'][2], argument]
         finish(None, False, False)
         assert scratch.exists()

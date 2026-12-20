@@ -261,7 +261,7 @@ def test_named_read_streams_once_to_exclusive_file_with_no_partial_on_failure(tm
     backend.read_file("call-1", "work/artifacts/result.json", retained, max_bytes=20, timeout_seconds=1.)
     assert retained.read_bytes() == b"original bytes"
     assert stat.S_IMODE(retained.stat().st_mode) == 0o400
-    assert not retained.with_name(retained.name + ".harbor-part").exists()
+    assert list(tmp_path.iterdir()) == [retained]
     with pytest.raises(FileExistsError):
         backend.read_file("call-1", "work/artifacts/result.json", retained, max_bytes=20, timeout_seconds=1.)
     with pytest.raises(module.FileMissing):
@@ -287,7 +287,7 @@ def test_read_ignores_legacy_byte_quota_and_removes_interrupted_partial(tmp_path
     assert not (tmp_path / "interrupted").exists()
 
 
-def test_retry_cleans_only_named_part_and_never_publishes_while_streaming(tmp_path, monkeypatch):
+def test_retry_preserves_unowned_neighbor_and_never_publishes_while_streaming(tmp_path, monkeypatch):
     retained = tmp_path / "retained"
     partial = tmp_path / "retained.harbor-part"
     partial.write_bytes(b"abandoned bytes")
@@ -301,7 +301,30 @@ def test_retry_cleans_only_named_part_and_never_publishes_while_streaming(tmp_pa
     monkeypatch.setattr(module, "run_bounded", transport)
     module.DockerBackend(_config()).read_file("call-1", "work/output", retained, max_bytes=20, timeout_seconds=1.)
     assert retained.read_bytes() == b"complete bytes"
-    assert not partial.exists()
+    assert partial.read_bytes() == b"abandoned bytes"
+    assert set(tmp_path.iterdir()) == {retained, partial}
+
+
+@pytest.mark.parametrize("provider,suffix", [
+    ("docker_execution", ".docker-part"), ("harbor_execution", ".harbor-part")])
+def test_transfer_retry_preserves_sealed_suffix_output(tmp_path, monkeypatch, provider, suffix):
+    from docker_execution import docker_backend
+    transport_module = module if provider == "harbor_execution" else docker_backend
+    running = {"Id": CONTAINER, "State": {"Running": True}}
+    transport = FakeTransport([running, (0, b"first", b""), running, (4, b"partial", b""),
+        running, (0, b"second", b"")])
+    monkeypatch.setattr(transport_module, "run_bounded", transport)
+    backend = transport_module.DockerBackend(_config())
+    first, second = tmp_path / ("a" + suffix), tmp_path / "a"
+    backend.read_file("call-1", "work/artifacts/" + first.name, first, timeout_seconds=1.)
+    original = first.stat()
+    with pytest.raises(module.FileChanged):
+        backend.read_file("call-1", "work/artifacts/a", second, timeout_seconds=1.)
+    assert set(tmp_path.iterdir()) == {first}
+    backend.read_file("call-1", "work/artifacts/a", second, timeout_seconds=1.)
+    assert set(tmp_path.iterdir()) == {first, second}
+    assert first.stat().st_ino == original.st_ino and first.read_bytes() == b"first"
+    assert second.read_bytes() == b"second"
 
 
 def test_file_read_shares_the_explicit_budget_between_inspect_and_stream(tmp_path, monkeypatch):
@@ -346,7 +369,7 @@ def test_file_read_budget_expiry_never_publishes_a_final(tmp_path, monkeypatch, 
     assert caught.value.facts["error_type"] == "TimeoutError"
     assert len(calls) == (1 if slow_phase == "inspect" else 2)
     assert not destination.exists()
-    assert not destination.with_name(destination.name + ".harbor-part").exists()
+    assert not list(tmp_path.iterdir())
 
 
 def test_invalid_named_file_is_typed_and_transport_failure_remains_uncertain(tmp_path, monkeypatch):
@@ -422,7 +445,7 @@ def test_exact_source_size_mismatch_never_publishes_a_final(tmp_path, monkeypatc
         module.DockerBackend(_config()).read_file(
             "call-1", "work/artifacts/result.json", destination, timeout_seconds=1.)
     assert not destination.exists()
-    assert not destination.with_name(destination.name + ".harbor-part").exists()
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.process_e2e

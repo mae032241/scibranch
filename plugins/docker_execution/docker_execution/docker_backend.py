@@ -7,7 +7,6 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
-import stat
 import subprocess
 import tempfile
 import time
@@ -185,7 +184,6 @@ class DockerBackend:
     _forbidden_scratch_roots = frozenset()
     _scratch_error = "execution scratch must be an absolute directory"
     _user_error = "Docker execution currently supports only the original root effective user"
-    _transfer_suffix = ".docker-part"
     _temporary_prefix = "scid-docker-runner-"
 
     @staticmethod
@@ -568,7 +566,7 @@ class DockerBackend:
     def read_file(self, call_id, relative_path, destination, *, max_bytes=None, timeout_seconds):
         return self._read_file(self._root(call_id), relative_path, destination, timeout_seconds=timeout_seconds)
 
-    def _read_file(self, root, relative_path, destination, *, timeout_seconds, mode=0o400, private_temporary=False):
+    def _read_file(self, root, relative_path, destination, *, timeout_seconds, mode=0o400):
         self._relative(relative_path)
         # max_bytes is a legacy compatibility keyword; originals have no byte quota.
         if type(timeout_seconds) not in (float, int) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
@@ -578,27 +576,14 @@ class DockerBackend:
                                     file_timeout_seconds=timeout_seconds,
                                     idle_timeout_seconds=min(30., timeout_seconds))
         destination = Path(destination)
-        # The caller owns the existing exact-call collection lease. A final
-        # name is a completed transfer proof; a crashed transfer leaves only
-        # this explicitly named, replaceable part (never a partial final).
         if destination.exists() or destination.is_symlink():
             raise FileExistsError(str(destination))
         if not self._inspect(context=context):
             raise BackendError("bound original container is not running")
-        if private_temporary:
-            fd, temporary_name = tempfile.mkstemp(prefix=".scid-fetch-", suffix=".partial", dir=destination.parent)
-            temporary = Path(temporary_name)
-        else:
-            temporary = destination.with_name(destination.name + self._transfer_suffix)
-            try:
-                partial_mode = temporary.lstat().st_mode
-            except FileNotFoundError:
-                partial_mode = None
-            if partial_mode is not None:
-                if not stat.S_ISREG(partial_mode):
-                    raise ValueError("transfer part must be an owned regular file")
-                temporary.unlink()
-            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        # Every adjacent name (including a former transfer suffix) can be
+        # another sealed output. Only remove the file we created exclusively.
+        fd, temporary_name = tempfile.mkstemp(prefix=".scid-fetch-", suffix=".partial", dir=destination.parent)
+        temporary = Path(temporary_name)
         count, declared, header = 0, None, bytearray()
         try:
             with os.fdopen(fd, "wb") as target:
@@ -670,4 +655,4 @@ class DockerBackend:
             raise FileExistsError(str(destination))
         destination.parent.mkdir(parents=True, exist_ok=True)
         return self._read_file("/", absolute_path.lstrip("/"), destination,
-            timeout_seconds=timeout_seconds, mode=0o644, private_temporary=True)
+            timeout_seconds=timeout_seconds, mode=0o644)

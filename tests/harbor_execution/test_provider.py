@@ -972,6 +972,100 @@ def test_unsafe_or_conflicting_output_paths_complete_with_diagnostics(tmp_path, 
     assert (prepared.name, "work/" + path) not in backend.reads
 
 
+@pytest.mark.parametrize("executor", ["docker_execution:experiment", "harbor_execution:experiment"])
+def test_collection_respects_volume_names_and_retries_only_original_outputs(tmp_path, registered, executor):
+    # Measure the actual volume, including case-sensitive APFS and Linux.
+    probe = tmp_path / "probe"
+    probe.mkdir()
+    (probe / "A").touch()
+    (probe / "é").touch()
+    folds_case = (probe / "a").exists()
+    folds_unicode = (probe / "e\u0301").exists()
+    _, adapter, backend, prepared, accepted = case(tmp_path, registered, executor=executor)
+    dispatch(adapter, prepared, accepted)
+    scientific_files(backend)
+    names = ["A.csv", "a.csv", "RESULT.JSON", "Tree/first", "tree", "File", "file/child",
+        "D/x", "d/y", "D/z", "é", "e\u0301", "tail"]
+    conflicts = {"a.csv", "RESULT.JSON", "tree", "file/child", "d/y"} if folds_case else set()
+    if folds_unicode:
+        conflicts.add("e\u0301")
+    for name in names:
+        backend.files["work/artifacts/" + name] = name.encode()
+    backend.files["work/artifacts/result.json"] = e.encoded(dict(version=1, metrics=[],
+        outputs=[dict(path="artifacts/" + name) for name in names],
+        candidates=[dict(artifact="artifacts/" + name) for name in names]))
+    backend.terminal(prepared.name, "failed")
+
+    def interrupt(relative):
+        if relative == "work/artifacts/A.csv":
+            backend.after_read = None
+            raise BackendError("interrupted after sealing the first file")
+    backend.after_read = interrupt
+    interrupted = adapter.result(prepared.name)
+    assert interrupted["native_state"] == "failed" and interrupted["returncode"] == -15
+    assert interrupted["status"] == "unknown"
+    retained = [name for name in names if name not in conflicts]
+    assert len(adapter.collect_original(prepared.name)) == 3 + len(retained)
+    completed = adapter.result(prepared.name)
+    assert completed["status"] == "known_failed" and completed["returncode"] == -15
+    assert [row["name"] for row in completed["outputs"]] == ["result.json", *retained]
+    for row in completed["outputs"]:
+        assert Path(row["path"]).read_bytes() == backend.files["work/artifacts/" + row["name"]]
+    assert completed["result"]["candidates"] == [dict(artifact="artifacts/" + name) for name in retained]
+    assert {row["field"] for row in completed["result"].get("diagnostics", [])
+        if row["code"] == "declared_output_path_conflict"} == {f"outputs[{names.index(name)}]" for name in conflicts}
+    assert backend.reads == [(prepared.name, path) for path in ["control/stdout.raw", "control/stderr.raw",
+        "work/artifacts/result.json", *("work/artifacts/" + name for name in retained)]]
+    assert len(backend.launches) == 1
+
+
+def test_collection_keeps_other_outputs_after_host_path_limit(tmp_path, registered):
+    _, adapter, backend, prepared, accepted = case(tmp_path, registered)
+    dispatch(adapter, prepared, accepted)
+    scientific_files(backend)
+    # Valid container components, but the destination prefix puts this
+    # near-4096-byte name beyond both Linux and macOS path limits.
+    long_name = "/".join(["x" * 254] * 16)
+    backend.files["work/artifacts/tail"] = b"available"
+    backend.files["work/artifacts/result.json"] = e.encoded(dict(version=1, metrics=[],
+        outputs=[dict(path="artifacts/" + name) for name in (long_name, "tail")]))
+    backend.terminal(prepared.name, "failed")
+    completed = adapter.result(prepared.name)
+    assert completed["status"] == "known_failed"
+    assert [row["name"] for row in completed["outputs"]] == ["result.json", "tail"]
+    assert any(item["code"] == "declared_output_path_invalid" and item["field"] == "outputs[0]"
+               for item in completed["result"]["diagnostics"])
+
+
+def test_cli_only_collection_reserves_missing_result_name_on_retry(tmp_path, registered):
+    (tmp_path / "result.json").touch()
+    aliases_result = (tmp_path / "RESULT.JSON").exists()
+    declaration = dict(version=1, metrics=[], outputs=[
+        dict(path="artifacts/RESULT.JSON"), dict(path="artifacts/good")])
+    _, adapter, backend, prepared, accepted = case(tmp_path, registered,
+        command_options=dict(result_declaration=declaration))
+    dispatch(adapter, prepared, accepted)
+    scientific_files(backend)
+    del backend.files["work/artifacts/result.json"]
+    backend.files["work/artifacts/RESULT.JSON"] = b"ordinary container file"
+    backend.files["work/artifacts/good"] = b"good"
+    backend.terminal(prepared.name)
+
+    def interrupt(relative):
+        if relative == "work/artifacts/good":
+            backend.after_read = None
+            raise BackendError("interrupted after the CLI outputs")
+    backend.after_read = interrupt
+    assert adapter.result(prepared.name)["status"] == "unknown"
+    adapter.collect_original(prepared.name)
+    completed = adapter.result(prepared.name)
+    assert completed["status"] == "known_success"
+    expected = ["good"] if aliases_result else ["RESULT.JSON", "good"]
+    assert [row["name"] for row in completed["outputs"]] == expected
+    assert backend.reads.count((prepared.name, "work/artifacts/RESULT.JSON")) == int(not aliases_result)
+    assert len(backend.launches) == 1
+
+
 def test_missing_nested_output_then_parent_file_is_a_completed_author_conflict(tmp_path, registered):
     config, adapter, backend, prepared, accepted = case(tmp_path, registered)
     dispatch(adapter, prepared, accepted)

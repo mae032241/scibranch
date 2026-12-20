@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main, dev-mac]
+    branches: [main, dev, dev-mac]
   pull_request:
   workflow_dispatch:
 
@@ -33,7 +33,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - name: System dependencies
-        if: matrix.full && runner.os == 'Linux'
+        if: runner.os == 'Linux' && (matrix.full || github.ref == 'refs/heads/dev-mac')
         run: sudo apt-get update && sudo apt-get install -y poppler-utils bubblewrap
       - name: Install packages
         run: |
@@ -76,6 +76,34 @@ jobs:
           )
           if [[ "$RUNNER_OS" == macOS ]]; then
             targets+=(tests/research_loop/test_mac_local_command.py)
+          fi
+          if [[ "$GITHUB_REF" == refs/heads/dev-mac ]]; then
+            targets+=(
+              tests/harbor_execution/test_provider.py::test_collection_respects_volume_names_and_retries_only_original_outputs
+              tests/harbor_execution/test_provider.py::test_cli_only_collection_reserves_missing_result_name_on_retry
+              tests/harbor_execution/test_docker_backend.py::test_transfer_retry_preserves_sealed_suffix_output
+              tests/harbor_execution/test_docker_backend.py::test_retry_preserves_unowned_neighbor_and_never_publishes_while_streaming
+              tests/harbor_execution/test_provider.py::test_collection_keeps_other_outputs_after_host_path_limit
+              tests/research_loop/test_unexpected_interruption_recovery.py::test_same_boot_runner_loss_without_outcome_or_billing_recovers_and_seals
+            )
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              targets+=(
+                tests/research_loop/test_mac_workspace.py::test_ready_project_view_retires_only_after_its_readers_stop
+                tests/research_loop/test_mac_workspace.py::test_fork_previous_assessment_binds_original_before_public_display
+                tests/research_loop/test_mac_workspace.py::test_previous_context_publication_requires_original_and_no_readers
+                tests/research_loop/test_mac_workspace.py::test_codex_exp_reads_import_root_without_repo_or_instance
+                tests/research_loop/test_mac_workspace.py::test_author_uses_only_projected_inputs_without_overwriting_task
+                tests/research_loop/test_unexpected_interruption_recovery.py::test_ready_project_runner_loss_reenters_with_fresh_scratch_and_seals
+                tests/research_loop/test_git_code_versions.py::test_mac_git_shim_requires_selected_developer_tools
+                tests/research_loop/test_mac_command.py
+                tests/research_loop/test_mac_delivery.py
+                tests/research_loop/test_mac_project_boundaries.py::test_only_owned_project_scratch_is_excluded_from_archive
+                tests/research_loop/test_mac_group.py::test_watchdog_does_not_drop_child_born_after_clock_rollback
+                tests/research_loop/test_mac_pi_host.py::test_host_pi_frozen_and_public_permissions_precede_launch
+                tests/research_loop/test_local_input_sources.py::test_mac_python_uses_frozen_code_and_call_output
+                tests/research_loop/test_local_input_sources.py::test_mac_python_bridge_executes_without_inheriting_host_access
+              )
+            fi
           fi
           python scripts/run_tests.py --config scripts/test_resources_ci.json --lane functional --per-file \
             --require-passes --output .test-evidence/ci-daily "${targets[@]}"
@@ -175,6 +203,18 @@ jobs:
             tests/research_loop/test_mac_local_command.py \
             tests/research_loop/test_mac_pi_host.py \
             tests/research_loop/test_shared_input_views.py::test_input_plan_preserves_selection_without_mount_or_host_aliases \
+            tests/research_loop/test_mac_workspace.py::test_ready_project_view_retires_only_after_its_readers_stop \
+            tests/research_loop/test_mac_workspace.py::test_fork_previous_assessment_binds_original_before_public_display \
+            tests/research_loop/test_mac_workspace.py::test_previous_context_publication_requires_original_and_no_readers \
+            tests/research_loop/test_mac_workspace.py::test_codex_exp_reads_import_root_without_repo_or_instance \
+            tests/research_loop/test_mac_workspace.py::test_author_uses_only_projected_inputs_without_overwriting_task \
+            tests/research_loop/test_unexpected_interruption_recovery.py::test_ready_project_runner_loss_reenters_with_fresh_scratch_and_seals \
+            tests/research_loop/test_git_code_versions.py::test_mac_git_shim_requires_selected_developer_tools \
+            tests/harbor_execution/test_provider.py::test_collection_respects_volume_names_and_retries_only_original_outputs \
+            tests/harbor_execution/test_provider.py::test_cli_only_collection_reserves_missing_result_name_on_retry \
+            tests/harbor_execution/test_docker_backend.py::test_transfer_retry_preserves_sealed_suffix_output \
+            tests/harbor_execution/test_docker_backend.py::test_retry_preserves_unowned_neighbor_and_never_publishes_while_streaming \
+            tests/harbor_execution/test_provider.py::test_collection_keeps_other_outputs_after_host_path_limit \
             tests/research_loop/test_mac_workspace.py::test_online_validation_requires_exact_registered_inputs \
             tests/research_loop/test_mac_workspace.py::test_bridge_keeps_declared_material_aliases_and_rejects_replaced_link \
             tests/research_loop/test_mac_workspace.py::test_recovery_rebuilds_sources_and_proves_only_registered_links \

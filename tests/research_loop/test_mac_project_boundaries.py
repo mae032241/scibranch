@@ -152,8 +152,12 @@ def test_only_owned_project_scratch_is_excluded_from_archive(project, state):
     scratch = mac_project.scratch_root(work, 0)
     if state == 'existing':
         scratch.mkdir()
-    for _ in range(2):
-        list(mac_project.agent_entries(project, writable=False, context=None))
+        with pytest.raises(UnsupportedExecution, match='unregistered project scratch'):
+            mac_project.agent_entries(project, writable=False, context=None)
+        assert not mac_project.registered_scratch(root, work, scratch)
+    else:
+        for _ in range(2):
+            list(mac_project.agent_entries(project, writable=False, context=None))
     rows = {'job/001': dict(role='W')}
     if state != 'unaccepted':
         rows['attempt/native-evidence:001'] = dict(step=1, intent=dict(attempt=int(state == 'wrong-attempt')))

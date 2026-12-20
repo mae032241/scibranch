@@ -18,22 +18,52 @@ import traceback
 PREFLIGHT_FAILED = 'delivery_local_preflight_failed'
 
 
-def directory_target(target, *, root=None):
+def directory_target(target, *, root=None, originals=()):
     """Load only the explicitly configured local directory's current metadata."""
     if (not isinstance(target, dict) or set(target) != {'directory'}
             or not isinstance(target['directory'], str) or not target['directory'].strip()):
         raise ValueError('Delivery requires one explicit local target directory')
     directory = Path(target['directory'])
     observation = dict(resolved=directory.resolve(), is_directory=directory.is_dir())
-    return _validate_directory_target(directory, observation, root=root)
+    if root is not None:
+        originals = (*originals, Path(root).absolute())
+    # The isolated leaf runs without package imports. Compare the actual
+    # directory identity across APFS case, Unicode and Data volume aliases.
+    overlap = any(path.is_relative_to(directory) for path in originals)
+    if sys.platform == 'darwin' and originals and not overlap and observation['is_directory']:
+        target_stat = directory.stat()
+        # A firmlink can hide the Data mount itself from the lexical
+        # ancestors of /Users or /private, even from a stat of "/".
+        data = Path('/System/Volumes/Data')
+        ancestors = {data, *data.parents}
+        for path in originals:
+            ancestors.update(path.parents)
+            # For example /usr/local is shared but /usr itself has a
+            # different inode on the two sides of the firmlink.
+            alternate = (Path('/') / path.relative_to(data) if path.is_relative_to(data)
+                         else data / path.relative_to('/'))
+            ancestors.update(alternate.parents)
+        if root is not None:
+            ancestors.add(Path(root).absolute())
+        for parent in ancestors:
+            try:
+                info = parent.stat()
+            except FileNotFoundError:
+                continue  # A new instance root may not have been created yet.
+            if os.path.samestat(info, target_stat):
+                overlap = True
+                break
+    return _validate_directory_target(directory, observation, overlap=overlap, root=root)
 
 
-def _validate_directory_target(directory, observation, *, root):
+def _validate_directory_target(directory, observation, *, overlap, root):
     if (not directory.is_absolute() or observation['resolved'] != directory
             or not observation['is_directory'] or directory == Path('/')):
         raise ValueError('Delivery requires an existing explicit original target directory')
-    if root is not None and Path(root).absolute().is_relative_to(directory):
-        raise ValueError('Directory delivery target must not expose the control root')
+    if overlap:
+        if root is not None:
+            raise ValueError('Directory delivery target must not expose the control root')
+        raise ValueError('Delivery target overlaps a selected original')
     return directory
 
 
@@ -190,10 +220,8 @@ def _darwin_leaf(request):
     protocol = Path(proof['path'])
     if protocol != Path(__file__).resolve().with_name('protocol.py'):
         raise ValueError('Unexpected delivery protocol')
-    target = directory_target(request['target'])
     paths = {name: Path(row['path']) for name, row in request['object_refs'].items()}
-    if any(path.is_relative_to(target) for path in (*paths.values(), protocol)):
-        raise ValueError('Delivery target overlaps a selected original')
+    target = directory_target(request['target'], originals=(*paths.values(), protocol))
     # Seatbelt setup still precedes any effect, even after execve. Once the
     # protocol runs, a permission error can follow a write to the target.
     try:

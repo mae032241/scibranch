@@ -137,6 +137,37 @@ def registered_scratch(root, work, scratch):
     return _scratch_registration(root, work, scratch, prepare=False)
 
 
+def check_previous_readers(sources, registered):
+    """Only withdraw a ready view owned by an earlier attempt of this job."""
+    from . import execution, experiment_client, experiments, host_clock, runtime
+
+    root, work, job = sources['root'], sources['work'], sources['job']
+    records = sources['native']['records']
+    slots = job['project']['scratch']
+    targets = {name: registered[str(work / 'inputs/project' / name)][0] for name in slots}
+    previous = next((number for number in range(len(records) - 1)
+                     if all(path == str(scratch_root(work, number) / name)
+                            for name, path in targets.items())), None)
+    if previous is None or not registered_scratch(root, work, scratch_root(work, previous)):
+        raise ValueError('Input registration differs from the accepted project attempts')
+    binding = execution.identity_from_chain(root, job['step'], records, previous)
+    probe = runtime.probe_interruption(records[previous], binding, current_boot=host_clock.boot_id())
+    if probe['status'] != 'stopped':
+        raise ValueError(f"Cannot retire project inputs: {probe['reason']}")
+
+    # Local Python runs in a separate session and reads through work/inputs.
+    # Remote submissions have no such reader and need no reconciliation here.
+    config = (sources.get('policy') or {}).get('execution_config') or {}
+    if config.get('executor') == 'local_execution:command':
+        directory = experiment_client._record_directory_from_facts(root, job['step'], job)
+        for call in experiments.Records(dict(record_dir=str(directory))).calls():
+            path = call / 'process.json'
+            if path.exists():
+                identity = contracts.read(contracts.regular(path))
+                if not runtime.bound_group_stopped(identity, dict(path=str(call / 'accepted.json'))):
+                    raise ValueError(f'Cannot retire project inputs: Local reader {call.name} may be active')
+
+
 def agent_entries(sources, *, writable, context):
     work, job = sources['work'], sources['job']
     project = job['project']
@@ -147,8 +178,8 @@ def agent_entries(sources, *, writable, context):
             or collision_key(Path.home().resolve()).is_relative_to(key)):
         raise UnsupportedExecution('Project overlaps the instance or home directory')
     scratch = scratch_root(work, sources['native']['intent'].get('attempt', 0))
-    if project['scratch']:
-        _scratch_registration(sources['root'], work, scratch, prepare=True)
+    if project['scratch'] and not _scratch_registration(sources['root'], work, scratch, prepare=True):
+        raise UnsupportedExecution('Refusing to reuse an unregistered project scratch directory')
     return bindings(project, work / 'inputs/project', code=work / 'project' if writable else None,
                     scratch=scratch,
                     artifacts=work / 'artifacts', context=context)
