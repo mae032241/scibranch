@@ -114,6 +114,15 @@ def experiment_python_environment():
     return dict(PYTHONPATH=os.pathsep.join(paths))
 
 
+def isolated_host_python(entry):
+    """Keep the active thin installation without admitting cwd or PYTHONPATH."""
+    root = str(Path(__file__).resolve().parents[2])
+    bootstrap = (f'import sys; sys.path.insert(0, {root!r}); import scidiscovery; '
+                 f'\nif scidiscovery.__file__ != {str(Path(root)/"scidiscovery/__init__.py")!r}: '
+                 'raise ImportError("Original SciBranch package unavailable")\n')
+    return [sys.executable, '-I', '-c', bootstrap + entry]
+
+
 def experiment_import_roots():
     """Use the same package roots for the isolated macOS client and its read grants."""
     import sysconfig

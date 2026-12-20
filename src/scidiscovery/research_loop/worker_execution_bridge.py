@@ -2508,8 +2508,10 @@ def serve(directory, config_path, work, *, launch, environment=None, diagnostic_
     try:
         if darwin:
             # Start a fresh interpreter. No inherited locks, callbacks or local launch closure.
-            child=subprocess.Popen([sys.executable,'-I','-c',
-                'import sys; from scidiscovery.research_loop.worker_execution_bridge import _mac_bridge; _mac_bridge(*sys.argv[1:])',
+            from .shared_input_views import isolated_host_python
+            command = isolated_host_python(
+                'from scidiscovery.research_loop.worker_execution_bridge import _mac_bridge; _mac_bridge(*sys.argv[1:])')
+            child=subprocess.Popen([*command,
                 str(server.work),server.config_sha256,str(parent_pid),str(write_ready)],
                 stdin=subprocess.PIPE,pass_fds=(write_ready,),start_new_session=True)
             pid=child.pid

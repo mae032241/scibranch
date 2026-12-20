@@ -1,10 +1,30 @@
-"""Inspect a prepared Local command without invoking the Darwin sandbox."""
+"""Inspect Local preparation and isolated host imports without a model."""
 from pathlib import Path
 
 import pytest
 
 from scidiscovery.research_loop import contracts, execution, experiments, mac_command
 from test_mac_local_command import local_case
+
+
+@pytest.mark.process_e2e
+def test_isolated_host_uses_only_selected_thin_package(tmp_path, monkeypatch):
+    import subprocess
+    from scidiscovery.research_loop import shared_input_views as views
+    site = tmp_path.resolve() / "operator's site"
+    package = site / 'scidiscovery'
+    package.mkdir(parents=True)
+    (package/'__init__.py').write_text('label = "selected"\n')
+    monkeypatch.setattr(views, '__file__', str(package/'research_loop/shared_input_views.py'))
+    (tmp_path/'scidiscovery.py').write_text('raise AssertionError("wrong package")\n')
+    monkeypatch.setenv('PYTHONPATH', str(tmp_path))
+    command = views.isolated_host_python('print(scidiscovery.label, sys.argv[1], sys.flags.isolated)')
+    result = subprocess.run([*command, 'argument'], cwd=tmp_path, timeout=10,
+                            capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == 'selected argument 1'
+    (package/'__init__.py').unlink()
+    result = subprocess.run([*command, 'argument'], cwd=tmp_path, timeout=10, capture_output=True, text=True)
+    assert result.returncode and ('ImportError' in result.stderr or 'ModuleNotFoundError' in result.stderr)
 
 
 @pytest.mark.parametrize('network', [False, True, None])

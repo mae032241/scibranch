@@ -107,7 +107,9 @@ def test_launch_owns_session_and_registered_view(tmp_path, monkeypatch, role, fa
     env = {}
     command, _ = backend.prepare_launch(args, work, 0, env, launch, context)
     assert env[turn_input.ENV] not in json.dumps(command)
-    assert command[1:4] == ['-I', '-m', 'scidiscovery.research_loop.pi_transport']
+    assert command[:3] == [sys.executable, '-I', '-c']
+    assert 'scidiscovery.research_loop.pi_transport' in command[3]
+    assert repr(str(Path(views.__file__).resolve().parents[2])) in command[3]
     assert '/usr/bin/sandbox-exec' not in command
     permissions = backend.permissions(settings)
     assert permissions == settings['native_permissions']

@@ -1373,9 +1373,10 @@ class Pi(Backend):
         from . import pi_namespace
         if list(args) != self._args: raise ValueError('Pi accepted launch argv changed')
         if view_facts.get('enforcement') == 'mac_pi_host':
+            from .shared_input_views import isolated_host_python
             command = pi_namespace.rpc_command(view_facts, args, readonly_sources=view_facts['readonly_sources'])
-            command.insert(1, '-I')
-            return command
+            prefix = isolated_host_python('from scidiscovery.research_loop.pi_transport import main; sys.exit(main())')
+            return [*prefix, *command[len(view_facts['rpc_prefix']):]]
         return pi_namespace.wrap_from_facts(view_facts, args)
     def prepare_launch(self, args, work, attempt, env, view_facts, context, *, diagnostic=None):
         from .pi_transport import runtime_resource_mode
