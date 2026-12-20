@@ -779,10 +779,19 @@ def test_homebrew_selection_finds_versioned_python_and_requires_explicit_pin(tmp
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('venv', [False, True], ids=['formula', 'venv'])
-def test_local_homebrew_python_stdlib_extensions(local_case, monkeypatch, tmp_path, venv):
+@pytest.mark.parametrize('venv', [False, True], ids=['base', 'venv'])
+def test_local_python_stdlib_extensions(local_case, monkeypatch, tmp_path, venv):
     subject, accepted, source, receipts = local_case
-    python = _homebrew_python()
+    if 'SCIBRANCH_TEST_HOMEBREW_PYTHON' in os.environ:
+        python = _homebrew_python()
+    else:
+        result = subprocess.run(['uv', 'python', 'find', '--managed-python', '--no-python-downloads',
+                                 '--system', '--no-project', 'cpython@3.12'],
+                                capture_output=True, text=True, check=True, timeout=20)
+        python = Path(result.stdout.strip())
+        assert python.is_absolute() and python.is_file()
+        if 'UV_PYTHON_INSTALL_DIR' in os.environ:
+            assert python.resolve().is_relative_to(Path(os.environ['UV_PYTHON_INSTALL_DIR']).resolve())
     if venv:
         environment = tmp_path / 'selected'
         subprocess.run([python, '-I', '-B', '-m', 'venv', '--without-pip', '--symlinks', environment],

@@ -79,6 +79,7 @@ scid-research start --root /absolute/path/to/research-instance
 
 核心提供 `local_execution:command`。要在已有容器里运行受管实验，可用 `SCID_PLUGINS=docker_execution` 安装独立的 [Docker 执行器](plugins/docker_execution/README.md)。
 macOS 不支持转译执行 `linux/amd64` 镜像。Apple Silicon 上的 Docker 和 Harbor 请使用原生 `linux/arm64` 镜像。
+本版 macOS 本地 Python 实验支持 uv 管理的 CPython 3.12 及基于它的符号链接虚拟环境。
 通过 `SCID_PLUGINS=tcad_artifact` 选择 TCAD adapter。运行时 Skill 位于仓库根目录的 `skills/`，
 并持久发布到安装前缀的 `skills/`，须按角色或命名 Worker 显式选择。
 Skill 不授予执行权限或科学资格，详见[接口参考](docs/PLUGIN_RUNTIME_API.md)与

@@ -290,8 +290,9 @@ sidecar=$(docker image inspect --format '{{.Id}}' scid-local/harbor-sidecar:0.25
 <a id="m7"></a>
 #### M7 基础运行链对齐
 
+- 本版 macOS 本地实验支持 uv 安装管理的 CPython 3.12 和由它建立的符号链接虚拟环境。用 `uv python find --managed-python --system --no-project cpython@3.12` 确认基础解释器。Homebrew Python 仅保留兼容性验证，不作为本版支持条件。
 - 主控按已冻结的任务选择执行器。Harbor 仍使用 Colima 中的 Docker。桥进程启动时核对配置摘要，Docker 回调拒绝启动本地科学进程。
-- 本地 `local_execution:command` 仅接收当前宿主解释器、冻结的代码版本和节点内约定的工作目录。启动前复核输入登记，将代码导出、逻辑输入和产物目录连接到临时运行目录，清空继承环境后通过 Seatbelt 运行。仅产物和临时目录可写。进程清理确认后移除临时视图。代码版本与产物绑定已有源码测试，独立进程验收见 `test_mac_python_bridge_executes_without_inheriting_host_access`。
+- 本地 `local_execution:command` 使用当前尝试冻结的实验解释器、代码版本和节点内约定的工作目录。实验与主控可以选用不同的解释器。启动前复核输入登记，将代码导出、逻辑输入和产物目录连接到临时运行目录，清空继承环境后通过 Seatbelt 运行。仅产物和临时目录可写。进程清理确认后移除临时视图。代码版本与产物绑定已有源码测试，独立进程验收见 `test_mac_python_bridge_executes_without_inheriting_host_access`。
 - Pi 继续在当前用户权限下运行，保留本机登录和网络。实验进程的限制不适用于 Pi 自身。Codex 沿用按任务生成的权限。离线自定义命令有单独的受限启动路径。
 - 咨询、终报告、作者恢复和唤醒结果共用任务视图。框架实际启动前检查目录交付能力，纯元数据检查无法保证发布成功。
 - M7 尚未覆盖工程底图、重映射工作目录、备用解释器和旧代码快照，后续进展见 M8。不能用裸进程代替无法落实的权限。验收需分别记录候选发布、上传、评分和容器回收。

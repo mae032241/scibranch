@@ -46,18 +46,19 @@ jobs:
       - name: Source and process lifecycle tests
         if: runner.os == 'Linux'
         run: python scripts/run_tests.py --config scripts/test_resources_ci.json --lane functional --per-file --output .test-evidence/ci-functional
-      - name: Require a Homebrew interpreter for local execution tests
+      - name: Prepare uv-managed CPython for local execution tests
         if: runner.os == 'macOS'
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
-          interpreter="$(brew --prefix)/opt/python@3.12/bin/python3.12"
-          if [ ! -x "$interpreter" ]; then brew install python@3.12; fi
+          python -m pip install 'uv>=0.9,<1'
+          export UV_PYTHON_INSTALL_DIR="$RUNNER_TEMP/uv/python"
+          uv python install --no-bin cpython@3.12
+          interpreter="$(uv python find --managed-python --no-python-downloads --system --no-project cpython@3.12)"
           "$interpreter" -V
-          echo "SCIBRANCH_TEST_HOMEBREW_PYTHON=$interpreter" >> "$GITHUB_ENV"
+          echo "UV_PYTHON_INSTALL_DIR=$UV_PYTHON_INSTALL_DIR" >> "$GITHUB_ENV"
       - name: macOS host and bridge regression tests
         if: runner.os == 'macOS'
         run: |
+          unset SCIBRANCH_TEST_HOMEBREW_PYTHON
           python scripts/run_tests.py --config scripts/test_resources_ci.json --lane functional --per-file \
             --require-passes --output .test-evidence/ci-macos \
             tests/artifact_agent/test_same_prefix_reinstall.py::test_reinstall_does_not_replace_another_rollback_directory \

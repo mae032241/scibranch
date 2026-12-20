@@ -28,7 +28,7 @@
 
 在要求每个选定用例都通过的回归批次中，给 `scripts/run_tests.py` 加 `--require-passes`。跳过、预期失败、意外通过和空选集都会使批次失败。仅含进程用例的 functional 目标允许 source 组为空，随后必须执行相同清单的 process 组。此选项不能与 `--collect-only` 合用。
 
-macOS CI 验证工作流列出的选集。它指定 `SCIBRANCH_TEST_HOMEBREW_PYTHON` 指向 Homebrew 的 Python 3.12，分别验证原解释器与符号链接虚拟环境。缺少解释器会导致失败。本地可指定同一变量，未指定时测试会在 Homebrew 的标准目录查找。依赖本机已安装 Codex 的三组沙箱用例单独验收。
+macOS CI 验证工作流列出的选集。本地执行的扩展测试使用 uv 管理的 CPython 3.12 及基于它的符号链接虚拟环境。准备阶段运行 `uv python install --no-bin cpython@3.12`。测试阶段禁止下载解释器，找不到托管版本时失败。使用自定义安装目录时为两阶段指定相同的 `UV_PYTHON_INSTALL_DIR`。要单独排查 Homebrew 兼容性，可将 `SCIBRANCH_TEST_HOMEBREW_PYTHON` 指向其 Python 绝对路径。这组可选结果不计入 uv 验收。依赖本机已安装 Codex 的三组沙箱用例单独验收。
 
 向 `dev-mac` 或 `main` 推送会触发 CI。Linux 与 macOS 各自先在独立环境离线构建和验证 core wheel。macOS 还核对安装环境内的 psutil 及当前进程。功能测试与安装测试的结果分别保存在 `.test-evidence/`。
 

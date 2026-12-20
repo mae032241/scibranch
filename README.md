@@ -105,6 +105,7 @@ and receipts remain unsupported. The [CLI guide](docs/ROOTLESS_CLI.zh-CN.md)
 covers results, UI, pause/continue, historical task forks and recovery.
 
 On Apple Silicon, use native `linux/arm64` images for Docker and Harbor. Running `linux/amd64` images under translation on macOS is unsupported.
+For local Python experiments on macOS, this version supports uv-managed CPython 3.12 and symlink-based virtual environments created from it.
 
 The core includes `local_execution:command`. To run managed experiments in an existing container, install the [Docker executor](plugins/docker_execution/README.md) with `SCID_PLUGINS=docker_execution`. Select the TCAD adapter with
 `SCID_PLUGINS=tcad_artifact`. Runtime Skills live in the repository's `skills/`
