@@ -149,11 +149,29 @@ def _observed_members(owned: set[ProcessIdentity]) -> set[ProcessIdentity]:
     return _tree_members(_process_table(), owned)
 
 
+def _linked_member(owner, member):
+    if member.identity.start_ticks >= owner.identity.start_ticks:
+        return True
+    if sys.platform != "darwin":
+        return False
+    # Darwin birth times can run backwards across a clock adjustment. Only
+    # for inverted edges reached from an owned root, check the member's
+    # current link, then prove the owner still has the snapshot identity.
+    current = _process_record(member.identity.pid, _boot_id())
+    if current is None or current.identity != member.identity:
+        return False
+    pid = owner.identity.pid
+    same_parent = member.parent_pid == current.parent_pid == pid
+    same_group = (owner.process_group == owner.session == pid
+                  and member.process_group == member.session == pid
+                  and current.process_group == current.session == pid)
+    return (same_parent or same_group) and _process_identity(pid) == owner.identity
+
+
 def _tree_members(table, owned):
     children: dict[int, list[int]] = {}
     for pid, record in table.items():
-        parent = table.get(record.parent_pid)
-        if parent is not None and record.identity.start_ticks >= parent.identity.start_ticks:
+        if record.parent_pid in table:
             children.setdefault(record.parent_pid, []).append(pid)
     descendants: set[int] = set()
     # Observed descendants remain roots after reparenting. Reused PIDs never do.
@@ -166,13 +184,15 @@ def _tree_members(table, owned):
         if leader.process_group == pid and leader.session == pid:
             pending.extend(member for member, record in table.items()
                            if record.process_group == pid and record.session == pid
-                           and record.identity.start_ticks >= leader.identity.start_ticks)
+                           and record.parent_pid != pid
+                           and _linked_member(leader, record))
     while pending:
         pid = pending.pop()
         if pid in descendants:
             continue
         descendants.add(pid)
-        pending.extend(children.get(pid, ()))
+        pending.extend(child for child in children.get(pid, ())
+                       if child not in descendants and _linked_member(table[pid], table[child]))
     return {table[pid].identity for pid in descendants}
 
 

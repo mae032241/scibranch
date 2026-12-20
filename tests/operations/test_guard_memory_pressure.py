@@ -227,6 +227,40 @@ def test_darwin_missing_birth_time_cannot_prove_exit(monkeypatch):
         sampler._darwin_rss_kib(sampler.ProcessIdentity(42, 'boot', 1))
 
 
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin wall-clock birth times')
+@pytest.mark.parametrize('relation', ['parent', 'group', 'reparented'])
+@pytest.mark.parametrize('change', ['none', 'child', 'owner', 'relation', 'gone'])
+def test_darwin_clock_rollback_requires_current_ownership(monkeypatch, relation, change):
+    from scripts import compiled_worker_process_guard as sampler
+
+    root = sampler.ProcessIdentity(10, 'test', 50)
+    child = sampler.ProcessIdentity(11, 'test', 49)
+    parent = 1 if relation == 'group' else 10
+    session = 11 if relation == 'parent' else 10
+    table = {10: sampler._ProcessRecord(root, 1, 3, 10, 10),
+             11: sampler._ProcessRecord(child, parent, 17, session, session)}
+
+    def record(pid, boot):
+        assert boot == 'test'
+        row = table[pid]
+        if (pid == 10 and change == 'owner') or (pid == 11 and change == 'child'):
+            return row._replace(identity=row.identity._replace(start_ticks=60))
+        if pid == 11 and change == 'relation':
+            return row._replace(parent_pid=1, process_group=11, session=11)
+        if pid == 11 and change == 'gone':
+            return None
+        if pid == 11 and relation == 'reparented':
+            return row._replace(parent_pid=1)
+        return row
+
+    monkeypatch.setattr(sampler, '_boot_id', lambda: 'test')
+    monkeypatch.setattr(sampler, '_process_record', record)
+    expected = ({root, child}, 20) if change == 'none' else ({root}, 3)
+    assert sampler._tree_sample(table, {root}) == expected
+    monkeypatch.setattr(sampler, '_process_table', lambda: table)
+    assert sampler._observed_members({root}) == expected[0]
+
+
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin process snapshot')
 @pytest.mark.parametrize('state', ['zombie', 'live', 'gone', 'reused', 'denied'])
 def test_darwin_missing_owned_row_requires_positive_exit_evidence(monkeypatch, state):
