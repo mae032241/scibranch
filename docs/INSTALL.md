@@ -2,7 +2,20 @@
 
 [简体中文](INSTALL.zh-CN.md) | English
 
-The supported host platform is Linux with POSIX filesystem/locking behavior. Native Windows is unsupported and WSL2 is unverified. No Windows adaptation is installed.
+Linux is the reference host. This source version also supports offline thin installation on Apple Silicon macOS. Native Windows is unsupported and WSL2 is unverified.
+
+### macOS runtime requirements
+
+macOS requires `psutil>=6,<8`. We recommend Python 3.12 and a local filesystem such as APFS.
+Durable writes require `F_FULLFSYNC`. Passive lock observation is unavailable
+when Python lacks `F_OFD_GETLK`. Run from a terminal that can read the system boot UUID.
+
+- Codex needs a compatible native sandbox and an exact skill inventory. A local Python experiment needs an absolute interpreter path and `/usr/bin/sandbox-exec`. Its outbound network access requires both `workspace-write` and an explicit `network = true` in the frozen role permissions.
+- Use Pi only for trusted work. The `mac_pi_host` launcher runs with the user's filesystem and network access. Read-only access is a task convention. Neither Pi mode provides complete native authorship proof. Configure credentials in Pi's own home. Research tasks do not inherit API key variables.
+- The macOS bridge supports managed local Python, Docker and legacy Harbor executors. Docker and Harbor use a Linux container. Prefer an ARM64 image on Apple Silicon.
+- Installing Cov or TCAD does not enable those executors on the macOS bridge. Use a Linux host for these workflows. Cov delivery requires Bubblewrap. New managed TCAD jobs require the command transport with a separately provisioned runner. See the [TCAD plugin](../plugins/tcad_artifact/README.md) for SSH setup and legacy socket restrictions.
+
+### Prepare the host
 
 The SciBranch installer builds and publishes `scid`, `scid-research`, `scid-experiment` and selected
 plugins offline. Operators must provide dependencies beforehand. Installation does
@@ -22,7 +35,7 @@ download dependencies; use your prepared local packages if operating offline:
 python3.12 -m venv "$HOME/.local/share/scidiscovery-python"
 "$HOME/.local/share/scidiscovery-python/bin/python" -m pip install \
   'cryptography>=42,<47' 'jsonschema>=4,<5' 'pydantic>=2,<3' \
-  'packaging>=23,<27' 'setuptools>=68' wheel
+  'packaging>=23,<27' 'setuptools>=68' wheel "psutil>=6,<8; sys_platform == 'darwin'"
 ```
 
 Clone the current source from the [SciBranch repository](https://github.com/mae032241/scibranch):
@@ -36,8 +49,9 @@ cd scibranch
 `maintenance/v0.1` retains the older product line. See the
 [release policy](RELEASE.md#branches-and-tags) before selecting a historical version.
 
-From the source checkout, install the application offline. The optional Cov
-adapter is selected explicitly in this example:
+Use a checkout with the macOS changes when installing on a Mac. The Linux
+example below selects the optional Cov adapter. For a core installation on macOS,
+omit `SCID_PLUGINS=cov_execution` from both commands.
 
 ```sh
 SCID_PYTHON="$HOME/.local/share/scidiscovery-python/bin/python" \
@@ -56,7 +70,7 @@ Use the common installed framework and dependency environment across research
 projects. `SCID_PYTHON` can select an existing base Python or virtual environment;
 fresh scientific cases do not require creating a virtual environment, copying
 dependencies or reinstalling the framework. Select the existing runtime explicitly
-and keep it unchanged while frozen instances use it. Namespace launchers mount the
+and keep it unchanged while frozen instances use it. Linux namespace launchers mount the
 declared runtime paths read-only. A fresh instance still has its own explicit root,
 exact input originals and new budgets; environment reuse does not inherit another
 instance's scientific state or usage. Clean-package installation checks use an

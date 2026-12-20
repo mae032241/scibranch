@@ -2,7 +2,20 @@
 
 简体中文 | [English](INSTALL.md)
 
-支持宿主为 Linux，依赖 POSIX 文件系统和锁语义。原生 Windows 不支持，WSL2 未验证；安装器不提供 Windows 适配。
+Linux 是基准宿主。本版源码也支持在 Apple Silicon macOS 上离线安装 thin 版本。原生 Windows 不支持，WSL2 未验证。
+
+### macOS 运行条件
+
+macOS 必须安装 `psutil>=6,<8`。建议使用 Python 3.12 和 APFS 等本地文件系统。
+持久化写入依赖 `F_FULLFSYNC`。Python 缺少 `F_OFD_GETLK` 时，无法被动观测锁。
+请在能读取系统启动 UUID 的终端中运行。
+
+- Codex 需要兼容的原生沙箱，并核对实际启用的技能清单。本地 Python 实验需要解释器绝对路径和 `/usr/bin/sandbox-exec`。仅当角色冻结的权限同时指定 `workspace-write` 和 `network = true` 时，才允许实验联网。
+- Pi 仅适用于可信任务。`mac_pi_host` 使用当前用户的文件系统和网络权限，没有操作系统级隔离。只读是任务约定，两种模式均不提供完整原生作者证明。请在 Pi 自己的主目录中配置凭据，科研任务进程不继承 API 密钥环境变量。
+- macOS 执行桥支持受管本地 Python、Docker 和旧版 Harbor 执行器。Docker 和 Harbor 使用 Linux 容器。Apple Silicon 优先选用 ARM64 镜像。
+- 即使安装了插件，macOS 执行桥也不支持 Cov 和 TCAD 执行器。请在 Linux 宿主上使用这两种工作流。Cov 交付依赖 Bubblewrap。新建受管 TCAD 任务需要命令传输及独立部署的 runner。SSH 配置和旧 socket 限制见 [TCAD 插件](../plugins/tcad_artifact/README.md)。
+
+### 准备宿主
 
 SciBranch 安装器支持 `scid`、`scid-research` 与 `scid-experiment`，离线构建并发布应用与选定插件。
 依赖须由操作员预先提供；安装不连接模型、创建科研实例或启动服务。
@@ -19,7 +32,7 @@ SciBranch 安装器支持 `scid`、`scid-research` 与 `scid-experiment`，离�
 python3.12 -m venv "$HOME/.local/share/scidiscovery-python"
 "$HOME/.local/share/scidiscovery-python/bin/python" -m pip install \
   'cryptography>=42,<47' 'jsonschema>=4,<5' 'pydantic>=2,<3' \
-  'packaging>=23,<27' 'setuptools>=68' wheel
+  'packaging>=23,<27' 'setuptools>=68' wheel "psutil>=6,<8; sys_platform == 'darwin'"
 ```
 
 从 [SciBranch 仓库](https://github.com/mae032241/scibranch)克隆当前源码：
@@ -32,7 +45,8 @@ cd scibranch
 `main` 承载现行产品，`dev` 用于继续开发，`maintenance/v0.1` 保留旧产品线。
 选择历史版本前，先阅读[分支与标签规则](RELEASE.zh-CN.md#branches-and-tags)。
 
-再从源码 checkout 离线安装应用。下例显式选择可选 Cov adapter：
+在 Mac 上请使用包含 macOS 适配的源码版本。下例在 Linux 上安装可选 Cov 插件。
+在 macOS 上仅安装核心时，去掉两条命令中的 `SCID_PLUGINS=cov_execution`。
 
 ```sh
 SCID_PYTHON="$HOME/.local/share/scidiscovery-python/bin/python" \
@@ -48,7 +62,7 @@ scid web --help
 
 不同科研工程复用同一套已安装框架和依赖环境；`SCID_PYTHON` 可选择已有基础 Python 或 venv，
 新科学案例无需新建 venv、复制依赖或重装框架。显式选择既有 runtime，并在冻结实例使用期间保持不变；
-namespace launcher 只读挂载声明的 runtime 路径。新实例仍有明确根目录、准确原件和新预算，
+Linux namespace launcher 只读挂载声明的 runtime 路径。新实例仍有明确根目录、准确原件和新预算，
 复用环境不继承其他实例的科学状态或消费。干净包安装检查使用隔离安装验证分发内容，与科学 runtime 复用策略独立。
 
 `SCID_PYTHON` 指定的控制 Python 与执行器 `run_argv[0]` 指定的科学 Python 可以使用不同的既有环境。

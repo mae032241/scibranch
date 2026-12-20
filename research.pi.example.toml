@@ -35,7 +35,10 @@ network = true
 web = "disabled"
 subagents = false
 # PI_OFFLINE limits automatic resources/catalog fetching, not provider/bash network.
-# Linux mounts are mandatory, with no unsandboxed fallback; same-user access is soft.
+# Linux requires mounts. Same-user access remains a soft boundary.
+# On macOS, mac_pi_host has no OS filesystem or network isolation. Use trusted tasks only.
+# On macOS read-only is a task convention. Configure authentication in Pi's native home.
+# The macOS research task process does not inherit API key variables.
 
 # To use trusted, already installed native extensions/packages, replace the existing
 # agent.native and permissions tables above with these tables (do not duplicate them):
@@ -91,7 +94,8 @@ max_steps = 32
 # Web 重试设置 updates apply to future nodes; original calls and spent budgets persist.
 # Do not copy Codex resume protocol IDs or redirect Pi native home/authentication.
 # Policy declarations, chat and transport success grant no review/execution approval.
-# New supported closed preparations retain controlled single-native-session authorship proof.
+# On Linux, supported closed preparations retain single-native-session authorship proof.
+# On macOS, neither closed nor configured Pi tasks provide complete native authorship proof.
 # Configured freezes complete native authorship false; extension calls/participants
 # have unknown coverage. Ordinary W/A/Final A gain no additional blocker from this.
 # Opt-in shared formal A requires complete authors/reviewers, disjoint participants
