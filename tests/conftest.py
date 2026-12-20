@@ -26,11 +26,25 @@ _LANES = {"installed": "installed", "process_e2e": "process", "stress": "stress"
 
 
 def pytest_addoption(parser):
+    parser.addoption("--require-passes", action="store_true", help="Fail if a selected test does not pass")
     parser.addoption("--process-inventory", type=Path, help="Pair source and process collection in a functional run")
     parser.addoption("--test-lane", choices=("source", "installed", "process", "stress", "live"),
                      default="source", help="Explicit test layer; installation is isolated from functional collection")
     parser.addoption("--installation-cohort", choices=("core", "tcad", "cov", "docker"), default="core",
                      help="One explicitly selected packaging cohort; used only by the installed lane")
+
+
+def pytest_sessionfinish(session, exitstatus):
+    if not session.config.getoption("require_passes") or exitstatus not in (0, 5):
+        return
+    # A source batch containing only process tests has zero selected items.
+    # Its paired process inventory is checked by the serial runner.
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if (reporter is None or len(reporter.stats.get("passed", ())) != session.testscollected
+            or any(reporter.stats.get(key) for key in ("skipped", "xfailed", "xpassed"))):
+        if reporter is not None:
+            reporter.write_line("--require-passes: selected tests did not all pass", red=True)
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 def pytest_configure(config):

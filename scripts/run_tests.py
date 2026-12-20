@@ -303,6 +303,8 @@ def main():
     parser.add_argument("--installation-cohort", choices=("core", "tcad", "cov", "docker"), default="core")
     parser.add_argument("--collect-only", action="store_true")
     parser.add_argument("--per-file", action="store_true", help="fresh pytest process per test file; stops on failure")
+    parser.add_argument("--require-passes", action="store_true",
+                        help="require every selected test to pass without skips or expected failures")
     parser.add_argument("targets", nargs="*", help="pytest files or node IDs; defaults to tests")
     args = parser.parse_args()
     defaults = json.loads(DEFAULT_CONFIG.read_text())
@@ -324,6 +326,8 @@ def main():
     if args.per_file and args.lane == "installed":
         parser.error("installation smoke uses one environment once; per-file installation is forbidden")
     functional = args.lane == "functional"
+    if args.require_passes and args.collect_only:
+        parser.error("--require-passes requires execution")
     if functional and not args.per_file:
         parser.error("functional runs source then process with --per-file isolation")
     targets = args.targets or (["tests/installation"] if args.lane == "installed" else ["tests"])
@@ -347,6 +351,8 @@ def main():
             else:
                 expanded.append(target)
         batches = [[target] for target in dict.fromkeys(expanded)]
+        if args.require_passes and not batches:
+            parser.error("no test files selected")
     with ExitStack() as stack:
         try:
             inherited = os.environ.get("SCID_TEST_LOCK_FD")
@@ -388,6 +394,8 @@ def main():
                     command.extend(["--installation-cohort", args.installation_cohort])
                 if args.collect_only:
                     command.append("--collect-only")
+                if args.require_passes:
+                    command.append("--require-passes")
                 command.extend(batch)
                 print(f"[{index}/{len(pending)}] {lane}: {' '.join(batch)}", flush=True)
                 try:
@@ -397,9 +405,12 @@ def main():
                     shutil.rmtree(scratch, ignore_errors=True)
                 results["batches"].append({"targets": batch, "lane": lane, **result})
                 # Per-file selection can legitimately find only a different lane.
+                process_pending = (result["stop_reason"] == "exited" and result["returncode"] in (0, 5)
+                    and functional and lane == "source" and bool(json.loads(inventory.read_text())))
+                allow_empty = process_pending if args.require_passes else args.per_file and not (functional and lane == "process")
                 passed = result["stop_reason"] == "exited" and (result["returncode"] == 0 or
-                    (args.per_file and result["returncode"] == 5 and not (functional and lane == "process")))
-                if passed and functional and lane == "source" and json.loads(inventory.read_text()):
+                    (allow_empty and result["returncode"] == 5))
+                if passed and process_pending:
                     pending.append(("process", batch, inventory))
                 results["status"] = "running" if passed else "failed"
                 save()

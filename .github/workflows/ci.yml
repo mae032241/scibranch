@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -40,11 +41,20 @@ jobs:
       - name: Source and process lifecycle tests
         if: runner.os == 'Linux'
         run: python scripts/run_tests.py --config scripts/test_resources_ci.json --lane functional --per-file --output .test-evidence/ci-functional
+      - name: Require a Homebrew interpreter for local execution tests
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          interpreter="$(brew --prefix python@3.12)/bin/python3.12"
+          if [ ! -x "$interpreter" ]; then brew install python@3.12; fi
+          "$interpreter" -V
+          echo "SCIBRANCH_TEST_HOMEBREW_PYTHON=$interpreter" >> "$GITHUB_ENV"
       - name: macOS host and bridge regression tests
         if: runner.os == 'macOS'
         run: |
           python scripts/run_tests.py --config scripts/test_resources_ci.json --lane functional --per-file \
-            --output .test-evidence/ci-macos \
+            --require-passes --output .test-evidence/ci-macos \
             tests/operations/test_engineering_replay_and_resource.py \
             tests/operations/test_guard_memory_pressure.py::test_darwin_missing_owned_row_requires_positive_exit_evidence \
             tests/operations/test_runtime_health_diagnostics.py::test_darwin_short_address_is_private_and_removed_on_error \
@@ -54,9 +64,24 @@ jobs:
             tests/operations/test_tcad_full_transport_records.py::test_darwin_group_denial_requires_exited_leader \
             tests/operations/test_tcad_full_transport_records.py::test_bundled_ssh_standin_stays_in_timed_out_command_group \
             tests/operations/test_tcad_full_transport_records.py::test_explicit_transport_quota_and_timeout_are_preserved \
+            tests/operations/test_tcad_transport_configuration.py::test_tcad_explicit_file_socket_preflight_is_read_only \
+            tests/operations/test_tcad_transport_configuration.py::test_tcad_command_preflight_resolves_each_local_config_base \
             tests/operations/test_runtime_health_diagnostics.py::test_query_total_timeout_stops_command_and_its_child \
             tests/harbor_execution/test_docker_backend.py::test_vm_cutoff_charges_clock_transport_and_uses_only_container_boot \
             tests/harbor_execution/test_docker_backend.py::test_vm_pause_past_host_cutoff_never_launches \
+            tests/harbor_execution/test_docker_backend.py::test_vm_pause_or_reboot_during_final_sample_preserves_claim_without_launch \
+            tests/harbor_execution/test_provider.py::test_vm_receipt_timing_does_not_reclassify_or_replay_original \
+            tests/harbor_execution/test_provider.py::test_vm_final_sample_failure_is_distinct_from_unconfirmed_launch \
+            tests/harbor_execution/test_provider.py::test_container_response_cannot_forge_host_clock_observation \
+            tests/harbor_execution/test_provider.py::test_unavailable_host_boot_preserves_terminal_until_same_call_collection \
+            tests/harbor_execution/test_runner.py::test_supervisor_classifies_sigsys_only_for_protected_probes \
+            tests/research_loop/test_cov_command_contract.py::test_cov_namespace_checks_preserve_retained_call_and_budget \
+            tests/research_loop/test_cov_delivery_pending.py::test_missing_namespace_preserves_pending_targets_and_operation \
+            tests/research_loop/test_cov_receipt.py::test_cov_terminal_recovery_reads_once_without_process_receipt \
+            tests/research_loop/test_cov_receipt.py::test_cov_sealed_row_survives_later_ledger_damage \
+            tests/research_loop/test_cov_receipt.py::test_cov_incomplete_transport_separates_exit_from_pending_receipt \
+            tests/research_loop/test_early_replay.py::test_cov_git_replay_isolate_overlays_current_code_read_view_after_empty_stage \
+            tests/research_loop/test_early_replay.py::test_cov_git_replay_isolate_refuses_nonexact_source_before_exec \
             tests/harbor_execution/test_docker_backend.py::test_vm_boot_and_clock_must_match_before_transfer \
             tests/harbor_execution/test_harbor_agent.py::test_split_vm_keeps_host_research_and_collection_clocks_distinct \
             tests/harbor_execution/test_host_children.py \
