@@ -18,7 +18,7 @@ def test_offline_dependencies_follow_psutil_platform_marker(monkeypatch, tmp_pat
     assert ("psutil" in copied) == (platform == "darwin")
 
 
-def test_mac_acceptance_tools_ship_with_image_recipes():
+def test_mac_acceptance_tools_ship_with_image_recipes(tmp_path):
     root = Path(__file__).resolve().parents[2]
     directory = Path("scripts/acceptance")
     lock = json.loads((root / directory / "mac_images.json").read_text())
@@ -30,6 +30,8 @@ def test_mac_acceptance_tools_ship_with_image_recipes():
         relative = directory / name
         assert relative.as_posix() in release.TOOLS
         assert (root / relative).is_file()
+        release._copy_path(root / relative, tmp_path / relative)
+    release._scan_release(tmp_path)
     assert "docs/MAC_LINUX_PARITY_AUDIT.zh-CN.md" not in release.DOCUMENTS
     assert "docs/MAC_NATIVE_AGENT_PLAN.zh-CN.md" not in release.DOCUMENTS
 

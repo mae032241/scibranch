@@ -8,7 +8,7 @@ from scidiscovery.research_loop import budget_notice, mac_codex
 
 SELECTED = dict(name='alpha', path='/library/alpha/SKILL.md')
 REPO = dict(SELECTED, enabled=True, scope='repo')
-SYSTEM = dict(name='builtin', path='/home/skills/.system/builtin/SKILL.md', enabled=True, scope='system')
+SYSTEM = dict(name='builtin', path='/fixture/skills/.system/builtin/SKILL.md', enabled=True, scope='system')
 
 
 @pytest.mark.parametrize('selected,observed', [

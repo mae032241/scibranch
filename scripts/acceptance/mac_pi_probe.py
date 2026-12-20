@@ -82,7 +82,7 @@ console.log('PASS host Pi Bash reports permission denial');
 assert.equal(content(await read(secret)), 'private');
 assert.equal(content(await bash('/bin/cat ../private/control')), 'private');
 await write('inputs/trial');
-for (const result of [await read('../home/agent/auth.json'), await bash('/bin/cat ../home/agent/auth.json')])
+for (const result of [await read('../fixture/agent/auth.json'), await bash('/bin/cat ../fixture/agent/auth.json')])
   assert.equal(JSON.parse(content(result)).openai.key, 'synthetic');
 console.log('BOUNDARY',mode,'Pi read and Bash can see the fake credential granted to Pi');
 """
@@ -117,7 +117,7 @@ def audit(root, provider=None):
     node = Path(shutil.which('node')).resolve(strict=True)
     sdk = (pi.parent.parent / 'libexec/bin/pi').resolve(strict=True).parents[1] / 'core/tools'
     work, public, scratch = root/'work', root/'public', root/'tmp'
-    agent, output = root/'home/agent', work/'output'
+    agent, output = root/'fixture/agent', work/'output'
     for path in (agent, output, public, scratch, root/'private'):
         path.mkdir(parents=True)
     if provider:
