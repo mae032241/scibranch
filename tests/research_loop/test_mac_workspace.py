@@ -119,6 +119,88 @@ def test_unfinished_publication_cannot_supply_a_new_snapshot(worker):
         mac_input_view.prepare(facts, plan)
 
 
+@pytest.mark.parametrize('damage', [None, 'snapshot', 'event', 'later'])
+def test_cold_history_uses_exact_task_cut_after_publication(worker, damage):
+    facts, plan = worker
+    root, work = facts['root'], facts['work']
+    public = plan.history.root
+    table = public / 'breadth-table.json'
+    original = table.read_bytes()
+    history = facts['job']['history']
+    tip = history['prefix']['tip']
+    finish(root, 2, 'W', [1])
+    c.write(table, dict(later=True))
+    c.write(public / 'entities/work/key-later/value.json', dict(later=True))
+    if damage:
+        if damage == 'snapshot':
+            (root / history['breadth_snapshot']['path']).unlink()
+        elif damage == 'event':
+            member = accepted_prefix._member_path(root, history['prefix'], tip['origin_identity'], tip['step'])
+            Path(c.read(member)['scientific_event']['path']).unlink()
+        else:
+            history['breadth_snapshot'] = c.read(root / 'native-evidence/002/result-identity.json')['breadth_snapshot']
+        with pytest.raises((FileNotFoundError, ValueError)):
+            mac_input_view.prepare(facts, plan)
+        assert not mac_input_view.registered(root, work)
+        assert not (views._binding(root, work).parent / 'mac-history-v2').exists()
+        return
+    mac_input_view.prepare(facts, plan)
+    restored = work / 'inputs/history'
+    assert (restored / table.name).read_bytes() == original
+    assert not (restored / 'entities/work/key-later').exists()
+    assert not (restored / Path(tip['navigation']['path']).parent.parent / '002').exists()
+    assert c.read(table) == dict(later=True)
+
+
+def test_cold_history_recovery_preserves_published_entity_pages(scene, monkeypatch):
+    from scidiscovery.research_loop import accepted_budget, accepted_search, controller, execution_recovery
+    from test_publication_read_ownership import _publication, _prepare, _commit
+
+    first = _publication(scene, monkeypatch, role='W')
+    pending = _prepare(scene, first)
+    rows = pending['search_delta']['rows']
+    rows[accepted_search.key('work', 'fixture')] = dict(work_ref='fixture', status='deferred')
+    rows[accepted_search.key('candidate', 'internal')] = dict(first_step=1, public_reference='published',
+                                                              observation=dict(id='internal'))
+    prefix = _commit(scene, pending, first['inventory'], first['seal'])
+    public = accepted_prefix.visibility(scene, prefix)
+    names = ['breadth-table.json', 'entities/work/key-fixture/value.json',
+             'entities/candidate/key-published/value.json']
+    expected = {name: (public / name).read_bytes() for name in names}
+    with controller._writer(scene):
+        ref = dict(path=f'{execution_recovery.DIRECTORY}/001/fixture-original/000001.json')
+        execution_recovery._publish_fact(scene, accepted_budget.read(scene), 1, 'fixture-original', ref, dict(row=None))
+    snapshot = accepted_budget.read(scene)['search_ref']
+    assert snapshot['path'].startswith(execution_recovery.DIRECTORY)
+    member = accepted_prefix.member(scene, prefix, 1)
+    for name in names:
+        c.write(public / name, dict(later=True))
+    store = scene / 'restored'
+    mac_input_view._restore_indexes(scene, store, prefix, [member], snapshot, None)
+    assert {name: (store / name).read_bytes() for name in names} == expected
+    assert not (store / 'entities/candidate/key-internal').exists()
+
+
+def test_history_indexes_accept_cross_volume_originals(worker, monkeypatch):
+    import errno
+    import os
+
+    facts, plan = worker
+    public = plan.history.root
+    link = os.link
+
+    def separate_volumes(source, target, **kwargs):
+        if Path(source).is_relative_to(public) != Path(target).is_relative_to(public):
+            raise OSError(errno.EXDEV, 'different volumes')
+        return link(source, target, **kwargs)
+
+    monkeypatch.setattr(os, 'link', separate_volumes)
+    mac_input_view.prepare(facts, plan)
+    table = facts['work'] / 'inputs/history/breadth-table.json'
+    assert table.read_bytes() == (public / table.name).read_bytes()
+    assert not table.samefile(public / table.name)
+
+
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin parent input registration')
 @pytest.mark.parametrize('fork,projected', [(False, True), (True, False), (True, True)])
 def test_parent_conclusion_keeps_selected_projection_and_owner(scene, tmp_path, monkeypatch, fork, projected):

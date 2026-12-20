@@ -361,6 +361,61 @@ def test_project_slots_cannot_alias_other_draft_paths(layout):
             mac_input_view._layout(work, [views.InputBinding(name, work / path, 'project_slot')])
 
 
+def test_frozen_project_resolves_code_inside_run_and_keeps_visible_data_alias(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import mac_project, project_layout
+
+    base, export, run = tmp_path / 'base', tmp_path / 'export', tmp_path / 'run'
+    project = dict(base_root=str(base), editable=['pkg/src'], scratch=['build'], outputs=['out'])
+    monkeypatch.setattr(project_layout, 'verify_base', lambda *a, **kw: None)
+    (base / 'pkg/src').mkdir(parents=True)
+    (base / 'pkg/src/main.py').write_bytes(b'physical base')
+    (base / 'config').write_text('config')
+    (base / 'alias').symlink_to('config')
+    entry = export / 'pkg/src/main.py'
+    entry.parent.mkdir(parents=True)
+    entry.write_bytes(b'accepted code')
+    entry.chmod(0o555)
+    targets = mac_project.experiment(project, run, export, tmp_path / 'output', tmp_path / 'tmp', None)
+    script = run / 'pkg/src/main.py'
+    assert script.resolve(strict=True) == script
+    assert script.read_bytes() == b'accepted code' and script.stat().st_mode & 0o777 == 0o555
+    assert not script.samefile(entry) and entry.parent not in targets
+    assert (script.resolve().parents[2] / 'alias').samefile(base / 'config')
+    assert (run / 'build').samefile(tmp_path / 'tmp/build')
+    assert (run / 'out').samefile(tmp_path / 'output/project/out')
+
+
+def test_frozen_project_cannot_merge_export_directories(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import mac_project, project_layout
+    base, export = tmp_path / 'base', tmp_path / 'export'
+    base.mkdir()
+    source = export / 'src/Lib/a.py'
+    source.parent.mkdir(parents=True)
+    source.touch()
+    project = dict(base_root=str(base), editable=['src'], scratch=[], outputs=[])
+    monkeypatch.setattr(project_layout, 'verify_base', lambda *a, **kw: None)
+    # Simulate a case-sensitive source even on a case-insensitive host.
+    monkeypatch.setattr(views._Inventory, 'walk', lambda self, root: [(source, None), (root/'lib/b.py', None)])
+    with pytest.raises(UnsupportedExecution, match='Ambiguous frozen'):
+        mac_project.experiment(project, tmp_path/'run', export, None, None, None)
+
+
+@pytest.mark.parametrize('target', ['.git', 'pkg/.GiT/config', 'src', 'src/private', 'out', '..', '.'])
+def test_project_link_never_grants_hidden_backing_or_ancestors(tmp_path, monkeypatch, target):
+    from scidiscovery.research_loop import mac_project, project_layout
+
+    base = tmp_path / 'base'
+    for path in (base / '.git', base / 'pkg/.GiT', base / 'src/private', base / 'out', tmp_path / 'code/src'):
+        path.mkdir(parents=True)
+    (base / 'pkg/.GiT/config').touch()
+    (base / 'alias').symlink_to(target)
+    project = dict(base_root=str(base), editable=['src'], scratch=[], outputs=['out', 'pkg/out'])
+    monkeypatch.setattr(project_layout, 'verify_base', lambda *a, **kw: None)
+    with pytest.raises(UnsupportedExecution, match='Project link'):
+        list(mac_project.bindings(project, tmp_path / 'view', code=tmp_path / 'code',
+                                  scratch=None, artifacts=tmp_path / 'artifacts', context=None))
+
+
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin project alias')
 def test_bridge_project_entry_requires_live_registered_editable_slot(layout, monkeypatch):
     from scidiscovery.research_loop import experiment_client, experiments, worker_execution_bridge as bridge

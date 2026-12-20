@@ -17,6 +17,10 @@ from .mac_paths import collision_key, overlaps_system
 
 
 def history_nodes(sources, plan, *, context=None):
+    return _history(sources, plan, context)[0]
+
+
+def _history(sources, plan, context):
     """Bind sealed node directories only. Mutable branch indexes are separate.
 
     Walk the accepted ordinal index, never the live public directory. A fork's
@@ -26,13 +30,14 @@ def history_nodes(sources, plan, *, context=None):
     if job.get('formal_review'):
         if plan.history is not None:
             raise ValueError('Formal review cannot inherit a public history scope')
-        return ()
+        return (), (), None
     prefix = accepted_prefix.for_job(job)
     public = accepted_prefix.visibility(root, prefix)
     if plan.history != HistoryScope(public, prefix['count'], prefix['cutoff']):
         raise ValueError('History scope changed after planning')
     ordinals = root / accepted_prefix.MEMBERS / public.name / 'ordinals'
     nodes = []
+    members = []
     steps = set()
     tip = prefix['tip']
     if (tip is None) != (prefix['count'] == 0):
@@ -60,7 +65,9 @@ def history_nodes(sources, plan, *, context=None):
                 or tip['navigation'] != member['navigation']):
             raise ValueError('History tip changed')
         nodes.append(views.InputBinding(work / 'inputs/history' / relative, path.parent, 'history_node'))
-    return tuple(nodes)
+        members.append(dict(step=step, origin_identity=origin, ordinal=ordinal,
+                            navigation=member['navigation'], scientific_event=member.get('scientific_event')))
+    return tuple(nodes), members, prefix
 
 
 def _source_id(path):
@@ -275,24 +282,107 @@ def _load_indexes(store, prefix, context, *, allow_shared=False):
     return actual
 
 
-def _copy_indexes(store, prefix, source, files, context):
-    """Publish independent read-only inodes, including across volumes."""
+@contextmanager
+def _stage_indexes(store, prefix, frozen):
     store.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=store.parent) as temporary:
         stage = Path(temporary)
-        frozen = {}
-        for name, identity in files:
-            target = stage / name
-            atomic_files.copy_original(source / name, target, size_bytes=identity[2], context=context)
-            frozen[name] = _source_id(target)
+        yield stage
         record = dict(prefix=prefix, files=frozen)
         atomic_files.publish_bytes(stage / 'index.json', json.dumps(record, sort_keys=True).encode())
         atomic_files.rename_exclusive(stage, store)
         fsync_directory(store.parent)
+
+
+def _copy_indexes(store, prefix, source, files, context):
+    """Publish independent read-only inodes, including across volumes."""
+    frozen = {}
+    with _stage_indexes(store, prefix, frozen) as stage:
+        for name, identity in files:
+            target = stage / name
+            atomic_files.copy_original(source / name, target, size_bytes=identity[2], context=context)
+            frozen[name] = _source_id(target)
     return frozen
 
 
-def _frozen_indexes(root, work, prefix, public, context):
+def _restore_indexes(root, store, prefix, members, snapshot, context):
+    """Reproduce the public projection from this job's immutable cut only."""
+    from . import execution_recovery
+    branch = prefix['branch']
+    if not snapshot or len(members) != prefix['count']:
+        raise ValueError('Missing original history snapshot or accepted members')
+    if snapshot.get('origin_identity') != branch or 'source' in snapshot:
+        raise ValueError('History snapshot differs from the accepted branch')
+    local = originals.NodeSource(branch, 1, str(root), root)
+    inherited = None
+    entities = {}
+    references = {}
+    expected = 'host-history/breadth-initial.json'
+    recovery = Path(snapshot['path']).is_relative_to(execution_recovery.DIRECTORY)
+    for member in members:
+        ref = member.get('scientific_event')
+        if not ref:
+            raise ValueError('Missing accepted scientific event for history reconstruction')
+        origin, step = member['origin_identity'], member['step']
+        if origin == branch:
+            owner = local
+        else:
+            if inherited is None:
+                manifest = originals._manifest(root)
+                if manifest is None:
+                    raise ValueError('Missing original fork history')
+                inherited = originals._source_snapshot(root, manifest)
+            owner = originals._snapshot_source(root / originals.FORK_DIRECTORY, inherited, origin, step)
+        event = contracts.read(originals.resolve_ref(owner, ref, context=context))
+        cut = event['head_updates']['prefix']
+        if (event['kind'] != 'scientific_seal' or event['step'] != step or cut['branch'] != origin
+                or cut['count'] != member['ordinal'] or cut['tip']['navigation'] != member['navigation']):
+            raise ValueError('History event differs from its accepted member')
+        if member is members[-1] and origin == branch:
+            published = event['head_updates']['search_ref']
+            if recovery:
+                # Same-call reconciliation advances search_ref without
+                # republishing the public pages owned by the seal.
+                originals.resolve_ref(local, snapshot, context=context)
+                snapshot = published
+            if cut != prefix or published != snapshot:
+                raise ValueError('History snapshot differs from the accepted tip')
+            expected = f'native-evidence/{step:03d}/breadth-snapshot.json'
+        for name, change in event['index_updates'].items():
+            if not name.startswith(('search/candidate/', 'search/work/')):
+                continue
+            _, kind, key = name.split('/', 2)
+            row = change['current']
+            if kind == 'candidate':
+                if owner.inherited:
+                    from . import accepted_search, candidate_refs
+                    canonical = candidate_refs.origin_candidate(row['origin_identity'], row['observation']['id'])
+                    key = accepted_search.key('candidate', canonical).split('/', 2)[2]
+                    row = dict(row, observation=dict(row['observation'], id=canonical))
+                if row.get('public_reference') is not None:
+                    key = row['public_reference']
+                    if member is members[-1] and not owner.inherited:
+                        references[row['observation']['id']] = key
+            path = accepted_prefix._key_file(Path('entities') / kind, key)
+            entities[path] = accepted_prefix._public_entity(kind, row)
+    if snapshot.get('path') != expected or 'source' in snapshot:
+        raise ValueError('Missing original history snapshot for this prefix')
+    summary = contracts.read(originals.resolve_ref(local, snapshot, context=context))
+    frozen = {}
+    with _stage_indexes(store, prefix, frozen) as stage:
+        accepted_prefix._publish_breadth(stage, summary, branch=branch, candidate_references=references)
+        table = stage / 'breadth-table.json'
+        table.chmod(0o400)
+        frozen[table.name] = _source_id(table)
+        for path, value in entities.items():
+            if context is not None:
+                context.remaining_seconds()
+            atomic_files.publish_bytes(stage / path, contracts.json_bytes(value))
+            frozen[str(path)] = _source_id(stage / path)
+    return frozen
+
+
+def _frozen_indexes(root, work, prefix, public, context, *, members=(), snapshot=None):
     """Pin index generations under the same ledger lock as the publisher."""
     from . import accepted_budget, budget
     parent = views._binding(root, work).parent
@@ -314,12 +404,17 @@ def _frozen_indexes(root, work, prefix, public, context):
             files = _copy_indexes(store, prefix, legacy, files.items(), context)
     else:
         with budget._ledger_writer(root, context=context) as base:
-            if (os.path.lexists(root / accepted_prefix.PENDING)
-                    or accepted_budget.load(root, base=base)['prefix'] != prefix):
+            if os.path.lexists(root / accepted_prefix.PENDING):
                 raise ValueError('Cannot freeze indexes from a different history prefix')
-            originals = ((str(path.relative_to(public)), _file_id(path.lstat()))
-                         for path in _index_files(public, context))
-            files = _copy_indexes(store, prefix, public, originals, context)
+            head = accepted_budget.load(root, base=base)['prefix']
+            if head == prefix:
+                originals = ((str(path.relative_to(public)), _file_id(path.lstat()))
+                             for path in _index_files(public, context))
+                files = _copy_indexes(store, prefix, public, originals, context)
+            elif head['branch'] != prefix['branch'] or head['count'] <= prefix['count']:
+                raise ValueError('Cannot freeze indexes from a different history prefix')
+        if head != prefix:
+            files = _restore_indexes(root, store, prefix, members, snapshot, context)
     for name in sorted({Path(path).parts[0] for path in files}):
         yield views.InputBinding(work / 'inputs/history' / name, store / name, 'history_index')
 
@@ -329,10 +424,11 @@ def prepare(sources, plan, *, context=None):
     root, job, work = sources['root'], sources['job'], sources['work']
     if work != contracts.workspace(root, job['step']):
         raise ValueError('Input view belongs to a different workspace')
-    nodes = history_nodes(sources, plan, context=context)
+    nodes, members, prefix = _history(sources, plan, context)
     entries = list(nodes)
     if plan.history is not None:
-        entries.extend(_frozen_indexes(root, work, accepted_prefix.for_job(job), plan.history.root, context))
+        entries.extend(_frozen_indexes(root, work, prefix, plan.history.root, context, members=members,
+                                       snapshot=job['history'].get('breadth_snapshot')))
     # Only expose an already public parent original when its identity matches.
     originals_by_step = {node.source.name: node.source / 'scientific-original.json' for node in nodes}
     previous_aliases = {}
