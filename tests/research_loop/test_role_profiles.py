@@ -207,7 +207,7 @@ def test_global_configuration_reaches_actual_launcher_without_role_model_overrid
         assert configs.count('model_reasoning_effort="medium"')==1
         assert configs.count('service_tier='+json.dumps(tier))==1
         from scidiscovery.research_loop import backends
-        retired='mcp_servers.scidiscovery='+backends._toml(dict(command='/bin/false',enabled=False))
+        retired='mcp_servers.scidiscovery='+backends._toml(dict(command='/usr/bin/false' if sys.platform == 'darwin' else '/bin/false',enabled=False))
         assert all(config==retired for config in configs if config.startswith('mcp_servers.'))
         requests=[json.loads(line) for line in (work/'work/requests.jsonl').read_text().splitlines()]
         assert [request['method'] for request in requests]==['thread/start','turn/start']
@@ -265,5 +265,5 @@ print(json.dumps(dict(type='turn.completed',usage=dict(input_tokens=7,output_tok
     assert configs.count('service_tier='+json.dumps(tier))==1
     assert ('--output-schema' in args)==(kind=='raw_codex')
     from scidiscovery.research_loop import backends
-    retired='mcp_servers.scidiscovery='+backends._toml(dict(command='/bin/false',enabled=False))
+    retired='mcp_servers.scidiscovery='+backends._toml(dict(command='/usr/bin/false' if sys.platform == 'darwin' else '/bin/false',enabled=False))
     assert all(config==retired for config in configs if config.startswith('mcp_servers.'))

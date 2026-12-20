@@ -995,7 +995,8 @@ class Codex(Backend):
                 sandbox['network_access'] = self.options['network']
                 # Native builds may supply this retired server independently
                 # of user configuration and the Apps/plugin feature gates.
-                retired_server=_toml(dict(command='/bin/false',enabled=False))
+                retired_server=_toml(dict(command='/usr/bin/false' if sys.platform == 'darwin' else '/bin/false',
+                                          enabled=False))
                 extra.extend(['--ignore-user-config','-c','web_search='+json.dumps(self.options['web']),
                               '-c','sandbox_workspace_write='+_toml(sandbox),
                               '-c','features.apps=false','-c','features.plugins=false',

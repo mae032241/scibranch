@@ -1,5 +1,7 @@
 """Application translations: exact durable cache, explicit work, isolated transport."""
 import json
+from pathlib import Path
+import sys
 
 import pytest
 
@@ -123,6 +125,22 @@ def test_single_absolute_codex_uses_native_protection(services):
     assert settings['native_permissions']['effective'] == dict(workspace='read-only', network=False, web='disabled', subagents=False)
 
 
+def test_translation_uses_canonical_scratch_and_disabled_local_command(services, monkeypatch):
+    service = services(config=dict(model='reading-model'))
+    seen = []
+    def invoke(adapter, args, request, work, pending, timeout, *, environment):
+        seen.append(work)
+        assert work == work.resolve(strict=True) and work.parent == Path('/tmp').resolve()
+        assert args[args.index('-C') + 1] == str(work)
+        command = '/usr/bin/false' if sys.platform == 'darwin' else '/bin/false'
+        assert Path(command).is_file()
+        assert 'mcp_servers.scidiscovery=' + backends._toml(dict(command=command, enabled=False)) in args
+        return dict(translations=[dict(id='0', text='译文')]), None
+    monkeypatch.setattr(service, '_invoke', invoke)
+    assert service._translate(service._config, ['source']) == (['译文'], None)
+    assert len(seen) == 1 and not seen[0].exists()
+
+
 def test_standard_name_cannot_override_hint_only_permission_summary(services, monkeypatch):
     summary = backends.Codex.permissions
     def hint_only(self,settings):
@@ -150,7 +168,10 @@ fixture = json.loads(log.with_suffix(".fixture.json").read_text())
 args = sys.argv[1:]
 prompt = sys.stdin.read()
 mode = fixture.get("mode", "success")
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]) if mode in {"tool", "timeout", "output"} else None
+if mode == "timeout":
+    import signal
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]) if mode in {"tool", "timeout", "output", "fast"} else None
 with log.open("a") as stream:
     stream.write(json.dumps(dict(args=args, prompt=prompt, cwd=os.getcwd(), pid=os.getpid(), child=child.pid if child else None,
         environment_keys=sorted(os.environ))) + "\\n")
@@ -190,11 +211,49 @@ def calls(log):
 
 
 def assert_process_group_stopped(call):
-    from pathlib import Path
-    for pid in (call['pid'], call['child']):
-        if pid is not None:
-            status = Path('/proc') / str(pid) / 'stat'
-            assert not status.exists() or status.read_text().split()[2] == 'Z'
+    from tests.operations.process_state import assert_reaped, assert_stopped
+    assert_reaped(call['pid'])
+    if call['child'] is not None:
+        assert_stopped(call['child'])
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin single-waiter session cleanup')
+def test_translation_does_not_signal_a_reaped_group(monkeypatch):
+    from types import SimpleNamespace
+    def observe(pid, number):
+        assert pid == 42 and number == 0
+        raise ProcessLookupError
+    monkeypatch.setattr(translation.os, 'killpg', observe)
+    translation.TranslationService._terminate(SimpleNamespace(returncode=0, pid=42))
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin single-waiter session cleanup')
+def test_fast_translation_drains_result_and_stops_inherited_writer(services, fake_codex):
+    fake_mode(fake_codex, 'fast')
+    service = services(config=dict(model='reading-model', timeout_seconds=2))
+    service.start(['source'])
+    assert wait_for_entry(service, 'source')['translation'] == 'zh-CN:source'
+    assert_process_group_stopped(calls(fake_codex)[0])
+
+
+@pytest.mark.process_e2e
+def test_cleanup_failure_keeps_translation_error_and_releases_pipes(services, fake_codex, monkeypatch):
+    fake_mode(fake_codex, 'tool')
+    service = services(config=dict(model='reading-model'))
+    stopped = []
+    terminate = service._terminate
+    def fail_after_stop(process):
+        terminate(process)
+        stopped.append(process)
+        raise OSError('group check failed')
+    monkeypatch.setattr(service, '_terminate', fail_after_stop)
+    service.start(['source'])
+    assert '[translation_tool_action]' in wait_for_entry(service, 'source')['error']
+    process, = stopped
+    assert service._process is None
+    assert all(stream.closed for stream in (process.stdin, process.stdout, process.stderr))
+    assert_process_group_stopped(calls(fake_codex)[0])
 
 
 @pytest.mark.process_e2e
@@ -224,7 +283,8 @@ def test_standard_codex_actual_argv_explicit_start_and_durable_cache(services, f
     assert configs.count('developer_instructions=' + json.dumps(translation._INSTRUCTION)) == 1
     assert translation._INSTRUCTION not in invocation['prompt']
     assert json.loads(invocation['prompt'])['fields'] == [dict(id='0', text=source)]
-    assert invocation['cwd'].startswith('/tmp/scid-ui-translation-')
+    assert Path(invocation['cwd']).parent == Path('/tmp').resolve()
+    assert Path(invocation['cwd']).name.startswith('scid-ui-translation-')
     assert not Path(invocation['cwd']).exists()
     service.start([source, source]); service.lookup([source])
     assert len(calls(fake_codex)) == 1

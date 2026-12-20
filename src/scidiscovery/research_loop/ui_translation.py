@@ -15,6 +15,7 @@ import selectors
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -409,7 +410,7 @@ class TranslationService:
         prompt = json.dumps(dict(target_language=config["target_language"], fields=fields,
             response_format={"translations": [{"id": "original field id", "text": "translated field"}]}), ensure_ascii=False)
         # Never use the scientific instance, its source tree, or its context files as cwd.
-        with tempfile.TemporaryDirectory(prefix="scid-ui-translation-", dir="/tmp") as temporary:
+        with tempfile.TemporaryDirectory(prefix="scid-ui-translation-", dir=Path("/tmp").resolve(strict=True)) as temporary:
             work = Path(temporary)
             schema_path, pending = work / "response-schema.json", work / "response.json"
             schema_path.write_text(json.dumps(schema), encoding="utf-8")
@@ -430,7 +431,7 @@ class TranslationService:
         return [mapped[field["id"]] for field in fields], usage
 
     def _invoke(self, adapter, args, request, work, pending, timeout, *, environment):
-        process, usage = None, None
+        process, usage, failure = None, None, None
         result, completed = None, False
         output, stderr, native_errors, total = bytearray(), bytearray(), bytearray(), 0
         deadline = time.monotonic() + timeout
@@ -479,7 +480,12 @@ class TranslationService:
                 selector.register(process.stdout, selectors.EVENT_READ)
                 selector.register(process.stderr, selectors.EVENT_READ)
                 sent = 0
+                if sys.platform == 'darwin':
+                    from .darwin_process import poll_session
                 while selector.get_map():
+                    if sys.platform == 'darwin':
+                        # A fast-exiting leader may leave a pipe writer in its group.
+                        poll_session(process)
                     if self._closed:
                         raise _TranslationError("cancelled", usage)
                     if time.monotonic() >= deadline:
@@ -524,7 +530,15 @@ class TranslationService:
                 if remaining <= 0:
                     raise _TranslationError("timeout", usage)
                 try:
-                    code = process.wait(timeout=remaining)
+                    if sys.platform == 'darwin':
+                        while (code := poll_session(process)) is None:
+                            if self._closed:
+                                raise _TranslationError("cancelled", usage)
+                            if time.monotonic() >= deadline:
+                                raise _TranslationError("timeout", usage)
+                            time.sleep(.02)
+                    else:
+                        code = process.wait(timeout=remaining)
                 except subprocess.TimeoutExpired as exc:
                     raise _TranslationError("timeout", usage) from exc
                 if native_errors or code != 0 or not completed:
@@ -543,7 +557,8 @@ class TranslationService:
         except _TranslationError as exc:
             # No launcher argv, prompt or config is copied to diagnostics. The
             # backend may include private information in its own failure output.
-            details = dict(cause=str(exc), returncode=process.poll() if process is not None else None,
+            code = None if process is None else (process.returncode if sys.platform == 'darwin' else process.poll())
+            details = dict(cause=str(exc), returncode=code,
                 completed=completed, native_errors=native_errors.decode("utf-8", errors="replace"),
                 stderr_tail=stderr.decode("utf-8", errors="replace"))
             # Leave room for traceback metadata in the shared 16 KiB record,
@@ -551,20 +566,49 @@ class TranslationService:
             while len((encoded := json.dumps(details, ensure_ascii=False)).encode("utf-8")) > 8192:
                 key = max(("cause", "native_errors", "stderr_tail"), key=lambda key: len(details[key]))
                 details[key] = details[key][len(details[key]) // 2:]
-            raise _TranslationError(exc.code, usage, details=encoded) from None
+            failure = _TranslationError(exc.code, usage, details=encoded)
+            raise failure from None
         finally:
-            if process is not None:
-                self._terminate(process)
-                for stream in (process.stdin, process.stdout, process.stderr):
-                    if stream is not None:
-                        stream.close()
-            with self._condition:
-                if self._process is process:
-                    self._process = None
+            try:
+                if process is not None:
+                    self._terminate(process)
+            except (OSError, subprocess.TimeoutExpired) as cleanup_error:
+                if failure is not None:
+                    raise failure from cleanup_error
+                raise _TranslationError("internal_error", usage) from cleanup_error
+            finally:
+                with self._condition:
+                    if self._process is process:
+                        self._process = None
+                if process is not None:
+                    for stream in (process.stdin, process.stdout, process.stderr):
+                        if stream is not None:
+                            stream.close()
 
     @staticmethod
     def _terminate(process):
         # The group belongs only to this application invocation, never science jobs.
+        if sys.platform == 'darwin':
+            from . import runtime
+            from .darwin_process import poll_session
+            for number in (signal.SIGTERM, signal.SIGKILL):
+                if poll_session(process) is not None:
+                    break
+                try:
+                    os.killpg(process.pid, number)
+                except (ProcessLookupError, PermissionError):
+                    if poll_session(process) is None:
+                        raise
+                    break
+                if number == signal.SIGKILL:
+                    process.wait(timeout=1)
+                    break
+                deadline = time.monotonic() + .25
+                while time.monotonic() < deadline and poll_session(process) is None:
+                    time.sleep(.02)
+            if runtime._cleanup_current_group(dict(pgid=process.pid)) != 'observed_group_cleaned':
+                raise OSError('Translation process group cleanup unconfirmed')
+            return
         try:
             os.killpg(process.pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -591,7 +635,8 @@ class TranslationService:
             self._inflight.clear()
             process, thread = self._process, self._thread
             self._condition.notify_all()
-        if process is not None:
+        # On Darwin the worker owns the only wait and observes _closed in both loops.
+        if process is not None and sys.platform != 'darwin':
             self._terminate(process)
         if thread is not None:
             thread.join(timeout=2)
