@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import threading
 import time
 
@@ -219,6 +220,39 @@ def test_process_observation_preserves_unknown_and_detects_exact_dead_identity(m
     assert monitor.process_observation(identity, binding) is False
     monkeypatch.setattr(runtime, 'process_identity', lambda *args: dict(identity, state='S', start_ticks=4))
     assert monitor.process_observation(identity, binding) is False
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin hides zombie group IDs')
+@pytest.mark.parametrize('lookup', ['getpgid', 'getsid'])
+@pytest.mark.parametrize('state', ['zombie', 'running', 'denied', 'reused', 'gone'])
+def test_darwin_wait_observer_only_reports_verified_zombie_as_stopped(monkeypatch, state, lookup):
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import darwin_process as dp
+
+    binding = dict(path='accepted.json')
+    identity = dict(pid=42, boot_id='boot', start_ticks=1000000, pgid=42, sid=42, task_ref=binding)
+    births = iter((1., 2. if state == 'reused' else 1.))
+    def peer(pid):
+        if state == 'gone':
+            raise dp.psutil.NoSuchProcess(pid)
+        return SimpleNamespace(_ident=(pid, next(births)), ppid=lambda: 3,
+            status=lambda: dp.psutil.STATUS_RUNNING if state == 'running' else dp.psutil.STATUS_ZOMBIE)
+
+    def missing(pid):
+        if state == 'denied':
+            raise PermissionError
+        raise ProcessLookupError
+
+    monkeypatch.setattr(dp.psutil, 'Process', peer)
+    monkeypatch.setattr(dp.os, 'getpgid', lambda pid: 42)
+    monkeypatch.setattr(dp.os, lookup, missing)
+    monkeypatch.setattr(dp, '_child_status', lambda pid: pytest.fail('observer cannot wait for a peer'))
+    errors = []
+    result = monitor.process_observation(identity, binding, errors=errors)
+    if state == 'zombie':
+        assert result is False and not errors
+    else:
+        assert result is None and errors
 
 
 def test_acquired_wait_is_reused_without_reopening_record(tmp_path, monkeypatch):

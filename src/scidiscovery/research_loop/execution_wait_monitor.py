@@ -92,6 +92,10 @@ def process_observation(identity, binding, *, errors=None, clean=None):
     try:
         current = runtime.process_identity(identity['pid'], binding)
     except (OSError, ValueError, IndexError, KeyError, TypeError) as error:
+        if sys.platform == 'darwin' and isinstance(error, ProcessLookupError):
+            from .darwin_process import ZombieWithoutGroup
+            if isinstance(error, ZombieWithoutGroup):
+                return False  # Only PID liveness, never a group cleanup receipt.
         return unavailable(type(error).__name__,'The exact original process identity could not be probed',error)
     if (not isinstance(current, dict) or not isinstance(current.get('state'), str)
             or not current['state'] or any(key not in current for key in (*keys, 'boot_id'))):

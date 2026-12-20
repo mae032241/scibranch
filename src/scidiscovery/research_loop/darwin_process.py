@@ -7,6 +7,10 @@ import os
 import psutil
 
 
+class ZombieWithoutGroup(ProcessLookupError):
+    """A stable, exited PID with no group identity or signal authority."""
+
+
 def start_ticks(process: psutil.Process) -> int:
     """Darwin kernel birth time in microseconds, shared with the RSS guard."""
     # psutil 6/7 capture the unadjusted timestamp for PID reuse detection
@@ -31,7 +35,13 @@ def snapshot(pid: int, *, session_child=False) -> dict:
         except ProcessLookupError:
             # Darwin hides both IDs once a child exits. Successful setsid at
             # launch fixes both to pid, but only until this owner reaps it.
-            if not session_child or _child_status(pid) != signal.SIGCHLD:
+            if not session_child:
+                # An observer can establish exit but cannot reconstruct the
+                # session. Do not wait on a peer or publish a partial identity.
+                if process.status() == psutil.STATUS_ZOMBIE and start_ticks(psutil.Process(pid)) == start:
+                    raise ZombieWithoutGroup(errno.ESRCH, "Zombie group identity unavailable", pid)
+                raise
+            if _child_status(pid) != signal.SIGCHLD:
                 raise
             status = process.status()
             if status != psutil.STATUS_ZOMBIE:
