@@ -34,6 +34,50 @@ def test_subreaper_requires_no_waitable_children_after_empty_snapshot(monkeypatc
         assert check() is True
 
 
+@pytest.mark.parametrize('event', ['deadline', 'monotonic', 'cancelled'])
+def test_native_preparation_cannot_start_after_stop(tmp_path, monkeypatch, event):
+    from types import SimpleNamespace
+    args = SimpleNamespace(cwd=tmp_path, stdin=tmp_path/'in', stdout=tmp_path/'out', stderr=tmp_path/'err',
+        meter=tmp_path/'usage', token_target=None, deadline_epoch=100., receipt=tmp_path/'terminal.json')
+    args.stdin.write_bytes(b'')
+    monkeypatch.setattr(process_guard, 'host_children', lambda: None)
+    monkeypatch.setattr(signal, 'signal', lambda *args: None)
+    monkeypatch.setattr(process_guard, '_STOP', False)
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **kw: pytest.fail('late spawn'))
+    now = [99., 0.]
+    monkeypatch.setattr(process_guard, 'time', SimpleNamespace(time=lambda: now[0], monotonic=lambda: now[1]))
+
+    def open_input(*args, **kwargs):
+        prompt = open(*args, **kwargs)
+        if event == 'cancelled':
+            process_guard.request_stop(signal.SIGTERM, None)
+        elif event == 'deadline':
+            now[0] = 100.
+        else:
+            now[1] = 1.
+        return prompt
+
+    monkeypatch.setattr(process_guard, 'open', open_input, raising=False)
+    assert process_guard.supervise(args, ['unused']) == 124
+    record = json.loads(args.receipt.read_text())
+    assert record['reason'] == ('cancelled' if event == 'cancelled' else 'deadline')
+    assert record['returncode'] is None and record['cleanup_confirmed']
+    assert json.loads(args.meter.read_text())['terminal']
+    assert args.stdout.read_bytes() == args.stderr.read_bytes() == b''
+
+
+def test_host_prelaunch_stop_never_spawns(tmp_path, monkeypatch):
+    from harbor_execution import host_runner
+    monkeypatch.setattr(host_runner, 'host_children', lambda: None)
+    monkeypatch.setattr(signal, 'signal', lambda *args: None)
+    monkeypatch.setattr(host_runner, '_STOP', True)
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **kw: pytest.fail('late spawn'))
+    receipt = tmp_path / 'terminal.json'
+    assert host_runner.supervise(['unused'], None, receipt) == 124
+    record = json.loads(receipt.read_text())
+    assert record['reason'] == 'cancelled' and record['returncode'] is None and record['cleanup_confirmed']
+
+
 @pytest.mark.parametrize('late_eof', [False, True])
 def test_container_cleanup_requires_eof_through_kill_window(monkeypatch, late_eof):
     from types import SimpleNamespace

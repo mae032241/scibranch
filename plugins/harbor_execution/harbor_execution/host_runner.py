@@ -54,7 +54,13 @@ def supervise(argv, deadline_epoch, receipt, *, deadline_boottime=None, boot_id=
     process = None
     log = None
     reason, returncode, cleanup = "deadline", None, True
-    if cutoff is None or clock() < cutoff:
+    def expired():
+        return cutoff is not None and (clock() >= cutoff or (
+            deadline_boottime is None and time.time() >= deadline_epoch))
+
+    if _STOP:
+        reason = "cancelled"
+    elif not expired():
         process = subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE if combined_log else None, stderr=subprocess.STDOUT if combined_log else None)
         if combined_log:
@@ -65,9 +71,7 @@ def supervise(argv, deadline_epoch, receipt, *, deadline_boottime=None, boot_id=
             children.observe()
             if session_exited(process):
                 break
-            expired = cutoff is not None and (clock() >= cutoff or (
-                deadline_boottime is None and time.time() >= deadline_epoch))
-            if _STOP or expired:
+            if _STOP or expired():
                 reason = "cancelled" if _STOP else "deadline"
                 break
             _pump_log(log)

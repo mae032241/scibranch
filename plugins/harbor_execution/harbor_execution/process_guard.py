@@ -328,6 +328,14 @@ def supervise(args, argv):
     started = time.time()
     cutoff = (time.monotonic() + max(0.0, args.deadline_epoch - started)
         if args.deadline_epoch is not None else None)
+
+    def stop_reason():
+        if _STOP:
+            return "cancelled"
+        if cutoff is not None and (time.time() >= args.deadline_epoch or time.monotonic() >= cutoff):
+            return "deadline"
+        return None
+
     meter = UsageMeter(args.meter, token_target=args.token_target)
     selector = selectors.DefaultSelector()
     streams = {}
@@ -339,10 +347,14 @@ def supervise(args, argv):
         for name in sizes:
             descriptor = os.open(getattr(args, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             streams[name] = os.fdopen(descriptor, "wb")
-        if args.deadline_epoch is None or started < args.deadline_epoch:
+        reason = stop_reason()
+        if reason is None:
             with open(args.stdin, "rb") as prompt:
-                child = subprocess.Popen(argv, stdin=prompt, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    cwd=args.cwd, start_new_session=True, close_fds=True)
+                reason = stop_reason()
+                if reason is None:
+                    child = subprocess.Popen(argv, stdin=prompt, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        cwd=args.cwd, start_new_session=True, close_fds=True)
+        if child is not None:
             reason, cleanup = "exited", False
             for name in sizes:
                 stream = getattr(child, name)
@@ -350,11 +362,7 @@ def supervise(args, argv):
                 selector.register(stream, selectors.EVENT_READ, name)
             while True:
                 children.observe()
-                if _STOP:
-                    reason = "cancelled"
-                elif args.deadline_epoch is not None and (
-                        time.time() >= args.deadline_epoch or time.monotonic() >= cutoff):
-                    reason = "deadline"
+                reason = stop_reason() or reason
                 if reason != "exited" or session_exited(child):
                     if cleanup_started is None:
                         cleanup_started = time.monotonic()
