@@ -9,10 +9,12 @@ import time
 import pytest
 
 from execution_fixtures import execution_registry, remote_registry
+from test_local_input_sources import local_scene
+from test_native_transport_stall import _transport_guard
 from test_nonlocal_execution_observation import case
 from test_mutable_run_inputs import fixed_code, fragment, live_fragment, terminal_code
 from scidiscovery.research_loop import contracts as c, controller, execution, experiments as e
-from scidiscovery.research_loop import execution_recovery, execution_resume, runtime
+from scidiscovery.research_loop import execution_recovery, execution_resume, runtime, host_clock
 from scidiscovery.research_loop import candidate_audit, worker_execution_bridge as bridge
 
 
@@ -76,6 +78,7 @@ def test_audit_preflight_recovery_requires_exclusive_owner_and_no_fence(tmp_path
 
 
 @pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform == 'darwin', reason='Requires a fork-inherited launcher and descendant fixture')
 def test_bridge_process_isolates_globals_reaps_real_descendants_and_never_replays(tmp_path,monkeypatch,remote_registry,capsys):
     root,_,config,_=case(tmp_path,monkeypatch)
     work=c.workspace(root,2);record=execution.origin(root,2);slot=work/bridge.SUBMISSION_DIRECTORY
@@ -90,7 +93,7 @@ def test_bridge_process_isolates_globals_reaps_real_descendants_and_never_replay
         subprocess.Popen([sys.executable,'-c',source],start_new_session=True)
         time.sleep(60)
     monkeypatch.setattr(e,'main',blocked_main)
-    monkeypatch.setattr(bridge,'_bridge_deadline',lambda *_:time.clock_gettime(time.CLOCK_BOOTTIME)+1.)
+    monkeypatch.setattr(bridge,'_bridge_deadline',lambda *_:host_clock.boottime()+1.)
     request=dict(submission_ref='S001',arguments=['capabilities'])
     identities=[]
     with bridge.serve(slot,work/'work/experiment-config.json',work,launch=lambda *_:None,
@@ -114,6 +117,50 @@ def test_bridge_process_isolates_globals_reaps_real_descendants_and_never_replay
         while not (slot/'response.json').exists() and time.monotonic()<until:time.sleep(.02)
         assert c.read(slot/'response.json')['result']['status']=='unknown'
     assert counter.read_text()=='x'
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Fresh macOS bridge interpreter')
+@pytest.mark.parametrize('spawn', [False, pytest.param(True, marks=pytest.mark.process_e2e)], ids=['receiver', 'process'])
+def test_mac_bridge_restart_preserves_pending_and_confirms_shutdown(local_scene, spawn):
+    from scidiscovery.research_loop import budget
+    root, _, _, path = local_scene
+    work = c.workspace(root, 2)
+    directory = work / bridge.SUBMISSION_DIRECTORY
+    launch = bridge.mac_launcher('local_execution:command')
+    with pytest.raises(ValueError, match='selected managed executor'):
+        with bridge.serve(directory, path, work, launch=launch, environment={'PRIVATE': 'parent'}):
+            pytest.fail('Bridge accepted a parent launch override')
+
+    server, _ = bridge._server(directory, path, work, launch, None, None)
+    ledger = bridge._server_ledger(server)
+    request = dict(submission_ref='S001', arguments=['research-declare'])
+    raw = bridge._encoded(request)
+    created, _ = ledger.reserve(2, 'S001', attempt=server.client['attempt'],
+        command=bridge._request_command(request['arguments']), request_bytes=raw,
+        config_sha256=bridge._server_config_sha256(server))
+    assert created
+    original = ledger.get(2, 'S001')
+    assert original['state'] == 'pending'
+    bridge._publish(directory / 'submit.json', raw)
+    if not spawn:
+        bridge._handle(server, raw, retained=True)
+        response = c.read(directory / 'response.json')
+        assert response['request'] == request and response['result']['status'] == 'unknown'
+        assert ledger.get(2, 'S001') == original
+        return
+    with _transport_guard():
+        for interrupt in (True, False):
+            (directory / 'response.json').unlink(missing_ok=True)
+            with bridge.serve(directory, path, work, launch=launch, cancelled=lambda: interrupt):
+                with pytest.raises(BlockingIOError):
+                    bridge.stopped(server.record, server.identity)
+                response = c.read(directory / 'response.json')
+                assert response['request'] == request and response['result']['status'] == 'unknown'
+                if interrupt:
+                    c.write(server.record / 'bridge-operation.json', dict(
+                        boot_id=budget.clock_stamp()['boot_id'], deadline_boottime=host_clock.boottime()+900))
+            bridge.stopped(server.record, server.identity)
+            assert ledger.get(2, 'S001') == original
 
 
 def test_tcad_retire_found_binds_original_without_cancel(tmp_path,monkeypatch):

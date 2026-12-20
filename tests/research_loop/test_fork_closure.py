@@ -369,7 +369,7 @@ def test_inherited_managed_code_uses_child_git_after_parent_controls_and_git_rem
 def test_inherited_managed_code_leaf_phase_and_call_succeed_and_cleanup_export(
         tmp_path, capsys, monkeypatch, execution_registry):
     import sys
-    import time
+    from scidiscovery.research_loop import host_clock
     from scidiscovery.research_loop import candidate_refs, controller, delivery, history
     from test_cli_end_to_end_continuity import _registered_nomination_original
     from test_fork_execution import remove_parent_controls
@@ -418,7 +418,7 @@ def test_inherited_managed_code_leaf_phase_and_call_succeed_and_cleanup_export(
         if item['context'].get('kind') == 'managed_local_result' else 'source.py')
     stage = tmp_path / 'direct-stage'; stage.mkdir()
     request = dict(delivery._staged(child, spec, item, 'op-direct-fallback', stage),
-        phase='smoke', deadline_boottime=time.clock_gettime(time.CLOCK_BOOTTIME) + 10)
+        phase='smoke', deadline_boottime=host_clock.boottime() + 10)
     export_path = Path(request['object_refs'][label]['path'])
     assert export_path.is_file() and export_path.read_bytes() == original_code
     direct_reply = delivery._call(spec, request, 10)

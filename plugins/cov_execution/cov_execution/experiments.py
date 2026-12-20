@@ -9,7 +9,7 @@ import time
 from scidiscovery.operations.execution import AdapterCapability, ExecutionInterfaceRegistration, LocalFileDescriptor
 from scidiscovery.operations.runtime_plugins import RuntimePluginContribution, RuntimePluginFactory
 from scidiscovery.research_loop.local_experiments import LocalExecution
-from scidiscovery.research_loop import experiments as e
+from scidiscovery.research_loop import experiments as e, host_clock
 from . import lineage as cov, receipt as cov_receipt
 
 
@@ -122,7 +122,7 @@ class CovExecution(LocalExecution):
             return dict(status='unsupported', note='exact_public_replay_inputs_unavailable', cleanup_confirmed=True)
 
         def check():
-            if time.clock_gettime(time.CLOCK_BOOTTIME) >= deadline_boottime:
+            if host_clock.boottime() >= deadline_boottime:
                 raise TimeoutError('Original engineering preparation deadline reached')
 
         def reference(item):
@@ -177,7 +177,7 @@ class CovExecution(LocalExecution):
                 from scidiscovery.research_loop import code_versions
                 root = e._code_version_binding(self.records.config, accepted)
                 check()
-                preparation = storage.Deadline(deadline_boottime - time.clock_gettime(time.CLOCK_BOOTTIME))
+                preparation = delivery._Deadline(deadline_boottime)
                 try:
                     code_versions.verify(root, step=accepted['scope']['step'], call_id=call_id,
                         code_version=accepted['code_version'], context=preparation)
@@ -225,7 +225,7 @@ class CovExecution(LocalExecution):
             started = True
             on_process(phase, identity)
         try:
-            value = delivery._call(spec, request, deadline_boottime - time.clock_gettime(time.CLOCK_BOOTTIME),
+            value = delivery._call(spec, request, deadline_boottime - host_clock.boottime(),
                 on_process=process, evidence=directory / 'engineering-diagnostics')
         except delivery.DeliveryUnresolved as error:
             return dict(status='unknown', note=error.code, cleanup_confirmed=False)
@@ -238,7 +238,7 @@ class CovExecution(LocalExecution):
         # licenses another complete copy/hash just to produce the small view.
         leaf_record = {}
         leaf = stage / 'scratch/replay.json'
-        if time.clock_gettime(time.CLOCK_BOOTTIME) < deadline_boottime:
+        if host_clock.boottime() < deadline_boottime:
             try:
                 if c.regular(leaf).stat().st_size <= 16_000:
                     leaf_record = json.loads(e.read(leaf))

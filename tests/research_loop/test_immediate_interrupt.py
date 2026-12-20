@@ -15,7 +15,7 @@ import pytest
 from scidiscovery.research_loop import (accepted_budget, cli, configuration_updates,
     contracts as c, controller, instance_control, instance_ui, native, native_recovery,
     runtime, ui_saved_status)
-from scidiscovery.research_loop import budget, continuation, execution
+from scidiscovery.research_loop import budget, continuation, execution, host_clock
 from test_native_transport_stall import _scene, _transport_guard
 from test_instance_ui import post, session
 from test_worker_bridge_readiness import seed as seed_bridge
@@ -454,6 +454,7 @@ def test_native_owner_interrupt_keeps_usage_and_cleans_exact_original(tmp_path, 
 
 @pytest.mark.process_e2e
 @pytest.mark.parametrize('cleanup', ['observed_group_cleaned', 'cleanup_unknown'])
+@pytest.mark.skipif(sys.platform == 'darwin', reason='Requires fork-inherited cleanup and executor overrides')
 def test_interrupt_bridge_skips_future_operation_deadline_and_preserves_unknown(tmp_path, monkeypatch, cleanup):
     from scidiscovery.research_loop import budget, execution, experiment_client, experiments, protocol, submission_ledger, worker_execution_bridge as bridge
     root, record, target = accepted_scene(tmp_path, monkeypatch)
@@ -490,7 +491,7 @@ def test_interrupt_bridge_skips_future_operation_deadline_and_preserves_unknown(
         def ready():
             on_ready()
             c.write(record / 'bridge-operation.json', dict(boot_id=budget.clock_stamp()['boot_id'],
-                deadline_boottime=time.clock_gettime(time.CLOCK_BOOTTIME) + 900))
+                deadline_boottime=host_clock.boottime() + 900))
             marker.touch()
             # Simulate an already accepted operation blocked below stop.wait.
             # SIGTERM must use the existing _BridgeStopped/cleanup path.
@@ -531,6 +532,7 @@ def test_interrupt_bridge_skips_future_operation_deadline_and_preserves_unknown(
 
 
 @pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform == 'darwin', reason='Requires a fork-inherited blocked bridge operation')
 def test_native_observes_interrupt_arriving_after_bridge_shutdown_begins(tmp_path, monkeypatch, execution_registry):
     from scidiscovery.research_loop import backends, budget, execution, profiles, worker_execution_bridge as bridge
     public = tmp_path / 'public'; public.mkdir()
@@ -562,7 +564,7 @@ def test_native_observes_interrupt_arriving_after_bridge_shutdown_begins(tmp_pat
         lambda self, *args, **kwargs: (args[5], lambda *args: pytest.fail('unexpected solver launch')))
     def busy_bridge(server, stop, initial, *, on_ready=None):
         c.write(record / 'bridge-operation.json', dict(boot_id=budget.clock_stamp()['boot_id'],
-            deadline_boottime=time.clock_gettime(time.CLOCK_BOOTTIME) + 900))
+            deadline_boottime=host_clock.boottime() + 900))
         on_ready()
         while True:
             time.sleep(.1)

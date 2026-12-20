@@ -7,7 +7,7 @@ import pytest
 
 from execution_fixtures import execution_registry
 from scidiscovery.operations.execution import AdapterCapability
-from scidiscovery.research_loop import experiments as e, replay_check
+from scidiscovery.research_loop import experiments as e, host_clock, replay_check
 from cov_execution import experiments as cov_experiments
 from scidiscovery.research_loop.protocol import CURRENT
 
@@ -44,6 +44,17 @@ def test_operator_reserve_is_frozen_and_long_experiment_keeps_same_check_deadlin
     assert replay_check._deadline(config, bound) is None
     with pytest.raises(e.IntegrityError, match='configuration changed'):
         e.load(dict(config, engineering_check_reserve_seconds=15))
+
+
+def test_cov_replay_stops_before_reading_inputs_at_original_deadline(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    records = SimpleNamespace(directory=lambda _: tmp_path, accepted=lambda _: dict(replay_runtime={}))
+    monkeypatch.setattr(host_clock, 'boottime', lambda: 110.)
+    outcome = cov_experiments.CovExecution.replay_check.__wrapped__(SimpleNamespace(records=records),
+        'original', deadline_boottime=110., on_process=lambda *_: pytest.fail('started after deadline'))
+    assert outcome == dict(status='not_run', note='original_engineering_preparation_deadline_reached',
+                           cleanup_confirmed=True)
+    assert not (tmp_path / 'engineering-replay').exists()
 
 
 def test_zero_or_unavailable_reserve_does_not_invent_a_training_timeout(tmp_path, monkeypatch):
@@ -129,7 +140,7 @@ def test_optional_check_upgrade_keeps_original_deadline_and_single_call(tmp_path
     if not expired:
         assert len(calls)==1 and calls[0][0]=='original'
         assert calls[0][1]<=bound['time_allocation']['check_deadline_boottime']
-        assert calls[0][1]-replay_check.time.clock_gettime(replay_check.time.CLOCK_BOOTTIME)<=10
+        assert calls[0][1]-host_clock.boottime()<=10
     else:assert calls==[]
     replay_check.complete(config,adapter,'original',observation)
     assert len(calls)==(0 if expired else 1)
