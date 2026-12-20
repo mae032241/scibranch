@@ -29,7 +29,8 @@ _NETWORK = """(allow network-outbound (remote tcp) (remote udp) (literal "/priva
 """
 
 
-def command_prefix(*, read, write, protected, read_files=(), output=None, hidden=(), network=False, experiment=False):
+def command_prefix(*, read, write, protected, read_files=(), output=None, hidden=(), network=False,
+                   experiment=False, ipc_directory=None):
     """Pass paths as parameters, never as Seatbelt language fragments."""
     writable = set(write)
     files = {output} if output else set()
@@ -42,6 +43,9 @@ def command_prefix(*, read, write, protected, read_files=(), output=None, hidden
     if experiment:
         # Local subprocess timeouts need to signal children in this sandbox.
         rules.append('(allow signal (target same-sandbox))')
+        if ipc_directory is not None:
+            # Only filesystem-addressed Unix sockets in this call's private TMPDIR.
+            rules.append(f'(allow network* (subpath (param "{names[ipc_directory]}")))')
     if network:
         rules.append(_NETWORK)
 
@@ -189,7 +193,8 @@ def bind_local_python(record, work, attempt):
     permissions = contracts.read(contracts.regular(path))
     if (permissions.get('executor') != 'local_execution:command'
             or permissions.get('native_attempt') != attempt or permissions.get('workspace') != str(work)
-            or type(permissions.get('experiment_network', False)) is not bool):
+            or type(permissions.get('experiment_network', False)) is not bool
+            or type(permissions.get('experiment_local_ipc', False)) is not bool):
         raise experiments.IntegrityError('Local permissions differ from the original native attempt')
     return partial(local_python, permissions=permissions)
 
@@ -216,24 +221,39 @@ def local_python(config, accepted, command, cwd, *, permissions=None):
         raise experiments.IntegrityError('Local command differs from the original native attempt')
     bindings = mac_input_view.registered_sources(root, work)
     inputs = set(bindings.values())
-    if argv[0] == sys.executable:
-        libraries = python_environment()
-    else:
-        runtime = (permissions or {}).get('experiment_python')
-        if not runtime or runtime['run_argv'] != argv:
+    grants = permissions or {}
+    runtime = grants.get('experiment_python')
+    if runtime is not None:
+        if runtime['run_argv'] != argv:
             raise experiments.IntegrityError('Experiment Python differs from its frozen attempt')
         libraries = python_environment([views._exact(path) for path in runtime['runtime_roots']])
+    elif argv[0] == sys.executable:
+        libraries = python_environment()
+    else:
+        raise experiments.IntegrityError('Experiment Python differs from its frozen attempt')
     # A launcher may live outside both prefixes. Preserve the venv spelling
     # for exec and grant only the selected file and its target, never their bin dirs.
     launcher = Path(argv[0])
     executable = launcher.resolve(strict=True)
     programs = {launcher, executable}
+    capture = grants.get('experiment_runtime')
+    if capture is not None:
+        if str(executable) != capture['launcher_target']:
+            raise experiments.IntegrityError('Python launcher target differs from its frozen attempt')
+        for name in capture['runtime_files']:
+            library = views._exact(name)
+            if not python.is_cellar_library(library) or not library.is_file():
+                raise UnsupportedExecution('Selected Python library is unavailable')
+            programs.add(library)
     if any(p in (Path('/'), Path.home()) or root.is_relative_to(p) or p.is_relative_to(root)
            for p in libraries | programs):
         raise UnsupportedExecution('Python runtime overlaps private controls')
     if not executable.is_file() or not os.access(executable, os.X_OK):
         raise UnsupportedExecution('Selected Python interpreter is not executable')
-    view = Path(tempfile.mkdtemp(prefix='scid-local-')).resolve()
+    # Darwin's sun_path is 104 bytes. Leave room for multiprocessing's
+    # pymp-XXXXXXXX/listener-XXXXXXXX below the private scratch directory.
+    ipc = grants.get('experiment_local_ipc') is True
+    view = Path(tempfile.mkdtemp(prefix='scid-local-', dir='/tmp' if ipc else None)).resolve()
     try:
         scratch = view / 'tmp'
         scratch.mkdir(mode=0o700)
@@ -294,7 +314,8 @@ def local_python(config, accepted, command, cwd, *, permissions=None):
         outputs = ({output / 'project' / name for name in project['outputs']} if project else {output})
         prefix = command_prefix(read={view, *read, work / 'inputs', *inputs, *libraries},
                                 read_files=programs, write={*outputs, scratch}, protected=(), experiment=True,
-                                network=(permissions or {}).get('experiment_network') is True)
+                                ipc_directory=scratch if ipc else None,
+                                network=grants.get('experiment_network') is True)
         invocation = [*argv, '-B', '-E', '-s', str(script), *command[len(argv)+1:]]
         argv = ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', f'HOME={scratch}', f'TMPDIR={scratch}',
                 f'XDG_RUNTIME_DIR={scratch}', 'PYTHONDONTWRITEBYTECODE=1', 'LANG=en_US.UTF-8',

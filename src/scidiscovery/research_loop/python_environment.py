@@ -20,11 +20,25 @@ _SECONDS = 20
 _FLAGS = {'-B', '-I', '-E', '-s', '-u', '-S'}
 _MODULE = re.compile(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\Z', re.ASCII)
 _PYTHON = re.compile(r'python(?:[0-9]+(?:\.[0-9]+)*)?\Z', re.ASCII)
+_CELLARS = (Path('/opt/homebrew/Cellar'), Path('/usr/local/Cellar'))
 _SCRIPT = r'''
 import contextlib, importlib, importlib.metadata, json, os, platform, sys
 request = json.loads(sys.argv[1])
 if request['phase'] == 'roots':
-    result = list(dict.fromkeys((sys.prefix, sys.base_prefix)))
+    roots = (sys.prefix, sys.base_prefix)
+    if sys.platform == 'darwin':
+        roots = map(os.path.realpath, roots)
+    result = list(dict.fromkeys(roots))
+elif request['phase'] == 'dylibs':
+    import ctypes, importlib.util
+    for module in ('_ssl', '_hashlib', '_sqlite3', '_lzma', '_bz2', '_multiprocessing', 'zlib'):
+        if importlib.util.find_spec(module) is not None:
+            importlib.import_module(module)
+    dyld = ctypes.CDLL(None)
+    dyld._dyld_get_image_name.restype = ctypes.c_char_p
+    paths = (os.fsdecode(dyld._dyld_get_image_name(i)) for i in range(dyld._dyld_image_count()))
+    result = sorted({os.path.realpath(path) for path in paths if path.endswith('.dylib')
+                     and path.startswith(('/opt/homebrew/', '/usr/local/'))})
 elif request['phase'] == 'environment':
     version = sys.implementation.version
     implementation_version = '.'.join(str(x) for x in version[:3])
@@ -110,6 +124,24 @@ def runtime_roots(interpreter):
                 or not Path(path).is_dir() for path in roots)):
         raise _error('python_probe_invalid', '实验 Python 未返回有效的原始运行时目录。', plugin_id='local_execution')
     return roots
+
+
+def darwin_runtime_files(interpreter, target, roots):
+    """Observe Homebrew dependencies of stdlib extensions without loading site packages."""
+    if not any(Path(path).is_relative_to(cellar) for path in (target, *roots) for cellar in _CELLARS):
+        return []
+    images = _probe([interpreter, '-I', '-B', '-S'], dict(phase='dylibs'),
+                    deadline=time.monotonic()+_SECONDS, plugin_id='local_execution')
+    if not isinstance(images, list) or any(not isinstance(name, str) or '\0' in name for name in images):
+        raise _error('python_probe_invalid', '实验 Python 未返回有效的动态库清单。', plugin_id='local_execution')
+    return [name for name in images if is_cellar_library(Path(name))]
+
+
+def is_cellar_library(path):
+    """Only a formula's versioned lib/ files qualify for extra literal reads."""
+    return path.suffix == '.dylib' and '..' not in path.parts and any(
+        path.is_relative_to(cellar) and len(parts := path.relative_to(cellar).parts) >= 4
+        and parts[2] == 'lib' for cellar in _CELLARS)
 
 
 def _probe(prefix, request, *, deadline, plugin_id):

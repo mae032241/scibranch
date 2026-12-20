@@ -245,3 +245,21 @@ def test_mac_snapshot_rechecks_material_and_relative_name(tmp_path):
         mac_command._snapshot_files({}, tmp_path, run, [item], facts=facts)
     with pytest.raises(e.IntegrityError):
         mac_command._snapshot_files({}, tmp_path, run, [dict(item, name='../outside')], facts=facts)
+
+
+def test_homebrew_runtime_captures_only_versioned_library_files(monkeypatch):
+    from scidiscovery.research_loop import python_environment as python
+    cellar = Path('/opt/homebrew/Cellar')
+    python_path = cellar / 'python@3.12/3.12.5/bin/python3.12'
+    exact = str(cellar / 'openssl@3/3.5.0/lib/libcrypto.3.dylib')
+    calls = []
+
+    def probe(prefix, request, **kwargs):
+        calls.append((prefix, request))
+        return [exact, '/opt/homebrew/lib/other.dylib', '/tmp/private.dylib',
+                str(cellar / 'pkg/1/lib/../private.dylib'), str(cellar / 'pkg/1/share/other.dylib')]
+
+    monkeypatch.setattr(python, '_probe', probe)
+    assert python.darwin_runtime_files('/venv/bin/python', Path('/usr/bin/python3'), ['/venv']) == []
+    assert python.darwin_runtime_files('/venv/bin/python', python_path, ['/venv']) == [exact]
+    assert calls == [(['/venv/bin/python', '-I', '-B', '-S'], dict(phase='dylibs'))]

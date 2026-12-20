@@ -276,12 +276,24 @@ def prepare_from_facts(root, step, record, work, home, args, *, resume_position,
         if executor is None:
             raise e.UnsupportedExecution('Unsupported macOS executor or interpreter')
         if executor == 'local_execution:command':
+            from scidiscovery.plugin_configuration import PluginConfigurationError
+            from . import python_environment
             options = settings.get('native_options') or {}
             value['experiment_network'] = (options.get('workspace') == 'workspace-write'
                                            and options.get('network') is True)
-        experiment_python = _experiment_python(settings, sys.executable)
-        if experiment_python is not None:
+            argv = settings['execution_config']['configuration']['run_argv']
+            experiment_python = _experiment_python(settings, sys.executable)
+            if experiment_python is None:
+                roots = dict.fromkeys(str(Path(p).resolve()) for p in (sys.prefix, sys.base_prefix))
+                experiment_python = dict(run_argv=list(argv), runtime_roots=list(roots))
+            target = Path(argv[0]).resolve()
+            try:
+                files = python_environment.darwin_runtime_files(argv[0], target, experiment_python['runtime_roots'])
+            except PluginConfigurationError as error:
+                raise e.UnsupportedExecution('Cannot capture Homebrew Python libraries for this native attempt') from error
             value['experiment_python'] = experiment_python
+            value['experiment_runtime'] = dict(launcher_target=str(target), runtime_files=files)
+            value['experiment_local_ipc'] = True
         value['executor'] = executor
         _save_permissions(snapshot, value)
         return list(args), worker_execution_bridge.mac_launcher(executor)

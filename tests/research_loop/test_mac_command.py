@@ -29,9 +29,10 @@ def test_isolated_host_uses_only_selected_thin_package(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('network', [False, True, None])
 def test_local_bridge_uses_only_frozen_attempt_network(local_case, monkeypatch, network):
-    from scidiscovery.research_loop import backends, native_execution, worker_execution_bridge as bridge
+    from scidiscovery.research_loop import backends, native_execution, python_environment, worker_execution_bridge as bridge
     from types import SimpleNamespace
     monkeypatch.setattr(native_execution.sys, 'platform', 'darwin')
+    monkeypatch.setattr(python_environment, 'darwin_runtime_files', lambda *args: [])
     subject, accepted, _, _ = local_case
     work = Path(accepted['cwd'])
     root = work.parents[2]
