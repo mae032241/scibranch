@@ -174,7 +174,13 @@ def _experiment_python(settings, control_python):
     argv=selected['configuration'].get('run_argv')
     if (not isinstance(argv,list) or not argv or argv[0]==control_python
             or not python_environment.is_python_interpreter(argv[0])):return None
-    return dict(run_argv=list(argv),runtime_roots=python_environment.runtime_roots(argv[0]))
+    from scidiscovery.plugin_configuration import PluginConfigurationError
+    from . import experiments as e
+    try:
+        roots = python_environment.runtime_roots(argv[0])
+    except PluginConfigurationError as error:
+        raise e.UnsupportedExecution('The selected experiment Python runtime could not be captured for this native attempt') from error
+    return dict(run_argv=list(argv),runtime_roots=roots)
 
 
 def load_native_facts(record, *, task_ref):
@@ -280,10 +286,7 @@ def prepare_from_facts(root, step, record, work, home, args, *, resume_position,
     try:
         projection['prepare'](value,native_args,root=root,record=record,work=work,home=home,
             job=job,settings=settings,resume_position=resume_position)
-        from scidiscovery.plugin_configuration import PluginConfigurationError
-        try:experiment_python=_experiment_python(settings,value['python'])
-        except PluginConfigurationError:
-            raise e.UnsupportedExecution('The selected experiment Python runtime could not be captured for this native attempt') from None
+        experiment_python=_experiment_python(settings,value['python'])
         if experiment_python is not None:value['experiment_python']=experiment_python
         _public_root(public,root,work,home,[Path(path) for path in
             ('/usr','/bin','/lib','/lib64','/etc/resolv.conf','/etc/hosts','/etc/ssl/certs',

@@ -1,4 +1,5 @@
 """Darwin Local launch boundaries, without a model or a scientific solver."""
+import os
 import subprocess
 import sys
 import tempfile
@@ -85,6 +86,57 @@ def test_prelaunch_cleanup_error_keeps_original_timeout(local_case, monkeypatch)
         subject._execute('check', accepted)
     assert isinstance(caught.value.__cause__, PermissionError)
     assert receipts == {}
+
+
+def test_runtime_capture_failure_is_an_unsupported_launch(monkeypatch):
+    from scidiscovery.plugin_configuration import PluginConfigurationError
+    from scidiscovery.research_loop import native_execution, python_environment
+
+    def unavailable(interpreter):
+        raise PluginConfigurationError('python_probe_timeout', 'runtime probe expired')
+
+    monkeypatch.setattr(python_environment, 'runtime_roots', unavailable)
+    settings = dict(execution_config=dict(executor='local_execution:command',
+        configuration=dict(run_argv=['/scientific/bin/python3'])))
+    with pytest.raises(experiments.UnsupportedExecution, match='runtime could not be captured') as caught:
+        native_execution._experiment_python(settings, sys.executable)
+    assert isinstance(caught.value.__cause__, PluginConfigurationError)
+
+
+@pytest.mark.parametrize('fault,clean', [
+    ('process.json', True), ('terminal.json', True), ('process.json', False), ('process.json', None)])
+def test_post_spawn_receipt_fault_retires_only_stopped_views(local_case, tmp_path, monkeypatch, fault, clean):
+    from scidiscovery.research_loop import runtime
+    subject, accepted, _, receipts = local_case
+    def drained_pipe():
+        reader, writer = os.pipe()
+        os.close(writer)
+        return os.fdopen(reader, 'rb')
+    process = SimpleNamespace(pid=123, stdout=drained_pipe(), stderr=drained_pipe(), returncode=0)
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **kw: process)
+    monkeypatch.setattr(runtime, 'process_identity', lambda *a, **kw: dict(pid=123))
+    stopped = []
+    monkeypatch.setattr(runtime, 'stop_session', lambda *a: stopped.append(a))
+    def cleanup(identity):
+        if clean is None:
+            raise PermissionError('cannot inspect group')
+        return 'observed_group_cleaned' if clean else 'cleanup_unknown'
+    monkeypatch.setattr(runtime, 'cleanup_owned_group', cleanup)
+    monkeypatch.setattr(runtime, 'poll_session', lambda process: 0)
+    publish = subject.records.publish
+    def fail(call, name, body):
+        if name == fault:
+            raise OSError('receipt unavailable')
+        publish(call, name, body)
+    subject.records.publish = fail
+    with pytest.raises(OSError, match='receipt unavailable') as caught:
+        subject._execute('check', accepted)
+    if clean is None:
+        assert isinstance(caught.value.__cause__, PermissionError)
+    assert stopped == [(process, dict(pid=123))]
+    assert process.stdout.closed and process.stderr.closed
+    assert 'terminal.json' not in receipts
+    assert bool(list(tmp_path.glob('scid-local-*'))) == (not clean)
 
 
 @pytest.mark.process_e2e

@@ -408,78 +408,84 @@ class LocalExecution:
         limits = storage.configuration(self.config.get('storage_policy'))
         log_inventory = storage.Inventory(limits)
         log_limited = False;deadline_reached=False
-        with (directory/'stdout.raw').open('xb') as out,(directory/'stderr.raw').open('xb') as err:
-            command=self.command(accepted)
-            from . import worker_execution_bridge
-            command,cwd,finish=worker_execution_bridge.local_process_launch(self.config,accepted,command,cwd,
-                operation_context=storage.Deadline(max(.001,deadline-time.monotonic())))
-            from . import shared_input_views
-            with shared_input_views.popen_arguments(command) as (launch_command,pass_fds):
-                # On Darwin fd 0 belongs to the bridge's parent-death monitor.
-                stdin = subprocess.DEVNULL if sys.platform == 'darwin' else None
+        finish = process = identity = None
+        try:
+            with (directory/'stdout.raw').open('xb') as out,(directory/'stderr.raw').open('xb') as err:
+                command=self.command(accepted)
+                from . import worker_execution_bridge
+                command,cwd,finish=worker_execution_bridge.local_process_launch(self.config,accepted,command,cwd,
+                    operation_context=storage.Deadline(max(.001,deadline-time.monotonic())))
+                from . import shared_input_views
+                launch_error = None
                 try:
-                    if expired():
-                        raise TimeoutError('Original reserved experiment deadline reached before launch')
-                    process=subprocess.Popen(launch_command,cwd=cwd,stdin=stdin,stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,start_new_session=True,pass_fds=pass_fds)
-                except OSError as error:
-                    # No process owns the prepared view. This is not a terminal receipt.
-                    if finish is not None:
-                        try:
-                            finish(None, True, False)
-                        except OSError as cleanup_error:
-                            raise error from cleanup_error
+                    with shared_input_views.popen_arguments(command) as (launch_command,pass_fds):
+                        # On Darwin fd 0 belongs to the bridge's parent-death monitor.
+                        stdin = subprocess.DEVNULL if sys.platform == 'darwin' else None
+                        if expired():
+                            raise TimeoutError('Original reserved experiment deadline reached before launch')
+                        process=subprocess.Popen(launch_command,cwd=cwd,stdin=stdin,stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,start_new_session=True,pass_fds=pass_fds)
+                    identity=runtime.process_identity(process.pid,dict(path=str(directory/'accepted.json')), session_child=True)
+                    if execution_deadline is not None:identity['execution_deadline']=execution_deadline
+                    self.records.publish(call_id,'process.json',identity)
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(process.stdout,selectors.EVENT_READ);selector.register(process.stderr,selectors.EVENT_READ)
+                        count=0
+                        while runtime.poll_session(process) is None or selector.get_map():
+                            for key,_ in selector.select(.1):
+                                chunk=os.read(key.fileobj.fileno(),65536)
+                                if not chunk:selector.unregister(key.fileobj);continue
+                                sink=out if key.fileobj is process.stdout else err
+                                try:
+                                    log_inventory.limit('max_file_bytes',sink.tell()+len(chunk))
+                                    log_inventory.limit('max_total_bytes',count+len(chunk))
+                                    with storage.mutation(storage_root,len(chunk),policy=limits,
+                                            context=storage.Deadline(max(.001,deadline-time.monotonic()))):
+                                        sink.write(chunk);sink.flush()
+                                    count+=len(chunk)
+                                except storage.StorageQuotaExceeded:
+                                    log_limited=True
+                                    break
+                                except TimeoutError:
+                                    break
+                            if log_limited or expired():
+                                deadline_reached=expired()
+                                transport_complete=False
+                                break
+                except BaseException as error:
+                    launch_error = error
                     raise
-            identity=None
-            try:
-                identity=runtime.process_identity(process.pid,dict(path=str(directory/'accepted.json')), session_child=True)
-                if execution_deadline is not None:identity['execution_deadline']=execution_deadline
-                self.records.publish(call_id,'process.json',identity)
-                with selectors.DefaultSelector() as selector:
-                    selector.register(process.stdout,selectors.EVENT_READ);selector.register(process.stderr,selectors.EVENT_READ)
-                    count=0
-                    while runtime.poll_session(process) is None or selector.get_map():
-                        for key,_ in selector.select(.1):
-                            chunk=os.read(key.fileobj.fileno(),65536)
-                            if not chunk:selector.unregister(key.fileobj);continue
-                            sink=out if key.fileobj is process.stdout else err
-                            try:
-                                log_inventory.limit('max_file_bytes',sink.tell()+len(chunk))
-                                log_inventory.limit('max_total_bytes',count+len(chunk))
-                                with storage.mutation(storage_root,len(chunk),policy=limits,
-                                        context=storage.Deadline(max(.001,deadline-time.monotonic()))):
-                                    sink.write(chunk);sink.flush()
-                                count+=len(chunk)
-                            except storage.StorageQuotaExceeded:
-                                log_limited=True
-                                break
-                            except TimeoutError:
-                                break
-                        if log_limited or expired():
-                            deadline_reached=expired()
-                            transport_complete=False
-                            break
-            except BaseException:
-                transport_complete=False
-                raise
-            finally:
-                # An identity/receipt/IO exception after Popen must not leave an
-                # unregistered running child. Preserve that original exception.
-                runtime.stop_session(process, identity)
-                if identity is not None:
-                    cleanup=runtime.cleanup_owned_group(identity)=='observed_group_cleaned'
-                returncode=process.returncode
-                process.stdout.close();process.stderr.close()
-            # The child owns pipe writers, never these host sink descriptors.
-            # Freeze only after draining/cleanup, before closing our final writers.
-            from . import atomic_files
-            atomic_files._finish(out,0o400)
-            atomic_files._finish(err,0o400)
-        self.records.publish(call_id,'terminal.json',dict(returncode=returncode,cleanup_confirmed=cleanup,
-            transport_complete=transport_complete,wall_seconds=time.monotonic()-started,
-            **(dict(timeout_seconds=accepted['timeout_seconds']) if 'timeout_seconds' in accepted else {}),
-            **(dict(storage_limit_reached=True) if log_limited else {}),
-            **(dict(deadline_reached=True) if deadline_reached else {})))
+                finally:
+                    if process is not None:
+                        try:
+                            with process.stdout, process.stderr:
+                                runtime.stop_session(process, identity)
+                                if identity is not None:
+                                    cleanup=runtime.cleanup_owned_group(identity)=='observed_group_cleaned'
+                                returncode=process.returncode
+                        except Exception as cleanup_error:
+                            if launch_error is not None:
+                                raise launch_error from cleanup_error
+                            raise
+                # The child owns pipe writers, never these host sink descriptors.
+                # Freeze only after draining/cleanup, before closing our final writers.
+                from . import atomic_files
+                atomic_files._finish(out,0o400)
+                atomic_files._finish(err,0o400)
+            self.records.publish(call_id,'terminal.json',dict(returncode=returncode,cleanup_confirmed=cleanup,
+                transport_complete=transport_complete,wall_seconds=time.monotonic()-started,
+                **(dict(timeout_seconds=accepted['timeout_seconds']) if 'timeout_seconds' in accepted else {}),
+                **(dict(storage_limit_reached=True) if log_limited else {}),
+                **(dict(deadline_reached=True) if deadline_reached else {})))
+        except BaseException as error:
+            # Never retire a view while a writer may still own it. A failed
+            # receipt cannot serve as evidence of complete output transport.
+            if finish is not None and (process is None or cleanup):
+                try:
+                    finish(returncode, True, False)
+                except OSError as cleanup_error:
+                    raise error from cleanup_error
+            raise
         # Output publication can fail after the child and its writers stopped.
         # Retain those execution facts before invoking the output adapter.
         if finish is not None:finish(returncode,cleanup,transport_complete)
