@@ -2,6 +2,9 @@
 from pathlib import Path
 import shutil
 import stat
+import tempfile
+
+from scidiscovery.archive_io import fsync_directory
 
 from . import atomic_files, contracts, project_layout, shared_input_views as views
 from .experiments import UnsupportedExecution
@@ -86,21 +89,52 @@ def scratch_root(work, attempt):
 
 
 def _scratch_identity(work, scratch):
-    info = scratch.lstat()
+    try:
+        info = scratch.lstat()
+    except FileNotFoundError as error:
+        raise UnsupportedExecution('Registered project scratch directory is missing') from error
     if not stat.S_ISDIR(info.st_mode):
         raise UnsupportedExecution('Project scratch must be an ordinary directory')
     return dict(workspace=views._identity(work), name=scratch.name,
                 directory=[info.st_dev, info.st_ino, getattr(info, 'st_birthtime_ns', None)])
 
 
-def registered_scratch(root, work, scratch):
-    """An unregistered pre-upgrade directory remains ordinary archive data."""
+def _scratch_registration(root, work, scratch, *, prepare):
+    """Only the launch owner may finish a staged publication under the node lease."""
     pin = views._exact(views._binding(root, work).parent / (scratch.name + '.json'))
-    if not pin.exists():
-        return False
-    if contracts.read(contracts.regular(pin)) != _scratch_identity(work, scratch):
+    if pin.exists():
+        # Previous releases pinned already published directories directly.
+        expected = contracts.read(contracts.regular(pin))
+    else:
+        store = views._exact(pin.with_suffix('.slot'))
+        staged = store / scratch.name
+        if store.exists():
+            expected = contracts.read(contracts.regular(views._exact(store / pin.name)))
+        else:
+            if not prepare or views._exact(scratch).exists():
+                return False  # Even empty unregistered directories remain ordinary archive data.
+            store.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=store.parent) as temporary:
+                stage = Path(temporary)
+                (stage / scratch.name).mkdir(mode=0o700)
+                expected = _scratch_identity(work, stage / scratch.name)
+                atomic_files.publish_bytes(stage / pin.name, contracts.json_bytes(expected))
+                atomic_files.rename_exclusive(stage, store)
+                fsync_directory(store.parent)
+        if prepare and not views._exact(scratch).exists():
+            if _scratch_identity(work, staged) != expected or any(staged.iterdir()):
+                raise UnsupportedExecution('Staged project scratch directory changed')
+            atomic_files.rename_exclusive(staged, scratch)
+            fsync_directory(work)
+            fsync_directory(store)
+            return True
+    if expected != _scratch_identity(work, scratch):
         raise UnsupportedExecution('Project scratch directory changed')
     return True
+
+
+def registered_scratch(root, work, scratch):
+    return _scratch_registration(root, work, scratch, prepare=False)
 
 
 def agent_entries(sources, *, writable, context):
@@ -113,13 +147,8 @@ def agent_entries(sources, *, writable, context):
             or collision_key(Path.home().resolve()).is_relative_to(key)):
         raise UnsupportedExecution('Project overlaps the instance or home directory')
     scratch = scratch_root(work, sources['native']['intent'].get('attempt', 0))
-    if project['scratch'] and not registered_scratch(sources['root'], work, scratch):
-        # Only pin a directory created by this owner. Even an empty legacy
-        # directory may hold user data after launch and must not be adopted.
-        if not views._exact(scratch).exists():
-            scratch.mkdir(mode=0o700)
-            pin = views._binding(sources['root'], work).parent / (scratch.name + '.json')
-            atomic_files.publish_bytes(pin, contracts.json_bytes(_scratch_identity(work, scratch)))
+    if project['scratch']:
+        _scratch_registration(sources['root'], work, scratch, prepare=True)
     return bindings(project, work / 'inputs/project', code=work / 'project' if writable else None,
                     scratch=scratch,
                     artifacts=work / 'artifacts', context=context)

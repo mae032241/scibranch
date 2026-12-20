@@ -68,6 +68,83 @@ def test_delete_rejects_protected_data_volume_alias(tmp_path, monkeypatch, prote
     assert target.is_dir()
 
 
+@pytest.mark.parametrize('phase', ['before-register', 'registered', 'published'])
+def test_interrupted_scratch_publication_resumes_only_pinned_directory(project, monkeypatch, phase):
+    work, root = project['work'], project['root']
+    scratch = mac_project.scratch_root(work, 0)
+    move = mac_project.atomic_files.rename_exclusive
+    pinned = []
+
+    def interrupt(stage, target):
+        if target != scratch and phase == 'before-register':
+            raise InterruptedError
+        if target == scratch:
+            pinned.append(stage.stat().st_ino)
+            if phase == 'registered':
+                raise InterruptedError
+        move(stage, target)
+        if target == scratch:
+            raise InterruptedError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mac_project.atomic_files, 'rename_exclusive', interrupt)
+        with pytest.raises(InterruptedError):
+            mac_project.agent_entries(project, writable=False, context=None)
+    assert scratch.exists() == (phase == 'published')
+    list(mac_project.agent_entries(project, writable=False, context=None))
+    assert mac_project.registered_scratch(root, work, scratch)
+    if pinned:
+        assert pinned == [scratch.stat().st_ino]
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_external_scratch_removal_refuses_replacement_but_allows_next_attempt(project, legacy):
+    work, root = project['work'], project['root']
+    scratch = mac_project.scratch_root(work, 0)
+    if legacy:
+        scratch.mkdir()
+        pin = mac_project.views._binding(root, work).parent / (scratch.name + '.json')
+        mac_project.atomic_files.publish_bytes(pin, mac_project.contracts.json_bytes(
+            mac_project._scratch_identity(work, scratch)))
+    else:
+        mac_project.agent_entries(project, writable=False, context=None)
+    assert mac_project.registered_scratch(root, work, scratch)
+    scratch.rmdir()
+    with pytest.raises(UnsupportedExecution, match='scratch directory is missing') as error:
+        mac_project.agent_entries(project, writable=False, context=None)
+    assert isinstance(error.value.__cause__, FileNotFoundError)
+    assert not scratch.exists()
+    project['native']['intent']['attempt'] = 1
+    list(mac_project.agent_entries(project, writable=False, context=None))
+    assert mac_project.registered_scratch(root, work, mac_project.scratch_root(work, 1))
+
+
+@pytest.mark.parametrize('location', ['target', 'staging'])
+def test_interrupted_scratch_registration_never_replaces_unowned_data(project, monkeypatch, location):
+    work = project['work']
+    scratch = mac_project.scratch_root(work, 0)
+    move = mac_project.atomic_files.rename_exclusive
+    staged = []
+
+    def interrupt(stage, target):
+        if target == scratch:
+            staged.append(stage)
+            raise InterruptedError
+        move(stage, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mac_project.atomic_files, 'rename_exclusive', interrupt)
+        with pytest.raises(InterruptedError):
+            mac_project.agent_entries(project, writable=False, context=None)
+    if location == 'target':
+        scratch.mkdir()
+    original = (scratch if location == 'target' else staged[0]) / 'original'
+    original.write_text('preserve')
+    with pytest.raises(UnsupportedExecution, match='scratch directory changed'):
+        mac_project.agent_entries(project, writable=False, context=None)
+    assert original.read_text() == 'preserve'
+
+
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin native scratch')
 @pytest.mark.parametrize('state', ['registered', 'existing', 'replaced', 'unaccepted', 'wrong-attempt'])
 def test_only_owned_project_scratch_is_excluded_from_archive(project, state):

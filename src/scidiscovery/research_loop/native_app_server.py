@@ -786,6 +786,17 @@ def native_lines(stream):
         yield value
 
 
+def hook_inventory_digest(inventory):
+    """Bind all qualified hooks without copying system policy commands into argv."""
+    # The trusted launch can upgrade session flags from untrusted to trusted.
+    # No system hook or other field may change between the two inventories.
+    normalized = {key: (dict(hook, trustStatus='trusted')
+        if hook.get('source') == 'sessionFlags' and not hook['isManaged']
+        and hook['trustStatus'] == 'untrusted' else hook) for key, hook in inventory.items()}
+    data = json.dumps(normalized, sort_keys=True, allow_nan=False, separators=(',', ':'))
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
 class Transport:
     def __init__(self, declaration, *, emit, send):
         self.declaration, self.emit, self.send = declaration, emit, send
@@ -1089,8 +1100,14 @@ class Transport:
                         from . import budget_notice
                     else:
                         import budget_notice
-                    budget_notice.validate_hook_trust(None, message.get('result'),
-                        self.declaration['config']['hooks'], self.declaration['cwd'], owned_config=True)
+                    expected = self.declaration.get('qualified_hooks')
+                    if expected is not None:
+                        actual = budget_notice.inventory(message.get('result'), self.declaration['cwd'])
+                        if hook_inventory_digest(actual) != expected:
+                            raise ValueError('Native hook inventory changed after preflight')
+                    else:
+                        budget_notice.validate_hook_trust(None, message.get('result'),
+                            self.declaration['config']['hooks'], self.declaration['cwd'], owned_config=True)
                 self.pending_check = None
                 self._start_thread()
                 return
@@ -1330,7 +1347,16 @@ def run(argv, prompt, *, output=sys.stdout, input_path=None, stall_seconds=None,
     try:
         stall_seconds=_stall_setting(stall_seconds,STALL_SECONDS_ENV,DEFAULT_STALL_SECONDS)
         stall_grace_seconds=_stall_setting(stall_grace_seconds,STALL_GRACE_SECONDS_ENV,DEFAULT_STALL_GRACE_SECONDS)
+        qualified = None
+        if argv[:1] == ['--qualified-hooks']:
+            if len(argv) < 4 or argv[2] != '--' or not re.fullmatch('[0-9a-f]{64}', argv[1]):
+                raise ValueError('Native hook preflight binding unavailable')
+            qualified, argv = argv[1], argv[3:]
         d = invocation(argv)
+        if qualified is not None:
+            if not d['trusted_hook_bypass'] or d['sandbox'] is not None:
+                raise ValueError('Unexpected native hook preflight binding')
+            d['qualified_hooks'] = qualified
     except Exception as error:
         error._scid_never_submitted=True
         raise

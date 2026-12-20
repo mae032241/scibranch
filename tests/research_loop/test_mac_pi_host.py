@@ -50,6 +50,83 @@ def test_host_pi_frozen_and_public_permissions_precede_launch(monkeypatch, works
     assert settings == original
 
 
+@pytest.mark.parametrize('mode', ['closed', 'configured'])
+def test_legacy_pi_role_fork_only_changes_host_facts(monkeypatch, mode):
+    import copy
+    from scidiscovery.research_loop import backends, fork_runtime
+    options = dict(workspace='read-only', network=True, web='disabled' if mode == 'closed' else 'live',
+        subagents=False, resource_mode=mode)
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    legacy = backends.configuration('pi', ['pi'], options)
+    source = dict(role_backends={'A': legacy})
+    original = copy.deepcopy(source)
+    monkeypatch.setattr(sys, 'platform', 'darwin')
+    host = backends.configuration('pi', ['pi'], options, existing=legacy)
+    child = dict(role_backends={'A': host})
+    assert fork_runtime.changed_task_settings(source, child) == []
+    assert source == original
+    for field, update in (
+        ('native_options', dict(workspace='workspace-write')),
+        ('native_capabilities', dict(complete_native_authorship=True)),
+        ('native_capabilities', dict(session_resume=False)),
+        ('native_permissions', dict(effective=dict(workspace='read-only'))),
+    ):
+        altered = copy.deepcopy(child)
+        altered['role_backends']['A'][field].update(update)
+        assert fork_runtime.changed_task_settings(source, altered) == ['role_backends']
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    assert fork_runtime.changed_task_settings(source, child) == ['role_backends']
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin host permissions')
+@pytest.mark.parametrize('role_override', [False, True])
+def test_fork_legacy_pi_assessment_drops_review_choice(tmp_path, monkeypatch, role_override):
+    from scidiscovery.research_loop import contracts as c, controller, fork_runtime, fork_service
+    from scidiscovery.research_loop import formal_review, pi_backend, qualification
+    from test_history_handoff import finish
+
+    public = tmp_path / 'public'
+    public.mkdir()
+    objective = public / 'objective.md'
+    objective.write_text('Assess the exact scientific input.')
+    parent, child = tmp_path / 'parent', tmp_path / 'child'
+    # Reproduce the old permission summary and capability before freezing any
+    # originals. No native process, provider or scientific verdict is needed.
+    init = pi_backend.Pi.__init__
+    def legacy_init(adapter, *args, **kwargs):
+        init(adapter, *args, **kwargs)
+        adapter._mac_host = False
+    with monkeypatch.context() as patch:
+        patch.setattr(pi_backend.Pi, '__init__', legacy_init)
+        controller.prepare(parent, objective, public, ['pi'], max_tokens=30000, max_seconds=180,
+            max_steps=6, model='openai/gpt-5.4', reasoning_effort='low', service_tier=None,
+            native_backend='pi', native_options=dict(workspace='workspace-write', network=True,
+                web='disabled', subagents=False), experiment_mode='external', search_policy=None,
+            role_profiles={'A': dict(backend='pi')} if role_override else None,
+            formal_review_policy=dict(version=1))
+        original, _, _ = finish(parent, 1, 'A', [])
+    assert original['formal_review_choices']['launcher_supported'] is True
+    assert ('A' in c.settings(parent).get('role_backends', {})) == role_override
+    paths = list(c.task_paths(parent, 1).values()) + [parent / 'settings.json']
+    before = {path: path.read_bytes() for path in paths}
+    with controller._writer(parent):
+        pass
+    limits = dict(max_tokens=1000, max_seconds=60, max_steps=2)
+    preview = fork_service.preview(parent, 1, child, budget=limits)
+    fork_service.create(parent, 1, child, budget=limits, expected_preview_id=preview['preview_id'],
+        operation_id='legacy-pi-assessment')
+    job = fork_runtime.build_selected_job(child, 1)
+    assert job['formal_review_choices'] == dict(launcher_supported=False, unavailable=[])
+    formal_review.validate_job(child, job)
+    assert fork_runtime.build_selected_job(child, 1) == job
+    published = c.task_paths(child, 1)
+    assert 'formal_review_capability' not in c.read(published['science_task'])
+    assert 'formal_review' not in c.read(published['result_schema'])['properties']['next_action']['enum']
+    with pytest.raises(qualification.IntegrityError, match='choice constraints'):
+        formal_review.validate_job(child, dict(job, formal_review_choices=original['formal_review_choices']))
+    assert {path: path.read_bytes() for path in paths} == before
+
+
 @pytest.mark.parametrize('role,failure', [('W', 'launcher'), ('W', 'observer'), ('W', 'project'),
                                            *((role, None) for role in 'WHAE')])
 @pytest.mark.parametrize('mode', ['closed', 'configured'])

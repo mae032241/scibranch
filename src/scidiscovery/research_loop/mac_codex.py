@@ -43,7 +43,25 @@ def permission_flags(work, targets, plan, *, executable, network, skills=()):
             '-c', 'default_permissions='+json.dumps(PROFILE)]
 
 
-def prepare(sources, *, code_mounts, options, executable, context=None, skills=(), home=None):
+def _npm_runtime(executable, search_path):
+    # npm links bin/codex to @openai/codex/bin/codex.js. Grant that package,
+    # the interpreter and the matching native companion, never node_modules.
+    if executable.parts[-4:] != ('@openai', 'codex', 'bin', 'codex.js'):
+        return ()
+    package = executable.parents[1]
+    node = shutil.which('node', path=search_path)
+    if not node:
+        raise UnsupportedExecution('The npm Codex launcher requires Node.js')
+    runtime = [Path(node).resolve(strict=True), package]
+    arch = {'arm64': 'arm64', 'x86_64': 'x64'}.get(os.uname().machine)
+    if arch:
+        native = package.parent / ('codex-darwin-' + arch)
+        if native.is_dir() and not native.is_symlink():
+            runtime.append(views._exact(native))
+    return runtime
+
+
+def prepare(sources, *, code_mounts, options, executable, context=None, skills=(), home=None, npm_runtime=()):
     """Preflight the task scope before any native submission."""
     binding = sources['job'].get('skill_binding') or {}
     expected = [(name, Path(binding['root']) / name / 'SKILL.md') for name in binding.get('items', ())]
@@ -58,6 +76,11 @@ def prepare(sources, *, code_mounts, options, executable, context=None, skills=(
         if any(p in (Path('/'), Path.home()) or sources['root'].is_relative_to(p)
                or p.is_relative_to(sources['root']) for p in runtime):
             raise UnsupportedExecution('The exp runtime overlaps the private instance')
+    for path in npm_runtime:
+        if (path in (Path('/'), Path.home()) or sources['root'].is_relative_to(path)
+                or path.is_relative_to(sources['root'])):
+            raise UnsupportedExecution('The npm Codex runtime overlaps the private instance')
+        runtime.add(path)
     extra = (*sorted(runtime), *(Path(row['path']).parent for row in skills))
     with mac_input_view.task_view(sources, code_mounts=code_mounts, options=options,
                                   runtime_targets=(*extra, executable), codex_home=home,
@@ -216,8 +239,11 @@ def launch_facts(backend, sources, *, home, args, code_mounts, context):
     # An npm link can resolve to codex.js. Only the read grant needs that target.
     binary = Path(program).absolute()
     skills = _selected_skills(sources, Path(home), context)
+    executable = binary.resolve(strict=True)
+    search_path = str(binary.parent) + os.pathsep + os.environ.get('PATH', os.defpath)
     flags = prepare(sources, skills=skills, code_mounts=code_mounts, options=options,
-                    executable=binary.resolve(strict=True), context=context, home=home)
+                    executable=executable, context=context, home=home,
+                    npm_runtime=_npm_runtime(executable, search_path))
     if legacy:
         try:
             from . import budget_notice, turn_input
@@ -226,7 +252,7 @@ def launch_facts(backend, sources, *, home, args, code_mounts, context):
             # workspace before returning an executable command, even with no
             # requested skills. This RPC starts neither a thread nor a turn.
             env = dict(os.environ, CODEX_HOME=str(home))
-            env['PATH'] = str(binary.parent) + os.pathsep + env.get('PATH', os.defpath)
+            env['PATH'] = search_path
             env.pop(turn_input.ENV, None)
             _check_capacity(inventory, env)
             config = budget_notice.read_config(inventory, sources['work'], env,
@@ -283,8 +309,9 @@ def launch(backend, args, work, attempt, env, facts, context, *, diagnostic=None
     _check_skills(inventory, work, env, facts['skills'], min(15, context.remaining_seconds()))
     observed = budget_notice.list_hooks(inventory, work, env, timeout=min(15, context.remaining_seconds()))
     before = None
+    observed_hooks = budget_notice.inventory(observed, work)
     if any(hook['enabled'] and hook['isManaged'] and hook['trustStatus'] == 'managed'
-           for hook in budget_notice.inventory(observed, work).values()):
+           for hook in observed_hooks.values()):
         # System policy survives --ignore-user-config. Only admit hooks which
         # also exist unchanged without this attempt's metadata definitions.
         baseline = backend.hook_inventory_args(scoped, work)
@@ -295,6 +322,8 @@ def launch(backend, args, work, attempt, env, facts, context, *, diagnostic=None
         report_preflight(diagnostic, ValueError('Native hook warnings present; exact required definitions and trust qualified'))
     context.remaining_seconds()
     command = backend.transport_args(backend.budget_hook_args(scoped, hooks, trusted=True))
+    if before is not None:
+        command[2:2] = ['--qualified-hooks', native_app_server.hook_inventory_digest(observed_hooks)]
     queue = getattr(backend, '_turn_input', None)
     if queue is not None:
         env[turn_input.ENV] = str(queue['inbox'])

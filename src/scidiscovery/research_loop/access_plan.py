@@ -38,10 +38,16 @@ class AccessPlan:
     live_readonly: tuple[Path, ...]
 
 
-def retained_script(work, entry, wake_sources):
+def retained_sources(work, entries):
+    """A same-attempt output has an Author binding even without a wake."""
+    return {entry.source for entry in entries if views.local_wake_binding(work, entry)
+            or entry.kind == 'author' and entry.source == entry.destination}
+
+
+def retained_script(work, entry, selected):
     """An Author's script can itself be a prior retained scientific output."""
     retained = work / 'work/retained-experiments'
-    if (entry.kind != 'author' or entry.source not in wake_sources or not entry.source.is_relative_to(retained)
+    if (entry.kind != 'author' or entry.source not in selected or not entry.source.is_relative_to(retained)
             or not entry.destination.is_relative_to(retained)):
         return False
     source = entry.source.relative_to(retained).parts
@@ -77,12 +83,13 @@ def preview(sources, *, code_mounts, workspace):
     protected = tuple(work / name for name in (*CONTROL_FILES, 'work/budget-status.json', 'inputs'))
     inputs = []
     history = None
-    wake_sources = {source for source, _ in sources['wake']}
-    for entry in views.input_plan_from_facts(sources, code_mounts=code_mounts):
-        if target != work:
-            if not entry.destination.is_relative_to(target) or '..' in entry.destination.parts:
-                raise UnsupportedExecution('Input outside the logical workspace')
-            entry = views.InputBinding(work / entry.destination.relative_to(target), entry.source, entry.kind)
+    entries = views.input_plan_from_facts(sources, code_mounts=code_mounts)
+    if target != work:
+        # The binding owner already checked every destination under target.
+        entries = tuple(views.InputBinding(work / entry.destination.relative_to(target), entry.source, entry.kind)
+                        for entry in entries)
+    selected = retained_sources(work, entries)
+    for entry in entries:
         if entry.kind == 'history_prefix':
             prefix = accepted_prefix.for_job(job)
             history = HistoryScope(entry.source, prefix['count'], prefix['cutoff'])
@@ -93,7 +100,7 @@ def preview(sources, *, code_mounts, workspace):
         # tree is read-only even when the enclosing work slot is writable.
         in_place = (entry.kind == 'author' and entry.source == entry.destination
                     and entry.source.is_relative_to(work / 'work/retained-experiments'))
-        if not in_place and not retained_script(work, entry, wake_sources) and not views.local_wake_binding(work, entry) and any(
+        if not in_place and not retained_script(work, entry, selected) and not views.local_wake_binding(work, entry) and any(
                 entry.source.is_relative_to(slot) or slot.is_relative_to(entry.source) for slot in slots):
             raise UnsupportedExecution('Input source overlaps a requested write slot')
         if entry.kind == 'author' and entry.destination == work / 'science-task.json':

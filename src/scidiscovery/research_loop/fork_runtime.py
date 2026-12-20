@@ -1,5 +1,6 @@
 """Child-local accounting and exact bootstrap for historical-task forks."""
 import copy
+import sys
 from pathlib import Path
 
 
@@ -17,8 +18,26 @@ FROZEN_TASK_SETTINGS = (
 )
 
 
+def _legacy_pi_permissions(row):
+    return (sys.platform == 'darwin' and row.get('native_backend') == 'pi'
+        and row['native_permissions']['enforcement']['workspace'] in {
+            'host_readonly_mounts', 'host_workspace_mounts_with_readonly_originals'})
+
+
 def changed_task_settings(source, child):
-    return [key for key in FROZEN_TASK_SETTINGS if source.get(key) != child.get(key)]
+    changed = [key for key in FROZEN_TASK_SETTINGS if source.get(key) != child.get(key)]
+    if 'role_backends' in changed:
+        from . import backends
+        # Old Darwin Pi rows described Linux mounts. Only the host's derived
+        # enforcement and authorship may change, never the declared options.
+        expected = dict(source.get('role_backends') or {})
+        for role, row in expected.items():
+            if _legacy_pi_permissions(row):
+                expected[role] = dict(row, native_permissions=backends.permission_summary(row),
+                    native_capabilities=dict(row['native_capabilities'], complete_native_authorship=False))
+        if expected and expected == child.get('role_backends'):
+            changed.remove('role_backends')
+    return changed
 
 
 def _validate_selected_settings(selected, settings):
@@ -202,8 +221,16 @@ def _load_selected_base_facts(root, selected, *, base, policy, head, bind_inputs
     if 'evidence_return' in job:
         job['evidence_return'] = _bound_return(job['evidence_return'], origin)
     if 'formal_review_choices' in job:
-        job['formal_review_choices']['unavailable'] = [dict(ref, origin_identity=ref.get('origin_identity', origin))
-            for ref in job['formal_review_choices']['unavailable']]
+        from . import backends
+        choices = job['formal_review_choices']
+        choices['unavailable'] = [dict(ref, origin_identity=ref.get('origin_identity', origin))
+            for ref in choices['unavailable']]
+        parent = backends.role_settings(selected['settings'], job=job)
+        child = backends.role_settings(revision, job=job)
+        if (_legacy_pi_permissions(parent) and choices['launcher_supported'] is True
+                and parent['native_capabilities']['complete_native_authorship'] is True
+                and child['native_capabilities']['complete_native_authorship'] is False):
+            choices['launcher_supported'] = False
     job.pop('normal_resume', None)
     if job.get('purpose') == 'closeout' or job.get('final_only'):
         from . import budget
@@ -280,6 +307,9 @@ def _selected_science_view(job, *, selected, policy, qualified):
         raise ValueError('Fork task changed its frozen scientific task view version')
     view = copy.deepcopy(selected['science_task'])
     shared_input_views.validate_task_from_facts(original,view)
+    if ((original.get('formal_review_choices') or {}).get('launcher_supported') is True
+            and job['formal_review_choices']['launcher_supported'] is False):
+        view.pop('formal_review_capability', None)
     if not job.get('formal_review'):
         expected=contracts.public_source_restrictions(original,original.get('source_restrictions'))
         actual=view.get('source_restrictions')

@@ -454,7 +454,7 @@ def load_parent_display(task, job, ref, *, producer, context):
     return _check_identity(projection, ref, context=context), True
 
 
-def _logical_input(root, path, *, source=None, context=None):
+def _logical_input(root, path, *, source=None, context=None, verify_display=None):
     """Resolve one declared task path without requiring a host-side alias."""
     parts = PurePosixPath(path).parts
     if (len(parts)<5 or parts[:2]!=('project','nodes') or not parts[2].isdecimal()
@@ -482,7 +482,10 @@ def _logical_input(root, path, *, source=None, context=None):
     if materials:
         if any(row!=materials[0] for row in materials):raise ValueError('Logical input has conflicting originals')
         producer = producers[int(PurePosixPath(materials[0]['path']).parts[2])]
-        return bound_material_path(root,materials[0],source=producer['owner'],seal=producer['seal'])
+        original = bound_material_path(root,materials[0],source=producer['owner'],seal=producer['seal'])
+        if verify_display is not None:
+            verify_display(materials[0], original, sources=producers)
+        return original
     rows=[row for row in [*job.get('global_materials',[]),*job.get('history',{}).get('inputs',[]),
         *job.get('history',{}).get('execution_recovery_materials',[])] if row['path']==logical]
     if rows:
@@ -501,13 +504,23 @@ def _logical_input(root, path, *, source=None, context=None):
                 if source is not None and source.inherited else ())
             if len(entries)!=1 or entries[0].get('visibility') not in {'scientific_input','historical_science'}:
                 raise ValueError('Selected scientific input original is unavailable')
-        if source is None:return resolve_root_ref(root,rows[0],context=context)
+        if source is None:
+            original = resolve_root_ref(root,rows[0],context=context)
+            if verify_display is not None:
+                history = job.get('history', {})
+                framework = (rows[0] in history.get('inputs', []) and rows[0].get('kind') != 'scientific_original'
+                             and rows[0] not in history.get('execution_recovery_materials', []))
+                verify_display(rows[0], original, framework=framework)
+            return original
         actual=selected if selected.is_absolute() else Path(source.original_root)/selected
         return _check_identity(files.check_path(actual),rows[0],context=context)
     direct=[row for row in job.get('direct_refs',[]) if row['path']==logical]
     if len(direct)==1:
         task = source if source is not None else node_from_head(root, step, head=head)
-        return load_parent_display(task, job, direct[0], producer=None, context=context)[0]
+        original = load_parent_display(task, job, direct[0], producer=None, context=context)[0]
+        if verify_display is not None:
+            verify_display(direct[0], original, parent=True)
+        return original
     return None
 
 
@@ -598,18 +611,13 @@ def resolve_root_ref(root, ref, *, context=None, observed=None):
             parent_display = (len(parts) == 7 and parts[3:5] == ('inputs', 'parents')
                               and parts[5].isdecimal() and parts[6] == 'conclusion.json')
             if parts[3] == 'inputs' and (parent_display or mac_input_view.registered(root, work)):
-                bound = _logical_input(root, path, context=context)
+                # The display can be projected, compiled or omitted. Check its
+                # registration with the same producer facts as the original.
+                verify = mac_input_view.input_display_check(root, work, preparing_author=True)
+                bound = _logical_input(root, path, context=context, verify_display=verify)
                 if bound is not None:
-                    if parent_display:
-                        # An Author reads a separately registered public display.
-                        # The scientific reference still names the accepted original.
-                        verify = mac_input_view.input_display_check(root, work, preparing_author=True)
-                        if verify is None:
-                            shared_input_views._exact(actual)
-                        else:
-                            verify(dict(path=actual.relative_to(work).as_posix()), bound, parent=True)
-                    else:
-                        mac_input_view.verify_material(root, work, actual, bound, preparing=True)
+                    if verify is None:
+                        shared_input_views._exact(actual)
                     return _check_identity(bound, ref, context=context, observed=observed)
     if not actual.exists():
         bound=_logical_input(root,path,context=context)

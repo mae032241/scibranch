@@ -2020,6 +2020,33 @@ def test_mac_codex_symlink_keeps_launcher_and_grants_resolved_target(tmp_path, m
         rpc.invocation([str(target), *command[1:]])
 
 
+def test_npm_codex_limits_runtime_to_exact_packages_and_node(tmp_path, monkeypatch):
+    import os
+    from scidiscovery.research_loop import mac_codex
+    root = tmp_path.resolve()
+    package = root / 'node_modules/@openai/codex'
+    executable = package / 'bin/codex.js'
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+    node = root / 'node'
+    monkeypatch.setenv('PATH', str(root))
+    with pytest.raises(mac_codex.UnsupportedExecution, match='Node.js'):
+        mac_codex._npm_runtime(executable, str(root))
+    node.touch(mode=0o700)
+    preferred = root / 'bin/node'
+    preferred.parent.mkdir()
+    preferred.touch(mode=0o700)
+    assert mac_codex._npm_runtime(executable, str(preferred.parent)+os.pathsep+str(root))[0] == preferred
+    monkeypatch.setattr(mac_codex.os, 'uname', lambda: type('Host', (), {'machine': 'arm64'})())
+    native = package.parent / 'codex-darwin-arm64'
+    native.mkdir()
+    assert set(mac_codex._npm_runtime(executable, str(root))) == {node, package, native}
+    native.rmdir()
+    native.symlink_to(root)
+    assert set(mac_codex._npm_runtime(executable, str(root))) == {node, package}
+    assert not mac_codex._npm_runtime(root / 'codex.js', str(root))
+
+
 def profile_argv(work, *, writable=True):
     mode = 'write' if writable else 'read'
     return ['codex', 'exec', '-C', str(work), '--output-last-message', str(work/'pending'),

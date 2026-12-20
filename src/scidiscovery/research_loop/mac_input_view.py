@@ -12,7 +12,7 @@ import tempfile
 from scidiscovery.archive_io import fsync_directory
 
 from . import accepted_prefix, atomic_files, contracts, originals, shared_input_views as views
-from .access_plan import HistoryScope, retained_script
+from .access_plan import HistoryScope, retained_script, retained_sources
 from .experiments import UnsupportedExecution
 from .mac_paths import collision_key, overlaps_system
 
@@ -101,12 +101,12 @@ def _layout(work, entries, *, attempt=0):
     leaves = {}
     names = {}
     entries = tuple(entries)
-    wake_sources = {entry.source for entry in entries if views.local_wake_binding(work, entry)}
+    selected = retained_sources(work, entries)
     for entry in entries:
         path, source = entry.destination, entry.source
         if not _logical_input(work, path) or path in leaves or work.is_relative_to(source):
             raise ValueError('Invalid or overlapping input binding')
-        if source == path or views.local_wake_binding(work, entry) or retained_script(work, entry, wake_sources):
+        if source == path or views.local_wake_binding(work, entry) or retained_script(work, entry, selected):
             contracts.regular(views._exact(source))
         elif source.is_relative_to(work):
             base_view = work / 'inputs/project'
@@ -878,7 +878,7 @@ def input_display_check(root, work, *, preparing_author):
         check(task, display)
         directory = display.parent
 
-    def verify(row, original, *, parent=False, sources=None):
+    def verify(row, original, *, parent=False, framework=False, sources=None):
         path = work / row['path']
         if directory is not None:
             from . import author_closeout
@@ -888,7 +888,7 @@ def input_display_check(root, work, *, preparing_author):
                 return
             # The Author context owner independently checks framework bytes
             # and compiler proofs. Only their registered displays belong here.
-            if parent and original != path:
+            if framework or (parent and original != path):
                 original = directory / row['path']
             elif sources and Path(row['path']).parts[:2] == ('inputs', 'parents'):
                 producer = sources[int(Path(row['path']).parts[2])]

@@ -230,6 +230,26 @@ def test_history_indexes_accept_cross_volume_originals(worker, monkeypatch):
     assert not table.samefile(public / table.name)
 
 
+def test_long_author_parent_keeps_the_previous_public_display(tmp_path):
+    from scidiscovery.research_loop import author_closeout, candidate_refs
+    name = 'inputs/parents/001/conclusion.json'
+    original = dict(scientific_result='x' * (2 * c.MAX_RESULT_BYTES), candidate_recommendation='internal')
+    refs = {'internal': 'public'}
+    previous = candidate_refs.public_science_fields(original, refs)
+    directory = tmp_path / 'author-science-context'
+    row = dict(item=dict(kind='framework'), source=tmp_path / 'raw', display=directory / name,
+               name=name, source_value=original, display_value=previous)
+    facts = dict(root=tmp_path, job=dict(step=2), manifest_path=tmp_path / 'author-science-context.json',
+                 manifest=dict(version=1, step=2, candidate_references=refs), references=refs,
+                 directory=directory, entries=[row], texts={})
+    assert author_closeout.validate_science_context_from_facts(facts) == directory
+    row['display_value'] = original
+    with pytest.raises(ValueError, match='differs from its exact original'):
+        author_closeout.validate_science_context_from_facts(facts)
+    with pytest.raises(ValueError):
+        c.json_bytes(candidate_refs.public_science_fields(dict(original, value=float('inf')), refs))
+
+
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin parent input registration')
 @pytest.mark.parametrize('fork,projected', [(False, True), (True, False), (True, True)])
 def test_parent_conclusion_keeps_selected_projection_and_owner(scene, tmp_path, monkeypatch, fork, projected):
@@ -293,6 +313,18 @@ def test_parent_conclusion_keeps_selected_projection_and_owner(scene, tmp_path, 
                 saved.rename(path)
     mac_input_view.retire(root, work)
     assert expected.read_bytes() == before and not path.is_symlink()
+    if fork and projected:
+        plan = access_plan.preview(facts, workspace='workspace-write', code_mounts=[])
+        saved = raw.with_suffix('.saved')
+        raw.rename(saved)
+        try:
+            with pytest.raises(FileNotFoundError):
+                mac_input_view.prepare(facts, plan)
+            raw.write_bytes(saved.read_bytes())
+            with pytest.raises(ValueError, match='differs from its accepted original'):
+                mac_input_view.prepare(facts, plan)
+        finally:
+            saved.replace(raw)
     if projected:
         proof = author_closeout.science_context(root, job, c.host_record(work))
         facts['author'] = author_closeout.load_science_context_facts(root, job, proof)
@@ -604,28 +636,50 @@ def test_worker_launch_requires_scoped_rpc_and_trusted_hooks(worker, tmp_path, m
     with pytest.raises(ValueError, match='inventory'):
         backend.prepare_launch(args, work, 0, env, launch, context, diagnostic=diagnostics.append)
     assert len(diagnostics) == 1 and diagnostics[0].startswith(b'Budget notice preflight: ValueError: Hook inventory')
-    checked = []
+    from test_budget_notice import hook_metadata
     managed = dict(key='policy', currentHash='sha256:'+'a'*64, enabled=True, isManaged=True,
                    trustStatus='managed')
+    def inventory_with_policy(declared):
+        result = hook_metadata(work, declared=declared)
+        result['data'][0]['hooks'].append(managed)
+        result['data'][0]['warnings'].append('private warning')
+        return result
     def policy_inventory(argv, directory, environment, **kwargs):
         assert 'mcp_servers.foreign.enabled=false' in argv
-        return dict(data=[dict(cwd=str(work), hooks=[managed], warnings=['private warning'], errors=[])])
+        has_hooks = any(arg.startswith('hooks.') for arg in argv)
+        return inventory_with_policy(budget_notice.definition(work, 0) if has_hooks else None)
     monkeypatch.setattr(budget_notice, 'list_hooks', policy_inventory)
-    def trust(before, observed, hooks, directory, *, owned_config):
-        assert before is not observed and before['data'][0]['hooks'] == [managed]
-        checked.append((directory, owned_config))
-    monkeypatch.setattr(budget_notice, 'validate_hook_trust', trust)
     command, channel = backend.prepare_launch(args, work, 0, env, launch, context, diagnostic=diagnostics.append)
     assert len(diagnostics) == 2 and b'Native hook warnings' in diagnostics[-1] and b'private' not in diagnostics[-1]
-    assert checked == [(work, True)] and channel['status'] == 'available'
+    assert channel['status'] == 'available'
     assert env[turn_input.ENV] == str(backend._turn_input['inbox'])
     assert command[1] == native_app_server.__file__
+    assert command[2] == '--qualified-hooks' and command[4] == '--'
     invocation = native_app_server.invocation(command[command.index('--')+1:])
     assert invocation['config']['mcp_servers']['foreign'] == {'enabled': False}
     assert 'dormant' not in invocation['config']['mcp_servers']
     assert invocation['resumed'] == ('previous' if resume else None)
     assert invocation['config']['default_permissions'] == 'scid-native'
     assert invocation['sandbox'] is None and invocation['trusted_hook_bypass']
+    invocation['qualified_hooks'] = command[3]
+    for change in ('unchanged', 'managed', 'missing'):
+        sent = []
+        transport = native_app_server.Transport(invocation, emit=lambda _: None, send=sent.append)
+        transport.pending_check = 'worker-hooks'
+        row = inventory_with_policy(invocation['config']['hooks'])
+        hooks = row['data'][0]['hooks']
+        hooks[0]['trustStatus'] = 'trusted'
+        if change == 'managed':
+            hooks[-1] = dict(managed, currentHash='sha256:'+'b'*64)
+        if change == 'missing':
+            hooks.pop(0)
+        if change != 'unchanged':
+            with pytest.raises(ValueError, match='changed after preflight'):
+                transport.receive(dict(id='worker-hooks', result=row), 'private')
+            assert not sent
+        else:
+            transport.receive(dict(id='worker-hooks', result=row), 'private')
+            assert sent[0]['method'] == ('thread/resume' if resume else 'thread/start')
 
 
 @pytest.mark.parametrize('name', ['nested.name', 'a=b', '', 'a b', 'x\ny'])
@@ -1481,7 +1535,7 @@ def test_wake_outputs_share_registration_and_retire_without_removing_results(wor
     assert not (work / logical).is_symlink() and result.is_file() and output.read_bytes() == b'42'
 
 
-@pytest.mark.parametrize('in_place,wake_script', [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize('in_place,wake_script', [(False, False), (True, False), (True, True), (True, 'same_attempt')])
 def test_author_permit_keeps_retained_originals_read_only(worker, monkeypatch, in_place, wake_script):
     from pathlib import Path
     from scidiscovery.research_loop import author_closeout, experiments, mac_codex, native_app_server
@@ -1496,7 +1550,7 @@ def test_author_permit_keeps_retained_originals_read_only(worker, monkeypatch, i
     source = (retained / 'earlier/outputs/nested/source.py' if wake_script else directory / 'source.py')
     source.parent.mkdir(parents=True, exist_ok=True)
     source.write_text('pass')
-    if wake_script:
+    if wake_script is True:
         facts['wake'] = [(source, Path('work/execution-results/earlier/outputs/nested/source.py'))]
     logical = retained / call / 'outputs/answer'
     output = logical if in_place else directory / 'answer'
@@ -1510,7 +1564,20 @@ def test_author_permit_keeps_retained_originals_read_only(worker, monkeypatch, i
         dict(experiments.proof(output), name='answer', descriptor=descriptor)]))
     row = dict(call_id=call, candidate_id=None, status='known_success', originals=str(directory),
                mechanism=None, qualification='fixture')
-    monkeypatch.setattr(author_closeout, 'terminal_facts', lambda root, step: dict(scope='fixture', calls=[row]))
+    calls = [row]
+    if wake_script == 'same_attempt':
+        assert not facts['wake']
+        earlier = directory.parent / 'earlier'
+        earlier.mkdir()
+        script = earlier / 'generate.py'
+        script.write_text('pass')
+        c.write(earlier / 'accepted.json', dict(script=experiments.proof(script)))
+        c.write(earlier / 'completed.json', dict(status='known_success'))
+        descriptor = dict(name='nested/source.py', local_path=str(source), size_bytes=4, media_type='text/plain')
+        c.write(earlier / 'execution-observation.json', dict(scientific_outputs=[
+            dict(experiments.proof(source), name=descriptor['name'], descriptor=descriptor)]))
+        calls.append(dict(row, call_id='earlier', originals=str(earlier)))
+    monkeypatch.setattr(author_closeout, 'terminal_facts', lambda root, step: dict(scope='fixture', calls=calls))
     proof = author_closeout.science_context(root, job, record, permit=dict(step=2))
     facts['author'] = author_closeout.load_science_context_facts(root, job, proof)
     flags = mac_codex.prepare(facts, code_mounts=[], executable=Path(sys.executable).resolve(),
@@ -1662,6 +1729,66 @@ def test_author_rebuilds_incomplete_view_without_opening_it_to_execution(worker,
     mac_input_view.retire(root, work)
     cleanup()
     assert not export.exists()
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin Author compiler display')
+def test_active_author_original_uses_the_loaded_compiler_seal(review_inputs, monkeypatch):
+    from scidiscovery.research_loop import handoff_state, originals
+    root, work, job = review_inputs['root'], review_inputs['work'], review_inputs['job']
+    material = job['direct_materials'][0]
+    original = review_inputs['material_paths'][material['path']]
+    display, export = root / 'author/science-task.json', root / 'author/compiled.py'
+    c.write(display, {})
+    export.write_text('pass')
+    path = work / material['path']
+    mac_input_view.prepare_links(root, work, [
+        views.InputBinding(work / access_plan.AUTHOR_TASK, display, 'author_task'),
+        views.InputBinding(path, export, 'code')])
+    ref = dict(path=str(path), size_bytes=material['size_bytes'])
+    with pytest.raises(ValueError, match='accepted original'):
+        originals.resolve_root_ref(root, ref)
+    load = handoff_state.load_material_sources
+    calls = []
+    def compiled(*args, **kwargs):
+        producers = load(*args, **kwargs)
+        producer = producers[int(Path(material['path']).parts[2])]
+        calls.append(producer)
+        producer['seal'] = dict(producer['seal'], compiled_implementations=[dict(material=material)])
+        return producers
+    monkeypatch.setattr(handoff_state, 'load_material_sources', compiled)
+    assert originals.resolve_root_ref(root, ref) == original
+    assert len(calls) == 1
+    mac_input_view.retire(root, work)
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin Author input registration')
+def test_active_author_original_preserves_history_and_private_omissions(worker, monkeypatch):
+    from scidiscovery.research_loop import originals
+    facts, plan = worker
+    root, work, job = facts['root'], facts['work'], facts['job']
+    context = root / 'author'
+    c.write(context / 'science-task.json', {})
+    page = 'inputs/history/experiments/001.json'
+    private = 'inputs/recovered/001/call/originals/accepted.json'
+    rows = []
+    for name in (page, private):
+        original = root / 'retained' / name
+        c.write(original, dict(private=True))
+        rows.append(dict(path=name, source=str(original), size_bytes=original.stat().st_size))
+    c.write(context / page, dict(experiments=[]))
+    history = dict(job['history'], inputs=rows[:1], execution_recovery_materials=rows[1:])
+    monkeypatch.setattr(c, 'read_accepted_job', lambda *args, **kwargs: dict(job, history=history))
+    mac_input_view.prepare_links(root, work, [
+        *plan.inputs,
+        views.InputBinding(work / access_plan.AUTHOR_TASK, context / 'science-task.json', 'author_task'),
+        views.InputBinding(work / page, context / page, 'author')])
+    for row in rows:
+        assert originals.resolve_root_ref(root, dict(path=str(work / row['path']))) == Path(row['source'])
+    assert not (work / private).exists()
+    (root / 'retained' / private).unlink()
+    with pytest.raises(FileNotFoundError):
+        originals.resolve_root_ref(root, dict(path=str(work / private)))
+    mac_input_view.retire(root, work)
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin Author compiler display')
@@ -1973,8 +2100,12 @@ def test_retained_exec_preserves_transport_and_scopes_permissions(worker, tmp_pa
     home.mkdir()
     backend = backends.Codex(dict(native_launcher_argv=[str(binary)], native_options=None),
                              schema_transport='prompt')
-    monkeypatch.setattr(budget_notice, '_metadata_request',
-        lambda *args, **kwargs: dict(data=[dict(cwd=str(work), errors=[], skills=[])]))
+    def inventory(*args, method, **kwargs):
+        if method == 'config/read':
+            return dict(config=dict(mcp_servers={}))
+        assert method == 'skills/list'
+        return dict(data=[dict(cwd=str(work), errors=[], skills=[])])
+    monkeypatch.setattr(budget_notice, '_metadata_request', inventory)
     profile = dict(model='fixture')
     pending = tmp_path / 'pending'
     args = backend.launch(profile, work, pending, None, 'test')
