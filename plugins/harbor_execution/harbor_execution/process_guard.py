@@ -89,13 +89,14 @@ def signal_owned(items, number):
 
 
 def reap_adopted():
+    """Return false if a live adopted child still exists despite a quiet snapshot."""
     while True:
         try:
             pid, _ = os.waitpid(-1, os.WNOHANG)
         except ChildProcessError:
-            return
+            return True
         if not pid:
-            return
+            return False
 
 
 async def stop_transport(process):
@@ -176,12 +177,10 @@ class LinuxChildren:
         pass  # Linux adopts orphaned descendants even between samples.
 
     def stop(self, child, number):
-        if child.returncode is not None:
-            reap_adopted()
         members = owned_descendants()
         if members:
             signal_owned(members, number)
-        return child.returncode is not None and not members
+        return child.returncode is not None and reap_adopted() and not members
 
 
 class DarwinChildren:

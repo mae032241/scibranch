@@ -31,8 +31,8 @@ class LaunchDeadlineReached(BackendError):
     """The host cutoff elapsed before sending the runner launch command."""
 
 
-class FinalClockSampleFailed(BackendError):
-    """The transfer owner could not bind the final VM clock before launch."""
+class ClockSampleFailed(BackendError):
+    """The dispatch owner could not bind the VM clock before launch."""
 
 
 class FileMissing(BackendError):
@@ -301,6 +301,21 @@ class DockerBackend:
                     native_identity={"container_id": self.container_id})
 
     def _container_deadline(self, boot, cutoff, *, after_transfer=False):
+        # Both samples precede the launch command. A missing response to
+        # launch itself must still go through original-call reconciliation.
+        try:
+            return self._sample_container_clock(boot, cutoff, after_transfer)
+        except LaunchDeadlineReached:
+            raise
+        except BackendError as error:
+            detail = error.facts.get("error_type", type(error).__name__)
+            if "returncode" in error.facts:
+                detail += f" exit {error.facts['returncode']}"
+            raise ClockSampleFailed(f"{error} ({detail})") from error
+        except OSError as error:
+            raise ClockSampleFailed(f"Host clock unavailable ({type(error).__name__})") from error
+
+    def _sample_container_clock(self, boot, cutoff, after_transfer):
         remaining = cutoff - host_clock.boottime()
         if remaining <= 0:
             if after_transfer:
@@ -484,17 +499,7 @@ class DockerBackend:
             # host allowance. Charge that time without extending the original
             # VM cutoff or changing the immutable transfer request.
             original = request["execution_deadline"]
-            try:
-                latest = self._container_deadline(original["boot_id"], cutoff, after_transfer=True)
-            except LaunchDeadlineReached:
-                raise
-            except BackendError as error:
-                detail = error.facts.get("error_type", type(error).__name__)
-                if "returncode" in error.facts:
-                    detail += f" exit {error.facts['returncode']}"
-                raise FinalClockSampleFailed(f"{error} ({detail})") from error
-            except OSError as error:
-                raise FinalClockSampleFailed(f"Host clock unavailable ({type(error).__name__})") from error
+            latest = self._container_deadline(original["boot_id"], cutoff, after_transfer=True)
             limit = min(original["at_boottime"], latest["at_boottime"])
             if self.runner_mode == "shell":
                 launch.append(str(math.floor(limit * 100)))

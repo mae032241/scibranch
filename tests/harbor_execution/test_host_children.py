@@ -12,6 +12,61 @@ import pytest
 from harbor_execution import process_guard
 
 
+def test_subreaper_requires_no_waitable_children_after_empty_snapshot(monkeypatch):
+    from types import SimpleNamespace
+    from harbor_execution import runner
+
+    monkeypatch.setattr(process_guard, 'subreaper', lambda: None)
+    monkeypatch.setattr(process_guard, 'owned_descendants', lambda: [])
+    children = process_guard.LinuxChildren()
+    leader = SimpleNamespace(returncode=0)
+    for check in (lambda: children.stop(leader, signal.SIGKILL), runner._reap_adopted):
+        # One zombie, then a live child reparented during the /proc scan.
+        replies = iter([(222, 0), (0, 0), (223, 0)])
+        def waitpid(pid, flags):
+            assert pid == -1 and flags == os.WNOHANG
+            try:
+                return next(replies)
+            except StopIteration:
+                raise ChildProcessError
+        monkeypatch.setattr(os, 'waitpid', waitpid)
+        assert check() is False
+        assert check() is True
+
+
+@pytest.mark.parametrize('late_eof', [False, True])
+def test_container_cleanup_requires_eof_through_kill_window(monkeypatch, late_eof):
+    from types import SimpleNamespace
+    from harbor_execution import container_command
+
+    now = [0]
+    read_fd, write_fd = os.pipe()
+    err_read, err_write = os.pipe()
+    os.close(err_write)
+    with os.fdopen(write_fd, 'wb') as writer, os.fdopen(read_fd, 'rb') as stdout, os.fdopen(err_read, 'rb') as stderr:
+        def descendants():
+            now[0] += 1
+            if now[0] == 4:
+                writer.write(b'tail')
+                writer.flush()
+                if late_eof:
+                    writer.close()
+            return []
+
+        child = SimpleNamespace(poll=lambda: 0, stdout=stdout, stderr=stderr)
+        monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: child)
+        monkeypatch.setattr(signal, 'signal', lambda *args: None)
+        monkeypatch.setattr(container_command, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+        monkeypatch.setattr(container_command, 'subreaper', lambda: None)
+        monkeypatch.setattr(container_command, 'owned_descendants', descendants)
+        monkeypatch.setattr(container_command, 'reap_adopted', lambda: True)
+        # The leader has already exited when the timeout elapses during drain.
+        result = container_command.execute('unused', .5, None)
+    assert result['cleanup_confirmed'] is late_eof
+    assert result['reason'] == ('exited' if late_eof else 'cleanup_unconfirmed')
+    assert result['stdout'] == 'tail'
+
+
 @pytest.mark.process_e2e
 @pytest.mark.parametrize('runner', ['host_runner', 'process_guard'])
 @pytest.mark.parametrize('mode', ['exit', 'deadline', 'cancel'])

@@ -47,22 +47,24 @@ def execute(command, seconds, deadline):
     try:
         while True:
             returncode = child.poll()
-            if _STOP:
-                reason = "cancelled"
-            elif ((deadline is not None and time.time() >= deadline)
-                    or time.monotonic() >= cutoff):
-                reason = "timeout"
+            # Draining a late pipe cannot turn an observed exit into a timeout
+            # or change the stop request that initiated cleanup.
+            if stopping is None:
+                if _STOP:
+                    reason = "cancelled"
+                elif ((deadline is not None and time.time() >= deadline)
+                        or time.monotonic() >= cutoff):
+                    reason = "timeout"
             if reason != "exited" or returncode is not None:
                 if stopping is None:
                     stopping = time.monotonic()
                 members = owned_descendants()
                 signal_owned(members, signal.SIGTERM if time.monotonic() - stopping < .3 else signal.SIGKILL)
-                if returncode is not None:
-                    reap_adopted()
-                if not members and returncode is not None and not selector.get_map():
+                if returncode is not None and reap_adopted() and not members and not selector.get_map():
                     cleanup = True
                     break
-                if time.monotonic() - stopping >= 3:
+                # Keep draining through both three-second cleanup windows.
+                if time.monotonic() - stopping >= 6:
                     break
             for key, _ in selector.select(.04):
                 raw = os.read(key.fileobj.fileno(), 65536)
@@ -74,19 +76,17 @@ def execute(command, seconds, deadline):
                 kept = raw[:max(0, MAX_OUTPUT - len(output[name]))]
                 output[name].extend(kept)
                 truncated[name] |= len(kept) != len(raw)
+    except BaseException:
+        until = time.monotonic() + 3
+        while time.monotonic() < until:
+            members = owned_descendants()
+            signal_owned(members, signal.SIGKILL)
+            returncode = child.poll()
+            if returncode is not None and reap_adopted() and not members:
+                break
+            time.sleep(.04)
+        raise
     finally:
-        if not cleanup:
-            until = time.monotonic() + 3
-            while time.monotonic() < until:
-                members = owned_descendants()
-                signal_owned(members, signal.SIGKILL)
-                returncode = child.poll()
-                if returncode is not None:
-                    reap_adopted()
-                if not members and returncode is not None:
-                    cleanup = True
-                    break
-                time.sleep(.04)
         selector.close()
         for name in output:
             stream = getattr(child, name)

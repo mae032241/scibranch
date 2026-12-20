@@ -131,6 +131,40 @@ def test_cancel_stops_original_science_and_setsid_descendant(tmp_path):
 
 
 @pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux subreaper")
+def test_fast_exit_with_detached_child_survives_empty_snapshot(tmp_path):
+    root = _call(tmp_path, """
+import pathlib, subprocess, sys
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'],
+    start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+pathlib.Path('descendant.pid').write_text(str(child.pid))
+""")
+    # Miss the first scan as the child is reparented. Neither pipe has
+    # remaining writers, but waitpid still reports a live child.
+    path = root / "control/runner.py"
+    source = path.read_text()
+    scan = "def _owned_descendants():"
+    assert source.count(scan) == 1
+    path.write_text(source.replace(scan, """
+_first_scan = True
+def _owned_descendants():
+    global _first_scan
+    if _first_scan:
+        _first_scan = False
+        return []
+"""))
+    try:
+        _command(root, "launch")
+        terminal = _terminal(root)
+        assert terminal["state"] == "succeeded"
+        pid = int((root / "work/descendant.pid").read_text())
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+    finally:
+        _stop(root)
+
+
+@pytest.mark.process_e2e
 def test_deadline_survives_client_exit_preserves_logs_and_bounds_descendants(tmp_path):
     root = _call(tmp_path, "import pathlib,subprocess,sys,time\n"
                  "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(30)'])\n"
@@ -300,6 +334,33 @@ def test_shell_vm_reboot_preserves_receipts_and_ignores_reused_pid(tmp_path, ope
     assert cancel.exists() is (operation == "cancel")
 
 
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux seccomp audit architecture")
+def test_protected_probe_wrong_syscall_abi_stops_before_entry(tmp_path):
+    root = _call(tmp_path, "from pathlib import Path\nPath('entered').touch()\n")
+    request = root / "control/request.json"
+    runner.atomic_json(request, dict(runner.read_json(request), extract_probe=True))
+    # Force the copied filter to expect a different ABI. This exercises the
+    # kernel's SIGSYS path on native Linux without requiring an emulator.
+    path = root / "control/runner.py"
+    source = path.read_text()
+    check = "(0x15, 1, 0, audit_arch)"
+    assert source.count(check) == 1
+    path.write_text(source.replace(check, "(0x15, 1, 0, audit_arch ^ 1)").replace(
+        "    _restrict_review_probe_metadata()",
+        "    import resource\n    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n"
+        "    _restrict_review_probe_metadata()"))
+    try:
+        _command(root, "launch")
+        terminal = _terminal(root)
+        assert terminal["state"] == "failed" and terminal["reason"] == "probe_sigsys"
+        assert terminal["returncode"] == -runner.signal.SIGSYS
+        assert not (root / "work/entered").exists()
+        assert _command(root, "status") == terminal
+    finally:
+        _stop(root)
+
+
 @pytest.mark.parametrize("probe", ["extract", "review", "ordinary"])
 def test_supervisor_classifies_sigsys_only_for_protected_probes(tmp_path, monkeypatch, probe):
     root = _call(tmp_path, "raise AssertionError('must not execute')\n")
@@ -322,7 +383,7 @@ def test_supervisor_classifies_sigsys_only_for_protected_probes(tmp_path, monkey
     monkeypatch.setattr(runner.subprocess, "Popen", lambda *args, **kwargs: child)
     monkeypatch.setattr(runner, "process_identity", lambda pid: dict(pid=pid))
     monkeypatch.setattr(runner, "_subreaper", lambda: None)
-    monkeypatch.setattr(runner, "_reap_adopted", lambda: None)
+    monkeypatch.setattr(runner, "_reap_adopted", lambda: True)
     monkeypatch.setattr(runner, "_owned_descendants", lambda: [])
     assert runner.supervise(root) == 0
     terminal = runner.read_json(root / "control/terminal.json")

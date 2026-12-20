@@ -364,11 +364,13 @@ def test_vm_interrupted_dispatch_recovers_only_a_durable_host_refusal(tmp_path, 
     assert path.read_bytes() == original and not backend.launches
 
 
-@pytest.mark.parametrize("stage,detail", [
-    ("reboot", "boot changed"), ("malformed", "Invalid container boot clock"),
-    ("timeout", "TimeoutExpired"), ("exit", "exit 17"), ("launch", None)])
+@pytest.mark.parametrize("sample,stage,detail", [
+    (2, "reboot", "boot changed"), (2, "malformed", "Invalid container boot clock"),
+    (2, "timeout", "TimeoutExpired"), (2, "exit", "exit 17"),
+    (6, "reboot", "boot changed"), (6, "malformed", "Invalid container boot clock"),
+    (6, "timeout", "TimeoutExpired"), (6, "exit", "exit 17"), (6, "launch", None)])
 def test_vm_final_sample_failure_is_distinct_from_unconfirmed_launch(
-        tmp_path, registered, monkeypatch, stage, detail):
+        tmp_path, registered, monkeypatch, sample, stage, detail):
     boot = host_clock.boot_id()
     monkeypatch.setattr(host_clock, "boottime", lambda: 100.)
     config, adapter, _, prepared, accepted = case(tmp_path, registered, dict(
@@ -383,7 +385,7 @@ def test_vm_final_sample_failure_is_distinct_from_unconfirmed_launch(
             output = e.encoded(dict(Id=CONTAINER, State=dict(Running=True)))
         elif "/proc/uptime" in command:
             output = b"vm\n500.25 45.08\n"
-            if len(commands) == 6:
+            if len(commands) == sample:
                 if stage == "timeout":
                     raise subprocess.TimeoutExpired(command, kwargs["timeout"])
                 if stage == "exit":
@@ -423,7 +425,7 @@ def test_vm_final_sample_failure_is_distinct_from_unconfirmed_launch(
     assert detail in (directory / "stderr.raw").read_text()
     assert "private" not in json.dumps(error)
     assert e.reconcile_saved_observation(config, adapter, call) == observed
-    assert len(commands) == 6 and not any("launch" in command for command in commands)
+    assert len(commands) == sample and not any("launch" in command for command in commands)
 
 
 @pytest.mark.parametrize("operation", ["launch", "state", "cancel"])

@@ -888,13 +888,14 @@ def _signal_owned(items, sig):
 
 
 def _reap_adopted():
+    """Only ECHILD proves there is no live orphan between /proc snapshots."""
     while True:
         try:
             pid, _ = os.waitpid(-1, os.WNOHANG)
         except ChildProcessError:
-            return
+            return True
         if not pid:
-            return
+            return False
 
 
 def _execute(call_root, timeout_fd, vm_cutoff=None):
@@ -1035,10 +1036,7 @@ def supervise(call_root, vm_cutoff=None):
                         cleanup_started = time.monotonic()
                     members = _owned_descendants()
                     _signal_owned(members, signal.SIGTERM if time.monotonic() - cleanup_started < .3 else signal.SIGKILL)
-                    if returncode is not None:
-                        _reap_adopted()
-                    if not members and returncode is not None:
-                        cleanup_confirmed = True
+                    cleanup_confirmed = returncode is not None and _reap_adopted() and not members
                     if time.monotonic() - cleanup_started >= CLEANUP_SECONDS:
                         # An unexplained live pipe is not stopping evidence,
                         # even when a process snapshot has become empty.
@@ -1061,18 +1059,15 @@ def supervise(call_root, vm_cutoff=None):
     except BaseException:
         # Retain unknown cleanup on an internal failure. The exact Harbor
         # owner can quarantine/stop the original container; never fake exit 0.
-        if child is None:
-            cleanup_confirmed = True
-        else:
+        cleanup_confirmed = child is None
+        if child is not None:
             try:
                 until = time.monotonic() + CLEANUP_SECONDS
                 while time.monotonic() < until:
                     members = _owned_descendants()
                     _signal_owned(members, signal.SIGKILL)
                     returncode = child.poll()
-                    if returncode is not None:
-                        _reap_adopted()
-                    if not members and returncode is not None:
+                    if returncode is not None and _reap_adopted() and not members:
                         cleanup_confirmed = True
                         break
                     time.sleep(POLL_SECONDS)

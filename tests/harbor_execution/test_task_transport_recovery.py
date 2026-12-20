@@ -164,6 +164,55 @@ def test_shell_known_failure_with_missing_logs_keeps_clean_terminal(transport_mo
     assert 'error' not in value
 
 
+@pytest.mark.parametrize('mode,failure', [
+    (mode, failure) for mode in ('python', 'shell')
+    for failure in ('timeout', 'cancelled', 'unknown', 'transport')
+] + [('shell', 'missing-log'), ('shell', 'unavailable-log')])
+def test_only_successful_task_exec_publishes_first_ready(
+        native_module, transport_module, monkeypatch, tmp_path, mode, failure):
+    module = transport_module
+    deadline = time.time() + 60
+    transport = module.TaskTransport(_binding(tmp_path, mode=mode, deadline=deadline))
+    calls = []
+    terminals = {}
+
+    def executor(argv, **kwargs):
+        if 'native-read' in argv:
+            path = Path(argv[-2])
+            if path.suffix == '.raw':
+                if len(calls) == 1 and path.name == 'stderr.raw':
+                    if failure == 'missing-log':
+                        return types.SimpleNamespace(returncode=44, stdout=b'', stderr=b'')
+                    if failure == 'unavailable-log':
+                        return types.SimpleNamespace(returncode=13, stdout=b'', stderr=b'read denied')
+                return types.SimpleNamespace(returncode=0, stdout=b'', stderr=b'')
+            raw = terminals[path.stem[5:]]
+        else:
+            call_id = argv[-1]
+            calls.append(call_id)
+            reason = failure if len(calls) == 1 and failure in ('timeout', 'cancelled', 'unknown') else 'exited'
+            raw = json.dumps(dict(call_id=call_id, reason=reason, returncode=0, cleanup_confirmed=True)).encode()
+            terminals[call_id] = raw
+            if len(calls) == 1 and failure == 'transport':
+                return types.SimpleNamespace(returncode=126, stdout=b'', stderr=b'transfer refused')
+        return types.SimpleNamespace(returncode=0, stdout=raw, stderr=b'')
+
+    monkeypatch.setattr(module.subprocess, 'run', executor)
+    ready = tmp_path / 'task-first-ready.json'
+    failed = _rpc(module, transport, 'task_exec', command='original')
+    original = _value(failed)
+    assert failed['isError'] and original['returncode'] == 0 and original['cleanup_confirmed'] is True
+    assert not ready.exists()
+    query = _rpc(module, transport, 'task_call', call_id=original['call_id'])
+    assert not query['isError'] and _value(query)['terminal'] == json.loads(terminals[original['call_id']])
+    assert not ready.exists()
+    independent = _rpc(module, transport, 'task_exec', command='independent')
+    assert not independent['isError']
+    admitted = native_module.first_task_ready(ready, deadline_epoch=deadline)
+    assert admitted['call_id'] == _value(independent)['call_id'] != original['call_id']
+    assert calls == [original['call_id'], admitted['call_id']]
+
+
 def test_prelaunch_deadline_is_error_without_process_code_or_dispatch(transport_module, monkeypatch, tmp_path):
     module = transport_module
     transport = module.TaskTransport(_binding(tmp_path, deadline=time.time() - 1))
@@ -277,6 +326,7 @@ def test_real_stdio_two_calls_reach_native_final_consumer(native_module, monkeyp
     assert query['logs']['stdout']['status'] == 'not_retained'
     executions = [json.loads(line) for line in (tmp_path / 'executions.jsonl').read_text().splitlines()]
     assert [call['command'] for call in executions] == ['transport-timeout', 'independent-success']
+    assert json.loads((agent.root / 'task-first-ready.json').read_text())['call_id'] == executions[1]['call_id']
     reconciliation = json.loads((agent.root / 'task-command-reconciliation.json').read_text())
     assert {call['call_id'] for call in reconciliation['calls']} == {call['call_id'] for call in executions}
     original_observed = next(call for call in reconciliation['calls'] if call['call_id'] == first['call_id'])
@@ -295,6 +345,35 @@ def test_real_stdio_two_calls_reach_native_final_consumer(native_module, monkeyp
         else:
             assert original_observed['receipt_status'] == 'unavailable'
             assert reconciliation['cleanup_basis'] == 'container_process_observation'
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux task runners')
+@pytest.mark.parametrize('mode', ['python', 'shell'])
+def test_local_runner_first_ready_requires_independent_success(
+        native_module, transport_module, tmp_path, monkeypatch, mode):
+    deadline = time.time() + 60
+    transport = transport_module.TaskTransport(_binding(tmp_path, mode=mode, deadline=deadline))
+    ready = tmp_path / 'task-first-ready.json'
+    run = subprocess.run
+    # Replace only the Docker transport. Execute each shipped command runner
+    # in a separate process and read its own receipt and logs.
+    def local(argv, **kwargs):
+        if 'native-read' in argv:
+            path = tmp_path / Path(argv[-2]).relative_to(native_module.CONTAINER_ROOT)
+            return subprocess.CompletedProcess(argv, 0, stdout=path.read_bytes(), stderr=b'')
+        args = argv[argv.index(transport.runner) + 1:]
+        receipt = -2 if mode == 'shell' else args.index('--receipt') + 1
+        args[receipt] = str(tmp_path / Path(args[receipt]).name)
+        command = ['/bin/bash'] if mode == 'shell' else [sys.executable, '-B']
+        return run([*command, str(PLUGIN / 'harbor_execution' / Path(transport.runner).name), *args],
+            cwd=tmp_path, **kwargs)
+    monkeypatch.setattr(subprocess, 'run', local)
+    failed = _rpc(transport_module, transport, 'task_exec', command='exit 7')
+    assert failed['isError'] and _value(failed)['returncode'] == 7 and not ready.exists()
+    success = _rpc(transport_module, transport, 'task_exec', command='printf ready')
+    assert not success['isError'] and _value(success)['stdout'] == 'ready'
+    assert native_module.first_task_ready(ready, deadline_epoch=deadline)['call_id'] == _value(success)['call_id']
 
 
 @pytest.mark.process_e2e
@@ -373,6 +452,7 @@ def test_transport_failure_retains_clean_terminal_and_concrete_error(transport_m
     assert value['cleanup_confirmed'] is True and value['reason'] == 'exited'
     assert value['transport_returncode'] == 126 and value['output_complete'] is False
     assert 'response transfer refused' in value['transport_error']
+    assert not (tmp_path / 'task-first-ready.json').exists()
     assert value['call_id'] in {original['call_id'] for original in _originals(module, transport)}
 
 

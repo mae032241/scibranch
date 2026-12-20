@@ -23,7 +23,7 @@ from scidiscovery.research_loop.local_experiments import LocalExecution, RESULT_
 
 from .config import configure, validate
 from .docker_backend import (BackendError, DockerBackend, FileMissing, FileInvalid,
-    FinalClockSampleFailed, LaunchDeadlineReached)
+    ClockSampleFailed, LaunchDeadlineReached)
 from .runner import validate_review_probe_candidate
 
 
@@ -380,7 +380,7 @@ class DockerExecution:
             native_identity=dict(container_id=self.config["container_id"]))
         if clock_error is not None:
             terminal.update(reason=_CLOCK_FAILURE, clock_diagnostic=e._diagnostic(clock_error,
-                "Final VM clock check failed before launch. No experiment process started.",
+                "VM clock check failed before launch. No experiment process started.",
                 config=self.config, detail=True))
         return self._publish_terminal(facts, terminal)
 
@@ -541,7 +541,7 @@ class DockerExecution:
                 # Only the first dispatch owner can attest that launch was
                 # never sent. A missing response or runner cannot prove this.
                 state = self._refuse_launch(facts)["state"]
-            except FinalClockSampleFailed as error:
+            except ClockSampleFailed as error:
                 state = self._refuse_launch(facts, error)["state"]
             else:
                 state = self._retain_native(facts, value)["state"]

@@ -77,9 +77,16 @@ def clean_reason(error):
         char if char.isprintable() else " " for char in str(error))
 
 
+def command_succeeded(result):
+    return (result.get("reason") == "exited" and result.get("cleanup_confirmed") is True
+        and type(result.get("returncode")) is int and result["returncode"] == 0
+        and not result.get("transport_error") and not result.get("error")
+        and result.get("output_complete", True) is True)
+
+
 def publish_first_ready(root, call_id, receipt, result):
     """Publish one immutable transport fact after a real successful command."""
-    if result.get("cleanup_confirmed") is not True or type(result.get("returncode")) is not int or result["returncode"] != 0:
+    if not command_succeeded(result):
         return
     temporary = Path(root) / ("task-first-ready-" + call_id + ".pending")
     target = Path(root) / "task-first-ready.json"
@@ -181,6 +188,8 @@ class TaskTransport:
         value = dict(evidence["terminal"], logs=evidence["logs"])
         for name, log in evidence["logs"].items():
             value[name] = log.get("text", "")
+            if log["status"] != "available":
+                value["output_complete"] = False
         return value
 
     def execute(self, arguments):
@@ -273,10 +282,7 @@ def handle(transport, request):
             result = (transport.execute if params["name"] == "task_exec" else transport.query)(
                 params.get("arguments", {}))
             return dict(content=[dict(type="text", text=json.dumps(result, ensure_ascii=False))],
-                isError=(params["name"] == "task_exec" and (result.get("reason") in
-                    ("deadline", "research_deadline", "timeout", "cancelled", "cleanup_unconfirmed")
-                    or result.get("cleanup_confirmed") is not True or result.get("returncode") != 0
-                    or bool(result.get("transport_error")))))
+                isError=params["name"] == "task_exec" and not command_succeeded(result))
         except (ValueError, RuntimeError, OSError) as error:
             return dict(content=[dict(type="text", text=transport._reason(error))], isError=True)
     if method == "resources/list":
