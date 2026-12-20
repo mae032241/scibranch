@@ -806,6 +806,77 @@ def test_wake_outputs_share_registration_and_retire_without_removing_results(wor
     assert not (work / logical).is_symlink() and result.is_file() and output.read_bytes() == b'42'
 
 
+@pytest.mark.parametrize('in_place', [False, True])
+def test_author_permit_keeps_retained_originals_read_only(worker, monkeypatch, in_place):
+    from pathlib import Path
+    from scidiscovery.research_loop import author_closeout, experiments, mac_codex, native_app_server
+
+    facts, _ = worker
+    root, job, work = facts['root'], facts['job'], facts['work']
+    record = root / 'native-evidence/002'
+    call = '0001-call'
+    directory = record / 'calls' / call
+    directory.mkdir(parents=True)
+    source = directory / 'source.py'
+    source.write_text('pass')
+    retained = views.dynamic_root(root, work, 'retained-experiments')
+    logical = retained / call / 'outputs/answer'
+    output = logical if in_place else directory / 'answer'
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(b'42')
+    c.write(record / 'experiment-config.json', dict(execution_interface=dict(result_protocol=experiments.LOCAL_RESULT_PROTOCOL)))
+    c.write(directory / 'accepted.json', dict(script=experiments.proof(source)))
+    c.write(directory / 'completed.json', dict(status='known_success'))
+    descriptor = dict(name='answer', local_path=str(output), size_bytes=2, media_type='text/plain')
+    c.write(directory / 'execution-observation.json', dict(scientific_outputs=[
+        dict(experiments.proof(output), name='answer', descriptor=descriptor)]))
+    row = dict(call_id=call, candidate_id=None, status='known_success', originals=str(directory),
+               mechanism=None, qualification='fixture')
+    monkeypatch.setattr(author_closeout, 'terminal_facts', lambda root, step: dict(scope='fixture', calls=[row]))
+    proof = author_closeout.science_context(root, job, record, permit=dict(step=2))
+    facts['author'] = author_closeout.load_science_context_facts(root, job, proof)
+    flags = mac_codex.prepare(facts, code_mounts=[], executable=Path(sys.executable).resolve(),
+                              options=dict(workspace='workspace-write', web='disabled', network=False))
+    try:
+        config = native_app_server.tomllib.loads('\n'.join(flags[1::2]))
+        rules = config['permissions'][config['default_permissions']]['filesystem']
+        assert rules[str(retained)] == 'read' and rules[str(work / 'work')] == 'write'
+        assert (retained / call / 'source.py').samefile(source)
+        assert logical.samefile(output) and logical.is_symlink() is not in_place
+    finally:
+        mac_input_view.retire(root, work)
+    assert not (retained / call / 'source.py').is_symlink()
+    assert not logical.is_symlink() and output.read_bytes() == b'42' and source.read_text() == 'pass'
+
+
+def test_author_retained_code_export_does_not_admit_other_writable_sources(worker):
+    from scidiscovery.research_loop import author_closeout, experiments
+    facts, _ = worker
+    root, work = facts['root'], facts['work']
+    proof = author_closeout.science_context(root, facts['job'], root / 'native-evidence/002')
+    facts['author'] = author_closeout.load_science_context_facts(root, facts['job'], proof)
+    directory = facts['author']['directory']
+    call = '0001-call'
+    relative = 'work/retained-experiments/' + call + '/code'
+    display = dict(path=(directory / relative).relative_to(root).as_posix())
+    row = dict(item=dict(kind='source', code_version=dict(selection='directory'), display=display),
+               code_identity=(2, call))
+    facts['author']['entries'].append(row)
+    export = root / 'export'
+    export.mkdir()
+    mounts = [(export, work / relative, 2, call)]
+    with mac_input_view.task_view(facts, code_mounts=mounts, options=dict(workspace='workspace-write')) as (_, targets):
+        assert export in targets and (work / relative).samefile(export)
+    mac_input_view.retire(root, work)
+    assert export.is_dir() and not (work / relative).is_symlink()
+    for source, destination in [('work/draft', 'work/draft'),
+                                ('work/retained-experiments/a/outputs/x', 'work/retained-experiments/b/outputs/x')]:
+        display = dict(path=(directory / destination).relative_to(root).as_posix())
+        facts['author']['entries'] = [dict(item=dict(kind='source', display=display), source=work / source)]
+        with pytest.raises(experiments.UnsupportedExecution, match='overlaps'):
+            access_plan.preview(facts, code_mounts=[], workspace='workspace-write')
+
+
 def test_author_uses_only_projected_inputs_without_overwriting_task(worker):
     from pathlib import Path
     from scidiscovery.research_loop import author_closeout, mac_codex, native_app_server

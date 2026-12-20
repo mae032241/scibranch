@@ -76,7 +76,11 @@ def preview(sources, *, code_mounts, workspace):
             continue
         if not entry.source.is_absolute() or '..' in entry.source.parts:
             raise UnsupportedExecution('Expected an absolute input source without traversal')
-        if any(entry.source.is_relative_to(slot) or slot.is_relative_to(entry.source) for slot in slots):
+        # Local outputs already occupy their author display path. The retained
+        # tree is read-only even when the enclosing work slot is writable.
+        in_place = (entry.kind == 'author' and entry.source == entry.destination
+                    and entry.source.is_relative_to(work / 'work/retained-experiments'))
+        if not in_place and any(entry.source.is_relative_to(slot) or slot.is_relative_to(entry.source) for slot in slots):
             raise UnsupportedExecution('Input source overlaps a requested write slot')
         if entry.kind == 'author' and entry.destination == work / 'science-task.json':
             # No overlay mounts on Darwin. Keep the sealed control file intact.

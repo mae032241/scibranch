@@ -78,6 +78,7 @@ def _logical_input(work, path):
         return False
     parts = path.relative_to(work).parts
     return ((len(parts) >= 2 and parts[0] == 'inputs') or
+            (len(parts) >= 4 and parts[:2] == ('work', 'retained-experiments')) or
             (len(parts) >= 5 and parts[:2] == ('work', 'execution-results') and parts[3] == 'outputs'))
 
 
@@ -274,6 +275,10 @@ def prepare(sources, plan, *, context=None):
         if entry.kind == 'wake':
             if not entry.destination.is_relative_to(work / 'work/execution-results'):
                 raise ValueError('Wake binding escaped the live result directory')
+            entries.append(entry)
+            continue
+        if (sources['author'] is not None and entry.kind in {'author', 'code'}
+                and entry.destination.is_relative_to(work / 'work/retained-experiments')):
             entries.append(entry)
             continue
         relative = entry.destination.relative_to(work / 'inputs')
