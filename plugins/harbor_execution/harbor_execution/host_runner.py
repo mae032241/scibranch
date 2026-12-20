@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import math
-import os
 from pathlib import Path
 import signal
 import subprocess
@@ -12,9 +11,9 @@ import time
 from scidiscovery.research_loop import host_clock
 
 if __package__:
-    from .process_guard import atomic_json, host_children, poll_session
+    from .process_guard import atomic_json, host_children, poll_session, session_exited, stop_after_error
 else:
-    from process_guard import atomic_json, host_children, poll_session
+    from process_guard import atomic_json, host_children, poll_session, session_exited, stop_after_error
 
 _STOP = False
 
@@ -45,8 +44,7 @@ def supervise(argv, deadline_epoch, receipt, *, deadline_boottime=None, boot_id=
     try:
         while process is not None:
             children.observe()
-            returncode = poll_session(process)
-            if returncode is not None:
+            if session_exited(process):
                 break
             expired = cutoff is not None and (clock() >= cutoff or (
                 deadline_boottime is None and time.time() >= deadline_epoch))
@@ -56,8 +54,8 @@ def supervise(argv, deadline_epoch, receipt, *, deadline_boottime=None, boot_id=
             time.sleep(.05)
         stop_started = time.monotonic()
         while process is not None and time.monotonic() - stop_started < 8:
-            returncode = poll_session(process)
             number = signal.SIGTERM if time.monotonic() - stop_started < 2 else signal.SIGKILL
+            returncode = poll_session(process, number)
             if children.stop(process, number):
                 cleanup = True
                 break
@@ -66,24 +64,11 @@ def supervise(argv, deadline_epoch, receipt, *, deadline_boottime=None, boot_id=
         reason = "supervisor_error"
         if process is not None:
             try:
-                # As sole waiter we still own the detached leader until reaping.
-                # Do not poll away the group identity on the failure path.
-                if process.returncode is None:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    except PermissionError:
-                        process.kill()
-                    returncode = process.wait(timeout=3)
-                until = time.monotonic() + 3
-                while time.monotonic() < until:
-                    if children.stop(process, signal.SIGKILL):
-                        # A failed observation leaves an unverified interval.
-                        break
-                    time.sleep(.05)
+                stop_after_error(process, children)
             except Exception as cleanup_error:
                 raise error from cleanup_error
+            finally:
+                returncode = process.returncode
         raise
     finally:
         atomic_json(receipt, {"reason": reason, "returncode": returncode,

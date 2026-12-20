@@ -310,7 +310,10 @@ class DockerBackend:
         uptime = float(parts[1])
         if not math.isfinite(uptime) or uptime <= 0:
             raise BackendError("Invalid container uptime")
-        return dict(boot_id=boot, at_boottime=uptime + max(0., cutoff - host_clock.boottime()))
+        remaining = cutoff - host_clock.boottime()
+        if remaining <= 0:
+            raise BackendError("Original execution cutoff reached during container clock sampling")
+        return dict(boot_id=boot, at_boottime=uptime + remaining)
 
     def launch(self, call_id, code_root, entry, arguments, *, deadline_epoch, execution_deadline=None,
                scoped_selection=False, review_probe_candidate=None, extract_probe=False):
@@ -382,7 +385,7 @@ class DockerBackend:
                 request["execution_deadline"] = self._container_deadline(self.config["container_boot_id"], cutoff)
             else:
                 request["execution_deadline"] = dict(boot_id=research["boot_id"], at_boottime=cutoff)
-        elif execution_deadline is not None:
+        elif execution_deadline is not None or "container_boot_id" in self.config:
             raise ValueError("boot-bound dispatch requires the original research clock")
         encoded = json.dumps(request, allow_nan=False, separators=(",", ":"))
         if self.runner_mode == "shell":
@@ -454,6 +457,10 @@ class DockerBackend:
                 if result.returncode:
                     raise BackendError("Docker shell-runner upload failed after the original transfer claim",
                                        returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)
+        # A suspended VM can still show time left on the sampled clock after
+        # uploads. Preserve the transfer claim without sending a late launch.
+        if "container_boot_id" in self.config and host_clock.boottime() >= cutoff:
+            raise BackendError("Original host execution cutoff reached during transfer; launch not sent")
         return self._validate_state(call_id, self._json(self._runner(call_id, "launch")))
 
     def _validate_state(self, call_id, value):

@@ -400,7 +400,8 @@ def test_host_supervisor_uses_boot_deadline_without_epoch_authority(entry, monke
     import importlib
 
     runner = importlib.import_module('harbor_execution.host_runner')
-    monkeypatch.setattr(runner, 'poll_session', lambda child: child.poll())
+    monkeypatch.setattr(runner, 'session_exited', lambda child: child.poll() is not None)
+    monkeypatch.setattr(runner, 'poll_session', lambda child, number: child.poll())
     monkeypatch.setattr(runner.signal, 'signal', lambda *args: None)
     monkeypatch.setattr(runner, 'host_children', lambda: types.SimpleNamespace(
         observe=lambda: None, stop=lambda child, number: True))
@@ -423,7 +424,8 @@ def test_host_supervisor_keeps_term_and_kill_grace_across_suspend(entry, monkeyp
     import importlib
 
     runner = importlib.import_module('harbor_execution.host_runner')
-    monkeypatch.setattr(runner, 'poll_session', lambda child: child.poll())
+    monkeypatch.setattr(runner, 'session_exited', lambda child: child.poll() is not None)
+    monkeypatch.setattr(runner, 'poll_session', lambda child, number: child.poll())
     clocks = dict(boot=10., monotonic=0.)
     signals = []
     monkeypatch.setattr(runner, '_STOP', False)

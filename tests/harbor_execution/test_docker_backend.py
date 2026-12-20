@@ -134,7 +134,7 @@ def test_launch_keeps_earliest_original_dispatch_host_and_research_cutoffs(
 @pytest.mark.parametrize("runner_mode", ["python", "shell"])
 def test_vm_cutoff_charges_clock_transport_and_uses_only_container_boot(tmp_path, monkeypatch, runner_mode):
     monkeypatch.setattr(host_clock, "boot_id", lambda: "host")
-    times = iter([100., 100.25, 101.])
+    times = iter([100., 100.25, 101., 101.99])
     monkeypatch.setattr(host_clock, "boottime", lambda: next(times))
     transport = FakeTransport([{"Id": CONTAINER, "State": {"Running": True}},
         (0, b"vm\n500.50 998.72\n", b""), {"created": True},
@@ -154,6 +154,26 @@ def test_vm_cutoff_charges_clock_transport_and_uses_only_container_boot(tmp_path
     if runner_mode == "shell":
         assert prepare[-1] == "vm"
         assert "execution_deadline_centiseconds=50150" in prepare[-2]
+
+
+@pytest.mark.parametrize("runner_mode", ["python", "shell"])
+@pytest.mark.parametrize("stage", ["sampling", "transfer"])
+def test_vm_pause_past_host_cutoff_never_launches(tmp_path, monkeypatch, runner_mode, stage):
+    monkeypatch.setattr(host_clock, "boot_id", lambda: "host")
+    times = iter([100., 100.25, 102.] if stage == "sampling" else [100., 100.25, 101., 102.])
+    monkeypatch.setattr(host_clock, "boottime", lambda: next(times))
+    transport = FakeTransport([{"Id": CONTAINER, "State": {"Running": True}},
+        (0, b"vm\n500.50 998.72\n", b""), {"created": True},
+        (0, b"", b""), (0, b"", b""), _state()])
+    monkeypatch.setattr(module, "run_bounded", transport)
+    backend = module.DockerBackend(_config(runner_mode=runner_mode, container_boot_id="vm",
+        research_deadline=dict(boot_id="host", at_boottime=120.),
+        collection_deadline=dict(boot_id="host", at_boottime=150.)))
+    with pytest.raises(module.BackendError, match="cutoff reached during .*" + stage):
+        backend.launch("call-1", tmp_path, "entry.py", [], deadline_epoch=time.time() + 30,
+            execution_deadline=dict(boot_id="host", at_boottime=102.))
+    assert len(transport.commands) == (2 if stage == "sampling" else 5)
+    assert not any("launch" in command for command, _ in transport.commands)
 
 
 @pytest.mark.parametrize("sample,reason", [(b"rebooted\n80.00 4.20", "boot changed"),

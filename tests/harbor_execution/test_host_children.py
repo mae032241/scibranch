@@ -107,13 +107,17 @@ def test_reparented_peer_descendants_are_retained_before_signalling(monkeypatch,
     assert tracker.stop(leader, signal.SIGKILL)
 
 
-def test_host_supervisor_fault_stops_group_and_retained_children(tmp_path, monkeypatch):
+@pytest.mark.parametrize('runner', ['host_runner', 'process_guard'])
+@pytest.mark.parametrize('wait_timeout', [False, True])
+def test_host_supervisor_fault_stops_group_and_retained_children(tmp_path, monkeypatch, runner, wait_timeout):
     from harbor_execution import host_runner
     from types import SimpleNamespace
     events = []
     process = SimpleNamespace(pid=42, returncode=None)
     def wait(timeout):
         events.append('wait')
+        if wait_timeout:
+            raise subprocess.TimeoutExpired('unused', timeout)
         process.returncode = -signal.SIGKILL
         return process.returncode
     process.wait = wait
@@ -123,19 +127,74 @@ def test_host_supervisor_fault_stops_group_and_retained_children(tmp_path, monke
         raise RuntimeError('original observation failed')
     def stop(child, number):
         events.append(('peers', number))
-        return child.returncode is not None
-    monkeypatch.setattr(host_runner, 'host_children', lambda: SimpleNamespace(observe=fail, stop=stop))
+        return True
+    supervisor = host_runner if runner == 'host_runner' else process_guard
+    monkeypatch.setattr(supervisor, 'host_children', lambda: SimpleNamespace(observe=fail, stop=stop))
+    if sys.platform == 'darwin':
+        from scidiscovery.research_loop import darwin_process
+        monkeypatch.setattr(darwin_process, 'owns_child', lambda pid: pid == process.pid)
     monkeypatch.setattr(host_runner.signal, 'signal', lambda *args: None)
     monkeypatch.setattr(host_runner.subprocess, 'Popen', lambda *a, **kw: process)
     monkeypatch.setattr(os, 'killpg', lambda pid, number: events.append(('group', pid, number)))
     receipt = tmp_path/'terminal.json'
     with pytest.raises(RuntimeError, match='original observation failed'):
-        host_runner.supervise(['unused'], None, receipt)
+        if runner == 'host_runner':
+            host_runner.supervise(['unused'], None, receipt)
+        else:
+            prompt = tmp_path/'prompt'
+            prompt.write_text('')
+            args = SimpleNamespace(cwd=tmp_path, stdin=prompt, stdout=tmp_path/'out', stderr=tmp_path/'err',
+                meter=None, token_target=None, deadline_epoch=None, receipt=receipt)
+            process.stdout = process.stderr = SimpleNamespace(fileno=lambda: 10)
+            monkeypatch.setattr(os, 'set_blocking', lambda *args: None)
+            monkeypatch.setattr(process_guard.selectors, 'DefaultSelector',
+                lambda: SimpleNamespace(register=lambda *args: None, close=lambda: None))
+            process_guard.supervise(args, ['unused'])
     assert events.index(('group', 42, signal.SIGKILL)) < events.index('wait')
     assert ('peers', signal.SIGKILL) in events
     record = json.loads(receipt.read_text())
-    assert record['reason'] == 'supervisor_error' and record['returncode'] == -signal.SIGKILL
+    assert record['reason'] == 'supervisor_error'
+    assert record['returncode'] == (None if wait_timeout else -signal.SIGKILL)
     assert record['cleanup_confirmed'] is False
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin session ownership')
+def test_exited_leader_pins_group_until_kill_grace(monkeypatch):
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import darwin_process
+    signals = []
+    child = SimpleNamespace(pid=42, returncode=None)
+
+    def wait():
+        child.returncode = 7
+        return child.returncode
+
+    child.wait = wait
+    monkeypatch.setattr(darwin_process, '_child_status', lambda pid: signal.SIGCHLD)
+    monkeypatch.setattr(os, 'killpg', lambda pid, number: signals.append((pid, number)))
+    assert process_guard.session_exited(child)
+    assert process_guard.poll_session(child, signal.SIGTERM) is None
+    assert child.returncode is None and signals == [(42, signal.SIGTERM)]
+    assert process_guard.poll_session(child, signal.SIGKILL) == 7
+    assert process_guard.poll_session(child, signal.SIGTERM) == 7
+    assert signals == [(42, signal.SIGTERM), (42, signal.SIGKILL)]
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin session ownership')
+def test_lost_child_on_error_only_stops_retained_peers(monkeypatch):
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import darwin_process
+    events = []
+    child = SimpleNamespace(pid=42, returncode=None)
+    monkeypatch.setattr(darwin_process, 'owns_child', lambda pid: False)
+    monkeypatch.setattr(os, 'killpg', lambda *args: pytest.fail("lost group authority"))
+
+    def stop(process, number):
+        events.append((process.pid, number))
+        return True
+
+    process_guard.stop_after_error(child, SimpleNamespace(stop=stop))
+    assert events == [(42, signal.SIGKILL)]
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin process ownership')

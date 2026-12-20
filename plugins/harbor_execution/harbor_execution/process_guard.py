@@ -122,11 +122,50 @@ async def stop_transport(process):
         print("Host transport cleanup unconfirmed after kill", file=sys.stderr)
 
 
-def poll_session(process):
-    if sys.platform == 'darwin':
+def session_exited(process):
+    if sys.platform != 'darwin':
+        return process.poll() is not None
+    from scidiscovery.research_loop.darwin_process import _child_status
+    return process.returncode is not None or _child_status(process.pid) == signal.SIGCHLD
+
+
+def poll_session(process, number):
+    if sys.platform != 'darwin':
+        return process.poll()
+    if number == signal.SIGKILL:
         from scidiscovery.research_loop.darwin_process import poll_session as poll
         return poll(process)
-    return process.poll()
+    if process.returncode is not None or not session_exited(process):
+        return process.returncode
+    # WNOWAIT pins the exited leader while residual group members get the
+    # supervisor's normal TERM interval. Never target the group after wait().
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        # A lone zombie can return EPERM. stop() must still prove absence.
+        return process.wait()
+    return None
+
+
+def stop_after_error(process, children):
+    """The sole waiter must try both the owned session and retained peers."""
+    try:
+        if process.returncode is None:
+            if sys.platform == 'darwin':
+                from scidiscovery.research_loop.darwin_process import owns_child
+                if not owns_child(process.pid):
+                    return
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                process.kill()
+            process.wait(timeout=3)
+    finally:
+        until = time.monotonic() + 3
+        while not children.stop(process, signal.SIGKILL) and time.monotonic() < until:
+            time.sleep(.05)
 
 
 class LinuxChildren:
@@ -312,16 +351,16 @@ def supervise(args, argv):
                 selector.register(stream, selectors.EVENT_READ, name)
             while True:
                 children.observe()
-                returncode = poll_session(child)
                 if _STOP:
                     reason = "cancelled"
                 elif args.deadline_epoch is not None and (
                         time.time() >= args.deadline_epoch or time.monotonic() >= cutoff):
                     reason = "deadline"
-                if reason != "exited" or returncode is not None:
+                if reason != "exited" or session_exited(child):
                     if cleanup_started is None:
                         cleanup_started = time.monotonic()
                     number = signal.SIGTERM if time.monotonic() - cleanup_started < 1 else signal.SIGKILL
+                    returncode = poll_session(child, number)
                     if children.stop(child, number) and not selector.get_map():
                         cleanup = True
                         break
@@ -342,26 +381,26 @@ def supervise(args, argv):
                         meter.feed(keep)
                     if len(keep) != len(block):
                         reason = "log_limit"
-    except BaseException:
-        reason = "supervisor_error"
-        raise
-    finally:
         if child is not None and not cleanup:
             until = time.monotonic() + 8
             while time.monotonic() < until:
-                returncode = poll_session(child)
-                try:
-                    stopped = children.stop(child, signal.SIGKILL)
-                except Exception:
-                    reason = "supervisor_error"
-                    if returncode is None:
-                        child.kill()
-                        returncode = child.wait(timeout=3)
-                    break
-                if stopped:
-                    cleanup = reason != "supervisor_error"
+                returncode = poll_session(child, signal.SIGKILL)
+                if children.stop(child, signal.SIGKILL):
+                    cleanup = True
                     break
                 time.sleep(.04)
+    except BaseException as error:
+        reason = "supervisor_error"
+        if child is not None:
+            cleanup = False
+            try:
+                stop_after_error(child, children)
+            except Exception as cleanup_error:
+                raise error from cleanup_error
+            finally:
+                returncode = child.returncode
+        raise
+    finally:
         selector.close()
         for stream in streams.values():
             stream.flush()
