@@ -131,11 +131,11 @@ def _metadata_participant(row, metadata, outcome, intent, process, workspace, in
         raise q.IntegrityError('Authorship compact native identity changed: provider proof') from error
 
 
-def participants(root, job, seal, *, source=None):
+def participants(root, job, seal, *, source=None, historical=False):
     from . import originals
     source = originals.node(root, job['step']) if source is None else source
     if source.inherited:
-        return _inherited_participants(source, job, seal)
+        return _inherited_participants(source, job, seal, historical=historical)
     ref = seal.get('native_authorship')
     if ref is None:
         return dict(complete=False, participants=[], reason='native_identity_unavailable')
@@ -143,7 +143,7 @@ def participants(root, job, seal, *, source=None):
     chain = execution.records(root, job['step'])
     if len(proof['attempts']) != len(chain):
         raise q.IntegrityError('Authorship omits a native attempt or context')
-    found, complete = set(), True
+    found, complete, unisolated = set(), True, False
     from . import continuation
     for number, (row, record) in enumerate(zip(proof['attempts'], chain)):
         if row.get('outcome') is None:
@@ -180,11 +180,20 @@ def participants(root, job, seal, *, source=None):
         if row['participant'] != list(identity) or row['session']['thread_id'] != identity[1]:
             raise q.IntegrityError('Authorship participant identity changed')
         found.add(identity)
+        unisolated |= (outcome.get('shared_inputs') or {}).get('enforcement') == 'mac_pi_host'
     expected = [list(row) for row in sorted(found)]
     if proof['participants'] != expected or proof['complete'] != (complete and bool(chain)):
         raise q.IntegrityError('Authorship completeness differs from its native originals')
+    return _participant_status(proof, expected, unisolated, historical)
+
+
+def _participant_status(proof, expected, unisolated, historical):
+    # Check the sealed inventory as originally recorded before assessing whether
+    # it can establish independence today. Keep known identities for overlap.
+    if unisolated and not historical:
+        return dict(complete=False, participants=expected, reason='native_authorship_unisolated')
     return dict(complete=proof['complete'], participants=expected,
-                reason=None if proof['complete'] else 'native_identity_unavailable')
+        reason=None if proof['complete'] else 'native_identity_unavailable')
 
 
 def _inherited_attempt_inventory(source, proof, seal):
@@ -226,7 +235,7 @@ def _inherited_attempt_inventory(source, proof, seal):
         raise q.IntegrityError('Inherited authorship omitted its terminal attempt')
 
 
-def _inherited_participants(source, job, seal):
+def _inherited_participants(source, job, seal, *, historical=False):
     """Verify retained headers in the original workspace identity, without a home."""
     from . import originals
     ref = seal.get('native_authorship')
@@ -234,7 +243,7 @@ def _inherited_participants(source, job, seal):
         return dict(complete=False, participants=[], reason='native_identity_unavailable')
     proof = c.read(originals.resolve_ref(source, ref))
     _inherited_attempt_inventory(source, proof, seal)
-    found, complete = set(), True
+    found, complete, unisolated = set(), True, False
     first_digest = previous = previous_interruption = None
     for number, row in enumerate(proof['attempts']):
         intent_path = originals.resolve_ref(source, row['intent'])
@@ -281,11 +290,11 @@ def _inherited_participants(source, job, seal):
         if row['participant'] != list(identity) or row['session']['thread_id'] != identity[1]:
             raise q.IntegrityError('Inherited native participant changed')
         found.add(identity)
+        unisolated |= (outcome.get('shared_inputs') or {}).get('enforcement') == 'mac_pi_host'
     expected = [list(row) for row in sorted(found)]
     if proof['participants'] != expected or proof['complete'] != (complete and bool(proof['attempts'])):
         raise q.IntegrityError('Inherited authorship completeness changed')
-    return dict(complete=proof['complete'], participants=expected,
-        reason=None if proof['complete'] else 'native_identity_unavailable')
+    return _participant_status(proof, expected, unisolated, historical)
 
 
 def validate_original(source, job, seal, payload, *, controls_only=False):
@@ -316,9 +325,9 @@ def validate_original(source, job, seal, payload, *, controls_only=False):
         if any(proof.get(key) != value for key, value in expected.items()):
             raise q.IntegrityError('Original formal review changed its frozen subject or verdict')
         return
-    reviewer = _inherited_participants(source, job, seal)
+    reviewer = _inherited_participants(source, job, seal, historical=True)
     host_root = source.storage_root.parents[1] if source.inherited else source.storage_root
-    actual_authors = authors(host_root, subject['producer_step'], source=producer)
+    actual_authors = authors(host_root, subject['producer_step'], source=producer, historical=True)
     independent = review_rules.independence(
         [tuple(row) for row in actual_authors['participants']], [tuple(row) for row in reviewer['participants']],
         authors_complete=actual_authors['complete'], reviewers_complete=reviewer['complete'])
@@ -331,21 +340,47 @@ def validate_original(source, job, seal, payload, *, controls_only=False):
         raise q.IntegrityError('Original formal review changed its subject, authors, or verdict')
 
 
-def authors(root, step, active=None, memo=None, *, source=None):
+def _author_source(owner, sources):
+    """Use the supplied exact producer, including its original instance."""
+    if sources is not None:
+        for facts in sources:
+            if facts['owner'] == owner:
+                return facts
+    facts = dict(owner=owner)
+    if sources is not None:
+        sources.append(facts)
+    return facts
+
+
+def authors(root, step, active=None, memo=None, *, source=None, historical=False, accepted_sources=None):
     """Trace exact implementations and W continuation/consultation contributors."""
     active, memo = set() if active is None else active, {} if memo is None else memo
     from . import originals
     owner = originals.node(root, step) if source is None else originals.at_step(source, step)
-    key = (originals.identity_key(owner.origin_identity), step)
+    key = (originals.identity_key(owner.origin_identity), step, historical)
     if key in active:
         return dict(complete=False, participants=[], reason='authorship_cycle')
     if key in memo:
         return memo[key]
     context = owner if owner.inherited else None
-    job = handoff_state.material_inputs(originals.context_root(owner), originals.source_job(owner),
-        sources={}, source=owner)
-    seal = c.read(originals.source_record(owner, 'result-identity.json'))
-    own = participants(root, job, seal, source=owner)
+    facts = _author_source(owner, accepted_sources)
+    if 'job' not in facts:
+        facts['job'] = originals.source_job(owner)
+    if 'seal' not in facts:
+        facts['seal'] = c.read(originals.source_record(owner, 'result-identity.json'))
+    job, seal = facts['job'], facts['seal']
+    own = (participants(root, job, seal, source=owner, historical=True) if historical else
+        participants(root, job, seal, source=owner))
+    # A sealed pass already owns its output and compiler acceptance. Only the
+    # provenance of its Pi identities is ambiguous. Stop at a disqualifying one.
+    if accepted_sources is not None and not own['complete']:
+        return own
+    inputs = {row['owner'].step: row for row in accepted_sources or ()
+        if any(group['list_ref']['origin_identity'] == row['owner'].origin_identity
+            and group['list_ref']['step'] == row['owner'].step for group in job['material_refs'])}
+    job = handoff_state.material_inputs(originals.context_root(owner), job, sources=inputs, source=owner)
+    if accepted_sources is not None:
+        accepted_sources.extend(row for row in inputs.values() if row not in accepted_sources)
     people = {tuple(row) for row in own['participants']}
     complete = own['complete']
     source = seal.get('source_provenance')
@@ -353,7 +388,8 @@ def authors(root, step, active=None, memo=None, *, source=None):
     if source is not None:
         proof = c.read(originals.resolve_ref(owner, source))
         coverage = proof.get('managed_input_coverage')
-        q.validate_outputs(root, job, seal, source=context)
+        if accepted_sources is None:
+            q.validate_outputs(root, job, seal, source=context)
         if coverage is not None:
             complete = complete and all(row['complete'] for row in coverage)
         elif proof.get('missing_reason') is not None:
@@ -368,20 +404,26 @@ def authors(root, step, active=None, memo=None, *, source=None):
             for reference in job.get('direct_originals',job.get('direct_refs',[])):
                 origin=int(Path(reference['path']).parts[2])
                 producer=originals.dependency(owner,origin)
-                parent_job=originals.source_job(producer)
+                parent = _author_source(producer, accepted_sources)
+                if 'job' not in parent:
+                    parent['job'] = originals.source_job(producer)
+                parent_job = parent['job']
                 if (parent_job['role']=='W' or parent_job.get('purpose')=='worker_consultation'):
                     influence.append((origin,producer))
         for origin,producer in influence:
-            contributor=authors(root,origin,{*active,key},memo,source=producer)
+            contributor=authors(root,origin,{*active,key},memo,source=producer,
+                historical=historical, accepted_sources=accepted_sources)
             complete=complete and contributor['complete']
             people.update(tuple(row) for row in contributor['participants'])
         contributions = list(job.get('selected_inputs', []))
         from . import execution_inputs
-        execution_inputs.validate_seal(root, job, seal, source=context)
+        if accepted_sources is None:
+            execution_inputs.validate_seal(root, job, seal, source=context)
         compiled_originals = []
         for row in seal.get('compiled_implementations', []):
-            compiler = execution_inputs.verify_compilation(root, row['compiler'], material=row['material'],
-                client_binding=row.get('client_binding'), source=context, controls_only=True)
+            compiler = (q._read(root, row['compiler'], source=context) if accepted_sources is not None else
+                execution_inputs.verify_compilation(root, row['compiler'], material=row['material'],
+                    client_binding=row.get('client_binding'), source=context, controls_only=True))
             compiled_originals.extend(item['original'] for item in compiler['inputs'])
             if compiler.get('author_input') is not None:
                 compiled_originals.append(compiler['author_input'])
@@ -392,7 +434,7 @@ def authors(root, step, active=None, memo=None, *, source=None):
                 declared = execution_inputs.managed_source_contributions(root, job,
                     q._read(root, value['accepted_ref'], source=context), source=context)
                 contributions.extend(declared['contributions'])
-        if originals.source_settings(owner).get('history_observer') is not None:
+        if originals.source_settings_for_job(owner, job=facts['job']).get('history_observer') is not None:
             from . import history
             observation = (history.validate_observation_original(owner, job, seal) if context is not None
                 else history.read_observation(root, job, seal))
@@ -402,19 +444,38 @@ def authors(root, step, active=None, memo=None, *, source=None):
                 contributions.extend(declared['contributions'])
         for original in compiled_originals:
             producer = originals.dependency(owner, original['producer_step'], seal_ref=original['producer_seal'])
-            origin_seal = c.read(originals.resolve_ref(producer, original['producer_seal']))
-            contributions.append(dict(origin_step=original['producer_step'],
-                origin_result_ref=origin_seal['result_ref'], material=execution_inputs.resolve_native_original(
-                    root, original, compiler_job=job, source=context, controls_only=True), producer_seal=original['producer_seal']))
+            parent = _author_source(producer, accepted_sources)
+            if 'seal' not in parent:
+                parent['seal'] = c.read(originals.resolve_ref(producer, original['producer_seal']))
+            origin_seal = parent['seal']
+            if accepted_sources is not None:
+                # The accepted compiler already bound this input. Follow its exact
+                # owner without asking the live compiler to reopen producer seals.
+                matches = [row for row in execution_inputs._bound(job) if row['path'] == original['material_path']]
+                if (original['instance_id'] != producer.origin_identity['goal_id']
+                        or original['producer_seal']['path'] != f'native-evidence/{producer.step:03d}/result-identity.json'
+                        or not matches or any(row != matches[0] for row in matches)
+                        or matches[0]['size_bytes'] != original['size_bytes']):
+                    raise q.IntegrityError('Compiled author input differs from its exact producer')
+                material = matches[0]
+            else:
+                material = execution_inputs.resolve_native_original(
+                    root, original, compiler_job=job, source=context, controls_only=True)
+            contributions.append(dict(origin_step=original['producer_step'], origin_result_ref=origin_seal['result_ref'],
+                material=material, producer_seal=original['producer_seal']))
         for selected in contributions:
             origin = selected['origin_step']
             producer = originals.dependency(owner, origin,
                 seal_ref=selected.get('producer_seal'))
-            origin_seal = c.read(originals.source_record(producer, 'result-identity.json'))
+            parent = _author_source(producer, accepted_sources)
+            if 'seal' not in parent:
+                parent['seal'] = c.read(originals.source_record(producer, 'result-identity.json'))
+            origin_seal = parent['seal']
             if (not any({key: value for key, value in row.items() if key != 'file_stat'} == selected['material']
                     for row in origin_seal['materials']) or selected['origin_result_ref'] != origin_seal['result_ref']):
                 raise q.IntegrityError('Declared author contribution differs from its exact producer')
-            contributor = authors(root, origin, {*active, key}, memo, source=producer)
+            contributor = authors(root, origin, {*active, key}, memo, source=producer,
+                historical=historical, accepted_sources=accepted_sources)
             complete = complete and contributor['complete']
             people.update(tuple(row) for row in contributor['participants'])
     value = dict(complete=complete, participants=[list(row) for row in sorted(people)],
@@ -790,17 +851,17 @@ def public(root, job):
         final_response=list(schema()['properties']), outputs='artifacts/')
 
 
-def _qualification(root, job, payload, seal):
+def _qualification(root, job, payload, seal, *, historical=False):
     context, request = _request_original(root, job['formal_review'])
     subject = request['subject']
     producer, _ = _seal_original(root, subject['producer_step'], subject['producer_seal'], context)
     if job.get('fork_source'):
         subject = dict(subject, producer_seal=dict(subject['producer_seal'], origin_identity=producer.origin_identity))
-    current_authors = authors(root, subject['producer_step'], source=producer)
+    current_authors = authors(root, subject['producer_step'], source=producer, historical=historical)
     input_binding(root, job['formal_review'])
     if request['authors'] != current_authors:
         raise q.IntegrityError('Formal review contract or subject authors changed')
-    reviewer = participants(root, job, seal)
+    reviewer = participants(root, job, seal, historical=historical)
     independent = review_rules.independence(
         [tuple(row) for row in current_authors['participants']], [tuple(row) for row in reviewer['participants']],
         authors_complete=current_authors['complete'], reviewers_complete=reviewer['complete'])
@@ -819,12 +880,12 @@ def seal_review(root, job, payload, seal):
 def validate_seal(root, job, payload, seal):
     if job.get('formal_review_version')==1 and 'native_authorship' not in seal:
         raise q.IntegrityError('Sealed task lost its native authorship original')
-    if 'native_authorship' in seal:
-        participants(root, job, seal)
     if job.get('formal_review'):
         ref = seal.get('formal_review')
-        if ref is None or q._read(root, ref) != _qualification(root, job, payload, seal):
+        if ref is None or q._read(root, ref) != _qualification(root, job, payload, seal, historical=True):
             raise q.IntegrityError('Formal review qualification differs from its sealed originals')
+    elif 'native_authorship' in seal:
+        participants(root, job, seal)
 
 
 def return_route(root, job, parents):
@@ -929,6 +990,21 @@ def receipt_facts(root, receipt, *, proof, owner, base, sources, requests):
         bound_receipt.setdefault('origin_identity', context.origin_identity)
     else:
         bound_receipt = seal.get('formal_review')
+    # Older Pi passes record only the session name, which was shared by the
+    # mounted and unisolated providers. Resolve their scope at this read boundary.
+    if proof.get('version') == 1 and proof['status'] == 'passed':
+        if any(kind == 'pi_native_session' for kind, _ in proof['reviewer']['participants']):
+            if participants(root, job, seal, source=context) != proof['reviewer']:
+                raise q.IntegrityError('Pi reviewer lacks a complete native authorship proof')
+        if any(kind == 'pi_native_session' for kind, _ in proof['authors']['participants']):
+            subject = proof['subject']
+            step = subject['producer_step']
+            producer = (originals.dependency(context, step, seal_ref=subject['producer_seal'])
+                if context.inherited else _reference_owner(root, step, subject['producer_seal'],
+                    base=base, owners=owners))
+            if authors(root, step, source=producer, memo=retained.setdefault('authors', {}),
+                    accepted_sources=sources) != proof['authors']:
+                raise q.IntegrityError('Pi subject lacks a complete native authorship proof')
     producer_origin = _receipt_subject_origin(root, receipt, proof,
         base=base, context=context, owners=[*owners, context])
     return dict(proof=proof, request=retained['value'], bound_receipt=bound_receipt,

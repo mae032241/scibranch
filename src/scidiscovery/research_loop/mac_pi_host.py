@@ -24,7 +24,7 @@ def load_facts(root, job, work, *, policy, native_home, native_argv, context, se
                source_facts, observation=None, tools_extension=None):
     """Qualify closed Pi resources before publishing registered task inputs."""
     import sys
-    from . import mac_input_view, pi_backend, pi_observation, pi_tools, pi_transport
+    from . import mac_input_view, pi_backend, pi_observation, pi_tools, pi_transport, shared_input_views
     from .backends import _verify_budget_helper, role_settings
     from .pi_sessions import session_path
 
@@ -62,6 +62,15 @@ def load_facts(root, job, work, *, policy, native_home, native_argv, context, se
         raise namespace._unsupported('selected launcher unavailable')
     launcher = namespace._ordinary(Path(entry).resolve(strict=True), directory=False)
     resources, bundles = namespace.selected_resources(root, job, work, policy, agent, home)
+    if job.get('project') is not None:
+        namespace.project_boundary(job['project'], root=root, work=work,
+            protected=[home, agent, launcher, Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(), *bundles])
+    inventory = shared_input_views._Inventory(context)
+    inventory.reject_links = inventory.observe_links = True
+    for bundle in bundles:
+        for path, _ in inventory.walk(bundle):
+            if inventory.link_facts[path] > 1:
+                raise namespace._unsupported('selected Skill has an unqualified hard link')
     sources = {str(path): path for path in (helper, *bundles)}
     with mac_input_view.task_view(source_facts, code_mounts=selected_code, options=options, context=context):
         return dict(enforcement='mac_pi_host', release_view=mac_input_view.retire,

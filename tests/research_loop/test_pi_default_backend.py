@@ -174,7 +174,7 @@ def test_default_normalization_keeps_generic_cadence_and_control_policy_omission
     for key in COMMON_POLICIES:
         assert key not in normalized and key not in original
     assert normalized['search_policy'] is original['search_policy'] is None
-    assert adapter().complete_authorship is True
+    assert adapter().complete_authorship is (sys.platform != 'darwin')
 
 
 @pytest.mark.parametrize('entry', ['normalize', 'prepare', 'controller'])
@@ -231,7 +231,7 @@ def test_common_policy_declarations_are_purely_delegated_not_provider_validated(
     monkeypatch.setattr(subprocess, 'Popen', forbidden)
     pi.Pi.validate_declaration(value)
     backend.validate_preparation(value)
-    assert value == original and backend.complete_authorship is True
+    assert value == original and backend.complete_authorship is (sys.platform != 'darwin')
     assert backend.observation_capability('native_calls')['status'] == 'unsupported'
 
 
@@ -242,7 +242,7 @@ def test_common_formal_and_execution_policies_admit_but_do_not_attest_authorship
     prepared = research_config.prepare(**value, validate_only=True)
     assert prepared['formal_review_policy'] == prepared['execution_authority_policy'] == {'version': 1}
     assert prepared['experiment_mode'] == 'external'
-    assert prepared['native_capabilities']['complete_native_authorship'] is True
+    assert prepared['native_capabilities']['complete_native_authorship'] is (sys.platform != 'darwin')
     assert not value['root'].exists()
     value['formal_review_policy'] = None
     with pytest.raises(ValueError, match='Execution authority requires.*formal review'):
@@ -433,7 +433,7 @@ def test_installed_pi_defaults_use_actual_managed_local_and_current_collector(
         assert prepared['worker_fragment_policy'] == dict(context='same_session', max_context_windows=1, context_handoff_version=2)
         assert prepared['node_budget_policy'] == {role: dict(max_observed_tokens=10000,
             max_seconds=45) for role in 'HWAE'}
-        assert prepared['native_capabilities']['complete_native_authorship'] is True
+        assert prepared['native_capabilities']['complete_native_authorship'] is (sys.platform != 'darwin')
         for key in COMMON_POLICIES:
             assert key not in prepared
         job = c.build_job(root, 1, 'W', [])

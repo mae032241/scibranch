@@ -167,7 +167,7 @@ def _controlled_transport(value, launch, session, prompt_hash):
                 or tools_source['size_bytes'] <= 0):
             raise ValueError('pi_authorship_transport_incomplete')
     if (set(launch) - {'tools_source'} != {'kind', 'launcher', 'resource_policy', 'resources', 'observer', 'observer_source', 'source_readonly'}
-            or launch.get('kind') != kind or launch.get('source_readonly') is not True
+            or launch.get('kind') != kind or type(launch.get('source_readonly')) is not bool
             or not isinstance(source, dict) or set(source) != {'version', 'path', 'sha256', 'size_bytes'}
             or type(source.get('version')) is not int or source['version'] != 1
             or source.get('path') != observer['extension'] or not _hash(source.get('sha256')) or type(source.get('size_bytes')) is not int
@@ -221,15 +221,15 @@ def _controlled_transport(value, launch, session, prompt_hash):
         raise ValueError('pi_authorship_launch_changed')
 
 
-def _participant(outcome, intent, workspace):
+def _participant(outcome, intent, workspace, *, retained=False):
     """Malformed/unsupported retained facts refuse without IO or private errors."""
     try:
-        return _participant_from_facts(outcome, intent, workspace)
+        return _participant_from_facts(outcome, intent, workspace, retained=retained)
     except (KeyError, TypeError, AttributeError, ValueError, OverflowError, RecursionError) as error:
         raise ValueError('pi_controlled_native_proof_invalid') from error
 
 
-def _participant_from_facts(outcome, intent, workspace):
+def _participant_from_facts(outcome, intent, workspace, *, retained):
     """Validate retained Pi owner facts only, including historical prefixes."""
     from .pi_sessions import validate_resume_binding, validate_session_event
     from .pi_observation import SOURCE
@@ -237,6 +237,16 @@ def _participant_from_facts(outcome, intent, workspace):
     proof = binding.get('controlled')
     session = binding.get('session')
     enforcement = (outcome.get('shared_inputs') or {}).get('enforcement')
+    permissions = outcome.get('native_permissions')
+    # Earlier host receipts recorded source_readonly=True. Verify their original
+    # identity and bytes only on sealed reads. They cannot supply new authorship.
+    if retained and enforcement == 'mac_pi_host':
+        if permissions['enforcement']['workspace'] != enforcement or permissions['effective']['workspace'] != 'host':
+            raise ValueError('pi_authorship_host_binding_changed')
+    elif (enforcement != 'kernel_readonly_mounts'
+            or (permissions is not None and permissions['enforcement']['workspace']
+                not in {'host_readonly_mounts', 'host_workspace_mounts_with_readonly_originals'})):
+        raise ValueError('pi_authorship_mount_binding_changed')
     if (binding.get('backend') != 'pi' or binding.get('participant_scope') != PARTICIPANT_SCOPE
             or not isinstance(proof, dict) or set(proof) != {'version', 'kind', 'capability', 'session',
                 'launch', 'transport', 'persisted', 'prefix_verified', 'intent_sha256', 'outcome_sha256', 'process'}
@@ -244,6 +254,7 @@ def _participant_from_facts(outcome, intent, workspace):
             or proof.get('kind') != PARTICIPANT_PROOF or proof.get('capability') != PARTICIPANT_SCOPE
             or not isinstance(proof.get('launch'), dict)
             or proof['launch'].get('kind') != 'pi_cli_closed_resources_v1'
+            or proof['launch'].get('source_readonly') is not True
             or not isinstance(session, dict) or proof.get('session') != session
             or binding.get('path') != session.get('path') or binding.get('home') != session.get('home')
             or binding.get('session_id') != outcome.get('thread_id')
@@ -259,10 +270,7 @@ def _participant_from_facts(outcome, intent, workspace):
             or outcome.get('native_started') is not True or type(outcome.get('returncode')) is not int
             or outcome['returncode'] != 0 or outcome.get('cleanup') != 'observed_group_cleaned'
             or outcome.get('terminal_observed') is not True or outcome.get('native_failure') is not None
-            or outcome.get('stop_reason') is not None or outcome.get('native_activity_observed') is not True
-            or enforcement not in {'kernel_readonly_mounts', 'mac_pi_seatbelt', 'mac_pi_host'}
-            or (enforcement != 'kernel_readonly_mounts'
-                and outcome.get('native_permissions', {}).get('enforcement', {}).get('workspace') != enforcement)):
+            or outcome.get('stop_reason') is not None or outcome.get('native_activity_observed') is not True):
         raise ValueError('pi_authorship_owner_binding_changed')
     validate_resume_binding(session, workspace, session['home'])  # lexical/original only; NOT live EOF
     validate_header(session.get('header'), session['thread_id'], workspace)
@@ -926,6 +934,8 @@ class Pi(Backend):
 
     @property
     def complete_authorship(self):
+        if self._mac_host:
+            return False
         try: validate_configuration(self.settings.get('native_options'))
         except ValueError: return False
         if self.settings['native_options'].get('resource_mode', 'closed') != 'closed':
@@ -943,6 +953,7 @@ class Pi(Backend):
         if schema_transport not in (None, 'prompt'): raise ValueError('Pi owns prompt response schema transport')
         validate_settings(settings)
         self.settings = settings; self.launcher = list(settings['native_launcher_argv'])
+        self._mac_host = sys.platform == 'darwin'
         self.engine = PiEvents(); self._binding = None; self._profile = None; self._meter = None
         self._args = None; self._session = self._resume_original = None
         self._observation_proof = None
@@ -1121,13 +1132,18 @@ class Pi(Backend):
                 'Observations cover the primary session only. Extension model calls are not completely metered; token receipts are a lower bound, exhaustive native calls and complete authorship are unsupported.',
                 'Native extensions and same-user processes remain trusted; this is not a hostile-worker or confidentiality boundary.']
             result['observation_scope'] = 'primary_session'
-        if getattr(self, '_mac_host', False):
+        if self._mac_host:
             result['enforcement']['workspace'] = 'mac_pi_host'
             result['effective']['workspace'] = 'host'
+            result['observation_scope'] = 'primary_session'
             result['limitations'] = [
-                'Trusted macOS host process. Workspace paths and read-only inputs are conventions only.',
-                'Tools can read and modify files accessible to the user, including credentials and other tasks.',
-                'Network is unrestricted. Only the primary Pi session is metered.']
+                'Trusted macOS host process with no OS-level filesystem or network isolation. Read-only access is a task convention.',
+                'Tools can modify linked originals, observer sources and other files accessible to the user, including credentials and other tasks.',
+                'Network is unrestricted, including bash. Offline resource loading leaves provider and tool requests enabled.',
+                'Pi uses its original agent directory. API keys, proxies and CA overrides from the controller environment are not forwarded.',
+                'Only the primary Pi session is metered. Complete native authorship is unsupported.']
+            if configured:
+                result['limitations'].append('Trusted configured extensions can make independent calls or start subagents. Their usage may be unmetered.')
         return result
     def launcher_contract(self, launcher, *, retained):
         validate_launcher(launcher)
@@ -1376,7 +1392,8 @@ class Pi(Backend):
                 else 'pi_cli_configured_extensions_v1'),
                 launcher=str(view_facts['launcher']), resource_policy=copy.deepcopy(view_facts['resource_policy']),
                 resources=[dict(row) for row in view_facts['resources']],
-                observer=dict(self._observation_proof), observer_source=dict(self._observer_source), source_readonly=True,
+                observer=dict(self._observation_proof), observer_source=dict(self._observer_source),
+                source_readonly=not self._mac_host,
                 **(dict(tools_source=dict(self._tools_source)) if self._tools_source is not None else {}))
         self._notice_writable = not view_facts.get('readonly', True) and self._observer_staged
         channel = dict(status='unavailable', reason='not_preflighted' if self._notice_writable else 'helper_unavailable')
@@ -1451,7 +1468,7 @@ class Pi(Backend):
 
     @staticmethod
     def validate_participant_proof(row, metadata, outcome, intent, workspace):
-        identity = _participant(outcome, intent, workspace)
+        identity = _participant(outcome, intent, workspace, retained=True)
         binding = outcome['native_identity']
         expected = dict(binding['session'], controlled=binding['controlled'])
         if metadata.get('session') != expected or row.get('session') != expected:

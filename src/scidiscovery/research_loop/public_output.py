@@ -92,6 +92,23 @@ def event(value, clean):
     return None
 
 
+def _native_settings(settings, declared):
+    """Project frozen declarations within the current backend's capabilities."""
+    backend = backends.selected(settings)
+    value = dict(native_permissions=backend.permissions(settings))
+    options = declared.get('native_options')
+    if isinstance(options, dict):
+        value['native_options'] = backend.public_options(options)
+    capabilities = declared.get('native_capabilities')
+    if isinstance(capabilities, dict):
+        public = {key: capabilities[key] for key in
+            ('response_schema_transport', 'session_resume', 'complete_native_authorship') if key in capabilities}
+        if public.get('complete_native_authorship') is True:
+            public['complete_native_authorship'] = backend.complete_authorship
+        value['native_capabilities'] = public
+    return value
+
+
 def settings_view(settings):
     """Actual frozen effective settings with host bindings omitted, never defaults."""
     keys = ('handoff_protocol', 'native_backend', 'model', 'reasoning_effort', 'service_tier',
@@ -103,9 +120,7 @@ def settings_view(settings):
         value['role_profiles'] = {
             role: {k: v for k, v in row.items() if k not in {'launcher', 'native'}} if isinstance(row, dict) else row
             for role, row in value['role_profiles'].items()}
-    options = value.get('native_options')
-    if isinstance(options, dict):
-        value['native_options'] = backends.selected(settings).public_options(options)
+    value.update(_native_settings(settings, settings))
     if isinstance(settings.get('role_backends'), dict):
         public_roles = {}
         for role, cfg in settings['role_backends'].items():
@@ -113,22 +128,11 @@ def settings_view(settings):
                 continue
             scoped = backends.role_settings(settings, role)
             entry = dict(native_backend=cfg.get('native_backend', backends.DEFAULT_BACKEND),
-                native_permissions=backends.permission_summary(scoped))
-            if isinstance(cfg.get('native_options'), dict):
-                entry['native_options'] = backends.selected(scoped).public_options(cfg['native_options'])
-            role_caps = cfg.get('native_capabilities')
-            if isinstance(role_caps, dict):
-                entry['native_capabilities'] = {k: role_caps[k] for k in
-                    ('response_schema_transport', 'session_resume', 'complete_native_authorship') if k in role_caps}
+                **_native_settings(scoped, cfg))
             public_roles[role] = entry
         if public_roles:
             value['role_backends'] = public_roles
     value['ui'] = {key: item for key, item in settings.get('ui', {}).items() if key in {'port', 'open_browser'}}
     value['ui']['approval_secret_source_configured'] = bool(settings.get('ui', {}).get('approval_secret_file'))
-    value['native_permissions'] = backends.permission_summary(settings)
-    capabilities = settings.get('native_capabilities')
-    if isinstance(capabilities, dict):
-        value['native_capabilities'] = {key: capabilities[key] for key in
-            ('response_schema_transport', 'session_resume', 'complete_native_authorship') if key in capabilities}
     value['source'] = 'frozen_instance'
     return value

@@ -95,7 +95,7 @@ def test_selected_skill_declarations_use_shared_catalog_and_v3_binding_purely(tm
     backend.project_skills(tmp_path, value, job)
     assert backend.skill_loading_contract(['pi']) == dict(kind='pi_explicit_skills', version=1)
     assert skill_supply.selected_paths(value, job) == {'alpha': source / 'alpha'}
-    assert value == before and backend.complete_authorship
+    assert value == before and backend.complete_authorship is (sys.platform != 'darwin')
     changed = copy.deepcopy(job); changed['skill_binding']['items'] = ['beta']
     with pytest.raises(ValueError, match='Skill binding changed'):
         backend.project_skills(tmp_path, value, changed)
@@ -216,6 +216,7 @@ def test_empty_selection_rejects_native_autoloaded_command():
 
 
 def test_resource_argv_and_mount_consumers_are_pure_exact_and_do_not_change_native_auth(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, 'platform', 'linux')
     backend = adapter(); home = tmp_path / 'home'; work = tmp_path / 'instance/project/nodes/001'
     backend.bind_attempt(home, work)
     args = backend.launch(PROFILE, work, None, None, 'Original role')
@@ -242,7 +243,7 @@ def test_resource_argv_and_mount_consumers_are_pure_exact_and_do_not_change_nati
     env = dict(HOME='/original/home', PI_CODING_AGENT_DIR='/original/agent')
     backend.apply_home(env, home, isolated=True)
     assert env == dict(HOME='/original/home', PI_CODING_AGENT_DIR='/original/agent')
-    assert backend.complete_authorship
+    assert backend.complete_authorship is True
 
 
 @pytest.mark.parametrize('flag', ['--skill', '--extension', '--system-prompt', '--no-offline'])

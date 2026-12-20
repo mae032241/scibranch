@@ -60,7 +60,7 @@ def test_ordinary_roles_and_owner_response_schemas_use_one_pi_request(tmp_path, 
         formal_review=formal, response_schema=schema).decode()
     assert request.count(prompt) == 1
     assert request.count(json.dumps(schema, separators=(',', ':'))) == 1
-    assert backend.complete_authorship is True and backend.authorship_scope({}) is False
+    assert backend.complete_authorship is (sys.platform != 'darwin') and backend.authorship_scope({}) is False
     with pytest.raises(ValueError):
         backend.request(prompt, profile=dict(PROFILE, model='fixture/other'), work=work,
             schema=None, response_schema=schema)
@@ -135,7 +135,7 @@ def test_pi_request_keeps_delivery_schema_and_remaining_shared_budget(
     for value in (schema, status, remaining):
         assert request.count(json.dumps(value, ensure_ascii=False, separators=(',', ':'))) == 1
     assert (job, status, remaining) == originals
-    assert backend.complete_authorship is True
+    assert backend.complete_authorship is (sys.platform != 'darwin')
 
 
 @pytest.mark.parametrize('workspace', ['read-only', 'workspace-write'])
@@ -231,7 +231,7 @@ def failed_controlled_exit(tmp_path, *, diagnostic='fetch failed'):
     policy = pi_transport.resource_policy()
     argv = [*args[4:], '--extension', proof['extension']]
     backend._launch_evidence = dict(kind='pi_cli_closed_resources_v1', launcher=argv[0],
-        resource_policy=policy, resources=[], observer=dict(proof), source_readonly=True,
+        resource_policy=policy, resources=[], observer=dict(proof), source_readonly=sys.platform != 'darwin',
         observer_source=dict(version=1, path=proof['extension'], sha256='a'*64, size_bytes=1))
     backend.event(dict(type='session', version=3, id='exact-session', timestamp=STAMP, cwd=str(work)))
     failure = backend.event(dict(type='message_end', message=dict(message(reason='error'),
@@ -254,8 +254,10 @@ def failed_controlled_exit(tmp_path, *, diagnostic='fetch failed'):
 
 @pytest.mark.parametrize('diagnostic,category', [('fetch failed', 'temporary'),
     ('401: {"type":"invalid_api_key"}', 'permanent'), ('unqualified native diagnostic', 'unknown')])
+@pytest.mark.parametrize('platform', ['darwin', 'linux'])
 def test_settled_failed_controlled_exit_keeps_failure_without_completion_or_authorship(
-        tmp_path, monkeypatch, diagnostic, category):
+        tmp_path, monkeypatch, diagnostic, category, platform):
+    monkeypatch.setattr(sys, 'platform', platform)
     backend, meter, receipt, failure = failed_controlled_exit(tmp_path, diagnostic=diagnostic)
     original = copy.deepcopy(receipt)
     def forbidden(*args, **kwargs): pytest.fail('Lifecycle consumer reacquired originals or launched work')
@@ -1187,8 +1189,8 @@ def test_installed_pi_output_repair_resumes_actual_session_append_only_and_bills
     prepared = c.read(root/'settings.json')
     assert {key: prepared['resume_policy'][key] for key in RESUME} == RESUME
     assert prepared['native_capabilities']['native_launcher_contract'] is None
-    assert prepared['native_capabilities']['complete_native_authorship'] is True
-    assert pi.DEFAULT_RESUME_POLICY['output_only'] is True and adapter().complete_authorship is True
+    assert prepared['native_capabilities']['complete_native_authorship'] is (sys.platform != 'darwin')
+    assert pi.DEFAULT_RESUME_POLICY['output_only'] is True and adapter().complete_authorship is (sys.platform != 'darwin')
     assert (first/'result-identity.json').is_file()
     c.validate(work)
     for original_path, body in originals.items():assert original_path.read_bytes() == body

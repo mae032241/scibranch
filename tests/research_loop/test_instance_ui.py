@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 import html
 import re
+import sys
 import threading
 from urllib.parse import quote, urlencode
 
@@ -1387,6 +1388,28 @@ def test_configuration_displays_requested_and_effective_permission_limits(tmp_pa
         assert '"session_resume": false' in page and '"complete_native_authorship": false' in page
     assert '"native_capabilities"' in page and '"session_resume"' in page
     assert 'operator.key' not in page and 'native_launcher_argv' not in page
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='macOS Pi host permissions')
+def test_configuration_discloses_pi_host_permissions(tmp_path, monkeypatch):
+    public = tmp_path / 'public'
+    public.mkdir()
+    objective = public / 'objective.md'
+    objective.write_text('Display requested and effective Pi access.')
+    root = tmp_path / 'instance'
+    agent = tmp_path / 'agent'
+    agent.mkdir()
+    monkeypatch.setenv('PI_CODING_AGENT_DIR', str(agent))
+    controller.prepare(root, objective, public, ['pi'], native_backend='pi',
+        native_options=dict(workspace='read-only', network=True, web='disabled', subagents=False, resource_mode='closed'),
+        max_tokens=100, max_seconds=10, max_steps=2, model='openai/gpt-5.4', reasoning_effort='low', service_tier=None,
+        experiment_mode='external', search_policy=None)
+    key = tmp_path / 'operator.key'
+    key.write_bytes(b'fixture-key-for-browser-only-32bytes')
+    key.chmod(0o600)
+    ui, cookie = session(root, key)
+    page = ui.get('/configuration', host=ui.host, cookie=cookie)[1].decode()
+    assert '<td>只读文件</td><td>宿主用户权限</td><td>宿主直连，无系统隔离</td>' in page
 
 
 def test_configuration_reads_audited_budget_without_rewriting_frozen_settings(tmp_path):

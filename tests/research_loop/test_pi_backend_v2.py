@@ -91,8 +91,10 @@ def test_configuration_permission_projection_is_pure_and_explicit(monkeypatch):
     monkeypatch.setattr(Path, 'resolve', forbidden)
     monkeypatch.setattr(os, 'open', forbidden)
     value = backends.configuration('pi', ['pi'], dict(OPTIONS))
-    assert value['native_permissions']['effective'] == OPTIONS
-    assert value['native_permissions']['enforcement']['workspace'] == 'host_readonly_mounts'
+    assert value['native_permissions']['requested'] == OPTIONS
+    host = sys.platform == 'darwin'
+    assert value['native_permissions']['effective'] == (dict(OPTIONS, workspace='host') if host else OPTIONS)
+    assert value['native_permissions']['enforcement']['workspace'] == ('mac_pi_host' if host else 'host_readonly_mounts')
     assert value['native_permissions']['enforcement']['network'] == 'unrestricted'
     assert adapter().supports_resume
     for fact in ('context', 'compactions'):
@@ -345,7 +347,7 @@ def test_direct_prepare_real_git_project_accepts_explicit_writable_projection(tm
     assert frozen['project']['base_root']==str(repo)
     assert frozen['project']['editable']==['src']
     assert backends.selected(frozen).project_policy(frozen)['workspace']=='workspace-write'
-    assert frozen['native_capabilities']['complete_native_authorship'] is True
+    assert frozen['native_capabilities']['complete_native_authorship'] is (sys.platform != 'darwin')
     assert (repo/'src/original.txt').read_bytes() == original
 
 

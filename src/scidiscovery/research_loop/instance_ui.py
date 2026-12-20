@@ -870,11 +870,13 @@ class InstanceUI:
             '<div class="table-scroll"><table class="permission-review"><thead><tr><th scope="col">访问项目</th><th scope="col">配置声明</th><th scope="col">后端生效值</th><th scope="col">控制方式</th></tr></thead><tbody>')
         permissions = view.get('native_permissions', {})
         meanings = {'read-only':'只读文件', 'workspace-write':'可写工作目录', 'danger-full-access':'不限制文件访问',
+            'host':'宿主用户权限',
             'disabled':'禁用', 'cached':'仅缓存', 'live':'实时检索', 'unknown':'由启动器控制，框架无法确认', True:'允许', False:'不允许'}
         for key, label in [('workspace', '文件读写'), ('network', '程序联网'), ('web', '网页检索'), ('subagents', '子研究助手')]:
             body += '<tr><th scope="row">' + label + '</th>' + ''.join('<td>' + text(meanings.get(value, value)) + '</td>' for value in (
                 permissions.get('requested', {}).get(key, '未声明'), permissions.get('effective', {}).get(key, 'unknown'),
                 {'hint_only':'仅为启动器提示', 'inherited_native_configuration':'沿用原生配置', 'unrestricted':'不限制',
+                    'mac_pi_host':'宿主直连，无系统隔离',
                     'native_sandbox':'原生访问控制', 'unsupported':'后端不支持此限制', 'native_configuration':'原生配置'}.get(
                     permissions.get('enforcement', {}).get(key), '未声明'))) + '</tr>'
         body += '</tbody></table></div>'
@@ -953,6 +955,7 @@ class InstanceUI:
             permissions = settings_view.get('native_permissions', {})
             task_preview = clean(preview['objective'], limit=len(preview['objective']))
             meanings = {'read-only':'只读文件', 'workspace-write':'可写工作目录', 'danger-full-access':'不限制文件访问',
+                'host':'宿主用户权限（无系统隔离）',
                 'disabled':'禁用', 'cached':'仅缓存', 'live':'实时检索', 'unknown':'由启动器控制，框架无法确认', True:'允许', False:'不允许'}
             def meaning(value):
                 return html.escape(str(meanings.get(value, value)))

@@ -34,7 +34,7 @@ def test_local_declaration_is_explicit_and_keeps_local_default(tmp_path,monkeypa
     backends.provider('pi').validate_declaration(normalized)
     assert normalized['experiment_mode']==mode and value==before
     assert adapter().default_experiment_mode()=='local'
-    assert adapter().complete_authorship is True
+    assert adapter().complete_authorship is (sys.platform != 'darwin')
 
 
 @pytest.mark.parametrize('entry,case',[
