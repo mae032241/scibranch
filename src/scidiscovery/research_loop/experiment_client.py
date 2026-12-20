@@ -142,12 +142,20 @@ def _record_directory_from_facts(root,step,job):
 
 def root_for_configuration(config, *, allow_standalone=False):
     """Resolve only the old or current canonical execution record namespace."""
+    return configuration_task(config, allow_standalone=allow_standalone)[0]
+
+
+def configuration_task(config, *, allow_standalone=False):
+    """Return the original task used to accept the execution namespace."""
+    from . import contracts as c
     from .experiments import IntegrityError
     root=_configuration_root(config,allow_standalone=allow_standalone)
-    if root is None:return None
-    if Path(config['record_dir']) != record_directory(root, config['scope']['step']):
+    if root is None:return None, None
+    step = config['scope']['step']
+    job = c.read(c.regular(root/'jobs'/f'{step:03d}.json'))
+    if Path(config['record_dir']) != _record_directory_from_facts(root, step, job):
         raise IntegrityError('Execution record namespace differs from its frozen scientific task')
-    return root
+    return root, job
 
 
 def _configuration_root(config, *, allow_standalone):
@@ -283,15 +291,18 @@ def _input_rows(job):
 
 def load_client_facts(config):
     """Own one operation's task expansion and exact material locations."""
-    from . import contracts as c, handoff_state
-    root=_configuration_root(config,allow_standalone=True)
+    from . import contracts as c
+    root,job=configuration_task(config,allow_standalone=True)
     if root is None:return client_bindings_from_facts(None,None,None,material_paths={},material_sources={})
     work=c.workspace(root,config['scope']['step'])
+    return expand_client_facts(root, work, job)
+
+
+def expand_client_facts(root, work, job):
+    """Expand current material bindings using the namespace owner's task."""
+    from . import handoff_state
     sources={}
-    job=c.read_job(root/'jobs'/f'{config["scope"]["step"]:03d}.json',sources=sources)
-    from .experiments import IntegrityError
-    if Path(config['record_dir'])!=_record_directory_from_facts(root,config['scope']['step'],job):
-        raise IntegrityError('Execution record namespace differs from its frozen scientific task')
+    job=handoff_state.material_inputs(root,job,sources=sources)
     paths=handoff_state.material_paths(root,job,sources=sources)
     return client_bindings_from_facts(root,work,job,material_paths=paths,material_sources=sources)
 

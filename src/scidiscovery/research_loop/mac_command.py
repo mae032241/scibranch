@@ -137,7 +137,7 @@ def command_facts(launcher, options, sources, args, *, output, code_mounts, cont
         return dict(enforcement='mac_command', prefix=prefix, release_view=mac_input_view.retire)
 
 
-def _snapshot_files(config, runtime, run, files):
+def _snapshot_files(config, runtime, run, files, *, facts):
     """Expose only accepted task materials at their original relative names."""
     from . import experiment_client, experiments
     sources = set()
@@ -145,7 +145,7 @@ def _snapshot_files(config, runtime, run, files):
         name = Path(item['name'])
         if name.is_absolute() or '..' in name.parts or not name.parts or name.parts[0] == 'artifacts':
             raise experiments.IntegrityError('Invalid experiment material path')
-        current = experiment_client.input_reference(config, runtime / name)
+        current = experiment_client._observe_input_reference(config, runtime / name, facts=facts)
         if any(current[key] != item.get(key) for key in ('path', 'size_bytes', 'file_stat')):
             raise experiments.IntegrityError('Scientific input differs from its accepted original')
         source = views._exact(item['path'])
@@ -207,8 +207,8 @@ def local_python(config, accepted, command, cwd, *, permissions=None):
         raise UnsupportedExecution('Expected the frozen macOS Python command and working directory')
     frozen = dict(config, execution_interface=accepted['interface'])
     version = accepted.get('code_version')
-    root = (experiments._code_version_binding(frozen, accepted) if version
-            else experiment_client.root_for_configuration(frozen))
+    root, job = (experiments._code_version_facts(frozen, accepted) if version
+                 else experiment_client.configuration_task(frozen))
     step = config['scope']['step']
     work = views._exact(contracts.workspace(root, step))
     if permissions is not None and (accepted.get('native_attempt') != permissions['native_attempt']
@@ -239,7 +239,7 @@ def local_python(config, accepted, command, cwd, *, permissions=None):
         scratch.mkdir(mode=0o700)
         project = None
         if version:
-            project = contracts.read(contracts.regular(root / 'jobs' / f'{step:03d}.json')).get('project')
+            project = job.get('project')
             runtime = views._exact(Path(cwd) if cwd else work)
             if project:
                 if runtime != Path(project['base_root']) or accepted.get('snapshot_files'):
@@ -252,7 +252,8 @@ def local_python(config, accepted, command, cwd, *, permissions=None):
                 raise experiments.IntegrityError('Experiment script differs from the accepted code')
             export = code_versions.materialize(root, step=step, call_id=accepted['call_id'],
                 code_version=version, context=worker_execution_bridge.operation_context())
-            output = (local_experiments.artifact_directory(frozen, accepted['call_id'])
+            output = (local_experiments.artifact_directory_from_facts(frozen, accepted['call_id'],
+                      root=root, work=work, job=job)
                       if runtime != work else work / 'artifacts')
             (view / 'inputs').symlink_to(work / 'inputs')
             if project:
@@ -268,7 +269,12 @@ def local_python(config, accepted, command, cwd, *, permissions=None):
                 code.parent.mkdir(parents=True, exist_ok=True)
                 code.symlink_to(export)
                 script = code / version['entry']
-                read = {export, *_snapshot_files(frozen, runtime, run, accepted.get('snapshot_files', []))}
+                read = {export}
+                if files := accepted.get('snapshot_files'):
+                    if runtime == work:
+                        raise experiments.IntegrityError('Scientific code snapshots require their accepted experiment directory')
+                    facts = experiment_client.expand_client_facts(root, work, job)
+                    read.update(_snapshot_files(frozen, runtime, run, files, facts=facts))
                 (run / 'artifacts').symlink_to(output)
         else:
             run, script, read, output = _retained_script(frozen, accepted, work, command, cwd)

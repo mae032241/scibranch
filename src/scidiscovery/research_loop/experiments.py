@@ -5804,6 +5804,10 @@ def _validate_base_identity(project, value):
 
 
 def _code_version_binding(config, accepted, *, source=None):
+    return _code_version_facts(config, accepted, source=source)[0]
+
+
+def _code_version_facts(config, accepted, *, source=None):
     """Check permanent code metadata without opening code, drafts or exports."""
     from . import code_versions, contracts as c, experiment_client, project_layout
     if source is not None and not source.inherited:source=None
@@ -5820,8 +5824,7 @@ def _code_version_binding(config, accepted, *, source=None):
             and accepted.get('extract_probe') is True and 'review_probe_candidate' not in accepted)):
         raise IntegrityError('Accepted code version requires its exact task configuration')
     if source is None:
-        root=experiment_client.root_for_configuration(config)
-        job=c.read(c.regular(root/'jobs'/f'{config["scope"]["step"]:03d}.json'))
+        root,job=experiment_client.configuration_task(config)
     else:
         from . import originals
         source=originals.at_step(source,config['scope']['step'])
@@ -5852,19 +5855,18 @@ def _code_version_binding(config, accepted, *, source=None):
             or accepted.get('source_script')!=str(c.workspace(root,config['scope']['step'])/logical/entry)
             or any(key in accepted for key in ('entry','source_reference','source_input'))):
         raise IntegrityError('Accepted code version differs from its selected logical source')
-    return root
+    return root, job
 
 
 def verify_scientific_inputs(accepted, *, config=None, context=None):
     """Consume retained code versions and saved data, never current W drafts."""
     items=[*accepted.get('snapshot_files',[])]
     if 'code_version' in accepted:
-        from . import code_versions, contracts as c, project_layout
-        root=_code_version_binding(config,accepted)
+        from . import code_versions, project_layout
+        root,job=_code_version_facts(config,accepted)
         try:
             paths=code_versions.verify(root,step=config['scope']['step'],call_id=accepted['call_id'],
                 code_version=accepted['code_version'],context=context)
-            job=c.read(c.regular(root/'jobs'/f'{config["scope"]["step"]:03d}.json'))
             project_layout.validate_code(job.get('project'),accepted['code_version'],purpose='run',paths=paths)
         except (OSError,ValueError) as error:
             raise IntegrityError('Accepted code version original changed or is unavailable') from error

@@ -124,11 +124,11 @@ def code_metadata(tmp_path, monkeypatch):
         scratch=['build'], outputs=['out'], base_identity=dict(object_format='sha1', commit='a' * 40))
     job = dict(step=2, role='W', project=project)
     c.write(root / 'jobs/002.json', job)
-    monkeypatch.setattr(experiment_client, 'root_for_configuration', lambda *args, **kwargs: root)
     monkeypatch.setattr(project_layout, 'files', lambda *args, **kwargs: pytest.fail('metadata query opened current base'))
     version = dict(version=1, object_format='sha1', commit='b' * 40, tree_path='.',
         selection='directory', entry='src/main.py', logical_root='project')
-    config = dict(scope=dict(role='W', step=2), execution_interface=local_interface())
+    config = dict(scope=dict(role='W', step=2), execution_interface=local_interface(),
+                  record_dir=str(experiment_client.record_directory(root, 2)))
     accepted = dict(scope=config['scope'], call_id='original', code_version=version,
         base_identity=dict(project['base_identity']), source_script=str(c.workspace(root, 2) / 'project/src/main.py'))
     return root, project, job, config, accepted

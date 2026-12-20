@@ -111,12 +111,28 @@ def test_mac_python_uses_frozen_code_and_call_output(local_scene, monkeypatch):
         output = artifact_directory(config, result['call_id'])
         output.mkdir(parents=True)
         body = {key: value for key, value in config.items() if key != 'execution_interface'}
+        # Exercise the same per-material observation for two accepted snapshots.
+        for name in ('first.dat', 'second.dat'):
+            (directory/name).write_text(name)
+            accepted['snapshot_files'].append(dict(e.proof(directory/name), name=name))
+        original_read = c.read
+        job_reads = []
+        def read(path, *args, **kwargs):
+            if path == root/'jobs/002.json':
+                job_reads.append(path)
+            return original_read(path, *args, **kwargs)
+        monkeypatch.setattr(c, 'read', read)
+        e.verify_scientific_inputs(accepted, config=config)
+        assert len(job_reads) == 1
+        job_reads.clear()
         command, cwd, finish_call = mac_command.local_python(body, accepted, accepted['command'], accepted['cwd'])
         try:
+            assert len(job_reads) == 1
             assert command[:2] == ['/usr/bin/env', '-i'] and '/usr/bin/sandbox-exec' in command
             assert command[command.index('-B') - 1] == sys.executable
             assert Path(command[-1]).read_bytes() == original
             assert (Path(cwd) / 'artifacts').samefile(output)
+            assert (Path(cwd)/'second.dat').samefile(directory/'second.dat')
             assert (Path(cwd) / '../../inputs/global/objective.md').is_file()
         finally:
             finish_call(0, True, True)
@@ -214,17 +230,18 @@ def test_mac_alternate_python_uses_selected_runtime(tmp_path):
     assert mac_input_view.managed_executor(mode, policy) is None
 
 
-def test_mac_snapshot_rechecks_material_and_relative_name(tmp_path, monkeypatch):
+def test_mac_snapshot_rechecks_material_and_relative_name(tmp_path):
     from scidiscovery.research_loop import mac_command
-    source = tmp_path / 'data'
+    source = tmp_path / 'nested/value'
+    source.parent.mkdir()
     source.write_text('original')
     item = dict(e.proof(source), name='nested/value')
-    monkeypatch.setattr(experiment_client, 'input_reference', lambda config, path: e.proof(source))
+    facts = dict(root=tmp_path.parent, work=tmp_path, job={})
     run = tmp_path / 'run'
-    assert mac_command._snapshot_files({}, tmp_path, run, [item]) == {source}
+    assert mac_command._snapshot_files({}, tmp_path, run, [item], facts=facts) == {source}
     assert (run / item['name']).samefile(source)
     source.write_text('changed data')
     with pytest.raises(e.IntegrityError):
-        mac_command._snapshot_files({}, tmp_path, run, [item])
+        mac_command._snapshot_files({}, tmp_path, run, [item], facts=facts)
     with pytest.raises(e.IntegrityError):
-        mac_command._snapshot_files({}, tmp_path, run, [dict(item, name='../outside')])
+        mac_command._snapshot_files({}, tmp_path, run, [dict(item, name='../outside')], facts=facts)
