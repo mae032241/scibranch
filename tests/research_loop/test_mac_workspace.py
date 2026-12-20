@@ -1,5 +1,6 @@
 """Real accepted jobs and public indexes, no model calls."""
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -657,6 +658,89 @@ def review_inputs(tmp_path):
     work = c.workspace(root, 4)
     c._validate_inputs(root, work, job)
     return views.load_source_facts(root, job, work)
+
+
+def test_retire_resumes_pruning_only_created_input_directories(tmp_path, monkeypatch):
+    work = tmp_path / 'node'
+    base = work / 'inputs'
+    keep = base / 'existing'
+    keep.mkdir(parents=True)
+    source = tmp_path / 'original'
+    source.write_text('original')
+    nested = base / 'transient/sub'
+    entries = [views.InputBinding(parent / 'data', source, 'material') for parent in (keep, nested)]
+    mac_input_view.prepare_links(tmp_path, work, entries)
+    sync = mac_input_view.fsync_directory
+
+    def interrupt(parent):
+        sync(parent)
+        if parent == nested.parent:
+            raise OSError('interrupted after rmdir')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mac_input_view, 'fsync_directory', interrupt)
+        with pytest.raises(OSError, match='interrupted after rmdir'):
+            mac_input_view.retire(tmp_path, work)
+    assert not nested.exists()
+    mac_input_view.verify_material(tmp_path, work, nested / 'data', source, preparing=True)
+    with pytest.raises(ValueError, match='retired'):
+        mac_input_view.verify_material(tmp_path, work, nested / 'data', source)
+    mac_input_view.retire(tmp_path, work)
+    assert keep.is_dir() and not nested.parent.exists()
+    mac_input_view.prepare_links(tmp_path, work, entries[:1])
+    mac_input_view.retire(tmp_path, work)
+    assert keep.is_dir() and source.read_text() == 'original'
+
+
+def test_retire_keeps_unowned_directories_in_older_registration(tmp_path):
+    work = tmp_path / 'node'
+    work.mkdir()
+    source = tmp_path / 'source'
+    source.write_text('original')
+    parent = work / 'inputs/legacy'
+    entries = [views.InputBinding(parent / 'data', source, 'material')]
+    mac_input_view.prepare_links(tmp_path, work, entries)
+    manifest = views._binding(tmp_path, work).parent / 'mac-inputs/bindings.json'
+    record = c.read(manifest)
+    record.pop('created')
+    c.write(manifest, record)
+    mac_input_view.prepare_links(tmp_path, work, entries)
+    mac_input_view.retire(tmp_path, work)
+    assert parent.is_dir() and not list(parent.iterdir())
+
+
+def test_retire_refuses_replaced_input_directory(tmp_path):
+    work = tmp_path / 'node'
+    work.mkdir()
+    source = tmp_path / 'source'
+    source.write_text('original')
+    parent = work / 'inputs/transient'
+    link = parent / 'selected'
+    mac_input_view.prepare_links(tmp_path, work, [views.InputBinding(link, source, 'material')])
+    parent.rename(tmp_path / 'old')
+    parent.mkdir()
+    (tmp_path / 'old/selected').rename(link)
+    with pytest.raises(ValueError, match='Workspace changed'):
+        mac_input_view.retire(tmp_path, work)
+    assert link.is_symlink()
+
+
+def test_review_code_maps_back_to_work_and_retires_before_narrower_view(review_inputs, tmp_path):
+    root, work = review_inputs['root'], review_inputs['work']
+    target = Path('/task')
+    relative = 'inputs/review/scientific-implementation.json'
+    export = tmp_path / 'selected.json'
+    export.write_text('{}')
+    facts = dict(review_inputs, target=target, review_code=[
+        (2, 'review-export', dict(selection='file'), target / relative, True)])
+    mounts = [(export, target / relative, 2, 'review-export')]
+    options = dict(workspace='workspace-write', web='disabled')
+    with mac_input_view.task_view(facts, code_mounts=mounts, options=options) as (plan, targets):
+        assert plan.history is None and (work / relative).samefile(export)
+    mac_input_view.retire(root, work)
+    with mac_input_view.task_view(review_inputs, code_mounts=[], options=dict(options, workspace='read-only')):
+        assert not (work / 'inputs/review').exists()
+    mac_input_view.retire(root, work)
 
 
 def test_review_only_publishes_selected_inputs(review_inputs):

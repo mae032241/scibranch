@@ -151,6 +151,14 @@ def _check_link(path, identity, source):
         raise ValueError('Registered input link changed')
 
 
+def _created_directories(record, base, directories):
+    # Older registrations cannot establish ownership of any directory.
+    created = set(map(Path, record.get('created', ())))
+    if not created <= directories or any(base not in p.parents or '..' in p.parts for p in created):
+        raise ValueError('Invalid input directory ownership')
+    return created
+
+
 def prepare_links(root, work, entries):
     """Called under the node owner lease, before launching any untrusted process.
 
@@ -168,8 +176,12 @@ def prepare_links(root, work, entries):
     ready = store / 'ready'
     sources = {str(path): [str(source), _source_id(source)] for path, source in leaves.items()}
     if not store.exists():
+        created = []
         for directory in sorted(dirs, key=lambda p: len(p.parts)):
-            views._exact(directory).mkdir(mode=0o700, exist_ok=True)
+            if not views._exact(directory).exists():
+                directory.mkdir(mode=0o700)
+                if base in directory.parents:
+                    created.append(str(directory))
         directories = _inventory(base, leaves, dirs)
         for path, source in leaves.items():
             if source != path and os.path.lexists(path):
@@ -183,7 +195,8 @@ def prepare_links(root, work, entries):
                     staged = stage / str(i)
                     staged.symlink_to(leaves[path])
                     links[str(path)] = _link_id(staged, leaves[path])
-            record = dict(version=2, links=links, workspace=views._identity(work), directories=directories, sources=sources)
+            record = dict(version=2, links=links, workspace=views._identity(work), directories=directories,
+                          created=created, sources=sources)
             atomic_files.publish_bytes(stage / manifest.name, json.dumps(record, sort_keys=True).encode())
             stage.rename(store)
             fsync_directory(store.parent)
@@ -191,6 +204,8 @@ def prepare_links(root, work, entries):
     links = record.get('links', {})
     if set(links) != {str(p) for p, source in leaves.items() if p != source}:
         raise ValueError('Input registration differs from the accepted view')
+    _created_directories(record, base, dirs)
+    record.pop('created', None)
     if record != dict(version=2, links=links, workspace=views._identity(work),
                       directories=_inventory(base, leaves, dirs), sources=sources):
         raise ValueError('Input registration differs from the accepted view')
@@ -350,15 +365,20 @@ def verify_material(root, work, path, original, *, preparing=False, require_regi
         contracts.regular(views._exact(store / 'ready'))
     record = contracts.read(contracts.regular(views._exact(store / 'bindings.json')))
     _check_registered_material(record, work, path, original,
+                               pruning=preparing and retiring,
                                allow_missing=preparing and (retiring or not os.path.lexists(store / 'ready')))
 
 
-def _check_registered_material(record, work, path, original, *, allow_missing):
+def _check_registered_material(record, work, path, original, *, allow_missing, pruning=False):
     if record.get('version') != 2 or record['workspace'] != views._identity(work):
         raise ValueError('Input registration belongs to a different workspace')
     parent = path.parent
     while parent != work:
-        if not parent.is_relative_to(work) or record['directories'].get(str(parent)) != views._identity(parent):
+        if not parent.is_relative_to(work) or str(parent) not in record['directories']:
+            raise ValueError('Logical input parent changed')
+        pruned = (pruning and work / 'inputs' in parent.parents
+                  and str(parent) in record.get('created', ()) and not os.path.lexists(parent))
+        if not pruned and record['directories'][str(parent)] != views._identity(parent):
             raise ValueError('Logical input parent changed')
         parent = parent.parent
     sources = record['sources']
@@ -389,10 +409,11 @@ def retire(root, work):
         raise ValueError('Refusing to retire a different workspace')
     sources = record['sources']
     paths = sorted(map(Path, sources))
+    base = work / 'inputs'
     directories = set(map(Path, record['directories']))
+    created = _created_directories(record, base, directories)
     if (any(not _logical_input(work, p) for p in paths)
-            or any(not p.is_relative_to(work) or '..' in p.parts for p in directories)
-            or record['directories'] != _inventory(work / 'inputs', set(paths), directories)):
+            or any(not p.is_relative_to(work) or '..' in p.parts for p in directories)):
         raise ValueError('Workspace changed before input retirement')
     marker = store / 'retiring'
     started = os.path.lexists(marker)
@@ -400,6 +421,13 @@ def retire(root, work):
         contracts.regular(views._exact(marker))
     else:
         contracts.regular(views._exact(store / 'ready'))
+    observed = _inventory(base, set(paths), directories)
+    expected = record['directories']
+    if started:
+        # A previous retirement may have removed some empty descendants.
+        expected = {p: value for p, value in expected.items() if p in observed or Path(p) not in created}
+    if observed != expected:
+        raise ValueError('Workspace changed before input retirement')
     links = []
     for path in paths:
         target, identity = sources[str(path)]
@@ -417,6 +445,14 @@ def retire(root, work):
         _check_link(path, link_id, source)
         path.unlink()
         fsync_directory(path.parent)
+    for directory in sorted(created, key=lambda p: len(p.parts), reverse=True):
+        if str(directory) not in observed:
+            continue
+        if views._identity(directory) != observed[str(directory)]:
+            raise ValueError('Workspace changed during input retirement')
+        if not any(directory.iterdir()):
+            directory.rmdir()
+            fsync_directory(directory.parent)
     with tempfile.TemporaryDirectory(dir=store.parent) as trash:
         store.rename(Path(trash) / 'retired')
         fsync_directory(store.parent)
@@ -498,7 +534,8 @@ def task_view(sources, *, code_mounts, options, context=None):
         # The controller already validated the frozen subject. Keep the
         # platform projection within its exact materials and compiler export.
         allowed = {work / row['path'] for row in (*job['global_materials'], *job['direct_materials'])}
-        allowed.update(destination for _, _, _, destination, _ in sources['review_code'])
+        allowed.update(work / destination.relative_to(sources['target'])
+                       for _, _, _, destination, _ in sources['review_code'])
         if sources['author'] is not None:
             allowed.add(work / access_plan.AUTHOR_TASK)
         if plan.history is not None or {entry.destination for entry in plan.inputs} != allowed:
