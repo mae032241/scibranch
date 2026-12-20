@@ -878,3 +878,39 @@ def test_custom_command_network_is_opt_in():
         profile = command_prefix(read=set(), write=set(), protected=(), network=enabled)[-1]
         assert ('network-outbound' in profile) is enabled
         assert ('mDNSResponder' in profile) is enabled
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='macOS Protocol launch')
+@pytest.mark.parametrize('resume', [False, True])
+def test_protocol_uses_task_view_and_stdio_without_private_output(scene, tmp_path, resume):
+    from scidiscovery.research_loop import backends
+    from scidiscovery.research_loop.experiments import UnsupportedExecution
+
+    facts, _ = task_inputs(scene, 'H')
+    work, job = facts['work'], facts['job']
+    script = tmp_path/'peer.py'
+    script.touch()
+    settings = dict(native_launcher_argv=[sys.executable, str(script)])
+    backend = backends.Protocol(settings)
+    args = backend.launch()
+    if resume:
+        args.extend(['--resume', 'retained-thread'])
+
+    def acquire(argv):
+        return backend.load_launch_facts(scene, job, work, home=None, args=argv, context=None,
+            selected_code=[], source_facts=facts, policy=settings)
+
+    with pytest.raises(UnsupportedExecution):
+        acquire(['/bin/false'])
+    assert not mac_input_view.registered(scene, work)
+    launch = acquire(args)
+    try:
+        assert launch['enforcement'] == 'mac_command'
+        command = backend.wrap_launch(args, launch)
+        assert command[0] == '/usr/bin/sandbox-exec' and command[-len(args):] == args
+        assert not any('native-evidence' in arg or 'result.pending.json' in arg for arg in command)
+        assert (work/'inputs/global/objective.md').is_file()
+        assert backend.prepare_launch(args, work, 1, {}, launch, None)[0] == command
+    finally:
+        launch['release_view'](scene, work)
+    assert not mac_input_view.registered(scene, work)

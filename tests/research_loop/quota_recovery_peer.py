@@ -52,6 +52,18 @@ def install(monkeypatch=None):
 
 def install_process():
     install()
+    # Pause at the host after the actual peer reports completion. The
+    # scientific command must not need write access to the instance root.
+    def bind_attempt(self, home, work, session=None):
+        event = self.event
+        def observe_event(value):
+            observed = event(value)
+            if observed.get('completed'):
+                (work.parents[2]/'pause.request').write_text('Mechanical peer completed')
+            return observed
+        self.event = observe_event
+
+    backends.Protocol.bind_attempt = bind_attempt
     popen = subprocess.Popen
     peer = str(Path(__file__).resolve())
 

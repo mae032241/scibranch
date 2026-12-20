@@ -70,20 +70,28 @@ def launch_facts(backend, sources, args, *, code_mounts, context):
     """Custom external commands receive one result file and no host login directory."""
     from .backends import _native_options
     options = _native_options(backend.options)
-    job, work = sources['job'], sources['work']
-    if (backend.standard or options['web'] != 'disabled' or options['subagents']
-            or (job.get('skill_binding') or {}).get('items') or args[:len(backend.launcher)] != backend.launcher):
+    if backend.standard:
         raise UnsupportedExecution('Custom commands cannot attest native tools or skills')
     record = sources['native']['record']
     output = views._exact(record / 'result.pending.json')
     start = len(backend.launcher)
     if args[start:start+4] != ['exec', '--json', '--output-last-message', str(output)]:
         raise UnsupportedExecution('Custom command result must belong to this attempt')
-    program = shutil.which(backend.launcher[0])
+    return command_facts(backend.launcher, options, sources, args, output=output,
+                         code_mounts=code_mounts, context=context)
+
+
+def command_facts(launcher, options, sources, args, *, output, code_mounts, context):
+    """Compile workspace grants. Stdio protocols get no private output file."""
+    job, work = sources['job'], sources['work']
+    if (options['web'] != 'disabled' or options['subagents'] or (job.get('skill_binding') or {}).get('items')
+            or args[:len(launcher)] != launcher):
+        raise UnsupportedExecution('Custom commands cannot attest native tools or skills')
+    program = shutil.which(launcher[0])
     if not program:
         raise UnsupportedExecution('Custom command unavailable')
     runtime = {Path(program).resolve(strict=True)}
-    runtime.update(Path(arg).resolve() for arg in backend.launcher[1:] if Path(arg).is_absolute() and Path(arg).is_file())
+    runtime.update(Path(arg).resolve() for arg in launcher[1:] if Path(arg).is_absolute() and Path(arg).is_file())
     if Path(sys.executable).resolve() in runtime or sources['native'].get('experiment_launcher') is not None:
         # Python enumerates the import root before opening its package.
         runtime.update(views.experiment_import_roots())

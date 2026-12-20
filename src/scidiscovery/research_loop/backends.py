@@ -1736,8 +1736,7 @@ class Protocol(Backend):
     def initial_notice(self,namespace_launcher): return dict(status='unavailable',reason='unsupported_backend')
     def stage_notice(self,work): raise ValueError('Native budget notice delivery unsupported')
     def prepare_launch(self,args,work,attempt,env,view_facts,context,*,diagnostic=None):
-        from . import shared_input_views
-        return shared_input_views.wrap_from_facts(view_facts,args),self.initial_notice(None)
+        return self.wrap_launch(args,view_facts),self.initial_notice(None)
     def configure_observation(self,meter,work,attempt,thread,channel,*,required):
         meter.capabilities={fact:self.observation_capability(fact) for fact in ('tokens','context','compactions','native_calls','terminal')}
         if required:
@@ -1815,10 +1814,19 @@ class Protocol(Backend):
     def bind_attempt(self, home, work, session=None): pass
     def load_launch_facts(self, root, job, work, *, home, args, context, selected_code, source_facts, policy):
         from . import shared_input_views
+        if sys.platform == 'darwin':
+            from . import mac_command
+            if not source_facts or (source_facts['root'], source_facts['job'], source_facts['work']) != (root, job, work):
+                raise ValueError('Protocol input declaration belongs to another task')
+            return mac_command.command_facts(self.settings['native_launcher_argv'],
+                self.validate_configuration(self.settings.get('native_options')), source_facts, args,
+                output=None, code_mounts=selected_code, context=context)
         return shared_input_views.load_wrap_facts(root,job,work,context=context,
             selected_code=selected_code,source_facts=source_facts,policy=policy)
     def wrap_launch(self, args, view_facts):
         from . import shared_input_views
+        if view_facts.get('enforcement') == 'mac_command':
+            return [*view_facts['prefix'], *args]
         return shared_input_views.wrap_from_facts(view_facts,args)
     def combine_failures(self, failures, *, completed_before=None):
         from . import native_recovery

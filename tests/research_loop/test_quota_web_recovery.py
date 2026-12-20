@@ -197,10 +197,9 @@ def test_quota_nonempty_foreign_thread_is_explicit_new_context(tmp_path, monkeyp
 LAUNCHER = '''import json,pathlib,sys
 request=json.loads(sys.stdin.read())
 assert request['protocol']=='scidiscovery-agent-v1'
-root=pathlib.Path(ROOT)
-with (root/'mechanical-launches.jsonl').open('a') as stream:
+work=pathlib.Path(request['workspace'])
+with (work/'work/mechanical-launches.jsonl').open('a') as stream:
  stream.write(json.dumps(dict(argv=sys.argv[1:],workspace=request['workspace']))+'\\n')
-(root/'pause.request').write_text('Mechanical peer stops after this exact invocation')
 payload=dict(summary='Mechanical recovery',scientific_result='Offline transport completed.',
  limitations=['No scientific or provider qualification.'],implementation_selection=None,
  search_plan=None,next_action='wait',route_reason='Mechanical fixture complete')
@@ -215,7 +214,7 @@ def web_scene(tmp_path, monkeypatch, *, same_session, seed_receipt=True):
     with monkeypatch.context() as seed:
         peer.install(seed)
         def declared(root, objective, public, launcher, **options):
-            Path(launcher[1]).write_text('ROOT='+repr(str(root))+'\n'+LAUNCHER)
+            Path(launcher[1]).write_text(LAUNCHER)
             return prepare(root, objective, public, launcher, resume_policy=peer.POLICY, **options)
         seed.setattr(controller, 'prepare', declared)
         root, source, queued = refused_scene(tmp_path, seed, same_session=same_session)
@@ -270,6 +269,7 @@ def native_failure_scene(tmp_path,monkeypatch,*,same_session):
 
 def assert_failure_successor(root,source,queued,operation,*,same_session,originals):
     assert operation['status']=='applied',operation.get('error',operation)
+    assert (root/'pause.request').read_text() == 'Mechanical peer completed'
     assert operation['action']['native_intent_ref']==c.record_ref(queued/'native-intent.json')
     assert operation['action']['expected_attempt']==1 and operation['action']['after_interrupt'] is True
     assert operation['action']['new_context'] is not same_session
@@ -285,7 +285,9 @@ def assert_failure_successor(root,source,queued,operation,*,same_session,origina
     result=c.native_outcome(successor)
     assert result['returncode']==0 and result['terminal_observed'] is True
     assert result['cleanup']=='observed_group_cleaned'
-    launches=[json.loads(line) for line in (root/'mechanical-launches.jsonl').read_text().splitlines()]
+    if sys.platform == 'darwin':
+        assert result['shared_inputs']['enforcement'] == 'mac_command'
+    launches=[json.loads(line) for line in (c.workspace(root, 1)/'work/mechanical-launches.jsonl').read_text().splitlines()]
     assert len(launches)==1
     assert launches[0]['argv']==(['--mechanical-resume','retained-original-thread'] if same_session else [])
     assert {path:path.read_bytes() for path in originals}==originals
@@ -369,6 +371,7 @@ def terminal_operation(root, *, timeout=15):
 
 def assert_successor(root, source, queued, operation, *, same_session, originals):
     assert operation['status'] == 'applied', operation.get('error', operation)
+    assert (root/'pause.request').read_text() == 'Mechanical peer completed'
     assert operation['action']['after_interrupt'] is True
     assert operation['action']['new_context'] is not same_session
     assert operation['action']['native_intent_ref'] == c.record_ref(queued/'native-intent.json')
@@ -383,7 +386,9 @@ def assert_successor(root, source, queued, operation, *, same_session, originals
     outcome = c.native_outcome(successor)
     assert outcome['returncode'] == 0 and outcome['terminal_observed'] is True
     assert outcome['cleanup'] == 'observed_group_cleaned'
-    launches = [json.loads(line) for line in (root/'mechanical-launches.jsonl').read_text().splitlines()]
+    if sys.platform == 'darwin':
+        assert outcome['shared_inputs']['enforcement'] == 'mac_command'
+    launches = [json.loads(line) for line in (c.workspace(root, 1)/'work/mechanical-launches.jsonl').read_text().splitlines()]
     assert len(launches) == 1
     assert launches[0]['argv'] == (['--mechanical-resume', 'retained-original-thread'] if same_session else [])
     assert {path: path.read_bytes() for path in originals} == originals
@@ -428,7 +433,7 @@ def test_http_quota_form_reaches_actual_background_resume_owner(
             fields=fields, origin='http://'+url.netloc)[0] == 303
         assert terminal_operation(root)['operation_id'] == operation['operation_id']
         assert len(execution.records(root, 1)) == 3
-        assert len((root/'mechanical-launches.jsonl').read_text().splitlines()) == 1
+        assert len((c.workspace(root, 1)/'work/mechanical-launches.jsonl').read_text().splitlines()) == 1
 
 
 @pytest.mark.process_e2e
@@ -452,7 +457,7 @@ def test_http_cold_quota_recheck_retains_owner_missing_process_receipt_refusal(t
         assert operation['result']['reason'] == 'operator_resume_quota_stop_process_receipt_missing'
         assert operation['action']['native_intent_ref'] == c.record_ref(queued/'native-intent.json')
         assert not (source/'continuations/002').exists() and len(execution.records(root, 1)) == 2
-        assert not (root/'mechanical-launches.jsonl').exists()
+        assert not (c.workspace(root, 1)/'work/mechanical-launches.jsonl').exists()
         assert {path: path.read_bytes() for path in originals} == originals
         status, page, _ = request(connection, 'GET', '/', cookie=cookie)
         assert status == 200
@@ -483,7 +488,7 @@ def test_http_native_failure_form_reaches_matching_context_and_exact_owner(tmp_p
             origin='http://'+url.netloc)[0]==303
         assert terminal_operation(root)['operation_id']==operation['operation_id']
         assert len(execution.records(root,1))==3
-        assert len((root/'mechanical-launches.jsonl').read_text().splitlines())==1
+        assert len((c.workspace(root, 1)/'work/mechanical-launches.jsonl').read_text().splitlines())==1
 
 
 @pytest.mark.parametrize('blocked', ['stale_attempt', 'foreign_ref', 'live_writer',
@@ -619,3 +624,31 @@ def test_chrome_clicks_native_failure_fresh_form_into_actual_owner(tmp_path,monk
             assert json.loads(evaluate('document.querySelector(\'form[action="/control/resume"] input[name="native_intent_ref"]\').value'))==c.record_ref(queued/'native-intent.json')
             evaluate('document.querySelector(\'form[action="/control/resume"] button[type="submit"]\').click(); true')
             assert_failure_successor(root,source,queued,terminal_operation(root),same_session=False,originals=originals)
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='macOS Protocol launch')
+@pytest.mark.parametrize('same_session', [False, True])
+@pytest.mark.parametrize('scene', [web_scene, native_failure_scene])
+def test_recovery_successor_reaches_mac_command_once(tmp_path, monkeypatch, same_session, scene):
+    from scidiscovery.research_loop import mac_input_view
+    root, _, queued = scene(tmp_path, monkeypatch, same_session=same_session)
+    peer.install(monkeypatch)
+    calls = cold_owner(root, monkeypatch)
+    work = c.workspace(root, 1)
+    commands = []
+
+    def capture(args, **kwargs):
+        commands.append(args)
+        assert args[0] == '/usr/bin/sandbox-exec'
+        assert mac_input_view.registered(root, work)
+        raise OSError('Stopped at Protocol process boundary')
+
+    monkeypatch.setattr(subprocess, 'Popen', capture)
+    with pytest.raises(OSError, match='Stopped at Protocol process boundary'):
+        continuation.start(root, 1, after_interrupt=True, expected_attempt=1,
+            new_context=not same_session, native_intent_ref=c.record_ref(queued/'native-intent.json'))
+    assert calls == [2] and len(commands) == 1
+    command, = commands
+    suffix = ['--mechanical-resume', 'retained-original-thread'] if same_session else []
+    assert command[command.index('-p')+2:] == [sys.executable, str(tmp_path/'launcher.py'), *suffix]
+    assert not mac_input_view.registered(root, work)

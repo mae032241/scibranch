@@ -31,8 +31,6 @@ else:
  assert request['prompt'].endswith('x'*(256*1024))
  (work/'work/request-received').write_text(str(len(request['prompt'])))
  print(json.dumps(dict(type='session',session_id='fixture-transport-session')),flush=True)
- # Accepted work keeps running across a next-node pause barrier.
- pathlib.Path(PAUSE).write_text('pause after this accepted node')
  payload=dict(summary='Transport fixture',scientific_result='Complete request received.',limitations=['No scientific qualification.'],
   implementation_selection=None,search_plan=None,next_action='wait',route_reason='Fixture complete')
  print(json.dumps(dict(type='result',result=payload)),flush=True)
@@ -64,7 +62,16 @@ def _scene(tmp_path,monkeypatch,mode='backpressure',*,final=False,interrupt_supp
     goal=public/'goal';goal.write_text('Exercise deterministic native transport.')
     root=tmp_path/'instance'
     launcher=tmp_path/'launcher.py'
-    launcher.write_text('MODE='+repr(mode)+'\nPAUSE='+repr(str(root/'pause.request'))+'\n'+LAUNCHER)
+    launcher.write_text('MODE='+repr(mode)+'\n'+LAUNCHER)
+    if mode == 'backpressure':
+        # The host pauses the next node while the accepted turn finishes.
+        event = backends.Protocol.event
+        def pause_on_session(self, value):
+            observed = event(self, value)
+            if observed.get('session') == 'fixture-transport-session':
+                (root/'pause.request').write_text('pause after this accepted node')
+            return observed
+        monkeypatch.setattr(backends.Protocol, 'event', pause_on_session)
     controller.prepare(root,goal,public,[sys.executable,str(launcher)],native_backend='protocol',
         max_tokens=10000,max_seconds=120,max_steps=6,model='fixture-no-model',reasoning_effort='high',
         search_policy=None,node_budget_mode='soft',
