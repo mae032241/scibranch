@@ -7,13 +7,25 @@ import os
 import psutil
 
 
+def start_ticks(process: psutil.Process) -> int:
+    """Darwin kernel birth time in microseconds, shared with the RSS guard."""
+    # psutil 6/7 capture the unadjusted timestamp for PID reuse detection
+    # at construction. Public create_time() may apply a clock correction
+    # relative to the observing interpreter's import time.
+    _, started = process._ident
+    if started is None:
+        # Process construction can suppress AccessDenied.
+        raise psutil.AccessDenied(process.pid)
+    return round(started * 1_000_000)
+
+
 def snapshot(pid: int, *, session_child=False) -> dict:
     """session_child is reserved for the sole waiter after start_new_session."""
     if pid <= 0:
         raise ValueError("Expected a positive PID")
     try:
         process = psutil.Process(pid)
-        start = process.create_time()
+        start = start_ticks(process)
         try:
             pgid, sid = os.getpgid(pid), os.getsid(pid)
         except ProcessLookupError:
@@ -29,7 +41,7 @@ def snapshot(pid: int, *, session_child=False) -> dict:
             status = process.status()
         parent = process.ppid()
         # A new object avoids psutil's cached birth time after PID reuse.
-        if psutil.Process(pid).create_time() != start:
+        if start_ticks(psutil.Process(pid)) != start:
             raise ProcessLookupError(errno.ESRCH, "Process exited or PID reused", pid)
     except psutil.NoSuchProcess as error:
         raise ProcessLookupError(errno.ESRCH, "Process exited or PID reused", pid) from error
@@ -40,7 +52,7 @@ def snapshot(pid: int, *, session_child=False) -> dict:
              psutil.STATUS_IDLE: 'I', psutil.STATUS_STOPPED: 'T'}.get(status)
     if not state:
         raise ValueError(f"Unknown Darwin process state: {status}")
-    return dict(pid=pid, start_ticks=round(start * 1_000_000), pgid=pgid,
+    return dict(pid=pid, start_ticks=start, pgid=pgid,
                 sid=sid, ppid=parent, state=state)
 
 

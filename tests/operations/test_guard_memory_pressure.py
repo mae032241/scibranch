@@ -185,6 +185,40 @@ def test_darwin_reap_tracks_survivor_after_leader_exit():
         pytest.fail('Observed survivor still running after cleanup')
 
 
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin process identity')
+@pytest.mark.parametrize('shift', [-2, 2])
+def test_darwin_clock_adjustment_keeps_process_and_rss(monkeypatch, shift):
+    from psutil import _psosx
+    from scidiscovery.research_loop import darwin_process
+    from scripts import compiled_worker_process_guard as sampler
+
+    pid = os.getpid()
+    # psutil versions with clock compensation consult boot_time on each read.
+    monkeypatch.setattr(_psosx, 'INIT_BOOT_TIME', 1000, raising=False)
+    monkeypatch.setattr(_psosx, 'boot_time', lambda: 1000)
+    owner = sampler._darwin_record(pid, 'boot').identity
+    assert owner.start_ticks == darwin_process.snapshot(pid)['start_ticks']
+    monkeypatch.setattr(_psosx, 'boot_time', lambda: 1000 + shift)
+    assert sampler._darwin_rss_kib(owner) > 0
+    assert sampler._darwin_record(pid, 'boot').identity == owner
+    assert darwin_process.snapshot(pid)['start_ticks'] == owner.start_ticks
+    assert sampler._darwin_rss_kib(owner._replace(start_ticks=owner.start_ticks + 1)) == 0
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin process identity')
+def test_darwin_missing_birth_time_cannot_prove_exit(monkeypatch):
+    from types import SimpleNamespace
+    import psutil
+    from scidiscovery.research_loop import darwin_process
+    from scripts import compiled_worker_process_guard as sampler
+
+    monkeypatch.setattr(psutil, 'Process', lambda pid: SimpleNamespace(pid=pid, _ident=(pid, None)))
+    with pytest.raises(OSError, match='Cannot establish process identity'):
+        darwin_process.snapshot(42)
+    with pytest.raises(psutil.AccessDenied):
+        sampler._darwin_rss_kib(sampler.ProcessIdentity(42, 'boot', 1))
+
+
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin task permissions')
 def test_darwin_rss_denied_only_blocks_owned_processes(monkeypatch):
     import psutil
@@ -197,9 +231,7 @@ def test_darwin_rss_denied_only_blocks_owned_processes(monkeypatch):
     class Peer:
         def __init__(self, number):
             self.pid = number
-
-        def create_time(self):
-            return 1.
+            self._ident = (number, 1.)
 
         def ppid(self):
             return 1

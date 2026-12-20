@@ -37,10 +37,11 @@ def _boot_id() -> str:
 
 def _darwin_record(pid: int, boot_id: str) -> _ProcessRecord | None:
     import psutil
+    from scidiscovery.research_loop.darwin_process import start_ticks
 
     try:
         peer = psutil.Process(pid)
-        started = peer.create_time()
+        started = start_ticks(peer)
         parent = peer.ppid()
         try:
             group, session = os.getpgid(pid), os.getsid(pid)
@@ -50,9 +51,9 @@ def _darwin_record(pid: int, boot_id: str) -> _ProcessRecord | None:
                 return None
             # Darwin loses group metadata on exit. A zombie cannot consume RSS.
             group, session, rss = -1, -1, 0
-        if psutil.Process(pid).create_time() != started:
+        if start_ticks(psutil.Process(pid)) != started:
             return None
-        return _ProcessRecord(ProcessIdentity(pid, boot_id, round(started * 1_000_000)),
+        return _ProcessRecord(ProcessIdentity(pid, boot_id, started),
                               parent, rss, group, session)
     except (psutil.NoSuchProcess, ProcessLookupError):
         return None
@@ -61,13 +62,14 @@ def _darwin_record(pid: int, boot_id: str) -> _ProcessRecord | None:
 def _darwin_rss_kib(identity: ProcessIdentity) -> int:
     """Read only a selected peer. A recycled PID must not contribute to the sample."""
     import psutil
+    from scidiscovery.research_loop.darwin_process import start_ticks
 
     try:
         peer = psutil.Process(identity.pid)
-        if round(peer.create_time() * 1_000_000) != identity.start_ticks:
+        if start_ticks(peer) != identity.start_ticks:
             return 0
         rss = peer.memory_info().rss // 1024
-        if round(psutil.Process(identity.pid).create_time() * 1_000_000) != identity.start_ticks:
+        if start_ticks(psutil.Process(identity.pid)) != identity.start_ticks:
             return 0
         return rss
     except (psutil.NoSuchProcess, ProcessLookupError):

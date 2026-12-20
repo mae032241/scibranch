@@ -91,7 +91,7 @@ def test_missing_session_requires_proven_exited_child(monkeypatch, case):
 
     starts = iter([1., 2. if case == 'reused' else 1.])
     def observe(pid):
-        return SimpleNamespace(create_time=lambda: next(starts), ppid=lambda: 2,
+        return SimpleNamespace(_ident=(pid, next(starts)), ppid=lambda: 2,
             status=lambda: dp.psutil.STATUS_RUNNING if case == 'running' else dp.psutil.STATUS_ZOMBIE)
 
     def missing(pid):
