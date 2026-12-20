@@ -392,7 +392,7 @@ def permission_summary(settings):
     return selected(settings).permissions(settings)
 
 
-def _codex_permissions(settings):
+def _codex_permissions(settings, *, research=True):
     options = settings.get('native_options')
     fields = ('workspace','network','web','subagents')
     requested = {key:options[key] for key in fields} if options is not None else {}
@@ -407,12 +407,22 @@ def _codex_permissions(settings):
                     enforcement=dict.fromkeys(fields,'inherited_native_configuration'),
                     limitations=['This retained instance has no frozen framework permission declaration.'])
     mode = options['workspace']
+    mac_profile = research and sys.platform == 'darwin'
+    extra_writes = options.get('sandbox_workspace_write', {}).get('writable_roots')
+    if mac_profile and (mode == 'danger-full-access' or mode == 'read-only' and (options['network'] or extra_writes)):
+        return dict(requested=requested, effective=dict.fromkeys(fields, None),
+                    enforcement=dict.fromkeys(fields, 'unsupported'),
+                    limitations=['The macOS Codex research profile cannot launch with these permissions.'])
     network = True if mode=='danger-full-access' else False if mode=='read-only' else options['network']
     effective = dict(requested,network=network)
     enforcement = dict(workspace='unrestricted' if mode=='danger-full-access' else 'native_sandbox',
                        network='unsupported' if mode=='danger-full-access' else 'native_sandbox',
                        web='native_configuration',subagents='native_configuration')
     limitations = []
+    if mac_profile:
+        limitations.append('macOS Codex research tasks use a per-task profile without implicit temporary directory writes.')
+        if mode == 'read-only':
+            limitations.append('Managed experiments require a writable macOS task workspace.')
     if mode=='danger-full-access':
         limitations.append('danger-full-access provides no filesystem or network sandbox.')
         if not options['network']:
@@ -889,7 +899,7 @@ class Codex(Backend):
 
     @classmethod
     def readonly_capability(cls,settings):
-        permissions=cls(settings).permissions(settings)
+        permissions=cls(settings).permissions(settings, research=False)
         launcher=settings['native_launcher_argv']
         supported=(launcher==['codex'] or len(launcher)==1 and Path(launcher[0]).is_absolute())
         supported=(supported and permissions['enforcement'].get('workspace')=='native_sandbox'
@@ -1567,7 +1577,8 @@ class Codex(Backend):
 
     @staticmethod
     def validate_configuration(options): return _native_options(options)
-    def permissions(self,settings): return _codex_permissions(dict(settings,native_options=self.options))
+    def permissions(self, settings, *, research=True):
+        return _codex_permissions(dict(settings, native_options=self.options), research=research)
     def launcher_contract(self,launcher,*,retained):
         from . import skill_supply
         return skill_supply.codex_native_launcher_contract(launcher,retained=retained)

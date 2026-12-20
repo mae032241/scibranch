@@ -12,6 +12,37 @@ REPO = dict(SELECTED, enabled=True, scope='repo')
 SYSTEM = dict(name='builtin', path='/fixture/skills/.system/builtin/SKILL.md', enabled=True, scope='system')
 
 
+@pytest.mark.parametrize('mode,network,allowed', [
+    ('danger-full-access', False, False), ('danger-full-access', True, False),
+    ('read-only', True, False), ('read-only', False, True),
+    ('workspace-write', False, True), ('workspace-write', True, True)])
+def test_mac_codex_permission_summary_marks_unlaunchable_combinations(monkeypatch, mode, network, allowed):
+    monkeypatch.setattr(backends.sys, 'platform', 'darwin')
+    settings = backends.configuration('codex', ['codex'], dict(workspace=mode, network=network))
+    report = settings['native_permissions']
+    assert report == backends.selected(settings).permissions(settings)
+    assert report['requested']['network'] is network
+    assert report['requested']['workspace'] == mode
+    if allowed:
+        assert report['effective'] == report['requested']
+        assert report['enforcement']['network'] == 'native_sandbox'
+        assert 'per-task profile' in report['limitations'][0]
+    else:
+        assert set(report['effective'].values()) == {None}
+        assert set(report['enforcement'].values()) == {'unsupported'}
+        assert 'cannot launch' in report['limitations'][0]
+
+
+@pytest.mark.parametrize('roots', [[], ['/private/hidden-root']])
+def test_mac_readonly_permission_summary_rejects_extra_writes(monkeypatch, roots):
+    monkeypatch.setattr(backends.sys, 'platform', 'darwin')
+    settings = backends.configuration('codex', ['codex'], dict(workspace='read-only', network=False,
+        sandbox_workspace_write=dict(writable_roots=roots)))
+    report = settings['native_permissions']
+    assert report['effective']['workspace'] == (None if roots else 'read-only')
+    assert '/private/hidden-root' not in str(report)
+
+
 @pytest.mark.parametrize('selected,observed', [
     ((), [REPO]),
     ((), [dict(REPO, scope='user')]),

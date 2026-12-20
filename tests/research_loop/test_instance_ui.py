@@ -1379,8 +1379,11 @@ def test_configuration_displays_requested_and_effective_permission_limits(tmp_pa
     ui, cookie = session(root, key)
     page = html.unescape(ui.get('/configuration', host=ui.host, cookie=cookie)[1].decode())
     if backend == 'codex':
-        assert 'The requested offline setting is not enforced' in page
-        assert '"network": true' in page and '"network": false' in page
+        if sys.platform == 'darwin':
+            assert '无法以此权限组合启动' in page and '"network": null' in page
+        else:
+            assert 'The requested offline setting is not enforced' in page and '"network": true' in page
+        assert '"network": false' in page
         assert '"response_schema_transport": "native_flag"' in page
     else:
         assert '"hint_only"' in page and '"network": "unknown"' in page
@@ -1480,6 +1483,8 @@ def test_role_permission_overrides_in_configuration_and_confirmation(tmp_path, m
         assert visible.count('<table class="permission-review">') == 2
         default, pi = visible.split('<caption>' + caption + '（pi）</caption>')
         assert '<caption>全局默认（codex）</caption>' in default
+        if sys.platform == 'darwin':
+            assert '不自动开放临时目录写权限' in default
         assert '<td>不允许</td><td>不允许</td><td>原生访问控制</td>' in default
         assert '<td>允许</td><td>允许</td><td>不限制</td>' in pi
         assert '<td>实时检索</td><td>实时检索</td><td>可信原生扩展</td>' in pi

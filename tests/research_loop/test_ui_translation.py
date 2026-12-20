@@ -123,6 +123,7 @@ def test_single_absolute_codex_uses_native_protection(services):
     settings = service.settings()
     assert settings['supported'] is True
     assert settings['native_permissions']['effective'] == dict(workspace='read-only', network=False, web='disabled', subagents=False)
+    assert not settings['native_permissions']['limitations']
 
 
 def test_translation_uses_canonical_scratch_and_disabled_local_command(services, monkeypatch):
@@ -143,8 +144,8 @@ def test_translation_uses_canonical_scratch_and_disabled_local_command(services,
 
 def test_standard_name_cannot_override_hint_only_permission_summary(services, monkeypatch):
     summary = backends.Codex.permissions
-    def hint_only(self,settings):
-        value = summary(self,settings)
+    def hint_only(self,settings,**kwargs):
+        value = summary(self,settings,**kwargs)
         value['enforcement'] = dict.fromkeys(value['enforcement'], 'hint_only')
         return value
     monkeypatch.setattr(backends.Codex, 'permissions', hint_only)

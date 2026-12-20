@@ -89,6 +89,12 @@ def _permission_review(view, text):
         'trusted_native_extensions':'可信原生扩展', 'extension_dependent':'取决于扩展行为',
         'native_sandbox':'原生访问控制', 'unsupported':'后端不支持此限制', 'native_configuration':'原生配置'}
     limitations = {
+        'The macOS Codex research profile cannot launch with these permissions.':
+            'macOS 上的 Codex 科研任务无法以此权限组合启动。请选择可写工作目录，或选择只读、关闭程序联网并清空额外可写目录。',
+        'macOS Codex research tasks use a per-task profile without implicit temporary directory writes.':
+            'macOS 上的 Codex 科研任务按任务授权，不自动开放临时目录写权限。',
+        'Managed experiments require a writable macOS task workspace.':
+            '在 macOS 上调用受管实验需要可写工作目录。',
         'The launcher owns access controls; declarations do not establish isolation.': '访问控制由启动器负责；这里的声明不代表已建立隔离。',
         'This retained instance has no frozen framework permission declaration.': '此已有实例没有冻结框架权限声明，实际权限需检查原生配置。',
         'danger-full-access provides no filesystem or network sandbox.': '当前未限制文件访问，也没有程序联网隔离。',

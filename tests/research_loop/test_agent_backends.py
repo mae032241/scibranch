@@ -279,7 +279,8 @@ def test_custom_transports_do_not_gain_implicit_schema_fallback(tmp_path,backend
     ('workspace-write',True,True,'native_sandbox'),
     ('danger-full-access',False,True,'unsupported'),
     ('read-only',True,False,'native_sandbox')])
-def test_permission_summary_keeps_requested_and_effective_network_distinct(mode,requested,effective,enforcement,tmp_path):
+def test_permission_summary_keeps_requested_and_effective_network_distinct(mode,requested,effective,enforcement,tmp_path,monkeypatch):
+    monkeypatch.setattr(sys, 'platform', 'linux')
     settings=backends.configuration('codex',['codex'],dict(workspace=mode,network=requested))
     proof=settings['native_permissions']
     assert proof['requested']['network'] is requested
