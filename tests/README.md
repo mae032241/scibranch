@@ -30,7 +30,7 @@
 
 macOS CI 验证工作流列出的选集。本地执行的扩展测试使用 uv 管理的 CPython 3.12 及基于它的符号链接虚拟环境。准备阶段运行 `uv python install --no-bin cpython@3.12`。测试阶段禁止下载解释器，找不到托管版本时失败。使用自定义安装目录时为两阶段指定相同的 `UV_PYTHON_INSTALL_DIR`。要单独排查 Homebrew 兼容性，可将 `SCIBRANCH_TEST_HOMEBREW_PYTHON` 指向其 Python 绝对路径。这组可选结果不计入 uv 验收。依赖本机已安装 Codex 的三组沙箱用例单独验收。
 
-`dev-mac` 推送和 PR 运行日常检查。macOS 与 Ubuntu 串行使用 Python 3.12，检验提交持久化、原调用交接和进程监督。macOS 另跑本地执行模块，包含 uv 解释器与虚拟环境。日常选集不允许跳过或空跑。
+`dev` 推送和 PR 运行日常检查。macOS 与 Ubuntu 串行使用 Python 3.12，检验提交持久化、原调用交接和进程监督。macOS 另跑本地执行模块，包含 uv 解释器与虚拟环境。日常选集不允许跳过或空跑。
 
 `main` 推送和手动触发运行完整 CI。Ubuntu 3.10 与 3.12 跑全部常规功能测试，macOS 3.12 跑平台回归选集。三个环境各自先离线构建和验证 core wheel。macOS 还核对安装环境内的 psutil 及当前进程。测试日志保存在 `.test-evidence/`。
 

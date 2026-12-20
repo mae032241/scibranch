@@ -66,6 +66,8 @@ fi
 printf 'distributions=%s\\n' "$SELECTED_PLUGIN_DISTRIBUTIONS"
 """, SCID_PLUGINS=plugins)
     assert result.returncode == 0, result.stderr
+    platform = 'macOS (Darwin)' if sys.platform == 'darwin' else 'Linux'
+    assert f'Host platform: {platform}' in result.stdout.splitlines()
     expected = plugins.split(",") if plugins else []
     lines = [line for line in result.stdout.splitlines() if line.startswith("plugin=")]
     assert lines == [f"plugin={name}" for name in expected]

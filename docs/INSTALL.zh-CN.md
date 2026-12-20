@@ -11,10 +11,10 @@ macOS 必须安装 `psutil>=6,<8`。建议使用 Python 3.12 和 APFS 等本地�
 请在能读取系统启动 UUID 的终端中运行。
 
 - 项目快照和代码版本依次在 `/opt/homebrew/opt/git/bin`、`/usr/local/opt/git/bin` 和系统默认搜索路径查找 Git，不读取当前终端的 `PATH`。请确保 Homebrew Git 或系统 Git 可用。由注册模块负责 Linux 只读挂载的启动器需要 Linux 宿主。
-- Codex 需要兼容的原生沙箱，并核对实际启用的技能清单。本地 Python 实验需要解释器绝对路径和 `/usr/bin/sandbox-exec`。仅当角色冻结的权限同时指定 `workspace-write` 和 `network = true` 时，才允许实验联网。
+- Codex 需要兼容的原生沙箱，并核对实际启用的技能清单。本地 Python 实验支持 uv 管理的 CPython 3.12 及其符号链接虚拟环境，需要解释器绝对路径和 `/usr/bin/sandbox-exec`。仅当角色冻结的权限同时指定 `workspace-write` 和 `network = true` 时，才允许实验联网。
 - 新的本地 Python 调用若获准使用命名共享内存，父进程可用 `SharedMemory(name=os.environ["SCIBRANCH_SHM_NAME"], create=True, size=n)` 创建一个对象。子进程用同名打开，省略 `create=True`。各进程都要关闭句柄，父进程负责调用一次 `unlink()`。变量缺失表示本次调用没有该权限。授权不包括自动生成的名称、其他名称或命名信号量。
 - Pi 仅适用于可信任务。`mac_pi_host` 使用当前用户的文件系统和网络权限，没有操作系统级隔离。只读是任务约定，两种模式均不提供完整原生作者证明。请在 Pi 自己的主目录中配置凭据，科研任务进程不继承 API 密钥环境变量。
-- macOS 执行桥支持受管本地 Python、Docker 和旧版 Harbor 执行器。Docker 和 Harbor 使用 Linux 容器。Apple Silicon 优先选用 ARM64 镜像。
+- macOS 执行桥支持受管本地 Python、Docker 和旧版 Harbor 执行器。Docker 和 Harbor 使用 Linux 容器。Apple Silicon 仅支持原生 ARM64 镜像，不支持 amd64 转译。
 - 使用独立的 Linux 虚拟机时钟时，宿主会在传输前和启动前各采样一次。第二次采样只能缩短执行时间。启动后暂停虚拟机仍可能使两端时钟偏离，仅凭回执迟到无法确定执行停止时间。探针被 SIGSYS 终止后不会降低保护重试。
 - macOS 执行桥接受冻结的 TCAD 命令传输。请独立部署 Linux runner，凭据保留在操作员配置中。执行桥不提供本地求解器或 socket 守护进程。SSH 配置和旧 socket 限制见 [TCAD 插件](../plugins/tcad_artifact/README.md)。
 
@@ -38,10 +38,10 @@ python3.12 -m venv "$HOME/.local/share/scidiscovery-python"
   'packaging>=23,<27' 'setuptools>=68' wheel "psutil>=6,<8; sys_platform == 'darwin'"
 ```
 
-从 [SciBranch 仓库](https://github.com/mae032241/scibranch)克隆当前源码：
+Linux 和 Apple Silicon macOS 使用同一套开发源码。以下命令选择 `dev`，省略分支会检出发布分支 `main`。
 
 ```sh
-git clone https://github.com/mae032241/scibranch.git
+git clone --branch dev https://github.com/mae032241/scibranch.git
 cd scibranch
 ```
 

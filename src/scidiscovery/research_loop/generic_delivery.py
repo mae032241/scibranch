@@ -40,7 +40,9 @@ def directory_target(target, *, root=None, originals=()):
             ancestors.update(path.parents)
             # For example /usr/local is shared but /usr itself has a
             # different inode on the two sides of the firmlink.
-            alternate = (Path('/') / path.relative_to(data) if path.is_relative_to(data)
+            prefix = Path(*path.parts[:len(data.parts)])
+            alternate = (Path('/') / path.relative_to(prefix)
+                         if str(prefix).casefold() == str(data).casefold()
                          else data / path.relative_to('/'))
             ancestors.update(alternate.parents)
         if root is not None:

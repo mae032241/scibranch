@@ -104,6 +104,11 @@ PY
 }
 
 require_sources() {
+    case "$OSTYPE" in
+        darwin*) printf 'Host platform: macOS (Darwin)\n' ;;
+        linux*) printf 'Host platform: Linux\n' ;;
+        *) die "unsupported thin deployment host: $OSTYPE" ;;
+    esac
     require_thin_sources
 }
 

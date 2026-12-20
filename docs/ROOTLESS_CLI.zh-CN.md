@@ -1,5 +1,9 @@
 # SciBranch 科研 CLI
 
+Linux 和 Apple Silicon macOS 共用 CLI。安装、权限和执行器边界见[安装指南](INSTALL.zh-CN.md)。macOS 的 Codex 使用任务权限配置，Pi 以当前用户身份运行，文件和网络没有操作系统级隔离，仅适用于可信任务。下文的 namespace 和 bwrap 说明适用于 Linux。
+
+macOS 本地 Python 实验只读取冻结绑定的材料。请用相对路径访问输入，勿依赖整个 `public_root` 或 Linux 绝对挂载点。非工程 `--experiment-dir` 下的 `work/` 可用作临时目录，已有同名只读输入时不授写。结果写入 `artifacts/`。新调用的 `exclude_tmpdir_env_var = true` 会使私有临时目录只读，并关闭对应 IPC 和共享内存授权。单独排除 `/tmp` 不影响私有临时目录，宿主的整个 `/tmp` 始终不开放。
+
 `scid-research` 直接启动新的 H/W/A/证据原生线程；控制程序执行科学角色选择的路由。
 控制程序拥有原件绑定、预算和执行权限，H/W/A/E 拥有科学判断。CLI 是应用核心，实例 UI 是复用原实例状态与公共逻辑的可选入口；来源声明、正式审查和执行授权按准备配置启用。当前能力与资格边界见[架构](ARCHITECTURE.zh-CN.md)和[TCAD 资格](../plugins/tcad_artifact/README.zh-CN.md#资格边界)。
 
@@ -176,7 +180,7 @@ web=live、subagents=false，workspace 仍为 workspace-write 或 read-only。�
 及全角色有限节点目标默认节奏不变；未给节点目标时引用原有限全局上限，不增加额度。
 显式策略由原公共 owner 按能力和授权判断，不因 Pi 而禁用既有门槛。
 
-必须有 Linux 挂载能力，无无沙箱回退。框架顶层只读，只开放 work/artifacts/experiments、
+在 Linux 上必须有挂载能力，无法挂载时停止。框架顶层只读，只开放 work/artifacts/experiments、
 当前 W 代码及声明工程槽；准确输入、元数据、所选 live Skill 来源及已知别名最后只读覆盖。
 work 内已发布控制文件受保护，但挂载不能预留该可写槽内尚不存在的名字。原 HOME、
 PI_CODING_AGENT_DIR 与认证只供 Native 沿用，不复制或重定向；仅开放窄 runtime/session
@@ -244,7 +248,7 @@ unknown，已耗预算不重置，缺少完整作者证明不阻断普通接续�
 及任何未知提交须核对同一原调用，不自动重提。
 
 公共正式审查、执行授权、资源、选择、审计、交付及 observer 策略不再被 Pi 一概否决，
-但真实使用仍由公共 owner 把关。新受支持 closed Pi 准备支持受控单原生 session 作者证明：须实际
+但真实使用仍由公共 owner 把关。Linux 上受支持的新 closed Pi 实例可提供受控单原生 session 作者证明：须实际
 留存启动／资源、observer 来源／启动、已接受 prompt、持久化 session 贡献、终态交付及
 已停止 writer 的进程／前缀证据，能力声明或 session 标签本身不够。SDK session 是稳定
 作者，补填／续接或新 attempt 不能让同一 actor 自审合格。既有正式 A 仅在显式冻结审查
@@ -876,7 +880,7 @@ cold 包，也不从当前草稿或另一 run 猜造历史科学原件。
 
 ## 受管本地实验
 
-协议 34 的普通原生 Worker 同样需要实际可用的 Linux `bwrap` 只读挂载能力，以保护共享输入、
+Linux 上协议 34 的普通原生 Worker 同样需要实际可用的 `bwrap` 只读挂载能力，以保护共享输入、
 选定 Skill 与动态 collect/wake 目录。自定义 launcher 也须保护；准确注册的模块启动器
 在宿主准备后，于最终科学进程施加同一挂载。其 provider/module 身份无论是否选择 Skill
 均冻结；普通包装脚本不能据名字豁免。不能挂载时明确拒绝启动，
@@ -887,7 +891,7 @@ query/collect/reconcile 仍通过既有记录核对。已建立只读视图的�
 
 
 标准单项 `codex` launcher 及受支持 Pi 新建实例默认冻结 `--experiment-mode local`。W 启动前由控制层准备本地执行配置，既有原生宿主在该 attempt 生命周期内服务普通文件提交槽，自动处理请求并写回响应，无需另起提交服务。
-默认受管本地命令通过所选 provider 的权限投影，要求 Linux 和 `bwrap`。Pi 采用上述挂载投影，不要求 Codex；以下 Codex 专用限制保留原义：所选 Codex 安装须有可解析的原生二进制，不依赖当前 Codex 会话注入 PATH 的临时 helper alias。原生 Worker 与科学子进程共同遵守同一受支持的 legacy `workspace-write` 声明，包括网络允许或禁止及临时目录排除，并按各自工作目录、`TMPDIR` 和命名空间等义解释。原生 Worker 保留 `--sandbox workspace-write` 及捕获的 legacy 配置覆盖；只有后端 sandbox 使用表达同一声明的内部权限 profile，内部机械投影不增加用户配置项。
+Linux 上的默认受管本地命令通过所选 provider 的权限投影，要求 `bwrap`。Pi 采用上述挂载投影，不要求 Codex；以下 Codex 专用限制保留原义：所选 Codex 安装须有可解析的原生二进制，不依赖当前 Codex 会话注入 PATH 的临时 helper alias。原生 Worker 与科学子进程共同遵守同一受支持的 legacy `workspace-write` 声明，包括网络允许或禁止及临时目录排除，并按各自工作目录、`TMPDIR` 和命名空间等义解释。原生 Worker 保留 `--sandbox workspace-write` 及捕获的 legacy 配置覆盖；只有后端 sandbox 使用表达同一声明的内部权限 profile，内部机械投影不增加用户配置项。
 named/default permissions、选定配置 profile、managed policy、额外可写根等不能忠实投影的权限配置，使受管命令明确返回 unsupported；不会为运行而降权或放宽原生权限。
 自定义 launcher 省略模式时冻结 `external`，执行配置和提交服务由 launcher 提供；任务简报说明普通 shell 命令没有自动记录。自定义 launcher 可显式选择 `local`，但无法证明后端权限时受管启动明确不支持；`capabilities`、`describe` 仍可读取合同。
 默认科学子进程命名空间当前仅支持通用 Local executor；其它接口缺少受支持的启动接缝时明确返回 unsupported，不转换到另一执行器或改变原权限。
@@ -912,11 +916,11 @@ scid-experiment --config work/experiment-config.json run \
 单文件或累计字节额度；拒绝
 符号链接、特殊文件和路径逃逸，不扫描整个工作区寻找依赖。实验 cwd、科学数据、日志和输出
 不进入 Git；已有科学输入仍走原冻结/留存合同，复制到 cwd 不自动取得原件身份。
-默认原生宿主以固定导出只读覆盖整个逻辑 `code/`，隐藏可变草稿；独立 cwd 可写，
+Linux 默认原生宿主以固定导出只读覆盖整个逻辑 `code/`，隐藏可变草稿；独立 cwd 可写，
 `experiments/check-one/artifacts/` 映到本调用受管输出目录。脚本将输出写入 `artifacts/`。
 仅 `--script code/check-one/run.py` 时只固定该脚本，并覆盖其整个逻辑父目录以屏蔽未捕获的
 兄弟模块；保留原科学 cwd，不能据此宣称多文件依赖已固定。
-默认原生宿主还把原任务冻结的 `public_root` 目录以同一绝对路径只读映入科学子进程；只映该目录，不映公共父目录或相邻私有文件。与实例控制、原生 home、运行时或科学快照等命名空间挂载重叠的公共根在启动前明确返回 unsupported。公共目录仍是 live 读取，不证明全部动态读取已冻结；需要精确输入原件时使用本任务已有冻结绑定，不能把 cwd 当作新的数据封存入口。
+Linux 默认原生宿主还把原任务冻结的 `public_root` 目录以同一绝对路径只读映入科学子进程；只映该目录，不映公共父目录或相邻私有文件。与实例控制、原生 home、运行时或科学快照等命名空间挂载重叠的公共根在启动前明确返回 unsupported。公共目录仍是 live 读取，不证明全部动态读取已冻结；需要精确输入原件时使用本任务已有冻结绑定，不能把 cwd 当作新的数据封存入口。
 科学子进程只获得运行时文件、科学工作区、上述公共根和安全权限投影；Codex 的 `CODEX_HOME=/task-native` 不包含认证或 provider 配置，Pi 不设置该变量且不暴露原生 auth/session；原 job、控制账本和提交槽不在该文件视图中。这是受管子进程的视图合同，不改变对原生 Worker 及同用户进程的信任边界。`experiments/<name>/work` 可作运行 scratch，成果写 `artifacts/`。
 命令参数按 argv 原样传入。控制记录命令、参数、退出码、耗时和日志，保留已有科学输入与输出原件。
 Git 导出是临时视图；同一调用的 query/result/collect/cleanup 不依赖已删除的导出，实际消费代码

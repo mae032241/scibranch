@@ -586,7 +586,9 @@ subagents = false
 要加载已安装原生包，在完整声明中加入上述 Pi 专用表并替换原权限表，不要重复 TOML 表。
 只读科学工作改为 `workspace="read-only"`，并显式声明 `[executor] mode="external"`。
 
-Linux mounts are required with no unsandboxed fallback. The framework-owned top
+On Apple Silicon macOS, Pi runs as the trusted host user without filesystem or network isolation. It cannot establish complete native authorship. See [platform requirements](INSTALL.md).
+
+On Linux, mounts are required with no unsandboxed fallback. The framework-owned top
 level is read-only; workspace-write opens `work/`, `artifacts/`, `experiments/`,
 current W code and declared project slots. Exact originals, published metadata,
 selected live assets and known aliases remain read-only after write overlays.
@@ -597,7 +599,9 @@ The existing scientific Local child gets limited runtime, empty HOME and no nati
 auth/session/control storage; it does not require a Codex binary. Same-user access
 remains a soft boundary.
 
-必须有 Linux 挂载能力，无无沙箱回退。框架顶层只读，只开放 work/artifacts/experiments、
+Apple Silicon macOS 上的 Pi 仅适用于可信任务，不隔离文件系统和网络，无法证明完整原生作者身份。详见[平台要求](INSTALL.zh-CN.md)。
+
+Linux 必须有挂载能力，无法挂载时停止。框架顶层只读，只开放 work/artifacts/experiments、
 当前 W 代码及声明工程槽；写覆盖之后，准确原件、已发布元数据、所选 live 资产及已知别名
 仍只读。work 内已发布控制文件受保护，但挂载不能保留该可写槽内不存在的名称。原 HOME、
 PI_CODING_AGENT_DIR、认证只供 Native 沿用，只开放窄 runtime/session 可写例外。既有 Local
@@ -713,7 +717,7 @@ caller.unknown 与任何未知外部提交须同调用核对，绝不自动重�
 
 Common formal-review, execution-authority, resource, selection, audit, delivery
 and observer policies are not blanket-vetoed by Pi. Their common owners validate
-and gate actual use. New supported `closed` Pi preparations freeze controlled
+and gate actual use. On Linux, new supported `closed` Pi preparations freeze controlled
 single-native-session authorship support. `configured` freezes complete native
 authorship as false because extension participants and calls are not fully covered;
 it gains no exact-subject formal qualification that requires complete proof.
@@ -752,7 +756,7 @@ response-schema flags remain unsupported. This is not a claim of full scientific
 qualification or backend parity. See the [architecture](ARCHITECTURE.md).
 
 Pi 不一概否决公共正式审查、执行授权、资源、选择、审计、交付及 observer 策略；真实使用由
-公共 owner 校验及把关。新受支持 closed Pi 准备冻结受控单原生 session 作者证明能力；
+公共 owner 校验及把关。Linux 上受支持的新 closed Pi 实例冻结受控单原生 session 作者证明能力；
 configured 因扩展参与者与调用覆盖不完整，冻结完整原生作者能力为 false，不能获得要求完整
 证明的准确 subject 正式资格。实际留存的
 启动／资源、observer 来源／启动证明、已接受 prompt、持久化 user／branch／response 事实、
@@ -1136,12 +1140,12 @@ FINAL/closeout 禁用自动科学续工，原输出补填及完成策略继续�
 
 ## Declared projects / 声明工程
 
-Use an explicit TOML declaration to work at an existing project's original paths.
+Declare an existing project in TOML. Linux preserves its original paths. On macOS agents use registered links under `inputs/project/` and experiments run in a private view. Use relative paths. macOS Pi has host access and cannot enforce read-only mounts.
 Omitting `[project]` preserves the existing `code/` workflow. Configure the
 corresponding tables in a complete research declaration, with a supported Codex
 or Pi launcher and explicit workspace permission (the fragment uses Codex):
 
-通过显式 TOML 声明，可在已有工程的原路径工作；省略 `[project]` 时沿用原有 `code/`
+通过 TOML 声明工程。Linux 保留工程原路径。macOS 通过 `inputs/project/` 下的登记链接提供视图，实验在独立目录运行，请使用相对路径。macOS Pi 以宿主用户身份运行，无法强制只读。省略 `[project]` 时沿用原有 `code/`
 流程。在完整科研声明的对应表中配置以下字段，使用受支持 Codex 或 Pi launcher 并明确工作区权限（片段使用 Codex）：
 
 ```toml
@@ -1176,7 +1180,7 @@ mounts cannot overlap exact bound scientific inputs.
 
 Preparation freezes these declarations and the base's object format and HEAD
 commit. SHA-1 and SHA-256 bases are supported. Existing-instance edits and forks
-retain that exact identity. The whole base directory is mounted read-only at its
+retain that exact identity. On Linux, the whole base directory is mounted read-only at its
 original path, including untracked and ignored files; its root `.git` directory
 is masked. The frozen Git identity covers tracked state, while the remaining
 base contents are the host's current files. Frozen HEAD is a code identity, not
@@ -1193,7 +1197,7 @@ manifest is retained. Missing or dirty required sources prevent a later use that
 rewrite known terminal outcomes or block metadata-only historical queries.
 
 准备时冻结上述声明、基础仓库对象格式与 HEAD commit；支持 SHA-1 和 SHA-256 基础仓库。
-已有实例的配置修改及 fork 均保留原身份。整个基础目录在原路径只读挂载，包含 untracked
+已有实例的配置修改及 fork 均保留原身份。Linux 上整个基础目录在原路径只读挂载，包含 untracked
 和 ignored 文件；只遮蔽根 `.git` 目录。冻结 Git 身份覆盖追踪状态，其余基础内容采用
 宿主当前文件。冻结 HEAD 用于代码身份，不提供恶意内容篡改检测。有界 Git 索引/树枚举
 拒绝 staged 修改与追踪 symlink/gitlink；普通 Git 工作树检查拒绝追踪来源的 dirty 状态，
@@ -1237,7 +1241,7 @@ W 编辑 `project/<editable>` 草稿，并映射到基础工程原路径。初�
 内容。首次 seed 仍检查额度；运行期采集检查全部实际 editable 内容，含 untracked/ignored
 普通条目。后续新增可能超过数量，文件变化、不安全路径或期限届满仍可能阻止节点或调用启动。
 
-There is no overlay filesystem. W can write only its declared editable, scratch
+On Linux there is no overlay filesystem. W can write only its declared editable, scratch
 and node-output targets in the base view; other roles see the read-only base, not
 W's draft. A run mounts its exact code version read-only, with read-only tmpfs for
 empty editable roots. It may use the exact base root as cwd. Each scratch root is
@@ -1250,7 +1254,7 @@ Missing declared mountpoints and their necessary parents are created as empty
 host directories before launch; this changes directory metadata without copying
 base contents. Pre-create those directories when the host base is not writable.
 
-不使用 overlay 文件系统。W 在基础视图中只可写声明的 editable、scratch 与节点输出目标；
+Linux 不使用 overlay 文件系统。W 在基础视图中只可写声明的 editable、scratch 与节点输出目标；
 其他角色看到只读基础工程，不读取 W 草稿。run 将准确代码版本只读挂载，空 editable 根
 用只读 tmpfs 表示，可使用准确 base 根作 cwd。每个 scratch 根为临时 tmpfs；run 输出在
 原调用 artifact 目录下保留完整相对路径，沿用原停写、封存与采集生命周期。W 节点输出
@@ -1259,9 +1263,9 @@ scratch/output 目录。科学输入挂载仍只读。
 声明挂载点缺失时，启动前会在宿主创建空目录及必要父目录，只改变目录元数据，不复制
 基础内容；宿主基础目录不可写时，应预先建好这些目录。
 
-Project projection requires Linux namespace support and an explicitly configured
+Linux projects require namespaces. macOS projects use registered links and per-attempt scratch directories. Both require an explicitly configured
 workspace-write policy: standard Codex, or Pi's supported explicit permission
-profile described above (without a custom launcher contract). Pi uses its own
+profile described above (without a custom launcher contract). Linux Pi uses its own
 mount projection, not the Codex binary or configuration. The following native
 configuration exclusions describe the Codex path. Inherited or unspecified native workspace
 modes, `read-only` or `danger-full-access`, native named/default or selected
@@ -1273,8 +1277,8 @@ does not switch native permissions to make a project run. Network, web and
 subagent declarations remain unchanged; existing Skill, authentication, review
 and execution-authorization limits apply. The same-user host boundary remains soft.
 
-工程投影要求 Linux namespace 支持和显式 workspace-write：标准 Codex，或上述 Pi 支持的
-显式权限组合（无 custom launcher contract）。Pi 使用自身挂载投影，不依赖 Codex 二进制或配置。
+Linux 工程使用 namespace，macOS 工程使用登记链接及每次尝试独立的临时目录。两者都要求显式 workspace-write：标准 Codex，或上述 Pi 支持的
+显式权限组合（无 custom launcher contract）。Linux 上的 Pi 使用自身挂载投影，不依赖 Codex 二进制或配置。
 下列原生配置排除项描述 Codex 路径。
 继承或未明确声明的原生 workspace 模式、`read-only` 或 `danger-full-access`、原生 named/default
 或选定配置中的权限 profile、managed policy、额外可写根，以及自定义/protocol/registered
@@ -1323,7 +1327,7 @@ The framework does not force all agents into one directory sandbox.
 | Standard Codex `workspace-write` | Network follows the frozen `network` declaration through its native sandbox. / 网络按冻结声明由原生 sandbox 实施。 |
 | Standard Codex `read-only` | Effective network is false even when `network = true` was requested. / 即使请求联网，实际仍离线。 |
 | Standard Codex `danger-full-access` | Filesystem and network are unrestricted; effective network is true. `network = false` remains recorded intent and cannot be enforced in this mode. / 文件与网络无 sandbox；离线请求仅保留为意图，不能实施。 |
-| Pi `closed` | Explicit read-only/external or workspace-write, network=true, web=disabled, subagents=false; provider/bash network remains unrestricted. Linux mounts protect exact originals; no unsandboxed fallback. / 显式只读 external 或 workspace-write，network=true、web=disabled、subagents=false；provider/bash 仍联网，Linux 挂载保护准确原件，无无沙箱回退。 |
+| Pi `closed` | Explicit read-only/external or workspace-write, network=true, web=disabled, subagents=false; provider/bash network remains unrestricted. Linux mounts protect originals. macOS Pi runs as the host user. / 显式只读 external 或 workspace-write，network=true、web=disabled、subagents=false；provider/bash 仍联网，Linux 挂载保护原件，macOS Pi 使用宿主用户权限。 |
 | Pi `configured` | Same workspace/network declarations, web=live, subagents=false; trusted extensions may add capabilities. Effective subagents is unknown (`null`), enforcement is `extension_dependent`; false requests no Backend delegation, without proving extension-created child calls/processes are forbidden. / 工作区／联网声明同上，web=live、subagents=false；可信扩展可增加能力，实际 subagents 为 unknown（null），实施方式为 extension_dependent；false 不请求 Backend 委派，不证明扩展子调用／进程已禁止。 |
 | `protocol` or a custom launcher / 自定义 launcher | Effective access is unknown; enforcement is `hint_only`, owned by the launcher. / 实际访问未知，权限仅提示，由 launcher 实施。 |
 
@@ -1355,7 +1359,7 @@ The standard Codex path obtains optional occupancy from genuine `thread/tokenUsa
 | Backend / 后端 | Transport and limits / 输运与限制 |
 | --- | --- |
 | `codex` | Standard launches own an app-server connection and exact thread/turn event projection; custom launchers retain their declared transport. Model profiles, permissions, original home and finite recovery remain frozen. Complete participant scope requires the qualified single-agent path with subagents disabled. / 标准启动持有 app-server 连接并投影准确 thread／turn 事件，自定义 launcher 保留所声明输运；profile、权限、原 home 与有限恢复保持冻结。完整作者范围须使用已核对的单 Agent 路径并关闭子 Agent。 |
-| `pi` | Exact model/thinking RPC with one prompt per invocation, finite exact-session resume, common H/W/A/E and Local/project/Skill consumers; prompt schema, original UTF-8 and separate billing/metadata. New supported `closed` preparations retain controlled single-native-session authorship for the shared exact-subject independent formal A gates. Explicit `configured` loads installed native extensions/packages cache-only and has no complete authorship proof. Frozen unsupported capabilities/receipts stay unsupported. Full native calls, native subagents and auxiliary tool-less read-only remain unsupported. / 准确模型与 thinking RPC，每 invocation 一次 prompt，有限同 session 续接，复用公共角色及 Local/工程/Skill 消费；prompt Schema、原始 UTF-8、账单与元数据分开。新受支持 closed 准备留存受控单原生 session 作者证明，沿公共准确 subject 独立正式 A 门槛；显式 configured 只加载缓存中已安装的原生扩展／包，不具完整作者证明。冻结 unsupported 能力／回执不升级。完整 native-call、原生子代理与无工具辅助只读仍不支持。 |
+| `pi` | Exact model/thinking RPC with one prompt per invocation, finite exact-session resume, common H/W/A/E and Local/project/Skill consumers; prompt schema, original UTF-8 and separate billing/metadata. Only on Linux, new supported `closed` preparations retain controlled single-native-session authorship for the shared exact-subject independent formal A gates. Explicit `configured` loads installed native extensions/packages cache-only and has no complete authorship proof. Frozen unsupported capabilities/receipts stay unsupported. Full native calls, native subagents and auxiliary tool-less read-only remain unsupported. / macOS Pi 不提供完整作者证明。以下作者证明能力限 Linux。准确模型与 thinking RPC，每 invocation 一次 prompt，有限同 session 续接，复用公共角色及 Local/工程/Skill 消费；prompt Schema、原始 UTF-8、账单与元数据分开。新受支持 closed 准备留存受控单原生 session 作者证明，沿公共准确 subject 独立正式 A 门槛；显式 configured 只加载缓存中已安装的原生扩展／包，不具完整作者证明。冻结 unsupported 能力／回执不升级。完整 native-call、原生子代理与无工具辅助只读仍不支持。 |
 | `protocol` | Runs the exact supplied argv, sends one JSON request on stdin, reads JSONL events. Permissions are declarations with `enforcement = "hint_only"`; the launcher owns actual access controls. No native session resume or complete native authorship attestation; formal independent review is unavailable. / 精确 argv、stdin JSON、stdout JSONL；权限仅作提示，由 launcher 实施，不支持原线程恢复或完整作者证明，不能正式独审。 |
 
 The protocol request identifies `protocol = "scidiscovery-agent-v1"` and contains

@@ -172,6 +172,8 @@ def test_delivery_protects_control_and_originals_across_aliases(tmp_path, monkey
             adapter.directory_target(dict(directory=ancestor), root=target)
     with pytest.raises(ValueError, match='control root'):
         adapter.directory_target(dict(directory='/System/Volumes/Data/usr'), root=Path('/usr/local/example'))
+    with pytest.raises(ValueError, match='control root'):
+        adapter.directory_target(dict(directory='/usr'), root=Path('/system/volumes/data/usr/local/example'))
     spec = dict(directory=str(alias))
     assert adapter.directory_target(spec, root=tmp_path / 'other') == alias
     with pytest.raises(ValueError, match='control root'):

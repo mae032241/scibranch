@@ -6,7 +6,7 @@ Linux is the reference host. This source version also supports offline thin inst
 
 ### macOS runtime requirements
 
-macOS requires `psutil>=6,<8`. We recommend Python 3.12 and a local filesystem such as APFS.
+macOS requires `psutil>=6,<8`. For local Python experiments use uv-managed CPython 3.12 or a symlink-based virtual environment created from it. We recommend Python 3.12 and a local filesystem such as APFS.
 Durable writes require `F_FULLFSYNC`. Passive lock observation is unavailable
 when Python lacks `F_OFD_GETLK`. Run from a terminal that can read the system boot UUID.
 
@@ -18,7 +18,7 @@ when Python lacks `F_OFD_GETLK`. Run from a terminal that can read the system bo
 - Codex needs a compatible native sandbox and an exact skill inventory. A local Python experiment needs an absolute interpreter path and `/usr/bin/sandbox-exec`. Its outbound network access requires both `workspace-write` and an explicit `network = true` in the frozen role permissions.
 - When a new local Python call grants named shared memory, the parent can create one object with `SharedMemory(name=os.environ["SCIBRANCH_SHM_NAME"], create=True, size=n)`. A spawned child opens that name without `create=True`. Close every handle and unlink the object once in the parent. If the variable is absent, the call has no grant. Automatic names, other names and named semaphores are outside this grant.
 - Use Pi only for trusted work. The `mac_pi_host` launcher runs with the user's filesystem and network access. Read-only access is a task convention. Neither Pi mode provides complete native authorship proof. Configure credentials in Pi's own home. Research tasks do not inherit API key variables.
-- The macOS bridge supports managed local Python, Docker and legacy Harbor executors. Docker and Harbor use a Linux container. Prefer an ARM64 image on Apple Silicon.
+- The macOS bridge supports managed local Python, Docker and legacy Harbor executors. Docker and Harbor use a Linux container. Use native ARM64 images on Apple Silicon. Translated amd64 images are unsupported.
 - With a separate Linux VM clock, the host samples the VM before transfer and again before launch. The second sample can only shorten the execution window. A pause after launch can still separate the clocks. A late response alone cannot establish when execution stopped. A probe terminated by SIGSYS is not retried with weaker protections.
 - The macOS bridge accepts frozen TCAD command transports. Provision the Linux runner separately and keep its credentials in the operator configuration. The bridge does not provide a local solver or a socket daemon. See the [TCAD plugin](../plugins/tcad_artifact/README.md) for SSH setup and legacy socket restrictions.
 
@@ -48,7 +48,7 @@ python3.12 -m venv "$HOME/.local/share/scidiscovery-python"
 Clone the current source from the [SciBranch repository](https://github.com/mae032241/scibranch):
 
 ```sh
-git clone https://github.com/mae032241/scibranch.git
+git clone --branch dev https://github.com/mae032241/scibranch.git
 cd scibranch
 ```
 

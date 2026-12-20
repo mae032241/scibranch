@@ -33,7 +33,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - name: System dependencies
-        if: runner.os == 'Linux' && (matrix.full || github.ref == 'refs/heads/dev-mac')
+        if: matrix.full && runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y poppler-utils bubblewrap
       - name: Install packages
         run: |
@@ -67,6 +67,7 @@ jobs:
         run: |
           unset SCIBRANCH_TEST_HOMEBREW_PYTHON
           targets=(
+            tests/artifact_agent/test_deploy_scripts.py::test_thin_system_bash_previews_only_selected_plugins
             tests/research_loop/test_git_bridge_cache.py::test_bridge_publish_syncs_only_durable_submission
             tests/harbor_execution/test_runner.py::test_subreaper_refusal_retains_empty_streams_before_spawn
             tests/harbor_execution/test_host_children.py::test_native_preparation_cannot_start_after_stop
@@ -77,34 +78,6 @@ jobs:
           if [[ "$RUNNER_OS" == macOS ]]; then
             targets+=(tests/research_loop/test_mac_local_command.py)
           fi
-          if [[ "$GITHUB_REF" == refs/heads/dev-mac ]]; then
-            targets+=(
-              tests/harbor_execution/test_provider.py::test_collection_respects_volume_names_and_retries_only_original_outputs
-              tests/harbor_execution/test_provider.py::test_cli_only_collection_reserves_missing_result_name_on_retry
-              tests/harbor_execution/test_docker_backend.py::test_transfer_retry_preserves_sealed_suffix_output
-              tests/harbor_execution/test_docker_backend.py::test_retry_preserves_unowned_neighbor_and_never_publishes_while_streaming
-              tests/harbor_execution/test_provider.py::test_collection_keeps_other_outputs_after_host_path_limit
-              tests/research_loop/test_unexpected_interruption_recovery.py::test_same_boot_runner_loss_without_outcome_or_billing_recovers_and_seals
-            )
-            if [[ "$RUNNER_OS" == macOS ]]; then
-              targets+=(
-                tests/research_loop/test_mac_workspace.py::test_ready_project_view_retires_only_after_its_readers_stop
-                tests/research_loop/test_mac_workspace.py::test_fork_previous_assessment_binds_original_before_public_display
-                tests/research_loop/test_mac_workspace.py::test_previous_context_publication_requires_original_and_no_readers
-                tests/research_loop/test_mac_workspace.py::test_codex_exp_reads_import_root_without_repo_or_instance
-                tests/research_loop/test_mac_workspace.py::test_author_uses_only_projected_inputs_without_overwriting_task
-                tests/research_loop/test_unexpected_interruption_recovery.py::test_ready_project_runner_loss_reenters_with_fresh_scratch_and_seals
-                tests/research_loop/test_git_code_versions.py::test_mac_git_shim_requires_selected_developer_tools
-                tests/research_loop/test_mac_command.py
-                tests/research_loop/test_mac_delivery.py
-                tests/research_loop/test_mac_project_boundaries.py::test_only_owned_project_scratch_is_excluded_from_archive
-                tests/research_loop/test_mac_group.py::test_watchdog_does_not_drop_child_born_after_clock_rollback
-                tests/research_loop/test_mac_pi_host.py::test_host_pi_frozen_and_public_permissions_precede_launch
-                tests/research_loop/test_local_input_sources.py::test_mac_python_uses_frozen_code_and_call_output
-                tests/research_loop/test_local_input_sources.py::test_mac_python_bridge_executes_without_inheriting_host_access
-              )
-            fi
-          fi
           python scripts/run_tests.py --config scripts/test_resources_ci.json --lane functional --per-file \
             --require-passes --output .test-evidence/ci-daily "${targets[@]}"
       - name: macOS host and bridge regression tests
@@ -113,6 +86,7 @@ jobs:
           unset SCIBRANCH_TEST_HOMEBREW_PYTHON
           python scripts/run_tests.py --config scripts/test_resources_ci.json --lane functional --per-file \
             --require-passes --output .test-evidence/ci-macos \
+            tests/artifact_agent/test_deploy_scripts.py::test_thin_system_bash_previews_only_selected_plugins \
             tests/artifact_agent/test_same_prefix_reinstall.py::test_reinstall_does_not_replace_another_rollback_directory \
             tests/harbor_execution/test_harbor_delivery.py::test_mac_directory_delivery \
             tests/harbor_execution/test_task_transport_recovery.py::test_only_successful_task_exec_publishes_first_ready \

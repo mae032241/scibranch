@@ -17,8 +17,9 @@ exact identities, frozen inputs, finite budgets, execution permissions and recov
 of known calls. It retains candidates and evidence; scientific assessment supplies
 the comparison and delivery choice.
 
-This is an engineering prototype for Linux, using POSIX file/lock semantics and
-Linux namespaces. Native Windows is unsupported; WSL2 has not been qualified.
+The development branch supports Linux and Apple Silicon macOS. The same installer
+selects the host implementation. See [platform requirements](docs/INSTALL.md)
+for differences in isolation and execution. Native Windows is unsupported and WSL2 is unverified.
 Successful commands or solver runs establish only the claims supported by their
 exact experiments and validation contracts.
 
@@ -43,7 +44,7 @@ controls and results; independent research can continue after the Web process ex
 Clone the [SciBranch repository](https://github.com/mae032241/scibranch):
 
 ```sh
-git clone https://github.com/mae032241/scibranch.git
+git clone --branch dev https://github.com/mae032241/scibranch.git
 cd scibranch
 ```
 
@@ -96,7 +97,7 @@ scid-research start --root /absolute/path/to/research-instance
 Use the exact instance root created by `prepare`. Configuration changes affect new
 instances; existing instances retain their frozen settings. The
 [configuration reference](docs/RESEARCH_CONFIGURATION.md) describes backend,
-permission, budget and Skill selection. New supported Pi preparations can retain
+permission, budget and Skill selection. On Linux, supported new closed Pi preparations can retain
 controlled single-native-session authorship and use the existing exact-subject
 formal independent-review workflow: complete author and reviewer evidence,
 disjoint participants and a sealed `pass` are required. This is not automatic

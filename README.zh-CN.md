@@ -13,7 +13,7 @@ SciBranch 将研究目标推进为一个迭代循环：探索多条假设路线�
 科学 Worker 负责模型选择与结论。控制层负责精确身份、冻结输入、有限预算、执行权限和
 已知调用的恢复。控制保留候选和证据，科学评估负责比较并选择交付对象。
 
-当前是面向 Linux 的工程原型，依赖 POSIX 文件/锁语义与 Linux namespace。
+开发分支支持 Linux 和 Apple Silicon macOS。安装器自动识别宿主平台，隔离与执行能力见[安装指南](docs/INSTALL.zh-CN.md)。
 原生 Windows 不支持，WSL2 未验证。命令或求解器运行成功，只支持其精确实验与验证合同
 实际建立的结论。
 
@@ -33,7 +33,7 @@ SciBranch 将研究目标推进为一个迭代循环：探索多条假设路线�
 克隆 [SciBranch 仓库](https://github.com/mae032241/scibranch)：
 
 ```sh
-git clone https://github.com/mae032241/scibranch.git
+git clone --branch dev https://github.com/mae032241/scibranch.git
 cd scibranch
 ```
 
