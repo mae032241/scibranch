@@ -69,6 +69,28 @@ def python_environment(roots=None):
             for p in paths}
 
 
+def _owns_result(args, work, workspace, output):
+    """Match the output slot of Codex.launch or Codex.resume, excluding the launcher."""
+    if args[:1] != ['exec'] or sum(arg == '--output-last-message' or
+            arg.startswith(('--output-last-message=', '-o')) for arg in args) != 1:
+        return False
+    result = ['--output-last-message', str(output)]
+    if args[1:5] == ['-C', str(work), '--sandbox', workspace]:
+        # Resume moves all config pairs and global flags ahead of the subcommand.
+        i = 5
+        while i + 1 < len(args) and args[i] == '-c' and '=' in args[i+1]:
+            i += 2
+        for flag in ('--skip-git-repo-check', '--ignore-user-config'):
+            if args[i:i+1] == [flag]:
+                i += 1
+        return (len(args) == i + 8 and args[i:i+3] == ['resume', '--json', '--model']
+                and args[i+4:i+6] == result and args[-1] == '-')
+    # Managed Local inserts the child PATH before the ordinary exec flags.
+    managed = len(args) > 2 and args[1] == '-c' and args[2].startswith('shell_environment_policy.set.PATH=')
+    i = 3 if managed else 1
+    return args[i:i+3] == ['--json', *result]
+
+
 def launch_facts(backend, sources, args, *, code_mounts, context):
     """Custom external commands receive one result file and no host login directory."""
     from .backends import _native_options
@@ -78,7 +100,7 @@ def launch_facts(backend, sources, args, *, code_mounts, context):
     record = sources['native']['record']
     output = views._exact(record / 'result.pending.json')
     start = len(backend.launcher)
-    if args[start:start+4] != ['exec', '--json', '--output-last-message', str(output)]:
+    if not _owns_result(args[start:], sources['work'], options['workspace'], output):
         raise UnsupportedExecution('Custom command result must belong to this attempt')
     return command_facts(backend.launcher, options, sources, args, output=output,
                          code_mounts=code_mounts, context=context)

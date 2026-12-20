@@ -827,6 +827,79 @@ def test_author_uses_only_projected_inputs_without_overwriting_task(worker):
     assert (work / 'science-task.json').read_bytes() == task
 
 
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin custom exec transport')
+@pytest.mark.parametrize('managed,resume,execute', [
+    (False, False, False), (True, False, False), (False, True, False), (True, True, False),
+    pytest.param(True, True, True, marks=pytest.mark.process_e2e, id='sandbox')])
+def test_custom_launcher_accepts_generated_exec_and_resume_only_for_own_result(worker, tmp_path, managed, resume, execute):
+    import subprocess
+    from scidiscovery.research_loop import backends, execution
+    from scidiscovery.research_loop.experiments import UnsupportedExecution
+
+    facts, _ = worker
+    work, root = facts['work'], facts['root']
+    origin = execution.origin(root, 2)
+    record = origin / 'continuations/001' if resume else origin
+    record.mkdir(parents=True, exist_ok=True)
+    pending = record / 'result.pending.json'
+    script = tmp_path / 'custom launcher.py'
+    script.write_text('''from pathlib import Path
+import sys
+pending = Path(sys.argv[sys.argv.index('--output-last-message') + 1])
+try:
+    (pending.parents[2] / pending.name).write_text('wrong attempt')
+except PermissionError:
+    pass
+else:
+    raise AssertionError('earlier attempt was writable')
+pending.write_text('current attempt')
+''')
+    backend = backends.Codex(dict(native_launcher_argv=[sys.executable, '-I', '-B', str(script)],
+        native_options=dict(workspace='workspace-write', network=False, web='disabled')))
+    profile = dict(model='fixture', reasoning_effort='high')
+    args = backend.launch(profile, work, pending, None, 'data containing --output-last-message')
+    facts['native']['record'] = record
+    if managed:
+        launcher = views.prepare_experiment_launcher(work, [sys.executable, '-m',
+            'scidiscovery.research_loop.worker_execution_bridge', '--submission-directory',
+            str(work / 'work/experiment'), '--same-turn-wait', '--'])
+        facts = dict(facts, job=dict(facts['job'], experiment_mode='local'),
+            policy=dict(experiment_mode='local', execution_config=dict(executor='local_execution:command',
+                configuration=dict(run_argv=[sys.executable, '-I']))),
+            native=dict(facts['native'], experiment_launcher=launcher))
+        args = backend.experiment_tool_path(args, str(launcher.parent) + ':/usr/bin')
+    if resume:
+        args, _ = backend.resume(args, profile, work, pending, None, dict(thread_id='thread-1'))
+
+    def prepare(argv):
+        return backend.load_launch_facts(root, facts['job'], work, home=tmp_path, args=argv,
+            context=None, selected_code=[], source_facts=facts, policy=facts['policy'])
+
+    other = str(origin / pending.name if resume else record / 'another-attempt.json')
+    changed = list(args)
+    changed[changed.index('--output-last-message') + 1] = other
+    invalid_prefix = list(args)
+    invalid_prefix[len(backend.launcher) + 1] = '--'
+    for bad in (changed, invalid_prefix, [*args[:-1], '--output-last-message', other, '-'],
+                [*args[:-1], '--output-last-message=' + other, '-'], [*args[:-1], '-o', other, '-']):
+        with pytest.raises(UnsupportedExecution, match='result must belong'):
+            prepare(bad)
+        assert not mac_input_view.registered(root, work)
+    original = list(args)
+    info = prepare(args)
+    try:
+        command = backend.wrap_launch(args, info)
+        assert command == [*info['prefix'], *original]
+        assert args == original and info['enforcement'] == 'mac_command'
+        assert any(arg.endswith('=' + str(pending)) for arg in info['prefix'])
+        if execute:
+            subprocess.run(command, cwd=work, stdin=subprocess.DEVNULL, timeout=10, check=True)
+            assert pending.read_text() == 'current attempt'
+            assert not (origin / pending.name).exists()
+    finally:
+        info['release_view'](root, work)
+
+
 def test_custom_launcher_pins_output_and_treats_paths_as_data(worker, tmp_path):
     from types import SimpleNamespace
     from scidiscovery.research_loop import mac_command, execution
