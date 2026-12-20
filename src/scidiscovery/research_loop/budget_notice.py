@@ -968,6 +968,35 @@ def read_config(argv, work, env, *, timeout):
     return result['config']
 
 
+def _stop_metadata_session(process):
+    from scidiscovery.plugin_runtime.collection import _close_session, _exited
+
+    # Preserve the waitable leader through TERM and the final group signal,
+    # even when it exited on stdin EOF with helpers still running.
+    if process.returncode is not None:
+        return
+    try:
+        exited = _exited(process, True)
+    except ChildProcessError:
+        return
+    if not exited:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            if sys.platform != 'darwin' or not _exited(process, True):
+                raise
+        else:
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline and not _exited(process, True):
+                time.sleep(.01)
+            _close_session(process)
+    else:
+        _close_session(process)
+    process.wait(timeout=1)
+
+
 def _metadata_request(argv, work, env, *, method, params, timeout, pass_fds=(), decode=json.loads, request_id=2):
     """Bounded metadata-only app-server session; never create a thread or turn."""
     from .native_app_server import MAX_INVENTORY
@@ -1029,23 +1058,7 @@ def _metadata_request(argv, work, env, *, method, params, timeout, pass_fds=(), 
                 process.stdin.close()
             except BrokenPipeError:
                 pass  # The server exited before reading the last request.
-            for number in (signal.SIGTERM, signal.SIGKILL):
-                if process.poll() is not None:
-                    break
-                try:
-                    os.killpg(process.pid, number)
-                except ProcessLookupError:
-                    pass
-                except PermissionError:
-                    # Darwin may deny a signal to a zombie-only group.
-                    if sys.platform != 'darwin' or process.poll() is None:
-                        raise
-                try:
-                    process.wait(timeout=1)
-                    break
-                except subprocess.TimeoutExpired:
-                    if number == signal.SIGKILL:
-                        raise
+            _stop_metadata_session(process)
         finally:
             process.stdout.close()
             process.stderr.close()

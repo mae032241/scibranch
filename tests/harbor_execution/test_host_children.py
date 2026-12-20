@@ -86,31 +86,46 @@ def test_combined_log_open_after_group_exit_prevents_confirmation(tmp_path, monk
     assert record['returncode'] == 0 and not record['cleanup_confirmed']
 
 
-def test_late_cleanup_requires_pipe_eof(tmp_path, monkeypatch):
-    from itertools import count
+@pytest.mark.parametrize('late_eof', [False, True])
+def test_late_cleanup_requires_pipe_eof(tmp_path, monkeypatch, late_eof):
     from types import SimpleNamespace
 
     prompt = tmp_path/'prompt'
     prompt.write_text('')
     args = SimpleNamespace(cwd=tmp_path, stdin=prompt, stdout=tmp_path/'out', stderr=tmp_path/'err',
-        meter=None, token_target=None, deadline_epoch=None, receipt=tmp_path/'terminal.json')
+        meter=tmp_path/'usage', token_target=None, deadline_epoch=None, receipt=tmp_path/'terminal.json')
     # The leader exited, but a peer outside the observed group retained stdout.
     read_fd, write_fd = os.pipe()
     err_read, err_write = os.pipe()
     os.close(err_write)
-    with os.fdopen(write_fd, 'wb'), os.fdopen(read_fd, 'rb') as stdout, os.fdopen(err_read, 'rb') as stderr:
+    now = [0]
+    tail = b'{"type":"turn.completed","usage":{"input_tokens":2,"cached_input_tokens":1,"output_tokens":3}}\n'
+
+    def stop(child, number):
+        now[0] += 3
+        if now[0] == 9:
+            assert number == signal.SIGKILL
+            writer.write(tail)
+            writer.flush()
+            if late_eof:
+                writer.close()
+        return True
+
+    with os.fdopen(write_fd, 'wb') as writer, os.fdopen(read_fd, 'rb') as stdout, os.fdopen(err_read, 'rb') as stderr:
         process = SimpleNamespace(returncode=7, poll=lambda: 7, stdout=stdout, stderr=stderr)
-        children = SimpleNamespace(observe=lambda: None, stop=lambda child, number: True)
+        children = SimpleNamespace(observe=lambda: None, stop=stop)
         monkeypatch.setattr(process_guard, 'host_children', lambda: children)
         monkeypatch.setattr(signal, 'signal', lambda *args: None)
         monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: process)
         monkeypatch.setattr(process_guard, 'time', SimpleNamespace(time=time.time,
-            monotonic=count(0, 3).__next__, sleep=lambda seconds: None))
-        assert process_guard.supervise(args, ['unused']) == 124
+            monotonic=lambda: now[0], sleep=lambda seconds: None))
+        assert process_guard.supervise(args, ['unused']) == (7 if late_eof else 124)
         assert stdout.closed
     record = json.loads(args.receipt.read_text())
     assert record['returncode'] == 7 and record['reason'] == 'exited'
-    assert record['cleanup_confirmed'] is False
+    assert record['cleanup_confirmed'] is late_eof
+    assert args.stdout.read_bytes() == tail
+    assert json.loads(args.meter.read_text())['observed_total_tokens'] == 5
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin process ownership')
@@ -212,7 +227,7 @@ def test_host_supervisor_fault_stops_group_and_retained_children(tmp_path, monke
             process.stdout = process.stderr = SimpleNamespace(fileno=lambda: 10)
             monkeypatch.setattr(os, 'set_blocking', lambda *args: None)
             monkeypatch.setattr(process_guard.selectors, 'DefaultSelector',
-                lambda: SimpleNamespace(register=lambda *args: None, close=lambda: None))
+                lambda: SimpleNamespace(register=lambda *args: None, get_map=dict, close=lambda: None))
             process_guard.supervise(args, ['unused'])
     assert events.index(('group', 42, signal.SIGKILL)) < events.index('wait')
     assert ('peers', signal.SIGKILL) in events

@@ -224,7 +224,7 @@ def _bound_group_identity(identity, task_ref):
             or identity['pid'] != identity['pgid'] or identity['pid'] != identity['sid'])
 
 
-def _darwin_group_boot_valid(identity, current):
+def _group_boot_valid(identity, current):
     """A reserved group or corrupt receipt cannot prove a reboot."""
     from uuid import UUID
     if identity['pgid'] <= 1:
@@ -258,7 +258,7 @@ def _group_resolution(identity, task_ref):
             current = host_clock.boot_id()
         except (OSError, ValueError):
             return 'cleanup_unknown'
-        if not _darwin_group_boot_valid(identity, current):
+        if not _group_boot_valid(identity, current):
             return 'cleanup_unknown'
         if identity['boot_id'] != current:
             return 'observed_group_cleaned'
@@ -319,7 +319,7 @@ def probe_owned_processes(receipts, binding, *, current_boot):
     replaced = set()
     for name,identity in receipts.items():
         if (not _bound_group_identity(identity,binding)
-                or sys.platform == 'darwin' and not _darwin_group_boot_valid(identity, current_boot)):
+                or sys.platform == 'darwin' and not _group_boot_valid(identity, current_boot)):
             return dict(status='unknown',reason='original_process_identity_invalid')
         if identity['boot_id'] != current_boot:
             observed[name]='previous_boot';continue
@@ -457,7 +457,7 @@ def node_state(root, step):
             except (OSError,ValueError,TypeError):continue
             if not _bound_group_identity(receipt, binding):
                 continue
-            if sys.platform == 'darwin' and not _darwin_group_boot_valid(receipt, current_boot):
+            if sys.platform == 'darwin' and not _group_boot_valid(receipt, current_boot):
                 continue
             if receipt['boot_id'] != current_boot:
                 prior_boots.append(receipt['boot_id'])

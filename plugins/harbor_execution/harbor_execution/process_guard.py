@@ -364,7 +364,9 @@ def supervise(args, argv):
                     if children.stop(child, number) and not selector.get_map():
                         cleanup = True
                         break
-                    if time.monotonic() - cleanup_started > 8:
+                    # Keep draining and metering both pipes through the second
+                    # eight-second kill window. Only EOF proves writer closure.
+                    if time.monotonic() - cleanup_started > 16:
                         break
                 for key, _ in selector.select(.04):
                     block = os.read(key.fileobj.fileno(), 65536)
@@ -381,18 +383,6 @@ def supervise(args, argv):
                         meter.feed(keep)
                     if len(keep) != len(block):
                         reason = "log_limit"
-        if child is not None and not cleanup:
-            until = time.monotonic() + 8
-            while time.monotonic() < until:
-                returncode = poll_session(child, signal.SIGKILL)
-                if children.stop(child, signal.SIGKILL):
-                    # An unobserved detached writer may still own a pipe.
-                    # Closing our read ends is not evidence of EOF.
-                    cleanup = not selector.get_map()
-                    break
-                time.sleep(.04)
-            for key in selector.get_map().values():
-                key.fileobj.close()
     except BaseException as error:
         reason = "supervisor_error"
         if child is not None:
@@ -405,6 +395,8 @@ def supervise(args, argv):
                 returncode = child.returncode
         raise
     finally:
+        for key in selector.get_map().values():
+            key.fileobj.close()
         selector.close()
         for stream in streams.values():
             stream.flush()

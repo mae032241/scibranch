@@ -1264,9 +1264,17 @@ def _delivery_group_live(identity):
     from . import runtime
     if sys.platform == 'darwin':
         return not runtime.bound_group_stopped(identity, identity['task_ref'])
-    if (identity.get('boot_id') != clock_stamp()['boot_id']
-            or any(type(identity.get(key)) is not int or identity[key] <= 0 for key in ('pid', 'start_ticks', 'pgid', 'sid'))
-            or runtime.process_matches(identity, identity['task_ref'])):
+    if not runtime._bound_group_identity(identity, identity['task_ref']):
+        return True
+    try:
+        current = host_clock.boot_id()
+    except (OSError, ValueError):
+        return True
+    if identity['boot_id'] != current:
+        # Both kernels publish canonical boot UUIDs. A malformed receipt
+        # cannot prove a reboot or authorize probing a reused numeric ID.
+        return not runtime._group_boot_valid(identity, current)
+    if runtime.process_matches(identity, identity['task_ref']):
         return True
     for path in Path('/proc').glob('[0-9]*'):
         try:

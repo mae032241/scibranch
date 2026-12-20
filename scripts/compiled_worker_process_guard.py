@@ -249,13 +249,13 @@ def _poll_process(process: subprocess.Popen, observed: set[ProcessIdentity]) -> 
             # Both launch paths use start_new_session. While this direct child
             # remains unreaped, its numeric session ID cannot be reused.
             table = _process_table()
+            _restore_owned_rows(table, observed, sampling=False)
             leader = table.get(process.pid)
-            identity = leader.identity if leader else _process_identity(process.pid)
-            if identity in observed:
+            if leader and leader.identity in observed:
                 # A wall-clock rollback can put a later child's birth time
                 # before the leader's. The unreaped session is authoritative.
                 observed.update(r.identity for r in table.values()
-                                if r.session == process.pid and r.identity.boot_id == identity.boot_id)
+                                if r.session == process.pid and r.identity.boot_id == leader.identity.boot_id)
             descendants = _tree_members(table, observed)
         else:
             exited = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)

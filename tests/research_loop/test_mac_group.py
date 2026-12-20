@@ -313,12 +313,15 @@ def test_boot_boundary_precedes_numeric_group_operations(monkeypatch, case):
     assert probe['status'] == ('stopped' if previous else 'unknown')
 
 
-@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin delivery recovery')
-def test_previous_boot_excludes_local_delivery_writer_but_not_unsettled_operation(tmp_path, monkeypatch):
+@pytest.mark.parametrize('platform', ['darwin', 'linux'])
+def test_previous_boot_excludes_local_delivery_writer_but_not_unsettled_operation(tmp_path, monkeypatch, platform):
     import uuid
+    from types import SimpleNamespace
     from scidiscovery.research_loop import accepted_budget, audit_recovery, candidate_audit, contracts, delivery
 
     current = str(uuid.uuid4())
+    monkeypatch.setattr(budget, 'sys', SimpleNamespace(platform=platform))
+    monkeypatch.setattr(runtime, 'sys', budget.sys)
     identity = dict(pid=42, pgid=42, sid=42, ppid=1, start_ticks=2, task_ref='operation', boot_id=str(uuid.uuid4()))
     intent = dict(action_id='action', operation_id='operation', action_kind='submit')
     state = dict(begin=None, actions=[dict(intent=intent, outcome=None)], unresolved_operation_count=1)
@@ -339,6 +342,8 @@ def test_previous_boot_excludes_local_delivery_writer_but_not_unsettled_operatio
     contracts.write(path, dict(intent, phase='promote', identity=identity))
     assert budget.execution_blocked(tmp_path, include_managed=False)
     assert not budget.execution_blocked(tmp_path, ignore_operation='operation', include_managed=False)
+    for bad in (dict(boot_id='invalid'), dict(sid=77), dict(pid=1, sid=1, pgid=1)):
+        assert budget._delivery_group_live(dict(identity, **bad))
     state['unresolved_operation_count'] = 2
     assert budget.execution_blocked(tmp_path, ignore_operation='operation', include_managed=False)
     state['unresolved_operation_count'] = 1

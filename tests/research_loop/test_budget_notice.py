@@ -12,12 +12,15 @@ import pytest
 from scidiscovery.research_loop import backends, budget_notice as notice, contracts as c, native
 
 
-@pytest.mark.parametrize('fault', ['gone', 'zombie', 'zombie_after_timeout', 'live_denial'])
+@pytest.mark.parametrize('fault', ['gone', 'zombie', 'zombie_after_timeout', 'live_denial',
+                                   'fast_exit', 'term_exit', 'not_owned', 'reaped'])
 def test_metadata_cleanup_preserves_fast_exit_and_closes_pipes(tmp_path, monkeypatch, fault):
     from io import BytesIO
+    from itertools import count
     from types import SimpleNamespace
     import signal
     import subprocess
+    from scidiscovery.plugin_runtime import collection
 
     def pipe(data):
         reader, writer = os.pipe()
@@ -30,8 +33,11 @@ def test_metadata_cleanup_preserves_fast_exit_and_closes_pipes(tmp_path, monkeyp
     sent = []
 
     def killpg(pid, number):
-        assert pid == process.pid
+        assert pid == process.pid and process.returncode is None
         sent.append(number)
+        if fault in ('fast_exit', 'term_exit'):
+            process.exited = True
+            return
         if fault == 'zombie_after_timeout' and number == signal.SIGTERM:
             return
         if fault != 'live_denial':
@@ -40,18 +46,25 @@ def test_metadata_cleanup_preserves_fast_exit_and_closes_pipes(tmp_path, monkeyp
             raise ProcessLookupError
         raise PermissionError('group denied')
 
-    def poll():
-        if process.exited:
-            process.returncode = 0
-        return process.returncode
+    def exited(child, process_group):
+        assert child is process and process_group and child.stdin.closed
+        if fault == 'not_owned':
+            raise ChildProcessError
+        return process.exited
 
     def wait(timeout):
         if not process.exited:
             raise subprocess.TimeoutExpired('test', timeout)
-        return poll()
+        process.returncode = 0
+        return process.returncode
 
-    process.exited, process.poll, process.wait = False, poll, wait
+    process.exited, process.wait = fault == 'fast_exit', wait
+    if fault == 'reaped':
+        process.returncode = 0
+    monkeypatch.setattr(collection, '_exited', exited)
+    monkeypatch.setattr(collection, 'sys', SimpleNamespace(platform='darwin'))
     monkeypatch.setattr(notice, 'sys', SimpleNamespace(platform='darwin'))
+    monkeypatch.setattr(notice, 'time', SimpleNamespace(monotonic=count(0, .25).__next__, sleep=lambda _: None))
     monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: process)
     monkeypatch.setattr(os, 'killpg', killpg)
     if fault == 'live_denial':
@@ -59,8 +72,10 @@ def test_metadata_cleanup_preserves_fast_exit_and_closes_pipes(tmp_path, monkeyp
             notice.list_hooks(['unused'], tmp_path, {})
     else:
         assert notice.list_hooks(['unused'], tmp_path, {}) == {'hooks': []}
-        assert process.returncode == 0
-    assert sent == ([signal.SIGTERM, signal.SIGKILL] if fault == 'zombie_after_timeout' else [signal.SIGTERM])
+        assert process.returncode == (None if fault == 'not_owned' else 0)
+    expected = {'fast_exit': [signal.SIGKILL], 'term_exit': [signal.SIGTERM, signal.SIGKILL],
+                'zombie_after_timeout': [signal.SIGTERM, signal.SIGKILL], 'not_owned': [], 'reaped': []}
+    assert sent == expected.get(fault, [signal.SIGTERM])
     assert process.stdin.closed and process.stdout.closed and process.stderr.closed
 
 

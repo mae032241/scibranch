@@ -155,14 +155,42 @@ def test_session_children_are_captured_before_reaping(monkeypatch, reused, missi
              11: sampler._ProcessRecord(child, 1, 10, 11, 10)}
     if missing:
         table.pop(10)
-    def direct(pid):
-        assert missing and pid == 10
-        return leader
-    monkeypatch.setattr(sampler, '_process_identity', direct)
+    def direct(pid, boot):
+        assert missing and pid == 10 and boot == 'test'
+        return sampler._ProcessRecord(leader, 5, 0, -1, -1)
+    monkeypatch.setattr(sampler, '_boot_id', lambda: 'test')
+    monkeypatch.setattr(sampler, '_process_record', direct)
     monkeypatch.setattr(sampler, '_process_table', lambda: table)
     monkeypatch.setattr(psutil, 'Process', lambda pid: SimpleNamespace(status=lambda: psutil.STATUS_ZOMBIE))
     def reap():
         assert (child in observed) == (not reused)
+        return 0
+    assert sampler._poll_process(SimpleNamespace(pid=10, returncode=None, poll=reap), observed) == 0
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin exit observation')
+@pytest.mark.parametrize('reused', [False, True])
+def test_reap_restores_missing_detached_owner_before_tracking_child(monkeypatch, reused):
+    import psutil
+    from types import SimpleNamespace
+    from scripts import compiled_worker_process_guard as sampler
+
+    root = sampler.ProcessIdentity(10, 'test', 50)
+    owner = sampler.ProcessIdentity(11, 'test', 51)
+    child = sampler.ProcessIdentity(12, 'test', 53)
+    observed = {root, owner}
+    table = {10: sampler._ProcessRecord(root, 5, 0, -1, -1),
+             12: sampler._ProcessRecord(child, 11, 10, 11, 11)}
+    def direct(pid, boot):
+        assert (pid, boot) == (11, 'test')
+        identity = owner._replace(start_ticks=52) if reused else owner
+        return sampler._ProcessRecord(identity, 1, None, 11, 11)
+    monkeypatch.setattr(sampler, '_boot_id', lambda: 'test')
+    monkeypatch.setattr(sampler, '_process_record', direct)
+    monkeypatch.setattr(sampler, '_process_table', lambda: table)
+    monkeypatch.setattr(psutil, 'Process', lambda pid: SimpleNamespace(status=lambda: psutil.STATUS_ZOMBIE))
+    def reap():
+        assert (child in observed) is not reused
         return 0
     assert sampler._poll_process(SimpleNamespace(pid=10, returncode=None, poll=reap), observed) == 0
 
