@@ -1970,3 +1970,67 @@ def test_blocking_collection_preserves_initiating_command_exit_code(monkeypatch,
     assert calls==[arguments,['collect','--call-id','call-A']]
     assert result['code']==int(operation=='run' and (incomplete or state=='known_failed'))
     assert result['result']['registration']==final['result']['registration']
+
+
+@pytest.mark.parametrize('platform', ['darwin', 'linux'])
+@pytest.mark.parametrize('mode', ['normal', 'cancel', 'timeout'])
+def test_serve_reaps_bridge_before_checking_cleanup(tmp_path, monkeypatch, platform, mode):
+    from contextlib import nullcontext
+    from scidiscovery.research_loop import runtime
+
+    receipt = dict(pid=100, task_ref='attempt', boot_id='boot', start_ticks=5, pgid=100, sid=100)
+    c.write(tmp_path/'bridge-process.json', receipt)
+    server = SimpleNamespace(directory=tmp_path, record=tmp_path, work=tmp_path, identity='attempt',
+        config_sha256='digest', configuration=dict(execution_interface=dict(executor='docker_execution:experiment')))
+    monkeypatch.setattr(bridge, '_server', lambda *args: (server, None))
+    monkeypatch.setattr(bridge, 'sys', SimpleNamespace(platform=platform, executable=sys.executable))
+    events = []
+    live = {100, 101}
+
+    def start(fd):
+        os.write(fd, b'1')
+        return 100
+
+    def kill(pid, sig):
+        events.append((pid, sig))
+        if sig == signal.SIGKILL or mode == 'normal':
+            live.remove(pid)
+        if mode == 'normal':
+            c.write(tmp_path/'bridge-outcome.json', dict(process=receipt, cleanup='observed_group_cleaned'))
+
+    ready = os.pipe()
+    monkeypatch.setattr(bridge, 'os', SimpleNamespace(pipe=lambda: ready, close=os.close, read=os.read,
+        getpid=os.getpid, fork=lambda: start(ready[1]), kill=kill,
+        waitpid=lambda pid, flags: events.append(('waitpid', pid))))
+    process = SimpleNamespace(stdin=SimpleNamespace(close=lambda: events.append('close')),
+                              wait=lambda timeout: events.append(('wait', timeout)))
+    def popen(argv, **kwargs):
+        process.pid = start(kwargs['pass_fds'][0])
+        return process
+
+    monkeypatch.setattr(bridge, 'subprocess', SimpleNamespace(Popen=popen, PIPE=subprocess.PIPE))
+    monkeypatch.setattr(runtime, 'process_matches', lambda proc, identity: proc['pid'] in live)
+    descendants = [dict(pid=101)] if mode == 'timeout' else []
+    monkeypatch.setattr(bridge, '_descendants', lambda proc: descendants)
+    ticks = iter([0, 6])
+    monkeypatch.setattr(bridge, 'host_clock', SimpleNamespace(boottime=lambda: next(ticks)))
+    timer = iter([0, 6])
+    monkeypatch.setattr(bridge, 'time', SimpleNamespace(monotonic=lambda: next(timer)))
+
+    stopped = bridge.stopped
+    def check_cleanup(record, identity):
+        events.append(('stopped', record, identity))
+        stopped(record, identity)
+
+    monkeypatch.setattr(bridge, 'stopped', check_cleanup)
+    expected = nullcontext() if mode == 'normal' else pytest.raises(ValueError, match='cleanup is unconfirmed')
+    with expected:
+        with bridge.serve(tmp_path, None, tmp_path, launch=bridge.docker_only, cancelled=lambda: mode == 'cancel'):
+            pass
+    signals = [(100, signal.SIGUSR1)]
+    if mode != 'normal':
+        signals.append((100, signal.SIGTERM))
+        signals.extend((proc['pid'], signal.SIGKILL) for proc in descendants)
+        signals.append((100, signal.SIGKILL))
+    reap = ['close', ('wait', 5)] if platform == 'darwin' else [('waitpid', 100)]
+    assert events == signals + reap + [('stopped', tmp_path, 'attempt')]

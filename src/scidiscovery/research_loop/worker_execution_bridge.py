@@ -2532,9 +2532,9 @@ def serve(directory, config_path, work, *, launch, environment=None, diagnostic_
             os.kill(pid,signal.SIGTERM)
             cleanup_deadline=time.monotonic()+5
             while runtime.process_matches(receipt,identity) and time.monotonic()<cleanup_deadline:time.sleep(.02)
-            for child in reversed(descendants):
-                if runtime.process_matches(child,identity):
-                    try:os.kill(child['pid'],signal.SIGKILL)
+            for descendant in reversed(descendants):
+                if runtime.process_matches(descendant,identity):
+                    try:os.kill(descendant['pid'],signal.SIGKILL)
                     except ProcessLookupError:pass
             if runtime.process_matches(receipt,identity):os.kill(pid,signal.SIGKILL)
         if child is None:
