@@ -1,6 +1,7 @@
 """Current resume admission observes originals; historical checks never probe PIDs."""
 from contextlib import nullcontext
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -69,7 +70,11 @@ def original_writers(tmp_path, monkeypatch):
     live = set()
     members = {}
     monkeypatch.setattr(runtime, 'process_matches', lambda owner, task: owner['pid'] in live)
-    monkeypatch.setattr(runtime, '_observed_group_members', lambda owner: members.get(owner['pid'], []))
+    if sys.platform == 'darwin':
+        from scidiscovery.research_loop import darwin_process
+        monkeypatch.setattr(darwin_process, 'group_absent', lambda pgid: not members.get(pgid))
+    else:
+        monkeypatch.setattr(runtime, '_observed_group_members', lambda owner: members.get(owner['pgid'], []))
     return SimpleNamespace(root=root, job=job, seal=seal, pending=pending,
         allocation=allocation, config=config, call=call, chain=chain,
         bindings=bindings, processes=processes, live=live, members=members)
@@ -260,6 +265,8 @@ def test_query_only_reentry_does_not_gain_a_new_writer_gate(original_writers, mo
 
     monkeypatch.setattr(runtime, 'process_matches', forbidden)
     monkeypatch.setattr(runtime, '_observed_group_members', forbidden)
+    if sys.platform == 'darwin':
+        monkeypatch.setattr('scidiscovery.research_loop.darwin_process.group_absent', forbidden)
     assert _run(case)['status'] == 'execution_resume_recorded'
     assert events == ['admission', 'advance']
 
@@ -286,5 +293,7 @@ def test_historical_pending_verification_never_observes_current_pids(original_wr
     monkeypatch.setattr(runtime, 'process_matches', forbidden)
     monkeypatch.setattr(runtime, 'bound_group_stopped', forbidden)
     monkeypatch.setattr(runtime, '_observed_group_members', forbidden)
+    if sys.platform == 'darwin':
+        monkeypatch.setattr('scidiscovery.research_loop.darwin_process.group_absent', forbidden)
     row = resume.verify_pending_set(case.root, seal, case.allocation, source=source)
     assert row['disposition'] == 'unprepared'

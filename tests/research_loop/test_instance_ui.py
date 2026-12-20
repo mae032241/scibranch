@@ -30,7 +30,7 @@ def test_current_context_is_independent_of_billing_and_loaded_once(tmp_path, mon
     observation=dict(coverage='unknown',context=dict(status='last_reported',total_tokens=85,
         model_context_window=100,current_window=True,observed_at=123.,reported_at=122.))
     reads=[]
-    def read(path,memo):
+    def read(path,memo,*,reader=None):
         reads.append(path.name)
         return observation if path.name=='usage-observation.json' else None
     monkeypatch.setattr(saved,'_saved_read',read)
@@ -50,7 +50,7 @@ def test_latest_unstarted_attempt_does_not_reuse_prior_context(tmp_path, monkeyp
     (record/'native-intent.json').write_text('{}')
     observation=dict(coverage='live',context=dict(status='last_reported',total_tokens=85,
         model_context_window=100,current_window=True,observed_at=123.))
-    monkeypatch.setattr(saved,'_saved_read',lambda path,memo:
+    monkeypatch.setattr(saved,'_saved_read',lambda path,memo,*,reader=None:
         observation if path.name=='usage-observation.json' else None)
     monkeypatch.setattr(saved,'_native_outcome',lambda *args: {})
     value=saved._usage(tmp_path,[1])

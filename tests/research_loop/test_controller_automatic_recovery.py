@@ -48,7 +48,8 @@ def recovery(tmp_path, monkeypatch):
         launches.append(recovery_wait)
 
     monkeypatch.setattr(controller, 'time', SimpleNamespace(time=lambda: now[0], monotonic=lambda: now[1],
-        CLOCK_BOOTTIME=7, clock_gettime=lambda clock: now[2], sleep=sleep))
+        sleep=sleep))
+    monkeypatch.setattr(controller, 'host_clock', SimpleNamespace(boottime=lambda: now[2]))
     monkeypatch.setattr(controller, 'require_writer', lambda root: None)
     monkeypatch.setattr(controller.execution, 'record', lambda root, step, *, inventory=None: record)
     monkeypatch.setattr(controller.configuration_updates, 'for_step',
