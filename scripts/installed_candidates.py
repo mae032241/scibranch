@@ -113,7 +113,7 @@ def _candidate_creator(repository: Path, root: Path):
                 # Exactly the package/readme/data roots declared by pyproject.toml.
                 # Release assembly and bundled manual scans have their own tests.
                 stage.mkdir(parents=True)
-                for relative in ("pyproject.toml", "README.md"):
+                for relative in ("pyproject.toml", "README.md", "LICENSE"):
                     shutil.copy2(source / relative, stage / relative)
                 for relative in ("src",):
                     shutil.copytree(source / relative, stage / relative, ignore=ignored)

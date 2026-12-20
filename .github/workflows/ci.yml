@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev-mac]
   pull_request:
   workflow_dispatch:
 
@@ -32,11 +32,15 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y poppler-utils bubblewrap
       - name: Install packages
         run: |
-          python -m pip install --upgrade pip
+          python -m pip install --upgrade pip 'setuptools>=68' wheel
           python -m pip install -e '.[test]'
           python -m pip install -e plugins/tcad_artifact
           python -m pip install -e plugins/docker_execution -e plugins/harbor_execution
           python -m pip install -r skills/curve-analysis/requirements.txt -r skills/scientific-paper-evidence/requirements.txt
+      - name: Check the offline core wheel in an isolated environment
+        run: |
+          python scripts/run_tests.py --config scripts/test_resources_ci.json --lane installed \
+            --require-passes --output .test-evidence/ci-installed tests/installation/test_packaging.py
       - name: Source and process lifecycle tests
         if: runner.os == 'Linux'
         run: python scripts/run_tests.py --config scripts/test_resources_ci.json --lane functional --per-file --output .test-evidence/ci-functional
@@ -54,6 +58,58 @@ jobs:
         run: |
           python scripts/run_tests.py --config scripts/test_resources_ci.json --lane functional --per-file \
             --require-passes --output .test-evidence/ci-macos \
+            tests/artifact_agent/test_same_prefix_reinstall.py::test_reinstall_does_not_replace_another_rollback_directory \
+            tests/harbor_execution/test_harbor_delivery.py::test_mac_directory_delivery \
+            tests/harbor_execution/test_task_transport_recovery.py::test_only_successful_task_exec_publishes_first_ready \
+            tests/operations/test_guard_memory_pressure.py::test_darwin_available_memory_is_in_bytes \
+            tests/operations/test_guard_memory_pressure.py::test_darwin_clock_adjustment_keeps_process_and_rss \
+            tests/operations/test_guard_memory_pressure.py::test_darwin_clock_rollback_requires_current_ownership \
+            tests/operations/test_guard_memory_pressure.py::test_darwin_missing_birth_time_cannot_prove_exit \
+            tests/operations/test_guard_memory_pressure.py::test_darwin_reap_tracks_survivor_after_leader_exit \
+            tests/operations/test_guard_memory_pressure.py::test_darwin_rss_denied_only_blocks_owned_processes \
+            tests/operations/test_guard_memory_pressure.py::test_darwin_sampler_observes_self_and_rejects_incomplete_table \
+            tests/operations/test_guard_memory_pressure.py::test_session_children_are_captured_before_reaping \
+            tests/research_loop/test_bridge_option_syntax.py::test_note_file_passes_logical_path_to_the_note_owner \
+            tests/research_loop/test_direct_input_bindings.py::test_author_parent_reference_checks_display_but_returns_original \
+            tests/research_loop/test_execution_wait_monitor.py::test_darwin_monitor_requires_a_whole_file_writer_conflict \
+            tests/research_loop/test_execution_wait_monitor.py::test_darwin_wait_observer_only_reports_verified_zombie_as_stopped \
+            tests/research_loop/test_fork_selected_input_binding.py::test_inherited_wake_uses_frozen_source_without_a_local_job \
+            tests/research_loop/test_fork_selected_input_binding.py::test_nested_author_recovery_checks_ancestor_material_and_private_omission \
+            tests/research_loop/test_git_code_versions.py::test_capture_exports_raw_bytes_modes_despite_poisoned_git_environment \
+            tests/research_loop/test_git_code_versions.py::test_capture_git_process_count_is_constant_for_one_and_eight_files \
+            tests/research_loop/test_git_code_versions.py::test_homebrew_git_reaches_both_consumers_without_expanding_child_path \
+            tests/research_loop/test_git_code_versions.py::test_host_git_uses_only_fixed_search_paths \
+            tests/research_loop/test_host_clock.py::test_darwin_cleanup_requires_confirmed_absence \
+            tests/research_loop/test_host_clock.py::test_darwin_process_identity \
+            tests/research_loop/test_host_clock.py::test_host_owner_is_stable_and_independent_of_boot \
+            tests/research_loop/test_host_clock.py::test_recovery_checks_group_after_leader_exit \
+            tests/research_loop/test_host_clock.py::test_turn_input_checks_actual_owner_birth_time \
+            tests/research_loop/test_instance_delete.py::test_delete_detects_data_volume_mount_aliases \
+            tests/research_loop/test_instance_delete.py::test_delete_preserves_data_mount_under_lexical_parent \
+            tests/research_loop/test_instance_delete.py::test_delete_rejects_missing_and_nested_mounts \
+            tests/research_loop/test_instance_ui.py::test_configuration_discloses_pi_host_permissions \
+            tests/research_loop/test_atomic_record_files.py::test_missing_darwin_full_sync_preserves_previous_generation \
+            tests/research_loop/test_execution_wait_monitor.py::test_missing_darwin_lock_query_preserves_unknown \
+            tests/research_loop/test_local_input_sources.py::test_mac_retained_script_binds_only_original_call \
+            tests/research_loop/test_local_input_sources.py::test_mac_alternate_python_uses_selected_runtime \
+            tests/research_loop/test_local_input_sources.py::test_mac_snapshot_rechecks_material_and_relative_name \
+            tests/research_loop/test_native_compile_output_boundary.py::test_compiler_reads_bound_author_original_through_mac_view \
+            tests/research_loop/test_native_execution_inputs.py::test_mac_bound_compiler_keeps_original_after_view_retirement \
+            tests/research_loop/test_native_execution_inputs.py::test_online_eligibility_uses_reviewed_original_in_live_view \
+            tests/research_loop/test_project_layout.py::test_mac_project_rejects_colliding_overlays_before_git \
+            tests/research_loop/test_project_layout.py::test_mac_project_rejects_system_and_protected_aliases_before_git \
+            tests/research_loop/test_project_layout.py::test_mac_project_slot_cannot_shadow_scientific_original_by_alias \
+            tests/research_loop/test_project_layout.py::test_untracked_and_ignored_not_in_seed_rows \
+            tests/research_loop/test_project_lifecycle.py::test_mac_project_view_and_frozen_launch \
+            tests/research_loop/test_quota_web_recovery.py::test_recovery_successor_reaches_mac_command_once \
+            tests/research_loop/test_reboot_native_acceptance.py::test_node_state_classifies_prior_receipts_once_without_pid_probe \
+            tests/research_loop/test_shared_input_views.py::test_opaque_local_argv_remains_on_common_wrapper_without_registration_gate \
+            tests/research_loop/test_shared_input_views.py::test_registered_final_namespace_changes_fail_closed_on_dispatch_and_configuration_update \
+            tests/research_loop/test_shared_input_views.py::test_registered_final_namespace_requires_linux_mounts_even_without_skills \
+            tests/research_loop/test_shared_input_views.py::test_registered_final_namespace_retains_prelaunch_receipt_on_mac \
+            tests/research_loop/test_skill_supply.py::test_registered_module_supply_is_generic_and_keeps_exact_provider_identity \
+            tests/research_loop/test_ui_translation.py::test_fast_translation_drains_result_and_stops_inherited_writer \
+            tests/research_loop/test_ui_translation.py::test_translation_does_not_signal_a_reaped_group \
             tests/operations/test_engineering_replay_and_resource.py \
             tests/operations/test_guard_memory_pressure.py::test_darwin_missing_owned_row_requires_positive_exit_evidence \
             tests/operations/test_runtime_health_diagnostics.py::test_darwin_short_address_is_private_and_removed_on_error \

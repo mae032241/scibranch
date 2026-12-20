@@ -16,6 +16,7 @@ def test_selected_cohort_packaging(installed_probe, pytestconfig):
 from importlib import import_module, resources
 from importlib.metadata import PackageNotFoundError, distribution, entry_points
 from pathlib import Path
+import os
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -28,12 +29,21 @@ import jsonschema
 import pydantic
 import cryptography
 import packaging
+from packaging.requirements import Requirement
 
 prefix = Path(sys.prefix).resolve()
+package = distribution("scidiscovery")
+psutil_requirement, = (req for req in map(Requirement, package.requires or ()) if req.name == 'psutil')
+assert psutil_requirement.marker.evaluate({'sys_platform': 'darwin'})
+assert not psutil_requirement.marker.evaluate({'sys_platform': 'linux'})
+if sys.platform == 'darwin':
+    import psutil
+    assert psutil.__version__ in psutil_requirement.specifier
+    assert Path(psutil.__file__).resolve().is_relative_to(prefix)
+    assert psutil.Process().pid == os.getpid()
 assert "include-system-site-packages = false" in (prefix / "pyvenv.cfg").read_text()
 for module in (scidiscovery, plugin_configuration, ui_errors, jsonschema, pydantic, cryptography, packaging):
     assert Path(module.__file__).resolve().is_relative_to(prefix), module.__file__
-package = distribution("scidiscovery")
 for script, target in {
     "scid": "scidiscovery.app_cli:main",
     "scid-research": "scidiscovery.research_loop.cli:main",

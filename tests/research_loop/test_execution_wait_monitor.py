@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -149,14 +150,14 @@ def test_controller_observer_does_not_block_real_writer_at_observation_boundary(
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin OFD lock observations')
-@pytest.mark.parametrize('kind', ['posix', 'partial', 'whole'])
+@pytest.mark.parametrize('kind', ['posix', 'partial', 'whole']
+                         if hasattr(fcntl, 'F_OFD_GETLK') else ['unobservable'])
 def test_darwin_monitor_requires_a_whole_file_writer_conflict(tmp_path, kind):
-    import fcntl
     import struct
-    if not hasattr(fcntl, 'F_OFD_GETLK'):
-        pytest.skip('OFD observation unavailable')
     with (tmp_path/'host-run.lock').open('wb') as writer:
-        if kind == 'posix':
+        if kind == 'unobservable':
+            fcntl.flock(writer, fcntl.LOCK_EX)
+        elif kind == 'posix':
             fcntl.lockf(writer, fcntl.LOCK_EX)
         else:
             lock = struct.pack('qqihh', 0, int(kind == 'partial'), 0, fcntl.F_WRLCK, os.SEEK_SET)

@@ -28,7 +28,9 @@
 
 在要求每个选定用例都通过的回归批次中，给 `scripts/run_tests.py` 加 `--require-passes`。跳过、预期失败、意外通过和空选集都会使批次失败。仅含进程用例的 functional 目标允许 source 组为空，随后必须执行相同清单的 process 组。此选项不能与 `--collect-only` 合用。
 
-macOS CI 只验证工作流中列出的选集。它指定 `SCIBRANCH_TEST_HOMEBREW_PYTHON` 指向 Homebrew 的 Python 3.12，缺少解释器会导致失败。本地可指定同一变量，未指定时测试会在 Homebrew 的标准目录查找。
+macOS CI 验证工作流列出的选集。它指定 `SCIBRANCH_TEST_HOMEBREW_PYTHON` 指向 Homebrew 的 Python 3.12，分别验证原解释器与符号链接虚拟环境。缺少解释器会导致失败。本地可指定同一变量，未指定时测试会在 Homebrew 的标准目录查找。依赖本机已安装 Codex 的三组沙箱用例单独验收。
+
+向 `dev-mac` 或 `main` 推送会触发 CI。Linux 与 macOS 各自先在独立环境离线构建和验证 core wheel。macOS 还核对安装环境内的 psutil 及当前进程。功能测试与安装测试的结果分别保存在 `.test-evidence/`。
 
 - 先查目标用例的传递fixture、子进程、数据规模，再决定是否运行。
 - 一个检查必须说明能证伪哪个生产故障。固定成功JSON只证明传输时，不得当作科学质量或执行成功证据。
