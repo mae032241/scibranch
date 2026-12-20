@@ -2129,6 +2129,11 @@ class Records:
             raise ValueError('Unknown execution receipt')
         directory = self.directory(call_id)
         accepted = json.loads(read(directory / 'accepted.json'))
+        self._write_accepted_receipt(directory, accepted, filename, value, submission_state=submission_state)
+
+    def _write_accepted_receipt(self, directory, accepted, filename, value, *, submission_state='submitted'):
+        """Publish inside the owning record transaction and return the bound receipt."""
+        call_id = directory.name
         if accepted['scope'] != self.config['scope'] or accepted['call_id'] != call_id:
             raise IntegrityError('Execution receipt escaped its accepted scope')
         value=dict(value,call_id=call_id,scope=self.config['scope'])
@@ -2156,6 +2161,7 @@ class Records:
         if filename in {'terminal.json','completed.json','collected.json'}:
             state=value.get('native_state') or value.get('status') or 'unknown'
         if state is not None:self.live_status(call_id,state,accepted=accepted)
+        return value
 
     def _accepted_document(self,directory):
         """Read one exact accepted identity without loading its scientific originals."""
@@ -2250,6 +2256,10 @@ class Records:
         path=self.directory(call_id)/'completed.json'
         if not path.exists():return 'unknown'
         completed=json.loads(read(path))
+        return self.state_from_completed(call_id, completed)
+
+    def state_from_completed(self, call_id, completed):
+        """Classify the completion already loaded for this accepted call."""
         if not isinstance(completed,dict) or completed.get('call_id')!=call_id or completed.get('scope')!=self.config['scope']:
             raise IntegrityError('Completed execution binding changed')
         if 'native_state' in completed:

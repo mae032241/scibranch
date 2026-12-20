@@ -82,14 +82,18 @@ def _excluded(root, parts, *, head):
     if (len(parts) == 4 and parts[:2] == ('host-runtime', 'experiment-control')
             and parts[2].isdecimal() and parts[3] == 'accept.lock'):
         return 'managed_admission_lease'
-    legacy_records = (len(parts) == 6 and parts[0:2] == ('project', 'nodes')
+    legacy_records = (len(parts) >= 6 and parts[0:2] == ('project', 'nodes')
         and parts[2].isdecimal() and parts[3:5] == ('work', 'lineage'))
-    host_records = (len(parts) == 5 and parts[:2] == ('host-runtime', 'experiment-control')
+    host_records = (len(parts) >= 5 and parts[:2] == ('host-runtime', 'experiment-control')
         and parts[2].isdecimal() and parts[3] == 'records')
     if legacy_records or host_records:
-        name = parts[-1]
-        if name.endswith('.lock'):
+        relative = parts[5:] if legacy_records else parts[4:]
+        if len(relative) == 1 and relative[0].endswith('.lock'):
             return 'managed_records_lease'
+        if len(relative) == 3 and relative[0] == 'calls':
+            from . import mac_command
+            if relative[-1] == mac_command.SHM_PENDING:
+                return 'host_private_local_shared_memory'
     return None
 
 
@@ -364,8 +368,12 @@ def _quiescent(root, *, head):
             if (verified.get('call_id') != call.name or verified.get('scope') != accepted.get('scope')
                     or verified.get('accepted') != e.proof(call / 'accepted.json')):
                 raise files.ArchiveError('Terminal original belongs to another managed call')
-            if interface.get('terminal_evidence') == 'local_process' and (call / 'process.json').exists():
-                _dead(_read(call / 'process.json'), c.record_ref(call / 'accepted.json'))
+            if interface.get('terminal_evidence') == 'local_process':
+                from . import mac_command
+                if os.path.lexists(call / mac_command.SHM_PENDING):
+                    raise files.ArchiveError('Local shared memory cleanup pending for original call ' + call.name)
+                if (call / 'process.json').exists():
+                    _dead(_read(call / 'process.json'), c.record_ref(call / 'accepted.json'))
             replay = call / 'engineering-check.intent.json'
             if replay.exists():
                 result = _read(call / 'engineering-check.outcome.json')

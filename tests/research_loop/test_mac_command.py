@@ -145,7 +145,7 @@ def test_python_venv_chain_reads_only_intermediate_launchers(alternate_python, t
     entry = prefix / 'python3'
     entry.symlink_to(target)
     alias = tmp_path / 'opt'
-    alias.symlink_to(prefix)
+    alias.symlink_to(prefix.name)
     launcher.unlink()
     launcher.symlink_to(alias / 'python3')
     argv, _, finish = launch(config, accepted, accepted['command'], accepted['cwd'])
@@ -153,10 +153,11 @@ def test_python_venv_chain_reads_only_intermediate_launchers(alternate_python, t
         params = {Path(path): name for name, path in
                   (item[2:].split('=', 1) for item in argv if item.startswith('-D'))}
         profile = argv[argv.index('-p') + 1]
-        for path in (launcher, entry, target):
+        for path in (launcher, alias, entry, target):
             literal = f'(literal (param "{params[path]}"))'
             assert any(line.startswith('(allow file-read* ') and literal in line
                        for line in profile.splitlines())
+            assert f'(subpath (param "{params[path]}"))' not in profile
             assert f'(subpath (param "{params[path.parent]}"))' not in profile
     finally:
         finish(0, True, True)

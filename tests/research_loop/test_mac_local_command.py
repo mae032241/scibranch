@@ -119,7 +119,7 @@ def test_local_shm_requires_new_frozen_grant(local_case, tmp_path):
             mac_command.bind_local_python(tmp_path, work, attempt)
 
 
-def test_experiment_signal_scope_is_local_only(local_case):
+def test_local_and_custom_signals_stay_inside_the_same_sandbox(local_case):
     subject, accepted, _, _ = local_case
     argv, _, finish = mac_command.local_python(subject.config, accepted, accepted['command'], accepted['cwd'])
     try:
@@ -127,7 +127,8 @@ def test_experiment_signal_scope_is_local_only(local_case):
         assert '(allow signal (target same-sandbox))' in profile
         assert '(allow signal)' not in profile
         ordinary = mac_command.command_prefix(read=(), write=(), protected=())[-1]
-        assert '(allow signal (target self))' in ordinary and 'same-sandbox' not in ordinary
+        assert '(allow signal (target same-sandbox))' in ordinary and '(allow signal)' not in ordinary
+        assert 'network-outbound' not in ordinary and 'ipc-posix' not in ordinary
     finally:
         finish(0, True, True)
 
@@ -278,7 +279,7 @@ def test_local_shm_scopes_name_and_cleanup_to_one_stopped_call(local_case, monke
     import _posixshmem
     from scidiscovery.research_loop import host_clock
     subject, accepted, source, _ = local_case
-    monkeypatch.setattr(host_clock, 'boot_id', lambda: 'next-boot')
+    monkeypatch.setattr(host_clock, 'boot_id', lambda: 'aaaa1111-1111-1111-1111-111111111111')
     monkeypatch.setenv('SCIBRANCH_SHM_NAME', 'outside')
     launch = _bind_attempt(local_case, monkeypatch, network=False)
     removed = []
@@ -303,7 +304,8 @@ def test_local_shm_scopes_name_and_cleanup_to_one_stopped_call(local_case, monke
         assert removed[-1] == '/' + name and not Path(cwd).exists()
         pending = source.parent / mac_command.SHM_PENDING
         assert pending.read_text() == name and pending.stat().st_mode & 0o777 == 0o400
-        identity = dict(mac_shm_binding=finish.mac_shm_binding, boot_id='prior-boot')
+        identity = dict(mac_shm_binding=finish.mac_shm_binding, pid=123, pgid=123, sid=123,
+                        boot_id='bbbb2222-2222-2222-2222-222222222222')
         with pytest.raises(experiments.IntegrityError, match='shared memory'):
             mac_command.recover_shm(source.parent, dict(identity, mac_shm_binding='changed'))
         mac_command.recover_shm(source.parent, identity)
@@ -341,12 +343,140 @@ def test_local_shm_watchdog_needs_stopped_owner(local_case, monkeypatch, tmp_pat
     assert pending.exists() and not removed
     if terminal:
         contracts.write(directory / 'terminal.json', dict(call_id='check', scope=config['scope'], cleanup_confirmed=True))
+        with experiments.Records(config).lease('local-writer-check.lock'):
+            assert local_experiments.cleanup(tmp_path, job, watchdog=True) == 'cleanup_unknown'
+            assert pending.exists() and not removed
     else:
-        monkeypatch.setattr(runtime, 'bound_group_stopped', lambda *a: True)
+        observations = iter([False, True])
+        monkeypatch.setattr(runtime, 'bound_group_stopped', lambda *a: next(observations))
     assert local_experiments.cleanup(tmp_path, job, watchdog=True) == 'observed_group_cleaned'
     assert removed == ['/' + name] and not pending.exists()
     mac_command.recover_shm(directory, {})
     assert removed == ['/' + name]
+
+
+@pytest.mark.parametrize('fault', ['missing', 'malformed', 'denied', 'binding', 'owner'])
+def test_local_shm_cleanup_continues_after_one_damaged_call(local_case, monkeypatch, tmp_path, fault, caplog):
+    import _posixshmem
+    from scidiscovery.research_loop import configuration_updates, execution, host_clock, protocol, runtime
+    subject, _, source, _ = local_case
+    config = dict(subject.config, execution_interface=dict(executor='local_execution:command'))
+    contracts.write(tmp_path / 'experiment-config.json', config)
+    monkeypatch.setattr(execution, 'record', lambda *a: tmp_path)
+    monkeypatch.setattr(configuration_updates, 'for_job', lambda *a: {})
+    monkeypatch.setattr(protocol, 'stage_scope', lambda *a: config['scope'])
+    monkeypatch.setattr(experiments, 'load', lambda *a, **kw: None)
+    monkeypatch.setattr(experiments.Records, 'accepted', lambda *a: dict(local_observation_version=1))
+    monkeypatch.setattr(host_clock, 'boot_id', lambda: 'current')
+    stopped = []
+    def stop(identity):
+        stopped.append(identity['pid'])
+        return 'observed_group_cleaned'
+    monkeypatch.setattr(runtime, 'cleanup_owned_group', stop)
+    removed = []
+    def unlink(name):
+        if fault == 'denied' and name == '/scid-' + 'a'*24:
+            raise PermissionError('cannot retire first object')
+        removed.append(name)
+    monkeypatch.setattr(_posixshmem, 'shm_unlink', unlink)
+    first = source.parent
+    second = first.with_name('second')
+    second.mkdir()
+    for directory, pid, digit in ((first, 123, 'a'), (second, 456, 'b')):
+        name = 'scid-' + digit*24
+        (directory / mac_command.SHM_PENDING).write_text(name)
+        identity = dict(task_ref=dict(path=str(directory/'accepted.json')), pid=pid, pgid=pid, sid=pid,
+                        mac_shm_binding=mac_command._shm_binding(directory, name), boot_id='current')
+        if directory == first:
+            contracts.write(directory / 'terminal.json', dict(call_id=directory.name, scope=config['scope'],
+                                                              cleanup_confirmed=True))
+            if fault == 'missing':
+                del identity['boot_id']
+            elif fault == 'malformed':
+                identity['boot_id'] = 'not-a-uuid'
+            elif fault == 'binding':
+                identity['mac_shm_binding'] = 'other-call'
+            elif fault == 'owner':
+                identity['task_ref'] = dict(path=str(second/'accepted.json'))
+        contracts.write(directory / 'process.json', identity)
+    job = dict(step=1, role='W', experiment_mode='local')
+    expected = 'cleanup_unknown' if fault == 'owner' else 'observed_group_cleaned'
+    assert local_experiments.cleanup(tmp_path, job) == expected
+    assert 'Local cleanup pending for check' in caplog.text
+    assert ('PermissionError' if fault == 'denied' else 'IntegrityError') in caplog.text
+    assert 'scid-' + 'a'*24 not in caplog.text
+    assert stopped == [456] and removed == ['/scid-' + 'b'*24]
+    assert (first / mac_command.SHM_PENDING).exists() and not (second / mac_command.SHM_PENDING).exists()
+
+
+@pytest.mark.parametrize('completed', [False, True])
+@pytest.mark.parametrize('fault', [None, 'binding', 'denied'])
+@pytest.mark.parametrize('operation', ['result', 'status_details'])
+def test_local_shm_recovery_retires_stopped_original_only(local_case, monkeypatch, completed, fault, operation, caplog):
+    import _posixshmem
+    from scidiscovery.research_loop import host_clock, protocol, runtime
+    subject, accepted, source, _ = local_case
+    directory = source.parent
+    subject.config['scope']['handoff_protocol'] = protocol.CURRENT
+    mechanism = dict(mechanism_ref='fixture')
+    accepted.update(scope=subject.config['scope'], mechanism_binding=mechanism,
+                    script=experiments.proof(source), parent=dict(candidate_id=None))
+    contracts.write(directory / 'accepted.json', accepted)
+    records = subject.records = experiments.Records(subject.config)
+    # The fixture supplies a previously selected mechanism; exercise real
+    # control reads, recovery, binding, atomic publication and result checks.
+    monkeypatch.setattr(records, 'accepted', lambda call: records._accepted_document(records.directory(call)))
+    name = 'scid-' + 'a'*24
+    pending = directory / mac_command.SHM_PENDING
+    pending.write_text(name)
+    binding = 'changed' if fault == 'binding' else mac_command._shm_binding(directory, name)
+    contracts.write(directory / 'process.json', dict(task_ref=dict(path=str(directory/'accepted.json')),
+        pid=123, pgid=123, sid=123, start_ticks=1, mac_shm_binding=binding, boot_id='current'))
+    terminal = dict(call_id='check', scope=accepted['scope'], cleanup_confirmed=True,
+                    returncode=1, transport_complete=False, mechanism_binding=mechanism)
+    contracts.write(directory / 'terminal.json', terminal)
+    for stream in ('stdout.raw', 'stderr.raw'):
+        (directory / stream).touch()
+    target = directory / 'completed.json'
+    controls = ('accepted.json', 'process.json', 'terminal.json')
+    if completed:
+        contracts.write(target, dict(call_id='check', scope=accepted['scope'], status='known_failed',
+            returncode=1, mechanism_binding=mechanism, proofs=[experiments.proof(directory / key) for key in controls]))
+    removed = []
+    def unlink(key):
+        if fault == 'denied':
+            raise PermissionError('cannot unlink')
+        removed.append(key)
+    monkeypatch.setattr(host_clock, 'boot_id', lambda: 'current')
+    monkeypatch.setattr(_posixshmem, 'shm_unlink', unlink)
+    monkeypatch.setattr(runtime, 'process_matches', lambda *a: False)
+    with subject._execution_writer_lease('check'):
+        subject._receipts(accepted, status=True)
+        assert pending.exists() and target.exists() is completed and not removed
+    read, proof = experiments.read, experiments.proof
+    reads, proofs = [], []
+    def observe(path, *args, **kwargs):
+        reads.append(Path(path).name)
+        return read(path, *args, **kwargs)
+    def observe_proof(path, *args, **kwargs):
+        proofs.append(Path(path).name)
+        return proof(path, *args, **kwargs)
+    monkeypatch.setattr(experiments, 'read', observe)
+    monkeypatch.setattr(experiments, 'proof', observe_proof)
+    result = getattr(subject, operation).__wrapped__(subject, 'check')
+    assert result.get('state', result.get('status')) == ('failed' if operation == 'status_details' else 'known_failed')
+    assert result['public_error']['code'] == 'execution_nonzero_exit'
+    for filename in controls:
+        assert reads.count(filename) == proofs.count(filename) == 1
+    assert reads.count('completed.json') == int(completed)
+    assert contracts.read(target)['mechanism_binding'] == mechanism
+    if operation == 'result':
+        assert result['mechanism_binding'] == mechanism
+    if fault:
+        assert not removed and pending.read_text() == name
+        assert ('IntegrityError' if fault == 'binding' else 'PermissionError') in caplog.text
+    else:
+        assert removed == ['/' + name] and not pending.exists()
 
 
 def test_local_runtime_binds_launcher_and_literal_dylib(local_case, monkeypatch, tmp_path):

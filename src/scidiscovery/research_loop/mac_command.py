@@ -15,7 +15,7 @@ _BASE = """(version 1)
 (deny default)
 (import "dyld-support.sb")
 (allow process-exec process-fork sysctl-read file-map-executable)
-(allow signal (target self))
+(allow signal (target same-sandbox))
 (allow file-read* (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share")
     (subpath "/usr/bin") (subpath "/bin") (subpath "/usr/sbin") (subpath "/sbin")
     (literal "/private/etc/localtime") (literal "/dev/random") (literal "/dev/urandom"))
@@ -48,16 +48,13 @@ def command_prefix(*, read, write, protected, read_files=(), output=None, hidden
     names = {path: f'P{i}' for i, path in enumerate(sorted(paths | parents))}
     rules = [_BASE]
     parameters = [f'-D{name}={path}' for path, name in names.items()]
-    if experiment:
-        # Local subprocess timeouts need to signal children in this sandbox.
-        rules.append('(allow signal (target same-sandbox))')
-        if ipc_directory is not None:
-            # Only filesystem-addressed Unix sockets in this call's private TMPDIR.
-            rules.append(f'(allow network* (subpath (param "{names[ipc_directory]}")))')
-            if shm_name is not None:
-                # multiprocessing.shared_memory prepends the slash on POSIX.
-                parameters.append(f'-DSHM=/{shm_name}')
-                rules.append('(allow ipc-posix-shm* (ipc-posix-name (param "SHM")))')
+    if ipc_directory is not None:
+        # Only filesystem-addressed Unix sockets in this call's private TMPDIR.
+        rules.append(f'(allow network* (subpath (param "{names[ipc_directory]}")))')
+        if shm_name is not None:
+            # multiprocessing.shared_memory prepends the slash on POSIX.
+            parameters.append(f'-DSHM=/{shm_name}')
+            rules.append('(allow ipc-posix-shm* (ipc-posix-name (param "SHM")))')
     if network:
         rules.append(_NETWORK)
 
@@ -77,20 +74,28 @@ def command_prefix(*, read, write, protected, read_files=(), output=None, hidden
     return ['/usr/bin/sandbox-exec', *parameters, '-p', '\n'.join(rules)]
 
 
-def _launcher_files(launcher, executable):
-    """Include leaf symlinks between a venv and its versioned Python binary."""
-    files = {launcher, executable}
-    current = launcher.parent.resolve(strict=True) / launcher.name
-    # resolve(strict=True) already rejected loops. Bound the second walk if
-    # the operator changes the installation while we compile these grants.
-    seen = set()
-    while current != executable:
-        if current in seen or not current.is_symlink():
-            raise UnsupportedExecution('Python launcher changed during preparation')
-        seen.add(current)
-        target = current.parent / current.readlink()
-        current = target.parent.resolve(strict=True) / target.name
-    return files | seen
+def _launcher_files(launcher):
+    """Follow venv and Homebrew directory links without granting their subtrees."""
+    links = {}
+    def follow(path):
+        current = Path(path.anchor)
+        for part in path.parts[1:]:
+            if part == '..':
+                current = current.parent
+                continue
+            current /= part
+            if current in links:
+                if links[current] is None:
+                    raise UnsupportedExecution('Python launcher symlink loop')
+                current = links[current]
+            elif current.is_symlink():
+                links[current] = None
+                links[current] = follow(current.parent / current.readlink())
+                current = links[current]
+        return current
+
+    executable = follow(launcher)
+    return executable, {launcher, executable, *links}
 
 
 def python_environment(roots=None):
@@ -245,7 +250,7 @@ def _retire_shm(directory, name, *, unlink):
 
 def recover_shm(directory, identity):
     """Called only after the original group stopped, under its writer lease."""
-    from . import experiments, host_clock
+    from . import experiments, host_clock, runtime
     pending = directory / SHM_PENDING
     if not os.path.lexists(pending):
         return
@@ -254,7 +259,12 @@ def recover_shm(directory, identity):
             or identity.get('mac_shm_binding') != _shm_binding(directory, raw.decode('ascii'))):
         raise experiments.IntegrityError('Pending shared memory differs from the original Local process')
     # A reboot already destroyed the object. Never touch a new boot's namespace.
-    _retire_shm(directory, raw.decode('ascii'), unlink=identity['boot_id'] == host_clock.boot_id())
+    current = host_clock.boot_id()
+    if (not isinstance(identity.get('boot_id'), str) or not identity['boot_id']
+            or type(identity.get('pgid')) is not int or identity.get('pid') != identity['pgid']
+            or identity.get('sid') != identity['pid'] or not runtime._group_boot_valid(identity, current)):
+        raise experiments.IntegrityError('Pending shared memory has no valid original boot or session')
+    _retire_shm(directory, raw.decode('ascii'), unlink=identity['boot_id'] == current)
 
 
 def local_python(config, accepted, command, cwd, *, permissions=None):
@@ -292,8 +302,7 @@ def local_python(config, accepted, command, cwd, *, permissions=None):
     # A launcher may live outside both prefixes. Preserve the venv spelling
     # for exec and grant only the selected file and its target, never their bin dirs.
     launcher = Path(argv[0])
-    executable = launcher.resolve(strict=True)
-    programs = _launcher_files(launcher, executable)
+    executable, programs = _launcher_files(launcher)
     capture = grants.get('experiment_runtime')
     if capture is not None:
         if str(executable) != capture['launcher_target']:

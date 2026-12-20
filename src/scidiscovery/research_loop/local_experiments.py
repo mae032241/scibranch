@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -270,7 +271,7 @@ class LocalExecution:
         accepted=self.records.accepted(submission.name)
         if accepted['prepared']!=submission.model_dump(mode='json'):
             raise e.IntegrityError('Original submission differs from prepared input')
-        return submission.name,self._state(submission.name)
+        return submission.name,self._state_from_facts(*self._receipts(accepted, status=True))
 
     @e.record_effect
     def submit(self,submission):
@@ -300,33 +301,76 @@ class LocalExecution:
         command[accepted.get('script_index',len(command)-1)]=str(directory/'inputs'/accepted['entry'] if 'entry' in accepted else directory/'source.py')
         return command
 
-    def _state(self,call_id):
-        from . import runtime
-        directory=self.records.directory(call_id);accepted=self.records.accepted(call_id)
-        path=directory/'process.json'
-        identity=None
-        if path.exists():
-            identity=json.loads(e.read(path))
+    def _receipts(self, accepted, *, status, include_result=False):
+        """Load one original call for state, result, and any interrupted publication."""
+        call_id = accepted['call_id']
+        directory = self.records.directory(call_id)
+        completed_path = directory/'completed.json'
+        terminal_path = directory/'terminal.json'
+        process_path = directory/'process.json'
+        completed_exists = completed_path.exists()
+        terminal = None
+        if (status and completed_exists) or terminal_path.exists():
+            terminal = json.loads(e.read(terminal_path))
+            if not isinstance(terminal, dict):
+                raise e.IntegrityError('Original Local terminal owner changed')
+        pending = False
+        if sys.platform == 'darwin' and type(self) is LocalExecution and terminal is not None:
+            from . import mac_command
+            pending = os.path.lexists(directory / mac_command.SHM_PENDING)
+        recover = (type(self) is LocalExecution and terminal is not None
+                   and (pending or not completed_exists))
+        identity = None
+        if recover or (status and process_path.exists()):
+            identity=json.loads(e.read(process_path))
             key=dict(path=str(directory/'accepted.json'))
             if (not isinstance(identity,dict) or identity.get('task_ref')!=key
                     or any(type(identity.get(field)) is not int or identity[field]<=0
                            for field in ('pid','start_ticks','pgid','sid'))):
                 raise e.IntegrityError('Original local process identity is malformed or changed')
-        self._recover_completion(call_id)
-        if (directory/'completed.json').exists():
+        completed = None
+        if recover:
+            if terminal.get('call_id')!=call_id or terminal.get('scope')!=accepted['scope']:
+                raise e.IntegrityError('Original Local terminal owner changed')
+            completed = self._recover_completion(directory, accepted, identity, terminal, pending=pending)
+        published = completed is not None
+        if not published and (completed_exists or recover and completed_path.exists()):
+            completed = json.loads(e.read(completed_path))
+            if not isinstance(completed, dict):
+                raise e.IntegrityError('Completed execution binding changed')
+        if completed is not None:
+            if include_result:
+                if completed.get('call_id') != call_id or completed.get('scope') != self.config['scope']:
+                    raise e.IntegrityError('Completed execution binding changed')
+                if completed.get('mechanism_binding') != accepted.get('mechanism_binding'):
+                    raise e.IntegrityError('Completed scientific mechanism binding changed')
+                proofs = completed['proofs']
+                # Recovery just measured the controls and streams under lease.
+                # Its script proof still comes from the original acceptance.
+                if published:
+                    proofs = [item for item in proofs if item == accepted['script']]
+            else:
+                controls = {str(directory/name) for name in ('accepted.json','process.json','terminal.json')}
+                proofs = [] if published else [item for item in completed.get('proofs',[]) if item['path'] in controls]
+            for item in proofs:
+                actual = e.proof(item['path'])
+                if any(actual.get(key)!=saved for key,saved in item.items()):
+                    raise e.IntegrityError('Completed execution original changed' if include_result
+                                           else 'Completed execution control original changed')
+        return directory, accepted, identity, terminal, completed
+
+    def _state(self, call_id):
+        return self._state_from_facts(*self._receipts(self.records.accepted(call_id), status=True))
+
+    def _state_from_facts(self, directory, accepted, identity, terminal, completed):
+        from . import runtime
+        call_id = accepted['call_id']
+        if completed is not None:
             observation=directory/'execution-observation.json'
             if observation.exists():
                 e.verify_observation(json.loads(e.read(observation)),lambda item:Path(item['path']),
                     interface=accepted.get('interface'),verify_files=False)
-            state=self.records.state(call_id)
-            terminal=json.loads(e.read(directory/'terminal.json'))
-            completed=json.loads(e.read(directory/'completed.json'))
-            controls={str(directory/name) for name in ('accepted.json','process.json','terminal.json')}
-            for item in completed.get('proofs',[]):
-                if item['path'] in controls:
-                    actual=e.proof(item['path'])
-                    if any(actual.get(key)!=saved for key,saved in item.items()):
-                        raise e.IntegrityError('Completed execution control original changed')
+            state=self.records.state_from_completed(call_id, completed)
             status=e.local_terminal_status(accepted,completed,terminal)
             if status=='unknown':return 'unknown'
             expected='succeeded' if status=='known_success' else 'failed'
@@ -335,32 +379,23 @@ class LocalExecution:
             return expected
         return 'running' if identity and runtime.process_matches(identity,identity['task_ref']) else 'unknown'
 
-    def _recover_completion(self,call_id):
+    def _recover_completion(self, directory, accepted, identity, terminal, *, pending):
         """Project a stopped original Local call; never dispatch another command."""
-        if type(self) is not LocalExecution:return
         from . import runtime
         from contextlib import ExitStack
-        directory=self.records.directory(call_id)
-        if (directory/'completed.json').exists() or not (directory/'terminal.json').exists():return
+        call_id = accepted['call_id']
         with ExitStack() as writer:
             try:writer.enter_context(self._execution_writer_lease(call_id))
             except BlockingIOError:return  # The original host may still publish outputs.
-            if (directory/'completed.json').exists():return
-            accepted=self.records.accepted(call_id)
-            identity=json.loads(e.read(directory/'process.json'))
-            key=dict(path=str(directory/'accepted.json'))
-            if (identity.get('task_ref')!=key
-                    or any(type(identity.get(field)) is not int or identity[field]<=0
-                        for field in ('pid','start_ticks','pgid','sid'))):
-                raise e.IntegrityError('Original local process identity is malformed or changed')
-            if runtime.process_matches(identity,key):return
-            terminal=json.loads(e.read(directory/'terminal.json'))
-            if terminal.get('call_id')!=call_id or terminal.get('scope')!=accepted['scope']:
-                raise e.IntegrityError('Original Local terminal owner changed')
-            if e.local_process_status(terminal)=='unknown':return
-            completed=self.completion(directory,accepted,terminal['returncode'],True,terminal.get('transport_complete') is True,
-                context=storage.Deadline(self.config['max_seconds']), _recovering=True)
-            self.records.publish(call_id,'completed.json',completed)
+            completed_exists = (directory/'completed.json').exists()
+            if completed_exists and not pending:return
+            if runtime.process_matches(identity, identity['task_ref']):return
+            if pending and terminal.get('cleanup_confirmed') is True:
+                _retire_stopped_shm(directory, identity)
+            if completed_exists or e.local_process_status(terminal)=='unknown':return
+            completed=self._completion_from_terminal(directory, accepted, terminal,
+                context=storage.Deadline(self.config['max_seconds']), recovering=True)
+            return self.records._write_accepted_receipt(directory, accepted, 'completed.json', completed)
 
     def _execution_deadline(self,accepted):
         """Optional local partition; ordinary and previously accepted calls keep their limit."""
@@ -509,7 +544,7 @@ class LocalExecution:
         self.records.publish(call_id,'completed.json',self.completion(directory,accepted,returncode,cleanup,transport_complete,
             context=completion_context))
 
-    def completion(self,directory,accepted,returncode,cleanup,transport_complete,*,context=None,_recovering=False):
+    def completion(self,directory,accepted,returncode,cleanup,transport_complete,*,context=None):
         if 'code_version' in accepted and ((directory/'completed.json').exists() or (directory/'completed.json').is_symlink()):
             if (directory!=self.records.directory(accepted['call_id'])
                     or self.records.accepted(accepted['call_id'])!=accepted):
@@ -520,6 +555,10 @@ class LocalExecution:
             return self.result(accepted['call_id'])
         terminal=json.loads(e.read(directory/'terminal.json'))
         process_terminal=dict(terminal,returncode=returncode,cleanup_confirmed=cleanup,transport_complete=transport_complete)
+        return self._completion_from_terminal(directory, accepted, process_terminal, context=context, recovering=False)
+
+    def _completion_from_terminal(self, directory, accepted, process_terminal, *, context, recovering):
+        returncode = process_terminal['returncode']
         status=e.local_process_status(process_terminal)
         script=[accepted['script']]
         project_run=False
@@ -537,13 +576,13 @@ class LocalExecution:
         error=e.local_process_error(process_terminal)
         if error is not None:original['public_error']=error
         if 'timeout_seconds' in accepted:
-            original.update(timeout_seconds=accepted['timeout_seconds'],elapsed_seconds=terminal['wall_seconds'],
+            original.update(timeout_seconds=accepted['timeout_seconds'],elapsed_seconds=process_terminal['wall_seconds'],
                 terminal_reason=error['code'] if error is not None else 'execution_completed')
         if accepted.get('local_observation_version')!=1:return original
         outputs=[];result=dict(status='not_requested',metrics=[],outputs=[])
         if ('entry' in accepted or 'code_version' in accepted
                 and (accepted.get('experiment_directory') is not None or project_run)):
-            if not cleanup:
+            if not process_terminal['cleanup_confirmed']:
                 result=dict(status='unavailable',metrics=[],outputs=[],diagnostic='execution_cleanup_unknown')
             else:
                 try:
@@ -569,7 +608,7 @@ class LocalExecution:
                             target=source
                         else:
                             target=directory/'outputs'/item['name']
-                            if _recovering and (target.exists() or target.is_symlink()):
+                            if recovering and (target.exists() or target.is_symlink()):
                                 # A prior completion may have frozen this output
                                 # before its receipt was interrupted. Reuse only
                                 # the exact call slot whose retained bytes still
@@ -610,9 +649,8 @@ class LocalExecution:
                     result=dict(status='unavailable',metrics=[],outputs=[],diagnostic=diagnostic,detail=detail)
                     if 'public_error' not in original:
                         original['public_error']=dict(code=diagnostic,diagnostic=detail)
-        terminal=json.loads(e.read(directory/'terminal.json'))
         completed=dict(original,
-            outputs=outputs,result=result,wall_seconds=terminal.get('wall_seconds'),returncode=returncode,
+            outputs=outputs,result=result,wall_seconds=process_terminal.get('wall_seconds'),returncode=returncode,
             note='Observed local command and declared results; external imports/environment and scientific validity are not qualified')
         return completed
 
@@ -776,39 +814,29 @@ class LocalExecution:
 
     @e.record_effect
     def result(self,call_id):
-        directory=self.records.directory(call_id)
-        self._recover_completion(call_id)
-        path=directory/'completed.json'
-        if not path.exists():
-            terminal=directory/'terminal.json'
-            process=directory/'process.json'
-            if not terminal.exists() and not process.exists():
-                self.records.accepted(call_id)
+        return self._result(*self._receipts(self.records.accepted(call_id), status=False, include_result=True))
+
+    def _result(self, directory, accepted, identity, terminal, result):
+        call_id = accepted['call_id']
+        if result is None:
+            if terminal is None and identity is None and not (directory/'process.json').exists():
                 return dict(status='unknown',accepted=True,call_id=call_id,
                     note='The original Local call was accepted, but process startup is unconfirmed. Reconcile this same call; never rerun or resubmit.',
                     public_error=dict(code='local_startup_unconfirmed',
                         diagnostic='Missing process and terminal receipts do not prove that the accepted command never started.'))
             return dict(status='unknown',call_id=call_id,note='Original execution has no confirmed completion',
-                public_error=e.local_process_error(json.loads(e.read(terminal)) if terminal.exists() else None) or
+                public_error=e.local_process_error(terminal) or
                     dict(code='completion_evidence_missing',diagnostic='Original local process has terminal evidence but no confirmed completion receipt.'))
-        result=json.loads(e.read(path))
-        if result['call_id']!=call_id or result['scope']!=self.config['scope']:
-            raise e.IntegrityError('Completed execution binding changed')
-        accepted=self.records.accepted(call_id)
-        if result.get('mechanism_binding')!=accepted.get('mechanism_binding'):
-            raise e.IntegrityError('Completed scientific mechanism binding changed')
-        for item in result['proofs']:
-            if any(e.proof(item['path']).get(key)!=saved for key,saved in item.items()):raise e.IntegrityError('Completed execution original changed')
         for item in result.get('outputs',[]):
-            if any(e.proof(item['path'])[key]!=item[key] for key in ('path','size_bytes','file_stat') if key in item):
+            actual=e.proof(item['path'])
+            if any(actual[key]!=item[key] for key in ('path','size_bytes','file_stat') if key in item):
                 raise e.IntegrityError('Completed output original changed')
         if 'code_version' not in accepted:
             for item in accepted.get('snapshot_files',[]):
                 original=e.proof(directory/'inputs'/item['name'])
                 if any(original[key]!=item[key] for key in ('size_bytes',)):
                     raise e.IntegrityError('Accepted input snapshot changed')
-        terminal=directory/'terminal.json'
-        return e.local_terminal_result(accepted,result,json.loads(e.read(terminal)) if terminal.exists() else None)
+        return e.local_terminal_result(accepted,result,terminal)
 
     @e.record_effect
     def status(self,external_run_id):
@@ -816,8 +844,9 @@ class LocalExecution:
 
     @e.record_effect
     def status_details(self,external_run_id):
-        state=self._state(external_run_id)
-        result=self.result(external_run_id)
+        receipts = self._receipts(self.records.accepted(external_run_id), status=True, include_result=True)
+        state=self._state_from_facts(*receipts)
+        result=self._result(*receipts)
         return dict(state=state,call_id=external_run_id,candidate_id=None,evaluation_key=None,metric=None,
             direction=None,wall_seconds=result.get('wall_seconds'),returncode=result.get('returncode'),
             result=self.public_result(result).get('result'),parent_candidate=None,
@@ -909,6 +938,21 @@ REGISTRATION=ExecutionInterfaceRegistration('local_execution','1',RuntimePluginF
     scientific_source=LocalExecution.scientific_source,projection_contract='scidiscovery.local-projections.v1')
 
 
+def _report_cleanup_error(directory, error):
+    # Keep the call and cause, without logging host paths or private SHM names.
+    logging.getLogger(__name__).warning('Local cleanup pending for %s (%s, errno=%s)',
+        directory.name, type(error).__name__, getattr(error, 'errno', None))
+
+
+def _retire_stopped_shm(directory, identity):
+    """The group is stopped and this writer owns the call, even if unlink fails."""
+    from . import mac_command
+    try:
+        mac_command.recover_shm(directory, identity)
+    except (OSError, ValueError) as error:
+        _report_cleanup_error(directory, error)
+
+
 def cleanup(root,job,*,watchdog=False):
     """Clean only this native owner's accepted local groups; never replay calls."""
     from . import contracts as c, execution, protocol, runtime
@@ -924,40 +968,56 @@ def cleanup(root,job,*,watchdog=False):
     e.load(config,path=path)
     result='observed_group_cleaned'
     records=e.Records(config)
+    retire = []
     for directory in records.calls():
-        accepted=records.accepted(directory.name)
-        if accepted.get('local_observation_version')!=1:raise e.IntegrityError('Local cleanup original differs')
-        pending = False
-        if sys.platform == 'darwin':
-            from . import mac_command
-            pending = os.path.lexists(directory / mac_command.SHM_PENDING)
-        stopped = False
-        terminal=directory/'terminal.json'
-        if terminal.exists():
-            value=json.loads(e.read(terminal))
-            if value.get('call_id')!=directory.name or value.get('scope')!=config['scope']:
-                raise e.IntegrityError('Local terminal owner differs')
-            stopped = value.get('cleanup_confirmed') is True
-            if stopped and not pending:continue
-        process=directory/'process.json'
-        if not process.exists():result='cleanup_unknown';continue
-        identity=json.loads(e.read(process));key=dict(path=str(directory/'accepted.json'))
-        if identity.get('task_ref')!=key or identity.get('pgid')!=identity.get('pid') or identity.get('sid')!=identity.get('pid'):
-            raise e.IntegrityError('Local cleanup process binding differs')
-        if not stopped:
-            status=runtime.signal_observed_group(identity) if watchdog else runtime.cleanup_owned_group(identity)
-            stopped = status == 'observed_group_cleaned'
-            if pending and watchdog and not stopped:
-                stopped = runtime.bound_group_stopped(identity, key)
-        if not stopped:
-            result='cleanup_unknown'
-        elif pending:
-            # The original bridge may still be finishing the very same call.
-            try:
-                with records.lease('local-writer-'+directory.name+'.lock'):
-                    mac_command.recover_shm(directory, identity)
-            except BlockingIOError:
+        try:
+            accepted=records.accepted(directory.name)
+            if accepted.get('local_observation_version')!=1:raise e.IntegrityError('Local cleanup original differs')
+            pending = False
+            if sys.platform == 'darwin':
+                from . import mac_command
+                pending = os.path.lexists(directory / mac_command.SHM_PENDING)
+            stopped = False
+            terminal=directory/'terminal.json'
+            if terminal.exists():
+                value=json.loads(e.read(terminal))
+                if not isinstance(value, dict) or value.get('call_id')!=directory.name or value.get('scope')!=config['scope']:
+                    raise e.IntegrityError('Local terminal owner differs')
+                stopped = value.get('cleanup_confirmed') is True
+                if stopped and not pending:continue
+            process=directory/'process.json'
+            if not process.exists():result='cleanup_unknown';continue
+            identity=json.loads(e.read(process));key=dict(path=str(directory/'accepted.json'))
+            if (not isinstance(identity, dict) or identity.get('task_ref') != key
+                    or identity.get('pgid') != identity.get('pid') or identity.get('sid') != identity.get('pid')):
+                raise e.IntegrityError('Local cleanup process binding differs')
+            if not stopped:
+                status=runtime.signal_observed_group(identity) if watchdog else runtime.cleanup_owned_group(identity)
+                stopped = status == 'observed_group_cleaned'
+            if pending and (stopped or watchdog):
+                retire.append((directory, identity, stopped))
+            elif not stopped:
                 result='cleanup_unknown'
+        except (OSError, ValueError) as error:
+            _report_cleanup_error(directory, error)
+            result='cleanup_unknown'
+    # Signal all groups before waiting for SIGKILL to take effect. One shared
+    # grace period bounds watchdog latency even with several interrupted calls.
+    deadline = time.monotonic() + .5
+    for directory, identity, stopped in retire:
+        try:
+            while not stopped and not runtime.bound_group_stopped(identity, identity['task_ref']):
+                if time.monotonic() >= deadline:
+                    result='cleanup_unknown'
+                    break
+                time.sleep(.02)
+            else:
+                with records.lease('local-writer-'+directory.name+'.lock'):
+                    _retire_stopped_shm(directory, identity)
+        except (OSError, ValueError) as error:
+            # Leave this name pending without abandoning the remaining calls.
+            _report_cleanup_error(directory, error)
+            result='cleanup_unknown'
     return result
 
 

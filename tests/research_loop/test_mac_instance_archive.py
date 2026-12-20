@@ -62,6 +62,22 @@ def test_inventory_excludes_only_registered_links_and_keeps_originals(workspace,
     assert (work / 'inputs/parents/002/conclusion.json').read_bytes() == b'{"projected":true}'
 
 
+@pytest.mark.parametrize('legacy', [False, True])
+def test_inventory_excludes_only_local_call_shm_marker(workspace, legacy):
+    from scidiscovery.research_loop import mac_command
+    root, work, head = workspace
+    records = work / 'work/lineage' if legacy else root / 'host-runtime/experiment-control/001/records'
+    call = records / 'calls/check'
+    (call / 'outputs').mkdir(parents=True)
+    pending = call / mac_command.SHM_PENDING
+    output = call / 'outputs' / pending.name
+    pending.write_text('scid-' + 'a'*24)
+    output.write_text('retained bytes')
+    rows = {root / row['path']: row for row in archive._inventory(root, head=head)}
+    assert rows[pending]['kind'] == 'excluded' and rows[pending]['reason'] == 'host_private_local_shared_memory'
+    assert rows[output]['kind'] == 'file' and pending.exists()
+
+
 @pytest.mark.parametrize('damage', ['unknown', 'unaccepted', 'relinked', 'regular', 'missing', 'source', 'parent'])
 def test_inventory_rejects_unverified_input_links(workspace, damage):
     root, work, head = workspace
