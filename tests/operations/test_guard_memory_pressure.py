@@ -46,13 +46,16 @@ def test_legacy_AS_config_warns_and_is_ignored_but_unknown_limits_still_reject(t
 
 
 @pytest.mark.process_e2e
-def test_supervision_preserves_inherited_AS_without_applying_legacy_limit(tmp_path):
+def test_supervision_preserves_inherited_AS_without_applying_legacy_limit(tmp_path, monkeypatch):
     config=limits();assert 'address_space_bytes' not in config
     config['address_space_bytes']=64*1024*1024  # Old direct caller dictionary is inert too.
+    # The outer supervisor owns real memory admission. The nested guard here
+    # checks inherited RLIMIT_AS even on hosts below the default RAM threshold.
+    monkeypatch.setattr(guard, 'memory', lambda: snapshot(config))
     script='import json,resource;print(json.dumps(resource.getrlimit(resource.RLIMIT_AS)))'
     with (tmp_path/'inherited').open('w') as lock:
         result=guard.run_one([sys.executable,'-c',script],dict(os.environ),config,tmp_path,lock.fileno())
-    assert result['returncode']==0 and result['stop_reason']=='exited'
+    assert result['returncode']==0 and result['stop_reason']=='exited', result
     assert json.loads((tmp_path/'pytest.log').read_text())==list(resource.getrlimit(resource.RLIMIT_AS))
     assert result['address_space_limit_enabled'] is False
 
