@@ -151,11 +151,19 @@ def stop_session(process, identity):
 
 def cleanup_owned_group(child):
     """Clean surviving children by actual ownership, never a stale PGID."""
+    if sys.platform == 'darwin':
+        if not isinstance(child, dict) or not child.get('task_ref'):
+            return 'cleanup_unknown'
+        resolved = _group_resolution(child, child['task_ref'])
+        if resolved is not None:
+            return resolved
+    return _cleanup_current_group(child)
+
+
+def _cleanup_current_group(child):
     deadline = time.monotonic() + 3
     if sys.platform == 'darwin':
         # Without orphan adoption, only observe after the leader is reaped.
-        if not isinstance(child, dict) or not child.get('task_ref') or not _bound_group_identity(child, child['task_ref']):
-            return 'cleanup_unknown'
         from .darwin_process import group_absent
         while time.monotonic() < deadline:
             try:
@@ -213,9 +221,33 @@ def _bound_group_identity(identity, task_ref):
             or identity['pid'] != identity['pgid'] or identity['pid'] != identity['sid'])
 
 
+def _group_resolution(identity, task_ref):
+    """Resolve an invalid or past owner before touching reusable numeric IDs."""
+    if not _bound_group_identity(identity, task_ref):
+        return 'cleanup_unknown'
+    if sys.platform == 'darwin':
+        from uuid import UUID
+        if identity['pgid'] <= 1:
+            return 'cleanup_unknown'
+        try:
+            current = host_clock.boot_id()
+            original = identity['boot_id']
+            if original != current:
+                # A corrupt receipt must not become positive reboot evidence.
+                if str(UUID(original)) != original:
+                    return 'cleanup_unknown'
+                return 'observed_group_cleaned'
+        except (OSError, ValueError):
+            return 'cleanup_unknown'
+    return None
+
+
 def bound_group_stopped(identity, task_ref):
     """Read-only positive absence of one exact owner and its original group."""
-    if not _bound_group_identity(identity,task_ref) or process_matches(identity,task_ref):
+    resolved = _group_resolution(identity, task_ref)
+    if resolved is not None:
+        return resolved == 'observed_group_cleaned'
+    if process_matches(identity,task_ref):
         return False
     if sys.platform == 'darwin':
         from .darwin_process import group_absent
@@ -318,8 +350,9 @@ def stop_bound_group(identity, task_ref):
     Like the watchdog, capture identities while the original leader is live.
     Never signal a numeric PGID after that leader disappears or is reused.
     """
-    if not _bound_group_identity(identity,task_ref):
-        return 'cleanup_unknown'
+    resolved = _group_resolution(identity, task_ref)
+    if resolved is not None:
+        return resolved
     try:
         members=_observed_group_members(identity)
     except OSError:
@@ -328,7 +361,7 @@ def stop_bound_group(identity, task_ref):
         if members:
             return 'cleanup_unknown'
         if sys.platform == 'darwin':
-            return cleanup_owned_group(identity)
+            return _cleanup_current_group(identity)
         return 'observed_group_cleaned'
     if not members or not process_matches(identity,task_ref):return 'cleanup_unknown'
     for member in members:
@@ -342,7 +375,7 @@ def stop_bound_group(identity, task_ref):
         if process_matches(member,task_ref):
             try:os.kill(member['pid'],signal.SIGKILL)
             except ProcessLookupError:pass
-    return cleanup_owned_group(identity)
+    return _cleanup_current_group(identity)
 
 
 def signal_observed_group(child):

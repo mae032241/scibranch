@@ -1192,9 +1192,6 @@ def execution_blocked(root, *, ignore_operation=None, include_managed=True):
                         or record.get('phase') not in {'audit', 'promote', 'confirm'}
                         or path.name != action['intent']['action_id'] + '-' + record['phase'] + '.json'
                         or identity.get('task_ref') != action['intent']['operation_id']
-                        or identity.get('boot_id') != clock_stamp()['boot_id']
-                        or any(type(identity.get(key)) is not int or identity[key] <= 0 for key in ('pid', 'start_ticks', 'pgid', 'sid'))
-                        or runtime.process_matches(identity, action['intent']['operation_id'])
                         or _delivery_group_live(identity)):
                     return True
     unresolved = state['unresolved_operation_count']
@@ -1267,6 +1264,10 @@ def _delivery_group_live(identity):
     from . import runtime
     if sys.platform == 'darwin':
         return not runtime.bound_group_stopped(identity, identity['task_ref'])
+    if (identity.get('boot_id') != clock_stamp()['boot_id']
+            or any(type(identity.get(key)) is not int or identity[key] <= 0 for key in ('pid', 'start_ticks', 'pgid', 'sid'))
+            or runtime.process_matches(identity, identity['task_ref'])):
+        return True
     for path in Path('/proc').glob('[0-9]*'):
         try:
             member = runtime.process_identity(int(path.name), identity['task_ref'])

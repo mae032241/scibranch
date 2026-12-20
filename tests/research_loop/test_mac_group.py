@@ -16,7 +16,7 @@ def test_darwin_delivery_recovery_requires_positive_absence(monkeypatch, absent)
             raise PermissionError
         return absent
 
-    monkeypatch.setattr(sys, 'platform', 'darwin')
+    monkeypatch.setattr(runtime.host_clock, 'boot_id', lambda: 'boot')
     monkeypatch.setattr(runtime, 'process_matches', lambda *args: False)
     monkeypatch.setattr(darwin_process, 'group_absent', probe)
     runtime.prepare_group_owner()
@@ -222,3 +222,70 @@ def test_hung_session_escalates_after_term_grace(monkeypatch, platform):
     assert child.returncode == -signal.SIGKILL
     if platform == 'darwin':
         assert now == [5.]
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin boot identity')
+@pytest.mark.parametrize('case', ['previous', 'unavailable', 'invalid', 'unbound', 'reserved'])
+def test_boot_boundary_precedes_numeric_group_operations(monkeypatch, case):
+    import uuid
+
+    current = str(uuid.uuid4())
+    identity = dict(pid=42, pgid=42, sid=42, ppid=1, start_ticks=2, task_ref='operation',
+                    boot_id='invalid' if case == 'invalid' else str(uuid.uuid4()))
+    if case == 'unbound':
+        identity['sid'] = 99
+    if case == 'reserved':
+        identity.update(pid=1, pgid=1, sid=1)
+
+    def boot():
+        if case == 'unavailable':
+            raise PermissionError
+        return current
+
+    def forbidden(*args):
+        pytest.fail('A foreign or unproven boot cannot authorize PID or group probes')
+
+    monkeypatch.setattr(runtime.host_clock, 'boot_id', boot)
+    monkeypatch.setattr(runtime, 'process_matches', forbidden)
+    monkeypatch.setattr(runtime, '_observed_group_members', forbidden)
+    monkeypatch.setattr(runtime.os, 'killpg', forbidden)
+    monkeypatch.setattr(runtime.os, 'kill', forbidden)
+    previous = case == 'previous'
+    assert runtime.bound_group_stopped(identity, 'operation') is previous
+    assert budget._delivery_group_live(identity) is not previous
+    expected = 'observed_group_cleaned' if previous else 'cleanup_unknown'
+    assert runtime.cleanup_owned_group(identity) == expected
+    assert runtime.stop_bound_group(identity, 'operation') == expected
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin delivery recovery')
+def test_previous_boot_excludes_local_delivery_writer_but_not_unsettled_operation(tmp_path, monkeypatch):
+    import uuid
+    from scidiscovery.research_loop import accepted_budget, audit_recovery, candidate_audit, contracts, delivery
+
+    current = str(uuid.uuid4())
+    identity = dict(pid=42, pgid=42, sid=42, ppid=1, start_ticks=2, task_ref='operation', boot_id=str(uuid.uuid4()))
+    intent = dict(action_id='action', operation_id='operation', action_kind='submit')
+    state = dict(begin=None, actions=[dict(intent=intent, outcome=None)], unresolved_operation_count=1)
+    monkeypatch.setattr(contracts, 'settings', lambda root: {})
+    monkeypatch.setattr(audit_recovery, 'blocked', lambda root: False)
+    monkeypatch.setattr(candidate_audit, 'blocked', lambda root: False)
+    monkeypatch.setattr(delivery, 'preparation_blocked', lambda root: False)
+    monkeypatch.setattr(budget, 'closeout_state', lambda root: state)
+    class Head(dict):
+        def row(self, key):
+            assert key == 'delivery-operation/operation'
+            return dict(pending=1)
+
+    monkeypatch.setattr(accepted_budget, 'read', lambda root: Head(current_native=None))
+    monkeypatch.setattr(runtime.host_clock, 'boot_id', lambda: current)
+    monkeypatch.setattr(runtime, 'process_matches', lambda *args: pytest.fail('Reused PID probed'))
+    path = tmp_path/'host-delivery/action-processes/action-promote.json'
+    contracts.write(path, dict(intent, phase='promote', identity=identity))
+    assert budget.execution_blocked(tmp_path, include_managed=False)
+    assert not budget.execution_blocked(tmp_path, ignore_operation='operation', include_managed=False)
+    state['unresolved_operation_count'] = 2
+    assert budget.execution_blocked(tmp_path, ignore_operation='operation', include_managed=False)
+    state['unresolved_operation_count'] = 1
+    path.unlink()
+    assert budget.execution_blocked(tmp_path, ignore_operation='operation', include_managed=False)

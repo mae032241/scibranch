@@ -565,6 +565,7 @@ def test_prelaunch_accepted_reentry_keeps_submitted_prefix_and_consumed_budgets(
 
 @pytest.mark.parametrize('wrong',['task_ref','reused_pid'])
 def test_explicit_group_cleanup_never_signals_a_wrong_or_reused_owner(monkeypatch,wrong):
+    monkeypatch.setattr(runtime.host_clock,'boot_id',lambda:'original-boot')
     owner=dict(task_ref='exact-operation',boot_id='original-boot',pid=1234567,
         start_ticks=20,pgid=1234567,sid=1234567,ppid=1,state='R')
     members=[dict(owner,start_ticks=99)]
@@ -576,6 +577,7 @@ def test_explicit_group_cleanup_never_signals_a_wrong_or_reused_owner(monkeypatc
 
 
 def test_explicit_group_cleanup_retains_unconfirmed_original_cleanup(monkeypatch):
+    monkeypatch.setattr(runtime.host_clock,'boot_id',lambda:'original-boot')
     owner=dict(task_ref='exact-operation',boot_id='original-boot',pid=1234567,
         start_ticks=20,pgid=1234567,sid=1234567,ppid=1,state='R')
     live=[True];signals=[]
@@ -584,7 +586,7 @@ def test_explicit_group_cleanup_retains_unconfirmed_original_cleanup(monkeypatch
     def signal(pid,number):
         signals.append((pid,number));live[0]=False
     monkeypatch.setattr(runtime.os,'kill',signal)
-    monkeypatch.setattr(runtime,'cleanup_owned_group',lambda identity:'cleanup_unknown')
+    monkeypatch.setattr(runtime,'_cleanup_current_group',lambda identity:'cleanup_unknown')
     assert runtime.stop_bound_group(owner,'exact-operation')=='cleanup_unknown'
     assert signals==[(owner['pid'],runtime.signal.SIGTERM)]
 

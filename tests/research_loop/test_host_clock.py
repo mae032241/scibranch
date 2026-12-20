@@ -93,6 +93,7 @@ def test_darwin_cleanup_requires_confirmed_absence(monkeypatch, error, expected)
         calls.append((pgid, sig))
         raise error()
     monkeypatch.setattr(runtime.os, 'killpg', probe)
+    monkeypatch.setattr(host_clock, 'boot_id', lambda: 'a')
     child = dict(pid=42, pgid=42, sid=42, ppid=5, start_ticks=17, boot_id='a', task_ref='probe')
     assert runtime.cleanup_owned_group(dict(child, pgid=43)) == 'cleanup_unknown'
     assert runtime.cleanup_owned_group(child) == expected
@@ -113,6 +114,7 @@ def test_recovery_checks_group_after_leader_exit(monkeypatch, error, expected):
             raise error()
     monkeypatch.setattr(darwin_process.psutil, 'Process', missing)
     monkeypatch.setattr(runtime.os, 'killpg', probe)
+    monkeypatch.setattr(host_clock, 'boot_id', lambda: 'a')
     child = dict(pid=42, pgid=42, sid=42, ppid=5, start_ticks=17, boot_id='a', task_ref='probe')
     with pytest.raises(ProcessLookupError) as exc:
         darwin_process.snapshot(42)

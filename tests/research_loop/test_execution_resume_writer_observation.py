@@ -72,6 +72,7 @@ def original_writers(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime, 'process_matches', lambda owner, task: owner['pid'] in live)
     if sys.platform == 'darwin':
         from scidiscovery.research_loop import darwin_process
+        monkeypatch.setattr(runtime.host_clock, 'boot_id', lambda: 'original-boot')
         monkeypatch.setattr(darwin_process, 'group_absent', lambda pgid: not members.get(pgid))
     else:
         monkeypatch.setattr(runtime, '_observed_group_members', lambda owner: members.get(owner['pgid'], []))
