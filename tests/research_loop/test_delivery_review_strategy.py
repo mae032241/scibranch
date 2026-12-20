@@ -530,7 +530,7 @@ def test_new_final_finish_with_visible_candidate_repairs_before_publication(tmp_
     controller.prepare(root,goal,public,['never-launched'],max_tokens=10000,max_seconds=120,max_steps=8,
         model='fixture',reasoning_effort='high',search_policy=None,
         history_observer=dict(adapter=str(Path(__file__).resolve().parents[2]/
-            'plugins/cov_execution/cov_execution/observer.py'),config=dict(runs='runs',evaluation_key='fixture-public')))
+            'tests/fixtures/ledger_fixture/observer.py'),config=dict(runs='runs',evaluation_key='fixture-public')))
     (root/'runs').mkdir();(root/'runs/model.bin').write_bytes(b'A retained synthetic candidate, never executed.')
     finish(root,1,'H',[],action='experiment')
     script=c.workspace(root,2)/'artifacts/train.py'

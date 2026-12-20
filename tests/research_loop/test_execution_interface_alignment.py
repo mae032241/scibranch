@@ -118,7 +118,7 @@ def test_sealed_recovery_accepts_only_changed_original_call(tmp_path, monkeypatc
 
 
 def test_cov_configuration_passes_expanded_job_and_producer_sources(tmp_path, monkeypatch):
-    from cov_execution import lineage
+    from ledger_fixture import lineage
     from scidiscovery.research_loop import protocol
     root = tmp_path.resolve()
     retained = dict(step=2, role='W')

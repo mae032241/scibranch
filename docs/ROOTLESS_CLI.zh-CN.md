@@ -10,8 +10,8 @@
 一次性用户 venv 准备示例见[安装指南](INSTALL.zh-CN.md)。从源码 checkout 执行：
 
 ```sh
-SCID_PYTHON=/absolute/python SCID_PLUGINS=cov_execution bash deploy/install.sh --dry-run
-SCID_PYTHON=/absolute/python SCID_PLUGINS=cov_execution bash deploy/install.sh install
+SCID_PYTHON=/absolute/python bash deploy/install.sh --dry-run
+SCID_PYTHON=/absolute/python bash deploy/install.sh install
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
@@ -20,7 +20,7 @@ export PATH="$HOME/.local/bin:$PATH"
 默认 `SCID_INSTALL_ROOT=$HOME/.local/share/scidiscovery`（含 `site/` 和 `skills/`），
 `SCID_BIN_ROOT=$HOME/.local/bin`，`SCID_BACKUP_ROOT=$HOME/.local/state/scidiscovery/install`。
 安装按需创建命令目录；三个路径均可显式换成当前用户可写的绝对 canonical 目录。
-模型/bootstrap 访问、Cov 训练数据与科学执行环境须另行准备。
+模型/bootstrap 访问、科学执行环境须另行准备。
 
 薄安装不要求旧 `SCID_WORKSPACE`/`SCID_CODEX_LAUNCH_ROOT`，不初始化旧 SQL、密钥、
 MCP/Root 角色、systemd 服务或默认实例。首次 `install` 拒绝已有 site 或薄 wrapper；
@@ -355,7 +355,7 @@ skill_set = "analysis"
 Codex 的此选择不屏蔽其它原生用户、系统或插件来源；Pi 的 closed 只接受准确所选手册及
 受控 observer，configured 另允许原生已安装扩展／包，但不自动导入包的 Skills、prompts
 或 themes。两者都不改变声明的原生权限。标准 Codex 保留其冻结的
-原生 home 与认证；Cov 专用启动器及其认证复制路径已移除。完整来源、profile 与更新合同见
+原生 home 与认证。完整来源、profile 与更新合同见
 [配置参考](RESEARCH_CONFIGURATION.md#selected-framework-skills--按角色选择框架-skill)。
 
 ## 机制编号与精确引用
@@ -890,7 +890,7 @@ query/collect/reconcile 仍通过既有记录核对。已建立只读视图的�
 默认受管本地命令通过所选 provider 的权限投影，要求 Linux 和 `bwrap`。Pi 采用上述挂载投影，不要求 Codex；以下 Codex 专用限制保留原义：所选 Codex 安装须有可解析的原生二进制，不依赖当前 Codex 会话注入 PATH 的临时 helper alias。原生 Worker 与科学子进程共同遵守同一受支持的 legacy `workspace-write` 声明，包括网络允许或禁止及临时目录排除，并按各自工作目录、`TMPDIR` 和命名空间等义解释。原生 Worker 保留 `--sandbox workspace-write` 及捕获的 legacy 配置覆盖；只有后端 sandbox 使用表达同一声明的内部权限 profile，内部机械投影不增加用户配置项。
 named/default permissions、选定配置 profile、managed policy、额外可写根等不能忠实投影的权限配置，使受管命令明确返回 unsupported；不会为运行而降权或放宽原生权限。
 自定义 launcher 省略模式时冻结 `external`，执行配置和提交服务由 launcher 提供；任务简报说明普通 shell 命令没有自动记录。自定义 launcher 可显式选择 `local`，但无法证明后端权限时受管启动明确不支持；`capabilities`、`describe` 仍可读取合同。
-Cov 执行器来自独立 `scidiscovery-cov-execution` 插件，标识为 `cov_execution:experiment`；其 observer、delivery、receipt 与同调用恢复仍保留。专用 Cov native launcher 与旧验收工具已退役。默认科学子进程命名空间当前仅支持通用 Local executor；其它接口缺少受支持的启动接缝时明确返回 unsupported，不转换到另一执行器或改变原权限。
+默认科学子进程命名空间当前仅支持通用 Local executor；其它接口缺少受支持的启动接缝时明确返回 unsupported，不转换到另一执行器或改变原权限。
 模式在 settings/job 中冻结，当前原任务恢复沿用原选择。
 原生 shell 和权限照常可用，临时分析无需逐项受管。
 
@@ -950,17 +950,17 @@ chmod 外部来源；公开逻辑路径在宿主上未必有文件 alias。历�
 脚本应使用相对路径读取受管输入；argv 不推断文件含义或改写绝对路径，原生访问本身不构成读取快照的证明。
 仅 `--script` 的单文件入口仍可用；需要兄弟代码模块和受管成果时使用独立 `--experiment-dir`。
 
-上述目录和 argv 能力属于通用 Local executor。Cov 执行适配器的 `run` 仅接受单个 `--script code/<name>/run.py`，由宿主 Git 固定该脚本；不支持 `--experiment-dir` 或 `--` 后的脚本参数，也不递归封存兄弟模块。可通过 `capabilities` 和 `describe --key cov_single_source --output <新文件>` 读取所选接口的完整合同。不支持的命令选项在准备、准入和提交前返回 `known_not_started`、`accepted: false` 和 `caller_error`；修正命令后仍须遵守原预算与调用身份。此合同随新实例和新执行身份冻结，不能热改旧冻结实例。
+上述目录和 argv 能力属于通用 Local executor。不支持的命令选项在准备、准入和提交前返回 `known_not_started`、`accepted: false` 和 `caller_error`；修正命令后仍须遵守原预算与调用身份。此合同随新实例和新执行身份冻结，不能热改旧冻结实例。
 
 代码审阅视图保留原 compiler 引用、UUID 和七字段 `code_version`，仅选中消费时物化导出；
 启动后须确认 native、bridge 及适用后端已停止才清理导出，未知则保留。交付沿既有 wire version 2
-和 `object_refs` 以零字节挂载点及只读 bind 读取原件。Cov 保留既有
-`runs_root/model_run<run_id>.pkl` 成果原件。新 TCAD command 采集将科学输出、既有科学
+和 `object_refs` 以零字节挂载点及只读 bind 读取原件。
+新 TCAD command 采集将科学输出、既有科学
 `tcad_log` 及 facts 首写到既有节点/call 输出目录，manifest、transport-derived 文件、bindings
 和传输 spool 保持私有。新 socket preparation 在准入或提交前明确不支持，准确旧 call 查询仍受支持。
 
 上述恢复、分支、退役与删除规则描述源码行为；定向源码及合成检查不证明真实 default native、
-registered Cov、Codex/命名空间、replay/model、solver 或 SSH 路径已完成全部验收。
+Codex/命名空间、replay/model、solver 或 SSH 路径已完成全部验收。
 这些路径仍须有各自精确的独立 CLI 证据；源码改动不授科学资格，也不构成真实 sandbox 保证。
 
 科学代码可生成可选的 `artifacts/result.json`：
@@ -993,7 +993,7 @@ candidate，缺口项 mechanism_ref；reason 为可选科学说明。候选沿�
 使用 `lineage-status` 查看已有调用，按命令要求执行 `query`、`lookup`、`collect`；失败和缺失不会变成科学合格。
 `collect` 只维护当前 W 任务的调用；旧节点原件按已分配的 inputs/history 节点索引和 material ID 只读访问，错误作用域的 call ID 返回 `caller_error`，不重提旧实验。
 无外部交付 adapter 时可使用 `scid-research closeout --root /path/to/instance --export-only` 保留成果及限制，状态为 `exported_unsubmitted`。
-本地成果封存及交接不产生 cov 审计资格或外部提交确认。
+本地成果封存及交接不产生 外部审计资格或外部提交确认。
 显式配置通用目录交付 adapter 后，有权交付的 Final A的 `deliver` 可授权控制层解析精确输入和成果、封装并确认目标目录；该确认只证明本地目录交付。
 新实例启动脚本须先创建明确配置的本地交付目录，例如 `mkdir -p -- /path/to/new-run/delivery`，
 再执行 `config-check` 和 `prepare`。内置目录 adapter 的配置检查会拒绝不存在、非规范或暴露实例根的目标；
@@ -1307,15 +1307,9 @@ Codex 后端是软边界：关闭项目 AGENTS 自动加载，默认关闭 nativ
 ## 可选候选事实观察
 
 `prepare --history-observer-config /绝对路径/observer.json` 可冻结一个可信宿主只读 adapter。
-Cov 观察器随独立 `cov_execution` 插件安装，下面为源码布局示例；安装环境应使用该插件
-`cov_execution.observer.__file__` 指向的精确原件：
-
-```json
-{"adapter":"/绝对路径/plugins/cov_execution/cov_execution/observer.py","config":{"runs":"runs","evaluation_key":"cov-public-val-score-d78f5eb-v1"}}
-```
 
 默认不配置 adapter；历史仍维护 H/W/A/E 的原摘要、限制、H 范围与科学结论页。
-通用控制层不识别 cov 字段、不读取隐藏评分。adapter 仅观察原件，不执行模型、反序列化模型或提交。
+通用控制层不读取隐藏评分。adapter 仅观察原件，不执行模型、反序列化模型或提交。
 候选页按首次观察顺序展示候选事实、当前候选（无事实为 null）、A 推荐和实际提交观察；同分、未评分、失败和未知候选均保留，紧凑预览机械省略时标明数量并链接完整索引。
 Final A，可在最终科学 JSON 可选填写 `candidate_recommendation`（已列候选 ID；未知可省略或 null）。
 推荐不改变提交；公开 harness 的实际提交观察也不证明外部评测接收或隐藏得分。

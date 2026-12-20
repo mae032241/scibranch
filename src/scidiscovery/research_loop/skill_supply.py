@@ -183,7 +183,9 @@ def _module_identity(module):
 
 
 def _provider(entry, module):
-    from scidiscovery.operations.execution import ExecutionInterfaceRegistration
+    from scidiscovery.operations.execution import ExecutionInterfaceRegistration, RETIRED_EXECUTION_PLUGINS
+    if entry.name in RETIRED_EXECUTION_PLUGINS:
+        return None
     declared = entry.load()
     if not isinstance(declared, ExecutionInterfaceRegistration) or declared.plugin_id != entry.name:
         raise ValueError('Native Skill launcher registration identity changed')

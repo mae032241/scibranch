@@ -2,7 +2,7 @@
 
 The supported extension seam is the installed `scidiscovery.execution_interfaces`
 entry-point group. Core supplies `local_execution:command`; optional packages
-supply `tcad_execution:tcad`, `cov_execution:experiment`, and the independent
+supply `tcad_execution:tcad` and the independent
 [`harbor_execution:experiment`](../plugins/harbor_execution/README.md). The old
 `scidiscovery.plugins` registry, Operation catalog/compiler, Artifact host,
 component finalizers and Worker-tool hosting are retired.
@@ -32,10 +32,10 @@ is mandatory. Relative paths are resolved against that explicit configuration
 file. Host identities, gate services and admission facts cannot be supplied in
 operator JSON. The configuration reference owns public error behavior.
 
-The Local and Cov factories accept optional `python_requirements` in their
-existing configuration object. Their configure callbacks check declared installed
-distributions and imports in the Python selected by `run_argv[0]`; they never run
-the task or construct an execution adapter. See the
+The Local factory accepts optional `python_requirements` in its
+existing configuration object. Its configure callback checks declared installed
+distributions and imports in the Python selected by `run_argv[0]`; it neither runs
+the task nor constructs an execution adapter. See the
 [declaration and bounds](RESEARCH_CONFIGURATION.md#scientific-python-dependencies--科学-python-依赖).
 Other providers own any equivalent environment preflight. Retained result, query
 and recovery paths do not recall configure or requalify an environment.
@@ -262,9 +262,7 @@ installation binding without copying or hardlinking Skill bytes.
 Scientific backend subprocesses receive no Skill mounts. Native permission settings
 retain their declared semantics; this selection does not suppress other native
 user/system/plugin sources or establish a same-user security sandbox. Standard
-Codex retains its frozen native home and authentication. The Cov adapter no longer
-declares or ships a dedicated native launcher; its executor, observer, delivery
-and same-call recovery remain separate contracts.
+Codex retains its frozen native home and authentication.
 
 Git-bound Local artifacts publish
 directly at existing `work/retained-experiments/<call>/outputs`, with in-place sealing
@@ -284,11 +282,7 @@ public material fields. Code audit views retain the original compiler reference,
 `code_version`; only selected use materializes an export. After launch, cleanup
 requires confirmed native, bridge and applicable backend shutdown; unknown retains it.
 
-Cov keeps the existing `runs_root/model_run<run_id>.pkl` original after exact
-call/run/receipt checks and retains its single-script entry contract. Cov publishes
-complete bounded result rows and host receipts exclusively. Same-call recovery may
-publish a complete pending host receipt only when its frozen acceptance, stopped
-terminal and original ledger agree; it never reruns the experiment. Native terminal
+Native terminal
 facts survive output-publication failure: unavailable scientific output carries no
 candidate, run or model qualification. A raw backend row alone is not a host receipt.
 TCAD command
@@ -319,7 +313,7 @@ validation and original-call recovery remain; checkpoints do not retain or resto
 lost drafts.
 
 Focused source and synthetic checks do not establish complete live validation of
-default native, registered Cov, Codex/namespace, replay/model, solver or SSH paths.
+default native, Codex/namespace, replay/model, solver or SSH paths.
 Those paths need their own exact independent CLI evidence. Source support alone
 establishes neither scientific qualification nor a real sandbox guarantee.
 
@@ -348,14 +342,6 @@ fallback. Built-in launchers retain their read-only input mounts. A final reques
 writable delivery artifact may be independently materialized; this is an explicit
 output, not a repeated copy of the entire input stage. Native permissions and
 same-original unknown-call reconciliation remain unchanged.
-
-Cov confirmation may also read the exact final operation marker's
-`.rootless-pending` sibling. It confirms only the original operation, candidate,
-artifact, audit and both current target generations together; confirmation does not
-write, remove pending files or repeat promotion. Partial or mismatched publication
-remains unknown. Promotion refuses any of its four existing pending targets before
-writing a target. Earlier partial continuation/cancellation is unsupported when
-those files lack exact operation ownership; filename or age does not establish it.
 
 ## Retained transport leaves
 

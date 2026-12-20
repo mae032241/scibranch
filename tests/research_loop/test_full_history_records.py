@@ -10,7 +10,7 @@ from test_lineage import scene as cov_scene
 from test_history_handoff import finish
 from test_worker_fragments import fragment, science
 from scidiscovery.research_loop import checkpoint, contracts as c, controller, execution, history, lineage, selection
-from cov_execution import lineage as cov
+from ledger_fixture import lineage as cov
 
 
 def test_checkpoint_large_science_keeps_small_brief_and_excludes_mutable_drafts(fragment):

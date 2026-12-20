@@ -121,7 +121,6 @@ def read_evidence(path, limit=REPORT_LIMIT):
 def coverage_not_run():
     return [dict(id=case, status="not_run", reason=reason) for case, reason in (
         ("actual-worker-tool", "requires explicit worker-managed selection and all original operator inputs"),
-        ("registered-cov", "no complete registered Cov fixture selected; argv/receipt components do not cover its namespace"),
         ("hwa-direct-originals", "no real H-to-W-to-A lifecycle selected; component reuse is partial V7 evidence"),
         ("g1-production", "partial engineering probes do not complete V1-V8"),
         ("g3-production", "component checks do not complete V9-V11 production lifecycle"),

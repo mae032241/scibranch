@@ -140,7 +140,7 @@ def test_complex_cov_declaration_roundtrips_all_typed_controls_and_export(tmp_pa
         breadth=dict(max_w_seconds=60,max_w_observed_tokens=500,max_requested_repairs=2,initial_calls=1),
         correction=dict(review_after=3,pause_after=2),candidate_extra_slots=2,portfolio_review_after_cycles=3,
         max_output_item_bytes=10000,max_output_total_bytes=20000)
-    document['executor'] = dict(mode='local', config=dict(executor='cov_execution:CovExecution',
+    document['executor'] = dict(mode='local', config=dict(executor='ledger_fixture:LedgerExecution',
         configuration=dict(runs_root='runs', nested=dict(enabled=True, groups=[1, 'two', dict(key='value')]))),
         resource_policy=dict(version=1,allowance=dict(wall_time_seconds=120,max_storage_bytes=1024)))
     document['delivery'] = dict(closeout_a=dict(max_observed_tokens=100,max_seconds=20), inflight_tokens=100,

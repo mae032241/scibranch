@@ -3,7 +3,7 @@
 Source nodes check report dictionaries and explicit inputs only. Process/live
 nodes are user-only after G3. The live node uses a real selected model W and
 the original bridge/Local launcher; it is a finite engineering fixture, with
-no H/A, scientific qualification, registered Cov or full V1-V12 claim.
+no H/A, scientific qualification, or full V1-V12 claim.
 """
 from __future__ import annotations
 
@@ -168,7 +168,7 @@ def test_components_and_live_scope_do_not_overclaim():
     assert len(components) == 5
     assert all(row["expected_tests"] > 0 and "namespace" not in row["scope"] for row in components)
     assert {row["id"] for row in coverage_not_run()} >= {
-        "registered-cov", "hwa-direct-originals", "cross-filesystem"}
+        "hwa-direct-originals", "cross-filesystem"}
 
 
 def _directory_facts(path):
@@ -629,11 +629,11 @@ def test_actual_worker_managed_local():
         assertions_status="not_run", checks={name: "not_run" for name in WORKER_CHECKS},
         product_export_cleanup=dict(status="not_run"), original_calls=[],
         limitations=["Engineering evidence only; no scientific qualification or extra execution budget.",
-            "No registered Cov, H/A lifecycle, full V2 capture race, cancellation, crash injection or cross-filesystem run.",
+            "No H/A lifecycle, full V2 capture race, cancellation, crash injection or cross-filesystem run.",
             "Same-user host access and unobserved descriptors remain a soft boundary.",
             "Output inode reuse does not measure every write or prove V7 full lifecycle deduplication.",
             "Unknown calls and exports are retained; this probe never retries native execution or submits an unknown call."],
-        unreached=dict(registered_cov="not_run", real_hwa="not_run", cross_filesystem="not_run",
+        unreached=dict(real_hwa="not_run", cross_filesystem="not_run",
             cancellation="not_run", delayed_finish_replay="not_run", crash_recovery="not_run"))
 
     def save():

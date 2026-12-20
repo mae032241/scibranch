@@ -240,7 +240,7 @@ def test_real_fork_implementation_recommendation_unwraps_exact_custom_candidate(
     controller.prepare(root,goal,public,['never-launched'],max_tokens=10000,max_seconds=3600,max_steps=8,
         model='fixture',reasoning_effort='high',search_policy=None,
         history_observer=dict(adapter=str(Path(__file__).resolve().parents[2]/
-            'plugins/cov_execution/cov_execution/observer.py'),config=dict(runs='runs',evaluation_key='fixture-public')))
+            'tests/fixtures/ledger_fixture/observer.py'),config=dict(runs='runs',evaluation_key='fixture-public')))
     (root/'runs').mkdir()
     (root/'runs/model.bin').write_bytes(b'Synthetic retained model; never executed.')
     script=c.workspace(root,1)/'artifacts/train.py'

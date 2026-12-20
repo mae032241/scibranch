@@ -254,7 +254,7 @@ def _receipt_row(directory,accepted):
     """Read one exact independent receipt; logs never qualify an execution."""
     try:
         value=json.loads(_read(directory/'receipt.json',MAX_BYTES))
-        from cov_execution.receipt import encoded, envelope
+        from ledger_fixture.receipt import encoded, envelope
         # Completion originals use strict JSON even when the producer did not.
         encoded(value)
     except (OSError,ValueError,OverflowError,RecursionError):return None
@@ -446,10 +446,10 @@ def observe(request):
         if result['status']=='unknown' and 'mechanism_binding' in accepted:result['mechanism_binding']=accepted['mechanism_binding']
         if 'code_version' in accepted and result['status'] in {'known_success','known_failed'}:
             from scidiscovery.research_loop import experiments
-            from cov_execution.experiments import CovExecution
+            from ledger_fixture.experiments import LedgerExecution
             saved=dict(accepted['config_record'],execution_interface=accepted['interface'])
             original=experiments.original_configuration(saved,accepted['call_id'])
-            _,version=experiments._source_projection_from_provider(original,accepted,CovExecution.scientific_source)
+            _,version=experiments._source_projection_from_provider(original,accepted,LedgerExecution.scientific_source)
             result['artifact']=None
             result['source_code_version']=version
         if result['status']=='known_success' and result.get('model') is not None:
@@ -551,7 +551,7 @@ def configure(root, step, run_argv, runs_root, output, *, receipt_channel='publi
     if engineering_check_reserve_seconds!=0:
         value['engineering_check_reserve_seconds']=engineering_check_reserve_seconds
     from scidiscovery.research_loop import experiments
-    value=experiments.configure(root,step,'cov_execution:experiment',value,output)
+    value=experiments.configure(root,step,'ledger_fixture:experiment',value,output)
     return dict(status='configured',config=str(output))
 
 def public_feedback(config, result, *, include_model=False):

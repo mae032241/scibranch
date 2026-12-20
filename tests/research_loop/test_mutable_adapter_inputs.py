@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cov_execution import experiments as cov_execution
+from ledger_fixture import experiments as ledger_fixture
 from scidiscovery.operations.execution import LocalFileDescriptor
 from scidiscovery.research_loop.protocol import CURRENT
 from scidiscovery.research_loop import (code_versions, contracts as c, execution, execution_inputs as inputs,
@@ -157,7 +157,7 @@ def _source_call(tmp_path, monkeypatch, *, executor='local_execution:command'):
     _saved(directory/'completed.json',completed)
     def registration(executor):
         assert executor==interface['executor']
-        callback=(cov_execution.CovExecution.scientific_source if executor=='cov_execution:experiment'
+        callback=(ledger_fixture.LedgerExecution.scientific_source if executor=='ledger_fixture:experiment'
             else local.LocalExecution.scientific_source)
         return SimpleNamespace(scientific_source=callback,scientific_outputs=None),'command'
     monkeypatch.setattr(e,'registration',registration)
@@ -188,7 +188,7 @@ def _forbid_source_consumption(monkeypatch):
     monkeypatch.setattr(authority,'accepted_input_subject',forbidden)
 
 
-@pytest.mark.parametrize('executor',['local_execution:command','cov_execution:experiment'])
+@pytest.mark.parametrize('executor',['local_execution:command','ledger_fixture:experiment'])
 def test_direct_source_projection_uses_seven_code_fields_after_export_and_draft_removal(tmp_path,monkeypatch,executor):
     value=_source_call(tmp_path,monkeypatch,executor=executor);_forbid_source_consumption(monkeypatch)
     value['draft'].unlink();value['export'].unlink();saved=deepcopy(value['accepted'])

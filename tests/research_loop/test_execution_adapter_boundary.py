@@ -143,13 +143,13 @@ def test_non_domain_retirement_is_offline_and_identity_bound(tmp_path,monkeypatc
 @pytest.mark.process_e2e
 def test_cov_prepare_defaults_produce_a_readable_observer(tmp_path,execution_registry):
     import sys
-    from cov_execution import lineage as native_observer
+    from ledger_fixture import lineage as native_observer
     from scidiscovery.research_loop import research_config
     root=tmp_path/'instance';public=tmp_path/'public';public.mkdir()
     objective=public/'objective';objective.write_text('Read the declared public fixture only.')
     options=dict(root=root,objective=objective,public_root=public,launcher=['custom'],model='no-model',
         reasoning_effort='high',search_policy=None,max_tokens=1000,max_seconds=60,max_steps=4,
-        execution_config=dict(executor='cov_execution:experiment',configuration=dict(run_argv=[sys.executable],
+        execution_config=dict(executor='ledger_fixture:experiment',configuration=dict(run_argv=[sys.executable],
             runs_root=str(root/'runs'),evaluation_key='public-fixture',receipt_channel='backend_file')))
     settings=research_config.prepare(**options)
     observer=settings['history_observer']
@@ -448,8 +448,8 @@ def test_adapters_reuse_preflight_without_revalidating(tmp_path, execution_regis
 def test_local_prepare_adapters_refusal_preserves_research_and_ledger(
         tmp_path, execution_registry, monkeypatch, capsys, adapter_kind, refusal_point):
     import sys
-    from cov_execution import receipt as cov_receipt
-    from cov_execution.experiments import CovExecution
+    from ledger_fixture import receipt as cov_receipt
+    from ledger_fixture.experiments import LedgerExecution
     from docker_execution.config import configure as docker_configure
     from docker_execution.experiments import DockerExecution, REGISTRATION as DOCKER_REGISTRATION
     from harbor_execution.config import configure as harbor_configure
@@ -458,7 +458,7 @@ def test_local_prepare_adapters_refusal_preserves_research_and_ledger(
     from scidiscovery.research_loop.local_experiments import LocalExecution
 
     assert LocalExecution.prepare_has_external_effects is False
-    assert CovExecution.prepare_has_external_effects is False
+    assert LedgerExecution.prepare_has_external_effects is False
     assert DockerExecution.prepare_has_external_effects is False
     assert HarborExecution.prepare_has_external_effects is False
 
@@ -487,7 +487,7 @@ def test_local_prepare_adapters_refusal_preserves_research_and_ledger(
         runs_root = root / 'runs'
         runs_root.mkdir()
         op = e.operator_configuration(dict(
-            executor='cov_execution:experiment',
+            executor='ledger_fixture:experiment',
             configuration=dict(
                 run_argv=[sys.executable],
                 runs_root=str(runs_root),
@@ -497,9 +497,9 @@ def test_local_prepare_adapters_refusal_preserves_research_and_ledger(
         ))
         base_cfg = dict(op['configuration'])
         base_cfg.setdefault('max_seconds', 10)
-        executor = 'cov_execution:experiment'
-        monkeypatch.setattr(CovExecution, 'submit', lambda self, prepared: launches.append(prepared))
-        monkeypatch.setattr(CovExecution, '_execute', lambda self, *args, **kwargs: launches.append(args))
+        executor = 'ledger_fixture:experiment'
+        monkeypatch.setattr(LedgerExecution, 'submit', lambda self, prepared: launches.append(prepared))
+        monkeypatch.setattr(LedgerExecution, '_execute', lambda self, *args, **kwargs: launches.append(args))
     elif adapter_kind == 'docker':
         monkeypatch.setattr(e, 'registration', lambda ex: (DOCKER_REGISTRATION, 'experiment'))
         monkeypatch.setattr('docker_execution.experiments.DockerBackend', NoLaunchBackend)

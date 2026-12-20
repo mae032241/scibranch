@@ -655,7 +655,7 @@ def delivery_declaration(tmp_path):
 
 def delivery_observer():
     from pathlib import Path
-    return dict(adapter=str(Path(__file__).resolve().parents[2]/'plugins/cov_execution/cov_execution/observer.py'),
+    return dict(adapter=str(Path(__file__).resolve().parents[2]/'tests/fixtures/ledger_fixture/observer.py'),
         config=dict(runs='runs', evaluation_key='fixture-public'))
 
 

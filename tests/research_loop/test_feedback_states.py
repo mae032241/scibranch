@@ -7,7 +7,7 @@ import pytest
 
 from scidiscovery.research_loop import (accepted_budget, budget, contracts as c,
     controller, execution, experiments, feedback, history)
-from cov_execution import lineage as cov_lineage
+from ledger_fixture import lineage as cov_lineage
 from execution_fixtures import execution_registry
 
 

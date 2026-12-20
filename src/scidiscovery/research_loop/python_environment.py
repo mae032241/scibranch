@@ -87,11 +87,11 @@ def _python_prefix(argv, *, allow_script, plugin_id):
         # The callback checks declaration shape, never reads the runner/harness.
         if flags and not flags[-1].startswith('-'):
             if not flags[-1].endswith('.py') or not Path(flags[-1]).is_absolute():
-                raise _error('python_invocation_unsupported', 'Cov 依赖预检需要受支持的绝对 Python 脚本路径。',
+                raise _error('python_invocation_unsupported', '脚本依赖预检需要受支持的绝对 Python 脚本路径。',
                     field='run_argv', plugin_id=plugin_id)
             flags = flags[:-1]
         if flags not in ([], ['-I'], ['-B', '-I']):
-            raise _error('python_invocation_unsupported', 'Cov 依赖预检不支持该 Python 启动方式。',
+            raise _error('python_invocation_unsupported', '脚本依赖预检不支持该 Python 启动方式。',
                 field='run_argv', plugin_id=plugin_id)
     else:
         if any(value not in _FLAGS for value in flags):

@@ -53,11 +53,11 @@ def test_selected_plugin_external_requirements_must_be_installed_and_compatible(
     tmp_path, section, observed,
 ):
     project(tmp_path, "scidiscovery")
-    project(tmp_path / "plugins/cov_execution", "scidiscovery-cov-execution",
+    project(tmp_path / "plugins/example_plugin", "example-plugin",
             **{section: ("external-package>=2,<4",)})
     versions = {} if observed is None else {"external-package": observed}
     with pytest.raises(DependencyError) as caught:
-        validate_dependencies(tmp_path, "cov_execution", installed_version=lookup(versions))
+        validate_dependencies(tmp_path, "example_plugin", installed_version=lookup(versions))
     assert "external-package<4,>=2" in str(caught.value)
     assert sys.executable in str(caught.value)
     assert ("missing" if observed is None else "incompatible") in str(caught.value)
@@ -65,11 +65,11 @@ def test_selected_plugin_external_requirements_must_be_installed_and_compatible(
 
 def test_selected_plugins_and_core_use_source_versions_as_one_cohort(tmp_path):
     project(tmp_path, "scidiscovery", dependencies=("selected-plugin>=3",))
-    project(tmp_path / "plugins/cov_execution", "selected-plugin", version="3.0",
+    project(tmp_path / "plugins/example_plugin", "selected-plugin", version="3.0",
             dependencies=("ScIdIsCoVeRy>=2", "external-package>=4"),
             build=("build-package>=5",))
     # Installed core/plugin versions are stale and must not override this cohort.
-    checked = validate_dependencies(tmp_path, "cov_execution", installed_version=lookup({
+    checked = validate_dependencies(tmp_path, "example_plugin", installed_version=lookup({
         "scidiscovery": "0.1", "selected-plugin": "0.1",
         "external-package": "4.1", "build-package": "5.1",
     }))
@@ -81,10 +81,10 @@ def test_selected_plugins_and_core_use_source_versions_as_one_cohort(tmp_path):
 
 def test_incompatible_internal_requirement_uses_selected_source_version(tmp_path):
     project(tmp_path, "scidiscovery")
-    project(tmp_path / "plugins/cov_execution", "selected-plugin",
+    project(tmp_path / "plugins/example_plugin", "selected-plugin",
             dependencies=("scidiscovery>=3",))
     with pytest.raises(DependencyError, match="found 2.0 in source cohort"):
-        validate_dependencies(tmp_path, "cov_execution",
+        validate_dependencies(tmp_path, "example_plugin",
                               installed_version=lookup({"scidiscovery": "4.0"}))
 
 
@@ -128,7 +128,7 @@ def test_active_extras_and_urls_are_rejected_without_disclosing_url_credentials(
 def test_shell_preflight_checks_selected_plugin_before_any_publication(tmp_path, selected):
     source = tmp_path / "source"
     project(source, "scidiscovery", dependencies=("packaging>=0",))
-    project(source / "plugins/cov_execution", "selected-plugin",
+    project(source / "plugins/example_plugin", "selected-plugin",
             dependencies=("scid-selected-preflight-fixture-missing>=123",))
     deployment = source / "deploy"
     deployment.mkdir()
@@ -147,7 +147,7 @@ def test_shell_preflight_checks_selected_plugin_before_any_publication(tmp_path,
         encoding="utf-8",
     )
     environment = {**os.environ, "SCID_PYTHON": sys.executable,
-        "SCID_PLUGINS": "cov_execution" if selected else "",
+        "SCID_PLUGINS": "example_plugin" if selected else "",
         "SCID_INSTALL_ROOT": str(tmp_path / "prefix"),
         "SCID_BIN_ROOT": str(tmp_path / "bin"),
         "SCID_BACKUP_ROOT": str(tmp_path / "backups"),

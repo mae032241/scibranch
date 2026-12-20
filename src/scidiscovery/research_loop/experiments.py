@@ -34,7 +34,7 @@ from . import instance_owner
 
 from scidiscovery.operations.execution import (AdapterCapability, ExecutionInterfaceRegistration,
     LifecycleCapabilities, LocalFileDescriptor, MANAGED_METHODS, lifecycle_capabilities, LOCAL_RESULT_PROTOCOL,
-    PENDING_EXECUTION_STATES, execution_status)
+    PENDING_EXECUTION_STATES, RETIRED_EXECUTION_PLUGINS, execution_status)
 from scidiscovery.operations.runtime_plugins import (RuntimePluginContext, RuntimePluginContribution,
     HOST_EXECUTION_GATE_KEY, HOST_EXECUTION_GATE_SCHEMA, HOST_EXECUTION_GATE_CONTRACT)
 
@@ -593,6 +593,8 @@ def registration(executor):
     plugin, separator, binding = executor.partition(':')
     if not separator or not ID.fullmatch(plugin) or not ID.fullmatch(binding):
         raise ValueError('Exact registered executor key required')
+    if plugin in RETIRED_EXECUTION_PLUGINS:
+        raise UnsupportedExecution('Registered execution implementation retired')
     matches = list(importlib.metadata.entry_points().select(group=GROUP, name=plugin))
     if len(matches) != 1:
         raise UnsupportedExecution('Registered execution implementation unavailable')
@@ -2430,6 +2432,15 @@ def local_process_error(terminal):
     return result
 
 
+def _local_transport_receipt(interface, completed):
+    # Retained receipts from the retired domain plugin still carry its old ID.
+    # This read-only projection must not resolve or start an executor.
+    executor = interface.get('executor')
+    return (executor == 'local_execution:command'
+        or executor == 'cov_execution:experiment'
+        and completed.get('result', {}).get('diagnostic') == 'cov_receipt_unavailable')
+
+
 def local_terminal_status(accepted, completed, terminal, *, historical=False):
     """Classify exact local originals, including legacy unknown failure receipts."""
     if not isinstance(completed,dict) or not isinstance(terminal,dict):return 'unknown'
@@ -2444,9 +2455,7 @@ def local_terminal_status(accepted, completed, terminal, *, historical=False):
     if (expected=='known_failed' and completed.get('status')=='unknown'
             and terminal.get('transport_complete') is not True
             and not historical
-            and (accepted.get('interface',{}).get('executor')=='local_execution:command'
-                or accepted.get('interface',{}).get('executor')=='cov_execution:experiment'
-                    and completed.get('result',{}).get('diagnostic')=='cov_receipt_unavailable')):
+            and _local_transport_receipt(accepted.get('interface',{}), completed)):
         return expected
     return 'unknown'
 
@@ -2845,9 +2854,7 @@ def record_observation(config, adapter, call_id, *, collected=None, operation_co
         _validate_probe_result(result)
         _validate_probe_result(completed)
     projected=(local_terminal_result(accepted,completed,json.loads(read(directory/'terminal.json')))
-        if (config['execution_interface'].get('executor')=='local_execution:command'
-            or config['execution_interface'].get('executor')=='cov_execution:experiment'
-                and completed.get('result',{}).get('diagnostic')=='cov_receipt_unavailable') else completed)
+        if _local_transport_receipt(config['execution_interface'],completed) else completed)
     if (result!=projected or projected.get('status')!=status
             or any(completed.get(key)!=accepted.get(key) for key in ('call_id','scope','mechanism_binding'))):
         raise IntegrityError('Adapter terminal projection differs from accepted completion')

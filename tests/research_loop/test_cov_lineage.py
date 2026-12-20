@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from cov_execution import lineage as cov_lineage
+from ledger_fixture import lineage as cov_lineage
 from scidiscovery.research_loop import experiments
 from execution_fixtures import execution_registry
 
@@ -62,7 +62,7 @@ def wrapper(tmp_path,execution_registry):
         run_argv=[sys.executable, str(backend), '--runs-root', str(runs)],
         scope=dict(handoff_protocol=CURRENT,step=2, role='W', job_ref=dict(path=str(tmp_path/'jobs/002.json')), execution_key=dict(path=str(tmp_path/'jobs/002.json')), mechanism_ref='h001.m1'),
         parents=[], evaluation_key='fixture-public-v1')
-    config.write_text(json.dumps(experiments.freeze(value,'cov_execution:experiment',path=config)))
+    config.write_text(json.dumps(experiments.freeze(value,'ledger_fixture:experiment',path=config)))
     env = dict(os.environ, PYTHONPATH=str(Path(cov_lineage.__file__).parents[1])+os.pathsep+os.environ.get('PYTHONPATH',''), EXP_WALL_CAP_S='1')
 
     class Wrapper:
@@ -70,8 +70,8 @@ def wrapper(tmp_path,execution_registry):
             # Synthetic host seam: exercise real child receipts, not namespace isolation.
             launch = ('import runpy,sys; from scidiscovery.research_loop import worker_execution_bridge as bridge; '
                       'bridge._LOCAL_LAUNCH.set(lambda config,accepted,command,cwd:(command,cwd,None)); '
-                      'sys.argv=["cov_execution.lineage",*sys.argv[1:]]; '
-                      'runpy.run_module("cov_execution.lineage",run_name="__main__")')
+                      'sys.argv=["ledger_fixture.lineage",*sys.argv[1:]]; '
+                      'runpy.run_module("ledger_fixture.lineage",run_name="__main__")')
             reply = subprocess.run([sys.executable, '-c', launch,
                                     '--config', str(config), *map(str, args)],
                                    cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20)
@@ -104,14 +104,17 @@ def wrapper(tmp_path,execution_registry):
 @pytest.fixture
 def cov_completed(wrapper):
     """Real receipt/completion publishers; only physical terminal facts are supplied."""
-    from cov_execution.experiments import CovExecution
-    from cov_execution.receipt import envelope
+    from ledger_fixture.experiments import LedgerExecution
+    from ledger_fixture.receipt import envelope
     from scidiscovery.operations.execution import LocalFileDescriptor
     from scidiscovery.research_loop import storage_policy as storage
 
     def create(*, cleanup=True, transport_complete=True, returncode=0,legacy_unknown=False):
         config=json.loads(wrapper.config.read_text())
-        adapter=CovExecution(config)
+        if legacy_unknown:
+            # Pre-retirement evidence must keep the original provider ID.
+            config['execution_interface']['executor']='cov_execution:experiment'
+        adapter=LedgerExecution(config)
         call='fixture-call'
         directory=adapter.records.root/'calls'/call
         directory.mkdir(parents=True)
@@ -157,7 +160,7 @@ def test_receipt_model_requires_exact_same_call_terminal(cov_completed,terminal)
 
 
 def test_selected_delivery_objects_are_overlaid_readonly(tmp_path,monkeypatch):
-    from cov_execution import delivery
+    from ledger_fixture import delivery
     stage=tmp_path/'stage';(stage/'inputs').mkdir(parents=True);(stage/'scratch').mkdir()
     source=tmp_path/'original.py';source.write_bytes(b'original source\n')
     data=tmp_path/'train.csv';data.write_bytes(b'value\n1\n')
@@ -271,7 +274,10 @@ def test_ordinary_and_json_shaped_logs_do_not_replace_independent_receipt(wrappe
 
 @pytest.mark.parametrize('legacy_unknown',[False,True],ids=['new-failure','frozen-unknown'])
 def test_cov_interrupted_transport_preserves_failure_and_reconciles_original(cov_completed,legacy_unknown,monkeypatch):
-    from cov_execution.experiments import CovExecution
+    from ledger_fixture.experiments import LedgerExecution, REGISTRATION
+    if legacy_unknown:
+        # Only this test supplies a reader for the retired interface.
+        monkeypatch.setattr(experiments, 'registration', lambda executor: (REGISTRATION, 'experiment'))
     row=cov_completed(returncode=-15,transport_complete=False,legacy_unknown=legacy_unknown)
     directory=row['directory'];adapter=row['adapter'];call=row['accepted']['call_id']
     originals={name:(directory/name).read_bytes() for name in ('accepted.json','terminal.json','completed.json')}
@@ -283,7 +289,7 @@ def test_cov_interrupted_transport_preserves_failure_and_reconciles_original(cov
     progress=cov_lineage._progress(row['config'],scope)
     assert progress['calls'][0]['status']=='known_failed'
     assert progress['calls'][0]['public_error']['returncode']==-15
-    monkeypatch.setattr(CovExecution,'_execute',lambda *args:pytest.fail('Reconciliation must not replay'))
+    monkeypatch.setattr(LedgerExecution,'_execute',lambda *args:pytest.fail('Reconciliation must not replay'))
     assert adapter.status_details(call)['state']=='failed'
     assert adapter.status_details(call)['public_error']['returncode']==-15
     observed=experiments.record_observation(row['config'],adapter,call)
@@ -321,7 +327,7 @@ def test_cov_invalid_parent_plan_does_not_commit_deferred_research_revision(tmp_
         worker_research_goal_id='goal-cov',
         worker_research_seed=[],
     )
-    config.write_text(json.dumps(experiments.freeze(value, 'cov_execution:experiment', path=config)))
+    config.write_text(json.dumps(experiments.freeze(value, 'ledger_fixture:experiment', path=config)))
     rc = experiments.main(['--config', str(config), 'research-declare', '--declare', 'base', '--question', 'Initial?'])
     assert rc == 0
     declared = json.loads(capsys.readouterr().out)

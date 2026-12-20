@@ -10,7 +10,7 @@ def execution_registry(tmp_path,monkeypatch):
     declared = {item.name for item in importlib.metadata.entry_points().select(group='scidiscovery.execution_interfaces')}
     entries = {
         'local_execution': 'scidiscovery.research_loop.local_experiments:REGISTRATION',
-        'cov_execution': 'cov_execution.experiments:REGISTRATION',
+        'ledger_fixture': 'ledger_fixture.experiments:REGISTRATION',
     }
     missing = {name: target for name, target in entries.items() if name not in declared}
     if not missing:

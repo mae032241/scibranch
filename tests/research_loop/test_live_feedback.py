@@ -11,7 +11,7 @@ import time
 import pytest
 
 from scidiscovery.research_loop import accepted_budget, cli, contracts as c, controller, feedback, history
-from cov_execution import lineage as cov_lineage
+from ledger_fixture import lineage as cov_lineage
 from test_cov_lineage import wrapper  # Real CLI fixture, never mocked transport.
 from test_history_handoff import finish
 from execution_fixtures import execution_registry
@@ -34,8 +34,8 @@ def test_running_call_is_visible_before_w_or_call_finishes_and_queries_are_reado
     env = dict(os.environ, PYTHONPATH=str(Path(cov_lineage.__file__).parents[1])+os.pathsep+os.environ.get('PYTHONPATH',''), EXP_WALL_CAP_S='4')
     launch = ('import runpy,sys; from scidiscovery.research_loop import worker_execution_bridge as bridge; '
               'bridge._LOCAL_LAUNCH.set(lambda config,accepted,command,cwd:(command,cwd,None)); '
-              'sys.argv=["cov_execution.lineage",*sys.argv[1:]]; '
-              'runpy.run_module("cov_execution.lineage",run_name="__main__")')
+              'sys.argv=["ledger_fixture.lineage",*sys.argv[1:]]; '
+              'runpy.run_module("ledger_fixture.lineage",run_name="__main__")')
     process = subprocess.Popen([sys.executable, '-c', launch,
         '--config', str(wrapper.config), 'run', '--script', str(script), '--new-plan'],
         cwd=wrapper.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

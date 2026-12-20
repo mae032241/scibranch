@@ -4,7 +4,7 @@ import copy
 import pytest
 
 from scidiscovery.research_loop import delivery
-from cov_execution import delivery as cov_delivery
+from ledger_fixture import delivery as cov_delivery
 from test_delivery import prepare_fixture
 
 

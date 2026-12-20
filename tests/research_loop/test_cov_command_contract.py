@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from scidiscovery.research_loop import experiments as e
-from cov_execution import experiments as cov_experiments
+from ledger_fixture import experiments as cov_experiments
 from test_cov_lineage import wrapper
 from execution_fixtures import execution_registry, remote_registry
 
@@ -20,8 +20,8 @@ def test_cov_unsupported_options_are_caller_errors_before_prepare(wrapper, monke
     def forbidden(*args, **kwargs):
         pytest.fail('Unsupported caller options reached executor preparation or submission')
 
-    monkeypatch.setattr(cov_experiments.CovExecution, 'prepare', forbidden)
-    monkeypatch.setattr(cov_experiments.CovExecution, 'submit', forbidden)
+    monkeypatch.setattr(cov_experiments.LedgerExecution, 'prepare', forbidden)
+    monkeypatch.setattr(cov_experiments.LedgerExecution, 'submit', forbidden)
     args = ['--config', str(wrapper.config), 'run', '--script', str(script)]
     args += ['--experiment-dir', str(wrapper.root)] if options == 'directory' else ['--', '--seed', '7']
     assert e.main(args) == 2
@@ -34,7 +34,7 @@ def test_cov_unsupported_options_are_caller_errors_before_prepare(wrapper, monke
 @pytest.mark.parametrize('options', ['directory', 'arguments'])
 def test_cov_unsupported_options_with_retiring_research_preserve_state(
         tmp_path, execution_registry, monkeypatch, capsys, options):
-    from cov_execution import lineage as cov_lineage
+    from ledger_fixture import lineage as cov_lineage
     from scidiscovery.research_loop import protocol, worker_research
     from test_cov_lineage import BACKEND
 
@@ -64,7 +64,7 @@ def test_cov_unsupported_options_with_retiring_research_preserve_state(
         worker_research_enabled=True,
         worker_research_goal_id='goal-cov-options',
         worker_research_seed=[],
-    ), 'cov_execution:experiment', path=config_path)
+    ), 'ledger_fixture:experiment', path=config_path)
     config_path.write_text(json.dumps(config), encoding='utf-8')
 
     assert e.main(['--config', str(config_path), 'research-declare', '--declare', 'base', '--question', 'Initial?']) == 0
@@ -87,8 +87,8 @@ def test_cov_unsupported_options_with_retiring_research_preserve_state(
     def forbidden(*args, **kwargs):
         pytest.fail('Unsupported Cov options reached executor preparation or submission')
 
-    monkeypatch.setattr(cov_experiments.CovExecution, 'prepare', forbidden)
-    monkeypatch.setattr(cov_experiments.CovExecution, 'submit', forbidden)
+    monkeypatch.setattr(cov_experiments.LedgerExecution, 'prepare', forbidden)
+    monkeypatch.setattr(cov_experiments.LedgerExecution, 'submit', forbidden)
     extra = ['--experiment-dir', str(tmp_path)] if options == 'directory' else ['--', '--seed', '7']
     assert e.main([
         '--config', str(config_path), 'run',
@@ -185,7 +185,7 @@ def test_empty_capability_adapter_preserves_public_contract_presence(tmp_path, r
 
 def _fixed_cov_call(tmp_path,monkeypatch):
     """Retained Cov command facts only; no namespace or external work starts."""
-    from cov_execution import receipt
+    from ledger_fixture import receipt
     from scidiscovery.research_loop import code_versions, contracts as c
     root=tmp_path/'instance';root.mkdir(parents=True)
     work=c.workspace(root,1);work.mkdir(parents=True)
@@ -203,7 +203,7 @@ def _fixed_cov_call(tmp_path,monkeypatch):
     runner.write_text("def main():\n with open(RESULTS_LOG, 'a') as f:\n  f.write(json.dumps(rec) + '\\n')\n print(json.dumps(rec, indent=2))\n sys.exit(0 if rec.get('ok') else 1)\n")
     config=dict(run_argv=[sys.executable],max_seconds=30,scope=dict(step=1,role='W'),
         record_dir=str(root/'host-runtime/experiment-control/001/records'),
-        execution_interface=dict(executor='cov_execution:experiment'))
+        execution_interface=dict(executor='ledger_fixture:experiment'))
     accepted=dict(call_id=call_id,scope=config['scope'],parent=dict(status='unknown',candidate_id=None,source='none'),
         code_version=version,script=script,source_script=str(source),snapshot_files=[],
         command=[sys.executable,'run','--script',str(source)],script_index=3,cwd=None,
@@ -216,7 +216,7 @@ def _fixed_cov_call(tmp_path,monkeypatch):
     for name in ('Popen','run','call'):monkeypatch.setattr(receipt.subprocess,name,forbidden)
     monkeypatch.setattr(code_versions,'materialize',forbidden)
     monkeypatch.setattr(code_versions,'verify',forbidden)
-    adapter=object.__new__(cov_experiments.CovExecution)
+    adapter=object.__new__(cov_experiments.LedgerExecution)
     adapter.config=config;adapter.records=e.Records(config)
     return SimpleNamespace(root=root,work=work,source=source,config=config,
         accepted=accepted,record=record,harness=harness,adapter=adapter)
@@ -225,7 +225,7 @@ def _fixed_cov_call(tmp_path,monkeypatch):
 @pytest.mark.parametrize('draft',['missing','changed','symlink'])
 def test_cov_code_command_ignores_draft_and_historical_export(tmp_path,monkeypatch,draft):
     from scidiscovery.research_loop import experiment_client
-    from cov_execution import receipt
+    from ledger_fixture import receipt
     case=_fixed_cov_call(tmp_path,monkeypatch)
     case.source.unlink()
     if draft=='changed':case.source.write_text("raise AssertionError('mutable draft')\n")
@@ -255,7 +255,7 @@ def test_cov_code_command_refuses_changed_descriptor_or_host_binding(tmp_path,mo
 
 @pytest.mark.parametrize('missing',['protocol','runtime'])
 def test_cov_optional_replay_input_failure_preserves_science_bindings_without_dispatch(tmp_path,monkeypatch,missing):
-    from cov_execution.experiments import CovExecution, _replay_roles
+    from ledger_fixture.experiments import LedgerExecution, _replay_roles
     from scidiscovery.research_loop import contracts as c,delivery,protocol
     from test_cov_receipt import CLI
     case=_fixed_cov_call(tmp_path,monkeypatch)
@@ -278,7 +278,7 @@ def test_cov_optional_replay_input_failure_preserves_science_bindings_without_di
     saved=(case.record/'accepted.json').read_bytes()
     def forbidden(*args,**options):pytest.fail('Unavailable optional replay input started a delivery leaf')
     monkeypatch.setattr(delivery,'_call',forbidden)
-    assert CovExecution.replay_check.__wrapped__(case.adapter,case.accepted['call_id'],deadline_boottime=110.,
+    assert LedgerExecution.replay_check.__wrapped__(case.adapter,case.accepted['call_id'],deadline_boottime=110.,
         on_process=forbidden)==dict(status='unsupported',note='exact_public_replay_inputs_unavailable',cleanup_confirmed=True)
     assert (case.record/'accepted.json').read_bytes()==saved
     assert not any((case.record/name).exists() for name in ('engineering-replay','receipt.json','process.json'))
@@ -302,7 +302,7 @@ def test_cov_namespace_checks_preserve_retained_call_and_budget(tmp_path, monkey
     if platform == 'darwin':
         with pytest.raises(e.UnsupportedExecution, match='Linux execution namespace'):
             case.adapter.validate_request(new=True)
-    outcome = cov_experiments.CovExecution.replay_check.__wrapped__(case.adapter, case.accepted['call_id'],
+    outcome = cov_experiments.LedgerExecution.replay_check.__wrapped__(case.adapter, case.accepted['call_id'],
         deadline_boottime=110., on_process=forbidden)
     assert outcome == dict(status='unsupported', note='cov_replay_requires_linux_bwrap', cleanup_confirmed=True)
     assert {path:path.read_bytes() for path in case.record.iterdir()} == before

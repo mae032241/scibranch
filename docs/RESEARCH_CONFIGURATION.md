@@ -814,10 +814,10 @@ W 可用正整数 `exp run --timeout-seconds N` 请求更长或更短的实验�
 ## Scientific Python dependencies / 科学 Python 依赖
 
 The control interpreter running `scid-research` and the scientific interpreter
-running experiments can be different existing environments. For Local or Cov,
+running experiments can be different existing environments. For Local,
 declare task dependencies inside the existing executor configuration:
 
-控制框架和运行科学实验的 Python 可以是不同的既有环境。Local 或 Cov 的任务依赖在既有
+控制框架和运行科学实验的 Python 可以是不同的既有环境。Local 的任务依赖在既有
 执行器配置中声明，例如：
 
 ```toml
@@ -838,14 +838,14 @@ python_requirements = [
 through the selected factory's configure callback. The interpreter is exactly
 `run_argv[0]`, not the control Python; it must be an absolute Python executable
 path. Local accepts only supported interpreter flags after it (`-B`, `-I`, `-E`,
-`-s`, `-u`, `-S`), without a script or wrapper. Cov accepts its supported Python
-runner invocation. The distribution name and import name are separate: for example,
+`-s`, `-u`, `-S`), without a script or wrapper.
+The distribution name and import name are separate: for example,
 `scikit-learn` installs the `sklearn` module.
 
 这些声明由所选 factory 的配置入口在 `config-check`、`config-inspect --config`、
 `prepare` 时检查。解释器准确取自 `run_argv[0]`，须为 Python 可执行文件的绝对路径，
 不会改用控制 Python。Local 后续只接受上述解释器参数，不接受脚本或包装器；
-Cov 使用其支持的 Python runner 调用。发行包名与导入名分别填写，例如
+发行包名与导入名分别填写，例如
 `scikit-learn` 对应 `sklearn`。
 
 The declaration permits at most 32 entries; each requirement is a PEP 508 string
@@ -873,14 +873,14 @@ subject to the existing private-path overlap rules. Querying retained results an
 resuming an existing attempt do not rerun the dependency probe. Omitting the
 declaration or using an empty list performs no dependency probe; other executors
 retain their own preflight contracts. Installation checks only application/plugin
-dependencies, so installing Cov alone does not declare arbitrary task libraries.
+dependencies. Declare the libraries required by each task separately.
 
 该预检只检查隔离模式下的已安装库；用户 site 或 `PYTHONPATH` 独有的包不算通过。
 原生权限、挂载、任务相对导入及科学执行仍须各自成立。标准 Local 的新 native attempt
 会把所选 Python 的 prefix 和 base prefix 一次记录在既有私有权限快照中，
 按原有私有路径重叠规则只读挂载所需目录。读取保留结果、恢复已有 attempt 不重新检查依赖。
 省略声明或使用空数组不做依赖探测；其他执行器沿用各自的预检合同。
-应用安装只检查框架和插件依赖，安装 Cov 本身不会声明任意任务的科学库。
+应用安装只检查框架和插件依赖。请另行声明任务所需的科学库。
 
 ## Response schema transport / 输出 Schema 传输
 
@@ -1562,13 +1562,6 @@ UI intent replay, display caching and translation limits are defined in the
 UI 意图重试、显示缓存及翻译限制由[研究循环合同](RESEARCH_LOOP_CONTRACTS.zh-CN.md#实例-ui-的控制与显示)
 定义，具体操作见 [CLI 指南](ROOTLESS_CLI.zh-CN.md)。
 
-Cov execution is provided by the optional `scidiscovery-cov-execution` distribution
-(`SCID_PLUGINS=cov_execution`). Its executor key remains `cov_execution:experiment`;
-new configuration freezes the registration's observer/delivery defaults. Explicit
-operator policies still apply; installing a provider grants no execution authority.
-Cov 执行来自独立插件，核心安装不含 Cov；注册提供的新实例默认观察与交付配置仍须冻结，
-安装本身不授予执行权限。
-
 ## Selected framework Skills / 按角色选择框架 Skill
 
 The new-research webpage lists installed Skills by name and description in the
@@ -1667,8 +1660,7 @@ manual loading with native `get_commands` proof under its resource profile above
 its live assets and aliases are read-only. Exact source-original overlays follow
 write grants, including the native auth-directory exception.
 A provider-declared module
-launcher may implement the same exact contract. The Cov execution adapter no
-longer supplies a dedicated native launcher.
+launcher may implement the same exact contract.
 Other script/protocol/custom launchers reject nonempty selected sets without a
 verified loading contract. Empty or unselected sets preserve existing behavior.
 On Codex, this framework selection does not suppress native user/system/plugin
@@ -1680,8 +1672,7 @@ Standard Codex retains its frozen native home and authentication; Skill selectio
 does not create another authentication copy.
 
 标准 Codex 直接发现投影；Pi 按上述资源 profile 显式加载准确手册，并用 native get_commands
-证明，live 资产及别名保持只读，准确来源原件在含 native auth 的可写授权之后只读覆盖。适配器声明的模块 launcher 可实现相同合同。Cov 执行适配器
-不再提供专用原生启动器。
+证明，live 资产及别名保持只读，准确来源原件在含 native auth 的可写授权之后只读覆盖。适配器声明的模块 launcher 可实现相同合同。
 缺少可核实加载合同的任意脚本、protocol 或自定义 launcher 对实际选中的非空集合明确拒绝；
 空集合或未选集合维持原行为。Codex 的框架选择不屏蔽原生用户、系统、插件来源；Pi 则过滤
 自动加载，只接受上述准确所选手册及受控 observer。两者都不改变声明的原生 home、

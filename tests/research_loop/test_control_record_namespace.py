@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from scidiscovery.research_loop import accepted_budget, contracts as c, experiment_client, protocol
-from cov_execution import lineage as cov_lineage
+from ledger_fixture import lineage as cov_lineage
 from scidiscovery.research_loop import experiments as e, instance_archive, instance_owner
 from test_fork_source import completed_source
 

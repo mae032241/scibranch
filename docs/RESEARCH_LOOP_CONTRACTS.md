@@ -1066,7 +1066,7 @@ Without `[project]`, new W execution code belongs in the current scientific work
 data, logs and outputs outside that directory. Local
 `--experiment-dir experiments/<name>` selects an independent runtime working
 directory and captures the whole `code/` tree; `--script code/<name>/run.py` selects its entry. Without
-`--experiment-dir`, only that script is captured, including for Cov. Stop editing
+`--experiment-dir`, only that script is captured. Stop editing
 the selected code during capture. Capture accepts ordinary files and real
 directories, rejects symlinks and special files, and retains limits of 4,096 files
 and 8,192 scan entries plus finite IO deadlines and canonical-path checks. Code
@@ -1158,8 +1158,7 @@ unselected scientific bodies or Git pins; actual selected consumption remains st
 Delivery retains wire version 2 and `object_refs`, with zero-byte mountpoints overlaid
 by read-only binds to selected originals.
 
-Cov retains its existing `runs_root/model_run<run_id>.pkl` original after exact
-call/run/receipt checks and keeps its single-script entry contract. New TCAD command
+New TCAD command
 collection first writes native scientific outputs, the existing scientific `tcad_log`
 and facts into the existing node/call output directory. Manifest, transport-derived
 files, bindings and transfer spool remain private. New socket-backed preparation is
@@ -1177,7 +1176,7 @@ preserved: absent records or empty directories do not prove safe cleanup.
 
 The fork and deletion rules below describe their source behavior. Focused source and
 synthetic checks do not establish complete live validation of default native,
-registered Cov, Codex/namespace, replay/model, solver or SSH paths. Those paths need
+Codex/namespace, replay/model, solver or SSH paths. Those paths need
 their own exact independent CLI evidence. Source changes establish neither scientific
 qualification nor a real sandbox guarantee.
 
@@ -1272,8 +1271,8 @@ the same protection at its final scientific namespace. Its provider/module ident
 is frozen even without selected Skills; ordinary wrappers cannot claim this path.
 Workspace and work mountpoints
 are established before input, Skill and retained-result overlays; ordinary scratch
-and output writes remain available. Cov and managed execution apply these overlays
-after their path mappings, retaining only the exact accepted output exception.
+and output writes remain available. Managed execution applies these overlays
+after its path mappings, retaining only the exact accepted output exception.
 Host publication verifies the pinned retained-directory identities; replacing a
 directory does not redirect publication. Unsupported mount capability fails before
 launch, without a writable or copied-tree fallback. Existing native network, web,

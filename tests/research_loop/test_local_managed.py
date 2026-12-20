@@ -430,14 +430,14 @@ def test_r2_structured_scientific_direction_preserves_completion(local,direction
 
 @pytest.mark.process_e2e
 def test_r2_cov_missing_receipt_fallback_keeps_domain_context_shape(local,monkeypatch):
-    from cov_execution.experiments import CovExecution
-    from cov_execution import lineage as cov_lineage
+    from ledger_fixture.experiments import LedgerExecution
+    from ledger_fixture import lineage as cov_lineage
     root,script,config,_=local
     result=e.dispatch(config,script,command_options=dict(experiment_directory=str(root),arguments=[]))
     directory=e.Records(config).directory(result['call_id'])
     accepted=c.read(directory/'accepted.json');accepted.pop('local_observation_version')
     monkeypatch.setattr(cov_lineage,'_receipt',lambda *args,**kwargs:None)
-    adapter=CovExecution(dict(config,runs_root=str(root/'runs')))
+    adapter=LedgerExecution(dict(config,runs_root=str(root/'runs')))
     fallback=adapter.completion(directory,accepted,0,True,True)
     assert set(fallback)=={'call_id','status','candidate_id','run_id','model','parent','change_intent','scope','proofs','note',
         'result','returncode','wall_seconds'}

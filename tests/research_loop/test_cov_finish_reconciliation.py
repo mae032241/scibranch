@@ -6,7 +6,7 @@ import threading
 
 import pytest
 
-from cov_execution import receipt
+from ledger_fixture import receipt
 from execution_fixtures import execution_registry
 from scidiscovery.operations.execution import LocalFileDescriptor
 from scidiscovery.research_loop import experiments, worker_execution_bridge as bridge

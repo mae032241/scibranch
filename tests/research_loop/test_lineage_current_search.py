@@ -1,10 +1,10 @@
-"""Current sealed H/search + registered cov execution + A, without models."""
+"""Current sealed H/search + test ledger execution + A, without models."""
 import json
 
 import pytest
 
 from scidiscovery.research_loop import contracts as c, history, lineage
-from cov_execution import lineage as cov_lineage
+from ledger_fixture import lineage as cov_lineage
 from execution_fixtures import execution_registry
 from test_lineage import scene, synthetic_host_launch
 from test_nonlocal_execution_observation import research

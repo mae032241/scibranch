@@ -8,6 +8,27 @@ import pytest
 from scripts import build_git_release as release, installed_candidates
 
 
+def test_retired_domain_plugin_is_not_installable(tmp_path):
+    from deploy.plugin_selection import resolve_plugins
+    root = Path(__file__).resolve().parents[2]
+    assert 'plugins/cov_execution' not in release.SOURCE_TREES
+    with pytest.raises(ValueError, match='unknown local plugin'):
+        resolve_plugins(root, 'cov_execution')
+    with pytest.raises(ValueError, match='candidate cohort'):
+        installed_candidates.create_environment(root, tmp_path, cohort='cov')
+
+
+def test_retired_entry_point_is_never_loaded(monkeypatch):
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import experiments, skill_supply
+    entry = SimpleNamespace(name='cov_execution', load=lambda: pytest.fail('loaded retired plugin'))
+    registry = SimpleNamespace(select=lambda **kwargs: [entry])
+    monkeypatch.setattr(experiments.importlib.metadata, 'entry_points', lambda: registry)
+    with pytest.raises(experiments.UnsupportedExecution, match='retired'):
+        experiments.registration('cov_execution:experiment')
+    assert skill_supply._provider(entry, 'another.launcher') is None
+
+
 @pytest.mark.parametrize("platform", ["darwin", "linux"])
 def test_offline_dependencies_follow_psutil_platform_marker(monkeypatch, tmp_path, platform):
     copied = []

@@ -18,7 +18,7 @@
 
 “功能全量”须覆盖全部功能测试文件的 source 和 process 两组；仅运行默认 source 不代表功能全量。实际启动 CLI、shell、namespace 或锁竞争子进程的用例应标记 `process_e2e`，包括通过 fixture/helper 启动的情况；仅构造命令或模拟进程接口的用例仍可留在 source。安装、大输入和真实平台的验收状态分别报告，不用模拟成功结果替代真实平台证据。
 
-安装组不运行科学实验、H/W/A、daemon业务、评分或恢复矩阵；这些检查回到对应功能组。一个选定cohort只建一次环境、安装一次，不切换环境删除后再重建。默认core验证无可选领域执行器；涉及Cov插件入口时显式选cov，涉及TCAD交付元数据时显式选tcad。其余旧包装组合未验证，不构造新矩阵补齐。
+安装组不运行科学实验、H/W/A、daemon业务、评分或恢复矩阵；这些检查回到对应功能组。一个选定cohort只建一次环境、安装一次，不切换环境删除后再重建。默认core验证无可选领域执行器；涉及TCAD交付元数据时显式选tcad。其余旧包装组合未验证，不构造新矩阵补齐。
 
 `tests/installation/check_source_release.py` 是**单独显式选择**的源码发布包检查，名称不匹配默认测试发现。它检查发布文件、手册原件字节与manifest，不运行发布包中的pytest或安装检查。源码发布与wheel是不同交付路径，不能以一个冒充另一个；不在默认安装烟顺带构建整份源码发布包。开发工具目录 `.agents/`、`.agent/` 与本地维护指令不进入源码发布；根目录 `skills/` 是运行时资产，随其脚本、引用和功能 fixture 保留。
 
@@ -41,7 +41,7 @@ macOS CI 只验证工作流中列出的选集。它指定 `SCIBRANCH_TEST_HOMEBR
 浏览器流程默认验证页面交互、权限和布局溢出。开发时需要人工检查截图，可在运行 `test_instance_ui.py` 的 process 组时设置 `SCID_TEST_SCREENSHOTS=1`，图片保存在对应批次的 `fixture-logs/` 下。截图不参与通过判定。
 
 串行入口为 `scripts/run_tests.py`。确认资源条件与执行范围后，使用精确目标和仓库本地持久日志目录。例如功能目标选择 `--lane source --output .trial/check-name tests/research_loop/<文件>::<用例>`；独立安装选择 `--lane installed --installation-cohort core --output .trial/check-name <精确目标>`；
-Cov 和 Docker 独立插件分别使用 `--installation-cohort cov`、`--installation-cohort docker`，目标为 `tests/installation/test_packaging.py`。日志属于本地检查证据，不进入源码跟踪。
+Docker 独立插件使用 `--installation-cohort docker`，目标为 `tests/installation/test_packaging.py`。日志属于本地检查证据，不进入源码跟踪。
 
 `--lane functional --per-file` 是 CI 的串行入口。每个文件在 source 收集时记录本次选出的 process 用例 ID，全部 source 批次成功后仅为有进程用例的文件单独启动 process 批次。两次收集的进程用例不一致或已排入的进程批次没有用例时，检查失败。单独选择 source 或 process 仍可独立执行。安装组禁用 `--per-file`，stress 和 live 仍需显式选择。collect-only 也会导入测试。
 
@@ -110,4 +110,4 @@ python scripts/verify_g1_g3.py --case worker-managed \
 
 缓存探针先保存已知成功原 run 的准确 ref/bytes，完成该原 call 的只读 query 后，再回放原 ref；不把 watcher 对连续相同 bytes 的忽略当成缓存响应，也不重提 unknown。`execute_native` 返回的已封存科学结果保持原协议；启动、usage、权限和 cleanup 只取准确原 `native-outcome.json`，不从科学结果推断宿主事实。
 
-每批保留 `runner.log`、guard 原件和结果报告；真实 W fixture 留在 `guard/batch-001/fixture-logs/worker-managed-fixture`，失败/unknown 也保留。报告只 allowlist 原 launcher/backend argv、原权限、call/step/commit/逻辑入口和直接可观察事实，原 native stdout/stderr 由既有 guard 限量计入；不回显 auth/session/env。源码身份只记录准确 HEAD 和明确列出的相关文件 SHA-256/有界 tracked 差异，不扫描工作区或未追踪文件；dirty 是报告限制，不是运行准入门槛。只有全部必需断言、实际到达层、退出码及 guard cleanup 均完整才可得到 `engineering_passed`。这不是完整 G1/G3 验收；完整注册 Cov、H→W→A、V2 捕获两进程屏障、取消/延迟 replay/崩溃注入和 V12 跨文件系统仍为 `not_run`。报告不供运行时消费，不授科学资格、预算或执行权限。
+每批保留 `runner.log`、guard 原件和结果报告；真实 W fixture 留在 `guard/batch-001/fixture-logs/worker-managed-fixture`，失败/unknown 也保留。报告只 allowlist 原 launcher/backend argv、原权限、call/step/commit/逻辑入口和直接可观察事实，原 native stdout/stderr 由既有 guard 限量计入；不回显 auth/session/env。源码身份只记录准确 HEAD 和明确列出的相关文件 SHA-256/有界 tracked 差异，不扫描工作区或未追踪文件；dirty 是报告限制，不是运行准入门槛。只有全部必需断言、实际到达层、退出码及 guard cleanup 均完整才可得到 `engineering_passed`。这不是完整 G1/G3 验收；H→W→A、V2 捕获两进程屏障、取消/延迟 replay/崩溃注入和 V12 跨文件系统仍为 `not_run`。报告不供运行时消费，不授科学资格、预算或执行权限。

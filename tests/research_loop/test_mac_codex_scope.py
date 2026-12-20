@@ -11,7 +11,7 @@ from scidiscovery.research_loop import backends, budget_notice, mac_codex, nativ
 SELECTED = dict(name='alpha', path='/library/alpha/SKILL.md')
 
 
-@pytest.mark.parametrize('config', [None, dict(executor='cov_execution:command'),
+@pytest.mark.parametrize('config', [None, dict(executor='ledger_fixture:command'),
                                   dict(executor='tcad_execution:tcad', configuration={'transport': 'socket'})])
 def test_mac_codex_never_injects_an_unbound_experiment_server(config, monkeypatch):
     monkeypatch.setattr(backends.sys, 'platform', 'darwin')

@@ -6,7 +6,7 @@ import sys
 import pytest
 
 from scidiscovery.research_loop import experiments
-from cov_execution import receipt as cov_receipt, lineage as cov_lineage
+from ledger_fixture import receipt as cov_receipt, lineage as cov_lineage
 from scidiscovery.research_loop.protocol import CURRENT
 from execution_fixtures import execution_registry
 from test_cov_lineage import wrapper
@@ -51,7 +51,7 @@ def test_confirmed_runner_output_takes_actual_record_object_and_keeps_candidate_
         run_argv=[sys.executable,'-I',str(cli)],receipt_channel='public_runner_main',
         admission=dict(version=1,mode='hard'),scope=dict(handoff_protocol=CURRENT,step=2,role='W',
             job_ref=dict(path=str(tmp_path/'jobs/002.json')),execution_key=dict(path=str(tmp_path/'jobs/002.json')),mechanism_ref='h001.m1'),parents=[],evaluation_key='fixture')
-    config=experiments.freeze(value,'cov_execution:experiment',path=tmp_path/'config.json')
+    config=experiments.freeze(value,'ledger_fixture:experiment',path=tmp_path/'config.json')
     source=tmp_path/'candidate.py'
     source.write_text('print("ordinary multiline training log")\nprint(\'{"ok":true,"run_id":9001}\')\nfailed='+str(failed)+'\n'+('# legal source padding\n'*13000))
     assert source.stat().st_size>cov_receipt.MAX_BYTES
@@ -177,7 +177,7 @@ def test_host_receipt_child_imports_writable_inputs_without_bytecode(tmp_path,ex
         admission=dict(version=1,mode='hard'),scope=dict(handoff_protocol=CURRENT,step=2,role='W',
             job_ref=dict(path=str(tmp_path/'jobs/002.json')),execution_key=dict(path=str(tmp_path/'jobs/002.json')),mechanism_ref='h001.m1'),parents=[],evaluation_key='fixture',
         engineering_check_reserve_seconds=0)
-    config=experiments.freeze(value,'cov_execution:experiment',path=tmp_path/'config.json')
+    config=experiments.freeze(value,'ledger_fixture:experiment',path=tmp_path/'config.json')
     # Synthetic trusted host receiver; interpreter flags are checked in the child.
     from scidiscovery.research_loop import worker_execution_bridge as bridge
     token=bridge._LOCAL_LAUNCH.set(lambda config,accepted,command,cwd:(command,cwd,None))
@@ -244,7 +244,7 @@ def test_malformed_independent_receipt_never_borrows_success_logs_or_replays(wra
 def test_cov_acceptance_keeps_public_harness_roles_outside_scientific_snapshots(tmp_path,monkeypatch,missing):
     from copy import deepcopy
     from types import SimpleNamespace
-    from cov_execution.experiments import CovExecution, _replay_roles
+    from ledger_fixture.experiments import LedgerExecution, _replay_roles
     from scidiscovery.research_loop import protocol
     harness=tmp_path/'public/environment/harness';harness.mkdir(parents=True)
     cli=harness/'exp_cli.py';cli.write_text(CLI)
@@ -255,7 +255,7 @@ def test_cov_acceptance_keeps_public_harness_roles_outside_scientific_snapshots(
     if missing:(harness/'meta.json').unlink()
     config=dict(receipt_channel='public_runner_main',run_argv=[sys.executable,'-B','-I',str(cli)],
         runs_root=str(tmp_path/'runs'),evaluation_key='fixture')
-    before=deepcopy(config);adapter=object.__new__(CovExecution);adapter.config=config
+    before=deepcopy(config);adapter=object.__new__(LedgerExecution);adapter.config=config
     accepted=adapter.acceptance_metadata(SimpleNamespace(local_path='/science/code/source.py'),new=True)
     assert config==before and accepted['config_record']==before and accepted['snapshot_files']==[]
     assert accepted['receipt_transport']['backend']==cov_receipt.original(cli)
@@ -281,7 +281,7 @@ def test_cov_acceptance_keeps_public_harness_roles_outside_scientific_snapshots(
 def _fixed_cov_completion(tmp_path,monkeypatch,*,status='known_success',legacy=False):
     """Complete inert transport originals; no registered/native execution."""
     from copy import deepcopy
-    from cov_execution.experiments import CovExecution
+    from ledger_fixture.experiments import LedgerExecution
     from scidiscovery.research_loop import contracts as c
     from test_cov_command_contract import _fixed_cov_call
     case=_fixed_cov_call(tmp_path,monkeypatch)
@@ -324,7 +324,7 @@ def _fixed_cov_completion(tmp_path,monkeypatch,*,status='known_success',legacy=F
     if status!='unknown':
         (case.record/'receipt.json').write_bytes(cov_receipt.encoded(cov_receipt.envelope(accepted,row)))
         (runs/'results.jsonl').write_bytes(experiments.encoded(row))
-    adapter=object.__new__(CovExecution);adapter.config=case.config;adapter.records=experiments.Records(case.config)
+    adapter=object.__new__(LedgerExecution);adapter.config=case.config;adapter.records=experiments.Records(case.config)
     case.adapter=adapter;case.source_original=source;case.row=row;case.returncode=code
     return case
 
@@ -366,7 +366,7 @@ def test_cov_git_completion_and_metadata_survive_removed_draft_and_export(tmp_pa
 
 
 def test_provider_source_projection_keeps_authority_signatures_and_compiler_conflict(tmp_path,monkeypatch):
-    from cov_execution.experiments import CovExecution
+    from ledger_fixture.experiments import LedgerExecution
     case=_fixed_cov_completion(tmp_path,monkeypatch)
     accepted=dict(case.accepted,execution_authority=dict(path='must-be-validated'))
     calls=[]
@@ -376,7 +376,7 @@ def test_provider_source_projection_keeps_authority_signatures_and_compiler_conf
     monkeypatch.setattr(experiments,'_source_control_metadata',metadata)
     monkeypatch.setattr(experiments,'registration',lambda *_:pytest.fail('Selected provider must not redispatch registry'))
     with pytest.raises(experiments.IntegrityError,match='conflicting accepted and compiler code versions'):
-        experiments._source_projection_from_provider(case.config,accepted,CovExecution.scientific_source)
+        experiments._source_projection_from_provider(case.config,accepted,LedgerExecution.scientific_source)
     assert calls==[(case.config,accepted,True)]
 
 
@@ -539,7 +539,7 @@ def test_pending_recovery_preserves_existing_receipt(tmp_path,monkeypatch,matchi
 
 @pytest.mark.parametrize('returncode',[0,1])
 def test_cov_terminal_only_reconciliation_preserves_execution_without_candidate(tmp_path,monkeypatch,returncode):
-    from cov_execution.experiments import validate_context
+    from ledger_fixture.experiments import validate_context
     case=_fixed_cov_completion(tmp_path,monkeypatch,status='unknown')
     terminal=json.loads((case.record/'terminal.json').read_bytes());terminal['returncode']=returncode
     (case.record/'terminal.json').write_bytes(experiments.encoded(terminal))
@@ -572,13 +572,13 @@ def test_cov_terminal_only_reconciliation_preserves_execution_without_candidate(
 
 def _observe_and_build(case,monkeypatch):
     from types import SimpleNamespace
-    from cov_execution.experiments import validate_context
+    from ledger_fixture.experiments import validate_context
     from scidiscovery.research_loop import history, lineage, originals, protocol
     def archive(name):
         proof=experiments.proof(case.root/name)
         return dict(proof,path=name,snapshot=name,retention='archived')
     monkeypatch.setattr(protocol,'stage_scope',lambda *_:case.accepted['scope'])
-    monkeypatch.setattr(history,'_execution_interface',lambda *_:dict(executor='cov_execution:experiment'))
+    monkeypatch.setattr(history,'_execution_interface',lambda *_:dict(executor='ledger_fixture:experiment'))
     monkeypatch.setattr(experiments,'registration',lambda *_:pytest.fail('Cov observer already owns its source provider'))
     monkeypatch.setattr(originals,'resolve_root_ref',lambda root,proof:root/proof['snapshot'])
     monkeypatch.setattr(originals,'resolve_ref',lambda source,proof:case.root/proof['snapshot'])

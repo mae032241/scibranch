@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from cov_execution import delivery as cov_delivery
+from ledger_fixture import delivery as cov_delivery
 from scidiscovery.research_loop.protocol import CURRENT
 
 

@@ -51,8 +51,6 @@ result = subprocess.run([str(prefix / "bin/scid"), "web", "--help"],
 assert result.returncode == 0 and "--foreground" in result.stdout, result.stderr
 execution = entry_points().select(group="scidiscovery.execution_interfaces")
 execution_names = {"local_execution"}
-if cohort == "cov":
-    execution_names.add("cov_execution")
 if cohort == "tcad":
     execution_names.add("tcad_execution")
 if cohort == "docker":
@@ -101,33 +99,6 @@ if cohort == "core":
             pass
         else:
             raise AssertionError(f"core unexpectedly exposed {module}")
-elif cohort == "cov":
-    distribution("scidiscovery-cov-execution")
-    from cov_execution import experiments as cov, lineage, delivery, receipt, observer
-    from importlib.util import find_spec
-    assert find_spec("cov_execution.launcher") is None
-    from scidiscovery.research_loop import experiments
-    declared, binding = experiments.registration("cov_execution:experiment")
-    assert declared is cov.REGISTRATION and binding == "experiment"
-    assert declared.native_launcher_module is None
-    assert all(Path(module.__file__).resolve().is_relative_to(prefix)
-               for module in (cov, lineage, delivery, receipt, observer))
-    assert callable(observer.observe) and callable(delivery.leaf)
-    # Check the installed selected Python through real entry point discovery,
-    # without creating an instance, constructing an adapter, or running science.
-    selected = dict(executor="cov_execution:experiment", configuration=dict(
-        run_argv=[sys.executable], python_requirements=[dict(requirement="packaging>=23,<27", import_name="packaging")]))
-    assert experiments.operator_configuration(selected) == selected
-    missing = dict(executor="cov_execution:experiment", configuration=dict(
-        run_argv=[sys.executable], python_requirements=[dict(
-            requirement="scidiscovery-absent-installation-dependency-fixture>=1", import_name="absent_module")]))
-    try:
-        experiments.operator_configuration(missing)
-    except plugin_configuration.PluginConfigurationError as error:
-        assert error.code == "python_dependency_missing"
-        assert error.field_path.endswith("python_requirements.0.requirement")
-    else:
-        raise AssertionError("installed Cov admitted a missing declared Python dependency")
 elif cohort == "docker":
     from importlib.util import find_spec
     docker = distribution("scidiscovery-docker-execution")

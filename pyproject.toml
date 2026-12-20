@@ -47,7 +47,7 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 addopts = "--strict-markers"
-pythonpath = ["src", ".", "plugins/cov_execution", "plugins/tcad_artifact", "plugins/harbor_execution", "plugins/docker_execution"]
+pythonpath = ["src", ".", "tests/fixtures", "plugins/tcad_artifact", "plugins/harbor_execution", "plugins/docker_execution"]
 testpaths = ["tests"]
 norecursedirs = ["portable_delivery"]
 markers = [

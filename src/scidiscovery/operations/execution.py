@@ -7,6 +7,8 @@ from scidiscovery.artifact_agent.schema.execution import LocalFileDescriptor
 from .runtime_plugins import RuntimePluginFactory
 
 LOCAL_RESULT_PROTOCOL = 'scidiscovery.local-result.v1'
+# An upgrade can leave the old distribution's entry point in site-packages.
+RETIRED_EXECUTION_PLUGINS = frozenset({'cov_execution'})
 PENDING_EXECUTION_STATES = frozenset({'accepted', 'submitted', 'queued', 'running', 'cancelling'})
 
 

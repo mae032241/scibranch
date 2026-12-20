@@ -53,7 +53,7 @@ def test_git_release_builder_emits_clean_manifested_source(tmp_path: Path) -> No
     assert (output / "plugins/tcad_artifact/README.md").is_file()
     assert (output / "plugins/tcad_artifact/README.zh-CN.md").is_file()
     assert not (output / "plugins/table_observation").exists()
-    for relative in ("plugins/cov_execution/cov_execution/launcher.py",
+    for relative in ("plugins/cov_execution",
                      "scripts/acceptance/rootless_cov_launcher.py",
                      "scripts/acceptance/rootless_public_selection_replay.py",
                      "scripts/acceptance/prelive_gate.py",
@@ -61,7 +61,7 @@ def test_git_release_builder_emits_clean_manifested_source(tmp_path: Path) -> No
                      "scripts/acceptance/selection_replay.py"):
         assert not (output / relative).exists()
     assert {path.name for path in (output / "plugins").iterdir() if path.is_dir()} == {
-        "tcad_artifact", "cov_execution", "harbor_execution", "docker_execution",
+        "tcad_artifact", "harbor_execution", "docker_execution",
     }
     assert not (output / "deploy/apply_ingaas_fig4_profile.sh").exists()
     assert not tuple(output.rglob("figure_geometry.json"))
@@ -147,7 +147,7 @@ def test_git_release_builder_emits_clean_manifested_source(tmp_path: Path) -> No
         "scripts/acceptance/fixtures/rootless_selection/selection.json",
         "scripts/acceptance/fixtures/rootless_selection/actions.json",
                 "scripts/acceptance/behavior_card.py",
-        "plugins/cov_execution/cov_execution/observer.py",
+        "tests/fixtures/ledger_fixture/observer.py",
         "plugins/docker_execution/pyproject.toml",
         "plugins/docker_execution/docker_execution/experiments.py",
         "scripts/acceptance/fixtures/search_mvp/native-payloads.json",

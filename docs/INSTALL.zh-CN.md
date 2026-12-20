@@ -16,8 +16,6 @@ macOS 必须安装 `psutil>=6,<8`。建议使用 Python 3.12 和 APFS 等本地�
 - macOS 执行桥支持受管本地 Python、Docker 和旧版 Harbor 执行器。Docker 和 Harbor 使用 Linux 容器。Apple Silicon 优先选用 ARM64 镜像。
 - 使用独立的 Linux 虚拟机时钟时，宿主会在传输前和启动前各采样一次。第二次采样只能缩短执行时间。启动后暂停虚拟机仍可能使两端时钟偏离，仅凭回执迟到无法确定执行停止时间。探针被 SIGSYS 终止后不会降低保护重试。
 - macOS 执行桥接受冻结的 TCAD 命令传输。请独立部署 Linux runner，凭据保留在操作员配置中。执行桥不提供本地求解器或 socket 守护进程。SSH 配置和旧 socket 限制见 [TCAD 插件](../plugins/tcad_artifact/README.md)。
-- Cov 仍需 Linux 宿主。回放与交付依赖 Bubblewrap 命名空间，要求分别挂载公开输入、临时目录与交付目标。
-  请保留原回执以供核对。缺少命名空间会阻止新的发布，也无法据此判断先前提交的结果。
 
 ### 准备宿主
 
@@ -49,14 +47,13 @@ cd scibranch
 `main` 承载现行产品，`dev` 用于继续开发，`maintenance/v0.1` 保留旧产品线。
 选择历史版本前，先阅读[分支与标签规则](RELEASE.zh-CN.md#branches-and-tags)。
 
-在 Mac 上请使用包含 macOS 适配的源码版本。下例在 Linux 上安装可选 Cov 插件。
-在 macOS 上仅安装核心时，去掉两条命令中的 `SCID_PLUGINS=cov_execution`。
+以下命令适用于 Linux 和 macOS 的核心安装。
 
 ```sh
 SCID_PYTHON="$HOME/.local/share/scidiscovery-python/bin/python" \
-  SCID_PLUGINS=cov_execution bash deploy/install.sh --dry-run
+  bash deploy/install.sh --dry-run
 SCID_PYTHON="$HOME/.local/share/scidiscovery-python/bin/python" \
-  SCID_PLUGINS=cov_execution bash deploy/install.sh install
+  bash deploy/install.sh install
 export PATH="$HOME/.local/bin:$PATH"
 scid web --help
 ```
@@ -79,9 +76,9 @@ Linux namespace launcher 只读挂载声明的 runtime 路径。新实例仍有�
 安装时按需创建命令目录；`--dry-run` 只预检，不写文件。
 Python 包名仍为 `scidiscovery`；包名、`scid` / `scid-*` 命令与这些安装路径不随 SciBranch 项目名称改变。
 这些 `SCID_*` 路径可显式覆盖，须为规范绝对路径，并选择当前用户可写的目录。
-核心提供 `local_execution:command`，不安装 Cov。需要 Cov 时选择
-`SCID_PLUGINS=cov_execution`，安装独立发行包 `scidiscovery-cov-execution`；
-其 `cov_execution:experiment` 入口、observer、回执与交付提供方随同一插件发布。
+核心提供 `local_execution:command`。
+本版已移除 Cov 插件。升级时请使用未安装旧插件的干净环境，并从 `SCID_PLUGINS` 中去掉该插件。
+如需核对已有调用，请保留原环境和回执。
 在已有容器中运行受管实验，选择 `SCID_PLUGINS=docker_execution`。Harbor 评测宿主选择 `docker_execution,harbor_execution` 并安装对应 SDK。详见 [Docker 执行器](../plugins/docker_execution/README.md)。
 `SCID_PLUGINS=tcad_artifact` 选择 TCAD，不再依赖曲线插件；不安装外部依赖。
 安装器在发布前使用 `SCID_PYTHON` 核对 core 与所选插件的运行、构建依赖版本及 marker。
@@ -101,7 +98,7 @@ Worker 和 UI，再使用相同 Python、安装路径及明确的插件选择执
 
 ```sh
 SCID_PYTHON="$HOME/.local/share/scidiscovery-python/bin/python" \
-  SCID_PLUGINS=cov_execution bash deploy/install.sh reinstall
+  bash deploy/install.sh reinstall
 ```
 
 `bash deploy/reinstall.sh` 无参数默认执行同一原目录更新；显式传 `install` 仍表示首次安装。
@@ -123,7 +120,7 @@ SCID_PYTHON="$HOME/.local/share/scidiscovery-python/bin/python" \
 Web 生命周期、路径与端口见 [CLI 指南](ROOTLESS_CLI.zh-CN.md#web-工作区管理)，
 实例、批准与恢复见同一指南的对应章节。
 模型、执行环境与权限的准备见[配置参考](RESEARCH_CONFIGURATION.md)；
-安装成功不证明真实模型、浏览器或求解器资格。模型/bootstrap 访问、Cov 训练数据和科学执行环境须另行准备；
+安装成功不证明真实模型、浏览器或求解器资格。模型/bootstrap 访问、科学执行环境须另行准备；
 安装不启动研究。
 
 科学配置、原件身份及冻结 Skill 选择与来源绑定属于实例；Skill 资产仍由安装前缀提供，

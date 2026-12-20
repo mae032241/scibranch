@@ -34,7 +34,6 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e '.[test]'
-          python -m pip install -e plugins/cov_execution
           python -m pip install -e plugins/tcad_artifact
           python -m pip install -e plugins/docker_execution -e plugins/harbor_execution
           python -m pip install -r skills/curve-analysis/requirements.txt -r skills/scientific-paper-evidence/requirements.txt
@@ -46,7 +45,7 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
-          interpreter="$(brew --prefix python@3.12)/bin/python3.12"
+          interpreter="$(brew --prefix)/opt/python@3.12/bin/python3.12"
           if [ ! -x "$interpreter" ]; then brew install python@3.12; fi
           "$interpreter" -V
           echo "SCIBRANCH_TEST_HOMEBREW_PYTHON=$interpreter" >> "$GITHUB_ENV"
@@ -75,13 +74,6 @@ jobs:
             tests/harbor_execution/test_provider.py::test_container_response_cannot_forge_host_clock_observation \
             tests/harbor_execution/test_provider.py::test_unavailable_host_boot_preserves_terminal_until_same_call_collection \
             tests/harbor_execution/test_runner.py::test_supervisor_classifies_sigsys_only_for_protected_probes \
-            tests/research_loop/test_cov_command_contract.py::test_cov_namespace_checks_preserve_retained_call_and_budget \
-            tests/research_loop/test_cov_delivery_pending.py::test_missing_namespace_preserves_pending_targets_and_operation \
-            tests/research_loop/test_cov_receipt.py::test_cov_terminal_recovery_reads_once_without_process_receipt \
-            tests/research_loop/test_cov_receipt.py::test_cov_sealed_row_survives_later_ledger_damage \
-            tests/research_loop/test_cov_receipt.py::test_cov_incomplete_transport_separates_exit_from_pending_receipt \
-            tests/research_loop/test_early_replay.py::test_cov_git_replay_isolate_overlays_current_code_read_view_after_empty_stage \
-            tests/research_loop/test_early_replay.py::test_cov_git_replay_isolate_refuses_nonexact_source_before_exec \
             tests/harbor_execution/test_docker_backend.py::test_vm_boot_and_clock_must_match_before_transfer \
             tests/harbor_execution/test_harbor_agent.py::test_split_vm_keeps_host_research_and_collection_clocks_distinct \
             tests/harbor_execution/test_host_children.py \
@@ -97,6 +89,25 @@ jobs:
             tests/research_loop/test_mac_instance_archive.py \
             tests/research_loop/test_mac_local_command.py \
             tests/research_loop/test_mac_pi_host.py \
+            tests/research_loop/test_mac_workspace.py::test_online_validation_requires_exact_registered_inputs \
+            tests/research_loop/test_mac_workspace.py::test_bridge_keeps_declared_material_aliases_and_rejects_replaced_link \
+            tests/research_loop/test_mac_workspace.py::test_recovery_rebuilds_sources_and_proves_only_registered_links \
+            tests/research_loop/test_mac_workspace.py::test_reacquire_sources_across_crash_before_ready \
+            tests/research_loop/test_mac_workspace.py::test_live_handoff_fixture_uses_nonparent_and_published_original \
+            tests/research_loop/test_mac_workspace.py::test_wake_output_keeps_accepted_owner_through_bridge_and_recovery \
+            tests/research_loop/test_mac_workspace.py::test_author_entry_reads_one_registration_and_checks_terminal_facts \
+            tests/research_loop/test_mac_workspace.py::test_active_author_original_uses_the_loaded_compiler_seal \
+            tests/research_loop/test_mac_workspace.py::test_active_author_original_preserves_history_and_private_omissions \
+            tests/research_loop/test_mac_workspace.py::test_author_display_accepts_only_sealed_compiler_slots \
+            tests/research_loop/test_mac_workspace.py::test_custom_launcher_accepts_generated_exec_and_resume_only_for_own_result \
+            tests/research_loop/test_mac_workspace.py::test_additional_write_rejects_project_name_alias \
+            tests/research_loop/test_mac_workspace.py::test_project_overlay_permissions_and_scratch_follow_attempt \
+            tests/research_loop/test_mac_workspace.py::test_retained_exec_preserves_transport_and_scopes_permissions \
+            tests/research_loop/test_mac_workspace.py::test_protocol_uses_task_view_and_stdio_without_private_output \
+            tests/research_loop/test_mac_workspace.py::test_long_author_parent_keeps_the_previous_public_display \
+            tests/research_loop/test_native_app_server.py::test_npm_codex_limits_runtime_to_exact_packages_and_node \
+            tests/operations/test_guard_memory_pressure.py::test_reap_restores_missing_detached_owner_before_tracking_child \
+            tests/research_loop/test_budget_notice.py::test_metadata_cleanup_preserves_fast_exit_and_closes_pipes \
             tests/research_loop/test_mac_workspace.py::test_mac_tcad_bridge_requires_command_transport \
             tests/research_loop/test_mac_workspace.py::test_managed_worker_requires_bound_executor_and_exact_launcher \
             tests/research_loop/test_mac_workspace.py::test_cold_history_uses_exact_task_cut_after_publication \

@@ -6,7 +6,7 @@ import sys
 import pytest
 
 from scidiscovery.research_loop import accepted_budget, breadth, contracts as c, controller, execution, experiment_client, experiments, history, lineage, native, search
-from cov_execution import lineage as cov_lineage
+from ledger_fixture import lineage as cov_lineage
 from execution_fixtures import execution_registry
 from test_cov_lineage import BACKEND
 from test_history_handoff import AUTO_COVERAGE, AUTO_PORTFOLIO, OMIT_PORTFOLIO, finish, fixture_final_coverage, fixture_portfolio_review

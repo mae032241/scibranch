@@ -8,7 +8,7 @@ import sys
 import pytest
 
 from scidiscovery.research_loop import audit_recovery, budget, candidate_audit, contracts as c, delivery
-from cov_execution import delivery as cov_delivery
+from ledger_fixture import delivery as cov_delivery
 from test_delivery import prepare_fixture, closeout_decision, accepted
 from test_history_handoff import finish
 

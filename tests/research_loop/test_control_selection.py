@@ -6,7 +6,7 @@ import pytest
 from scidiscovery.research_loop import selection, shortlist
 
 REPO = Path(__file__).resolve().parents[2]
-OBSERVER = REPO / 'plugins/cov_execution/cov_execution/observer.py'
+OBSERVER = REPO / 'tests/fixtures/ledger_fixture/observer.py'
 
 
 def cand(cid, metric, key='v1', status='ok'):

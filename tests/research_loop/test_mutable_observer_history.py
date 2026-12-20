@@ -132,7 +132,7 @@ print(json.dumps(dict(candidates=[],current_candidate=None,
 def test_capture_reuses_managed_output_control_binding_across_promotions(tmp_path,monkeypatch):
     import sys
     from scidiscovery.research_loop import accepted_budget,controller,execution,experiments,shared_originals
-    from cov_execution import delivery as provider,observer
+    from ledger_fixture import delivery as provider,observer
     public=tmp_path/'public';public.mkdir()
     objective=public/'objective.md';objective.write_text('Check retained output custody without executing science.')
     scene=tmp_path/'managed-instance'
@@ -190,7 +190,7 @@ def test_capture_reuses_managed_output_control_binding_across_promotions(tmp_pat
 
 def test_cov_submission_source_requires_exact_published_generation(scene):
     import importlib.util
-    path=Path(__file__).resolve().parents[2]/'plugins/cov_execution/cov_execution/observer.py'
+    path=Path(__file__).resolve().parents[2]/'tests/fixtures/ledger_fixture/observer.py'
     spec=importlib.util.spec_from_file_location('cov_observer_custody',path)
     observer=importlib.util.module_from_spec(spec);spec.loader.exec_module(observer)
     runs=scene/'runs';runs.mkdir()

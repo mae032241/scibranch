@@ -7,7 +7,7 @@ import pytest
 
 from execution_fixtures import execution_registry
 from scidiscovery.research_loop import accepted_budget, budget, contracts as c, controller, execution, history, lineage, experiments
-from cov_execution import lineage as cov
+from ledger_fixture import lineage as cov
 from test_history_handoff import finish
 from test_nonlocal_execution_observation import research
 

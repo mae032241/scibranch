@@ -16,8 +16,6 @@ when Python lacks `F_OFD_GETLK`. Run from a terminal that can read the system bo
 - The macOS bridge supports managed local Python, Docker and legacy Harbor executors. Docker and Harbor use a Linux container. Prefer an ARM64 image on Apple Silicon.
 - With a separate Linux VM clock, the host samples the VM before transfer and again before launch. The second sample can only shorten the execution window. A pause after launch can still separate the clocks. A late response alone cannot establish when execution stopped. A probe terminated by SIGSYS is not retried with weaker protections.
 - The macOS bridge accepts frozen TCAD command transports. Provision the Linux runner separately and keep its credentials in the operator configuration. The bridge does not provide a local solver or a socket daemon. See the [TCAD plugin](../plugins/tcad_artifact/README.md) for SSH setup and legacy socket restrictions.
-- Use a Linux host for Cov. Its replay and delivery stages require Bubblewrap namespaces and separate mounts for public inputs, scratch files and promotion targets.
-  Keep the original receipts for reconciliation. A missing namespace prevents a new promotion and cannot settle a previous submission.
 
 ### Prepare the host
 
@@ -53,15 +51,13 @@ cd scibranch
 `maintenance/v0.1` retains the older product line. See the
 [release policy](RELEASE.md#branches-and-tags) before selecting a historical version.
 
-Use a checkout with the macOS changes when installing on a Mac. The Linux
-example below selects the optional Cov adapter. For a core installation on macOS,
-omit `SCID_PLUGINS=cov_execution` from both commands.
+The commands below install the core on Linux or macOS.
 
 ```sh
 SCID_PYTHON="$HOME/.local/share/scidiscovery-python/bin/python" \
-  SCID_PLUGINS=cov_execution bash deploy/install.sh --dry-run
+  bash deploy/install.sh --dry-run
 SCID_PYTHON="$HOME/.local/share/scidiscovery-python/bin/python" \
-  SCID_PLUGINS=cov_execution bash deploy/install.sh install
+  bash deploy/install.sh install
 export PATH="$HOME/.local/bin:$PATH"
 scid web --help
 ```
@@ -97,10 +93,10 @@ these installation paths remain stable under the SciBranch project name.
 Override these `SCID_*` settings explicitly with canonical absolute paths when
 needed, choosing directories writable by the current user.
 Select `SCID_PLUGINS=docker_execution` for [managed Docker experiments](../plugins/docker_execution/README.md). For the Harbor integration, select `docker_execution,harbor_execution` and install the Harbor SDK for the benchmark host.
-The core supplies `local_execution:command` without installing Cov. Select
-`SCID_PLUGINS=cov_execution` for the independently packaged
-`scidiscovery-cov-execution` adapter and its `cov_execution:experiment` entry point.
-Its observer, receipt and delivery providers ship in the same package.
+The core supplies `local_execution:command`.
+This version no longer ships the Cov plugin. For an upgrade, use a clean
+environment without the old plugin and remove it from `SCID_PLUGINS`.
+Keep the original environment and receipts for reconciling existing calls.
 `SCID_PLUGINS=tcad_artifact` selects TCAD; it no longer depends on a curve plugin.
 The installer checks active runtime and build dependency versions and markers for
 the core and selected plugins using `SCID_PYTHON` before publication. Requirements
@@ -129,7 +125,7 @@ with the same Python, installation paths and explicit plugin selection:
 
 ```sh
 SCID_PYTHON="$HOME/.local/share/scidiscovery-python/bin/python" \
-  SCID_PLUGINS=cov_execution bash deploy/install.sh reinstall
+  bash deploy/install.sh reinstall
 ```
 
 `bash deploy/reinstall.sh` defaults to this same update mode; its explicit
@@ -166,5 +162,5 @@ See the [CLI guide](ROOTLESS_CLI.zh-CN.md#web-工作区管理) for Web lifecycle
 ports, and the rest of the guide for research, approval and recovery.
 See the [configuration reference](RESEARCH_CONFIGURATION.md) for model, execution
 environment and permission requirements. Successful installation does not qualify
-a real model, browser or solver. Prepare model/bootstrap access, Cov training data
+a real model, browser or solver. Prepare model/bootstrap access
 and the scientific execution environment separately; installation starts no research.

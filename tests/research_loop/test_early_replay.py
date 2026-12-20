@@ -19,7 +19,7 @@ pytestmark = pytest.mark.process_e2e
 
 
 def _replay_isolate_argv(tmp_path,monkeypatch):
-    from cov_execution import delivery as cov_delivery
+    from ledger_fixture import delivery as cov_delivery
     root=tmp_path/'argv';stage=root/'stage';(stage/'inputs').mkdir(parents=True);(stage/'scratch').mkdir()
     (stage/'inputs/source.py').write_bytes(b'')
     source=root/'current-export/source.py';source.parent.mkdir();source.write_bytes(b'fixed Git code view')

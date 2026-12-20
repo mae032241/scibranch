@@ -108,7 +108,7 @@ def test_prepare_checks_before_mutation_and_frozen_validation_never_reprobes(tmp
 
 
 def test_cov_callback_preserves_script_prefix_and_reuses_checks(monkeypatch):
-    from cov_execution.experiments import REGISTRATION as cov_registration
+    from ledger_fixture.experiments import REGISTRATION as cov_registration
     calls = []
     monkeypatch.setattr(p, '_probe', lambda prefix, request, **kwargs:
         calls.append(prefix) or (default_environment() if request['phase'] == 'environment'
@@ -131,7 +131,7 @@ def test_native_runtime_capture_uses_selected_settings_without_reopening_configu
             run_argv=[python, '-I'], runtime_roots=['/runtime/root'])
     assert captures == ['/scientific-one/bin/python', '/scientific-two/bin/python3.12']
     for executor, argv in (('local_execution:command', [sys.executable]),
-            ('local_execution:command', ['/bin/sh']), ('cov_execution:experiment', ['/scientific/bin/python'])):
+            ('local_execution:command', ['/bin/sh']), ('ledger_fixture:experiment', ['/scientific/bin/python'])):
         settings=dict(execution_config=dict(executor=executor, configuration=dict(run_argv=argv)))
         assert native_execution._experiment_python(settings, sys.executable) is None
     assert len(captures) == 2

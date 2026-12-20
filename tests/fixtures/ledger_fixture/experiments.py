@@ -14,7 +14,7 @@ from scidiscovery.research_loop import experiments as e, host_clock
 from . import lineage as cov, receipt as cov_receipt
 
 
-class CovExecution(LocalExecution):
+class LedgerExecution(LocalExecution):
     observational_status = True
 
     def __init__(self, config, *, frozen_interface=None):
@@ -393,7 +393,7 @@ class CovExecution(LocalExecution):
 
 
 def build(context):
-    return RuntimePluginContribution(execution_adapters={'experiment':CovExecution(json.loads(context.config_bytes),
+    return RuntimePluginContribution(execution_adapters={'experiment':LedgerExecution(json.loads(context.config_bytes),
         frozen_interface=context.frozen_execution_interface)})
 
 
@@ -443,11 +443,11 @@ def research_defaults(configuration, *, root):
 
 def configure(configuration, source, *, binding):
     from scidiscovery.research_loop.python_environment import check_python_requirements
-    return check_python_requirements(configuration, plugin_id='cov_execution', allow_script=True)
+    return check_python_requirements(configuration, plugin_id='ledger_fixture', allow_script=True)
 
 
-REGISTRATION=ExecutionInterfaceRegistration('cov_execution','1',RuntimePluginFactory(build, configure=configure),
-    scientific_outputs=CovExecution.scientific_outputs,
+REGISTRATION=ExecutionInterfaceRegistration('ledger_fixture','1',RuntimePluginFactory(build, configure=configure),
+    scientific_outputs=LedgerExecution.scientific_outputs,
     scientific_source=LocalExecution.scientific_source,
     context_validator=validate_context,research_defaults=research_defaults,engineering_feedback=engineering_feedback,
     projection_contract='cov.public-projections.v1')

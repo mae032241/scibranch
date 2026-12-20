@@ -9,7 +9,7 @@ import sys
 import pytest
 
 from scidiscovery.research_loop import contracts as c, controller, guidance, native
-from cov_execution import lineage as cov
+from ledger_fixture import lineage as cov
 from test_history_handoff import finish
 from test_cov_lineage import wrapper
 from execution_fixtures import execution_registry
@@ -68,8 +68,8 @@ def cli(wrapper,*args,default=None,expected=0):
     # The wrapper owns this explicit synthetic host receiver, as in wrapper.cli.
     launch = ('import runpy,sys; from scidiscovery.research_loop import worker_execution_bridge as bridge; '
               'bridge._LOCAL_LAUNCH.set(lambda config,accepted,command,cwd:(command,cwd,None)); '
-              'sys.argv=["cov_execution.lineage",*sys.argv[1:]]; '
-              'runpy.run_module("cov_execution.lineage",run_name="__main__")')
+              'sys.argv=["ledger_fixture.lineage",*sys.argv[1:]]; '
+              'runpy.run_module("ledger_fixture.lineage",run_name="__main__")')
     reply=subprocess.run([sys.executable,'-c',launch,'--config',str(wrapper.config),*map(str,args)],
         env=env,cwd=wrapper.root,capture_output=True,text=True,timeout=20)
     assert reply.returncode==expected,(reply.stdout,reply.stderr)

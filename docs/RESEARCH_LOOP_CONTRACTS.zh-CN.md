@@ -397,8 +397,8 @@ SQLite 可能创建 `-shm`。fork 源检查要求先证明可零写读取，无�
 
 未声明 `[project]` 时，W 新编写的执行代码须放在当前科学工作区的 `code/`，数据、日志和输出放在该目录之外。
 Local 的 `--experiment-dir experiments/<name>` 只选独立运行工作目录，并固定整个 `code/`
-树；`--script code/<name>/run.py` 指定入口。不带 `--experiment-dir` 时只固定该脚本，Cov
-也遵循单文件选择。捕获期间须停止修改选定代码；只接受普通文件和真实目录，拒绝符号链接
+树；`--script code/<name>/run.py` 指定入口。不带 `--experiment-dir` 时只固定该脚本。
+捕获期间须停止修改选定代码；只接受普通文件和真实目录，拒绝符号链接
 及特殊文件，保留 4,096 个文件、8,192 个扫描条目、有限 IO 期限和规范路径检查，不对代码
 设置框架级单文件或累计字节额度。实验工作目录、科学数据和执行
 输出不进入 Git 捕获。
@@ -441,8 +441,7 @@ checkpoint 不保存草稿内容，也不恢复删除或丢失的草稿；后续
 不重开未选科学正文或 Git pin；实际已选消费仍严格验证。交付保留 wire version 2 和
 `object_refs`，用零字节挂载点及只读 bind 暴露已选原件。
 
-Cov 在准确 call/run/receipt 核对后保留既有 `runs_root/model_run<run_id>.pkl` 原件，仍仅接受
-单脚本入口。新 TCAD command 采集将 native 科学输出、既有科学 `tcad_log` 及 facts 首写到
+新 TCAD command 采集将 native 科学输出、既有科学 `tcad_log` 及 facts 首写到
 既有节点/call 输出目录；manifest、transport-derived 文件、bindings 和传输 spool 保持私有。
 新 socket preparation 在准入或提交前明确不支持，准确旧 call 的查询仍受支持。
 
@@ -452,7 +451,7 @@ Cov 在准确 call/run/receipt 核对后保留既有 `runs_root/model_run<run_id
 bridge、backend 或 replay 效果未知时仍须核对原调用。若捕获/导出后在任何 preparation 绑定
 或 accepted 形成前中断，则保留原导出；不能从缺记录或空目录推出可安全清理。
 
-下述分支与删除规则描述源码行为。定向源码及合成检查不证明 default native、registered Cov、
+下述分支与删除规则描述源码行为。定向源码及合成检查不证明 default native、
 Codex/命名空间、replay/model、solver 或 SSH 路径已完成全部真实验收；这些路径仍须有各自
 精确的独立 CLI 证据。源码改动不授科学资格，也不构成真实 sandbox 保证。
 
@@ -513,7 +512,7 @@ scratch/output 可写目标。原生 Worker 保留冻结的 provider 策略，�
 准确注册的模块启动器保留宿主准备与提交服务，在最终科学进程命名空间施加同一保护；
 其 provider/module 身份即使没有选定 Skill 也冻结，普通包装脚本不能据名字豁免。
 先建立 workspace/work 挂载点，再覆盖输入、Skill 和动态结果目录；普通工作文件和输出仍可写。
-Cov 与受管子进程在路径重映射完成后追加保护，只保留准确 accepted 输出目录的可写例外。
+受管子进程在路径重映射完成后追加保护，只保留准确 accepted 输出目录的可写例外。
 宿主发布核对已绑定动态目录的身份，目录被替换时拒绝发布。缺少实际挂载能力便在启动前拒绝，
 不裸启动或复制整树回退。原生网络、web、subagent 和 sandbox 声明保持；别名核对只扫描准确
 workspace 与框架已知路径的元数据。同用户外部宿主进程、既有文件描述符和外部别名仍是软边界。

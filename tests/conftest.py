@@ -15,7 +15,7 @@ def _source_subprocess_paths(monkeypatch, request):
         return
     root = Path(__file__).resolve().parents[1]
     paths = [str(root / relative) for relative in (
-        "src", "plugins/cov_execution", "plugins/harbor_execution", "plugins/docker_execution")]
+        "src", "tests/fixtures", "plugins/harbor_execution", "plugins/docker_execution")]
     inherited = os.environ.get("PYTHONPATH")
     if inherited:
         paths.append(inherited)
@@ -30,7 +30,7 @@ def pytest_addoption(parser):
     parser.addoption("--process-inventory", type=Path, help="Pair source and process collection in a functional run")
     parser.addoption("--test-lane", choices=("source", "installed", "process", "stress", "live"),
                      default="source", help="Explicit test layer; installation is isolated from functional collection")
-    parser.addoption("--installation-cohort", choices=("core", "tcad", "cov", "docker"), default="core",
+    parser.addoption("--installation-cohort", choices=("core", "tcad", "docker"), default="core",
                      help="One explicitly selected packaging cohort; used only by the installed lane")
 
 
