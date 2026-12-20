@@ -2198,6 +2198,22 @@ def test_inventory_uses_same_bound_before_and_during_launch(request_id, trailing
     assert list(rpc.native_lines(io.BytesIO(ordinary))) == []
 
 
+def test_large_profile_preserves_every_grant_including_a_trailing_change():
+    import io
+    rules = {':minimal': 'read'}
+    rules.update({f'/inputs/history/{i:05d}/' + 'x'*94: 'read' for i in range(1200)})
+    profile = dict(filesystem=rules, network=dict(enabled=False))
+    expected = dict(default_permissions=rpc.NATIVE_PROFILE, permissions={rpc.NATIVE_PROFILE:profile})
+    wire = (json.dumps(dict(result=dict(config=expected), id='profile')) + '\n').encode()
+    assert 128 * 1024 < len(wire) < rpc.MAX_INVENTORY
+    reply, = rpc.native_lines(io.BytesIO(wire))
+    actual = reply['result']['config']
+    rpc._verify_profile(expected, actual)
+    actual['permissions'][rpc.NATIVE_PROFILE]['filesystem'][next(reversed(rules))] = 'write'
+    with pytest.raises(ValueError, match='differs from declaration'):
+        rpc._verify_profile(expected, actual)
+
+
 @pytest.mark.parametrize('request_id', rpc.INVENTORY_IDS)
 @pytest.mark.parametrize('trailing_id', [False, True])
 def test_oversized_inventory_reports_specific_pre_submission_failure(tmp_path, request_id, trailing_id):
@@ -2241,6 +2257,6 @@ def test_profile_diagnostics_preserve_unknown_call_without_replay(tmp_path, reas
 
 
 def test_late_oversized_inventory_does_not_replay_submitted_turn(tmp_path, monkeypatch):
-    row = dict(result=dict(opaque='SECRET_NATIVE_BODY' * 8000), id='profile')
+    row = dict(result=dict(opaque='SECRET_NATIVE_BODY' * (rpc.MAX_INVENTORY // 18 + 1)), id='profile')
     wire = (json.dumps(row) + '\n').encode()
     _run_diagnostic_fixture(tmp_path, monkeypatch, wire, 'native_inventory_too_large', 'event_projection')

@@ -44,7 +44,9 @@ except ImportError:  # This owned shim is also launched by exact script path.
 
 NATIVE_PROFILE = 'scid-native'
 MAX_EVENT = 65536
-MAX_INVENTORY = 131072
+# A config/read reply includes the expanded native defaults as well as the
+# per-task path rules. Its private bound is independent of ordinary events.
+MAX_INVENTORY = 1024 * 1024
 INVENTORY_IDS = ('profile', 'worker-hooks')
 _REPLY_CONTROLS = dict(id=True, method=True)
 MAX_HEADER = 2048

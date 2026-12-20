@@ -118,6 +118,19 @@ def test_retained_exec_releases_view_on_unselected_personal_skill(tmp_path, monk
     assert released == [(root, work)]
 
 
+def test_capacity_counts_utf8_and_environment_without_disclosing_either(tmp_path, monkeypatch):
+    args = ['codex', '路径']
+    env = {'PRIVATE': 'secret'}
+    limit = len('codex\0路径\0PRIVATE=secret\0'.encode())
+    monkeypatch.setattr(mac_codex.os, 'sysconf', lambda key: limit)
+    mac_codex._check_capacity(args, env)
+    limit -= 1
+    monkeypatch.setattr(budget_notice, '_metadata_request', lambda *a, **kw: pytest.fail('oversized launch'))
+    with pytest.raises(mac_codex.UnsupportedExecution, match='launch limit') as error:
+        mac_codex._check_skills(args, tmp_path, env, (), 5)
+    assert '路径' not in str(error.value) and 'secret' not in str(error.value)
+
+
 def test_home_accepts_reasoning_preference_but_rejects_unrestricted_sandbox(tmp_path):
     home = tmp_path.resolve()
     config = home / 'config.toml'

@@ -147,8 +147,18 @@ def _selected_skills(sources, home, context):
     return skills
 
 
+def _check_capacity(command, env):
+    """Reject a known exec overflow before spawning, without logging private arguments."""
+    limit = os.sysconf('SC_ARG_MAX')
+    size = sum(len(os.fsencode(arg)) + 1 for arg in command)
+    size += sum(len(os.fsencode(k)) + len(os.fsencode(v)) + 2 for k, v in env.items())
+    if 0 < limit < size:
+        raise UnsupportedExecution('Codex arguments and environment exceed the operating system launch limit')
+
+
 def _check_skills(command, work, env, skills, timeout):
     from . import budget_notice
+    _check_capacity(command, env)
     result = budget_notice._metadata_request(command, work, env, method='skills/list',
         params=dict(cwds=[str(work)], forceReload=True), timeout=timeout)
     data = result.get('data') if isinstance(result, dict) else None
@@ -209,6 +219,7 @@ def launch_facts(backend, sources, *, home, args, code_mounts, context):
             # requested skills. This RPC starts neither a thread nor a turn.
             env = dict(os.environ, CODEX_HOME=str(home))
             env.pop(turn_input.ENV, None)
+            _check_capacity(command, env)
             _check_skills(inventory, sources['work'], env, skills, min(15, context.remaining_seconds()))
             return dict(enforcement='mac_codex_exec', release_view=mac_input_view.retire,
                         command=command)
@@ -246,6 +257,7 @@ def launch(backend, args, work, attempt, env, facts, context, *, diagnostic=None
     scoped, probe = profile_command(args, facts['flags'], binary)
     # The probe never starts a thread. The final server independently checks
     # its own configuration before either thread/start or thread/resume.
+    _check_capacity(probe, env)
     config = budget_notice.read_config(probe, work, env, timeout=min(15, context.remaining_seconds()))
     scoped[2:2] = _disable_services(config)
     hooks = budget_notice.definition(work, attempt)
@@ -262,4 +274,5 @@ def launch(backend, args, work, attempt, env, facts, context, *, diagnostic=None
     queue = getattr(backend, '_turn_input', None)
     if queue is not None:
         env[turn_input.ENV] = str(queue['inbox'])
+    _check_capacity(command, env)
     return command, dict(status='available', mechanism='codex_post_tool_use')
