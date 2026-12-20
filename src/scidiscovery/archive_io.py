@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+import sys
 from pathlib import Path
 
 
@@ -50,10 +51,20 @@ def stat_file(path, *, context=None):
     finally:
         os.close(fd)
 
+def sync_durable(descriptor):
+    """Complete filesystem sync and ask Darwin to flush device write caches."""
+    os.fsync(descriptor)
+    if sys.platform == 'darwin':
+        import fcntl
+        if not hasattr(fcntl, 'F_FULLFSYNC'):
+            raise OSError(errno.ENOTSUP, 'Darwin full media sync is unavailable')
+        fcntl.fcntl(descriptor, fcntl.F_FULLFSYNC)
+
+
 def fsync_directory(path):
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        os.fsync(descriptor)
+        sync_durable(descriptor)
     finally:
         os.close(descriptor)
 
@@ -67,7 +78,7 @@ def durable_json(path, value):
         with os.fdopen(descriptor, "wb", closefd=False) as stream:
             stream.write(canonical(value))
             stream.flush()
-            os.fsync(descriptor)
+            sync_durable(descriptor)
     finally:
         os.close(descriptor)
     os.replace(temporary, path)

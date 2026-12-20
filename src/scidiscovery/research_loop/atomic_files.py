@@ -11,6 +11,8 @@ import stat
 import sys
 import tempfile
 
+from scidiscovery.archive_io import sync_durable
+
 
 def _check(context):
     if context is not None:
@@ -20,7 +22,7 @@ def _check(context):
 def _sync_directory(path):
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        os.fsync(descriptor)
+        sync_durable(descriptor)
     finally:
         os.close(descriptor)
 
@@ -41,7 +43,7 @@ def _finish(output, mode, *, durable=True):
     output.flush()
     os.fchmod(output.fileno(), mode)
     if durable:
-        os.fsync(output.fileno())
+        sync_durable(output.fileno())
 
 
 @contextmanager

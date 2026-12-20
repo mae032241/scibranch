@@ -109,14 +109,19 @@ def _observed_flock(info, descriptor):
     if sys.platform == 'darwin':
         import fcntl
         import struct
-        # Darwin struct flock: start, length, pid, type, whence. A whole-file
-        # write query conflicts with either kind of flock without taking one.
+        if not hasattr(fcntl, 'F_OFD_GETLK'):
+            return None
+        # OFD queries also see this process's POSIX locks. Darwin reports
+        # flock and OFD conflicts alike, so require a whole-file conflict
+        # and keep controller identity separate from this observation.
         layout = struct.Struct('qqihh')
         query = layout.pack(0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
-        _, _, owner, kind, _ = layout.unpack(fcntl.fcntl(descriptor, fcntl.F_GETLK, query))
+        start, length, owner, kind, whence = layout.unpack(fcntl.fcntl(descriptor, fcntl.F_OFD_GETLK, query))
         if kind == fcntl.F_UNLCK:
             return False
-        return True if owner == -1 and kind in (fcntl.F_RDLCK, fcntl.F_WRLCK) else None
+        if (start, length, owner, whence) != (0, 0, -1, os.SEEK_SET):
+            return None
+        return True if kind in (fcntl.F_RDLCK, fcntl.F_WRLCK) else None
     return _linux_flock(info)
 
 
@@ -135,7 +140,7 @@ def _linux_flock(info):
 
 
 def controller_observation(root, operations, live=None):
-    """Display-only local lock/owner snapshots; never acquire a writer lock."""
+    """Display only. The controller owns a flock, never a process-wide POSIX lock."""
     locked = None
     descriptor = None
     path = Path(root) / 'host-run.lock'

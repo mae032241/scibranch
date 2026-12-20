@@ -72,13 +72,18 @@ def test_observe_is_absent_without_wait_and_tolerates_missing_local_files(tmp_pa
 
 
 
+def _lock_observation(expected):
+    import fcntl
+    return None if sys.platform == 'darwin' and not hasattr(fcntl, 'F_OFD_GETLK') else expected
+
+
 def test_controller_observation_ignores_saved_running_and_does_not_create_lock(tmp_path):
     operation = dict(kind='controller', status='running', operation_id='a' * 32)
     assert monitor.controller_observation(tmp_path, [operation])['monitoring'] is None
     assert not (tmp_path / 'host-run.lock').exists()
     (tmp_path / 'host-run.lock').touch()
     observed = monitor.controller_observation(tmp_path, [operation], dict(heartbeat_age=1., stale_after=30.))
-    assert observed == dict(monitoring=False, host_locked=False, exact_owner=False)
+    assert observed == dict(monitoring=_lock_observation(False), host_locked=_lock_observation(False), exact_owner=False)
 
 
 def test_foreground_controller_fresh_heartbeat_needs_no_detached_operation(tmp_path):
@@ -86,7 +91,7 @@ def test_foreground_controller_fresh_heartbeat_needs_no_detached_operation(tmp_p
     with (tmp_path / 'host-run.lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         observed = monitor.controller_observation(tmp_path, [], dict(heartbeat_age=1., stale_after=30., owner_alive=True))
-        assert observed['monitoring'] is True and observed['host_locked'] is True
+        assert observed['monitoring'] is _lock_observation(True) and observed['host_locked'] is _lock_observation(True)
         unknown = monitor.controller_observation(tmp_path, [], dict(heartbeat_age=90., stale_after=30., owner_alive=None))
         assert unknown['monitoring'] is None
         missing_pid = monitor.controller_observation(tmp_path, [], dict(heartbeat_age=1., stale_after=30., owner_alive=None))
@@ -132,7 +137,7 @@ def test_controller_observer_does_not_block_real_writer_at_observation_boundary(
             operation = dict(kind='controller', status='running', operation_id='a' * 32)
             operation['process'] = runtime.process_identity(os.getpid(), operation['operation_id'])
             assert monitor.controller_observation(root, [operation]) == dict(
-                monitoring=True, host_locked=True, exact_owner=True)
+                monitoring=_lock_observation(True), host_locked=_lock_observation(True), exact_owner=True)
             with pytest.raises(RuntimeError, match='already has a running controller'):
                 with controller._local_writer_from_base(root, base=base):
                     pytest.fail('a held controller lock admitted another writer')
@@ -140,7 +145,33 @@ def test_controller_observer_does_not_block_real_writer_at_observation_boundary(
         resume.set()
         observer.join(10)
     assert not observer.is_alive() and not errors
-    assert results == [dict(monitoring=False, host_locked=False, exact_owner=False)]
+    assert results == [dict(monitoring=_lock_observation(False), host_locked=_lock_observation(False), exact_owner=False)]
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin OFD lock observations')
+@pytest.mark.parametrize('kind', ['posix', 'partial', 'whole'])
+def test_darwin_monitor_requires_a_whole_file_writer_conflict(tmp_path, kind):
+    import fcntl
+    import struct
+    if not hasattr(fcntl, 'F_OFD_GETLK'):
+        pytest.skip('OFD observation unavailable')
+    with (tmp_path/'host-run.lock').open('wb') as writer:
+        if kind == 'posix':
+            fcntl.lockf(writer, fcntl.LOCK_EX)
+        else:
+            lock = struct.pack('qqihh', 0, int(kind == 'partial'), 0, fcntl.F_WRLCK, os.SEEK_SET)
+            fcntl.fcntl(writer, fcntl.F_OFD_SETLK, lock)
+        observation = monitor.controller_observation(tmp_path, [])
+        assert observation['host_locked'] is (True if kind == 'whole' else None)
+        assert observation['monitoring'] is None
+
+
+def test_missing_darwin_lock_query_preserves_unknown(tmp_path, monkeypatch):
+    import fcntl
+    monkeypatch.setattr(monitor.sys, 'platform', 'darwin')
+    monkeypatch.delattr(fcntl, 'F_OFD_GETLK', raising=False)
+    (tmp_path/'host-run.lock').touch()
+    assert monitor.controller_observation(tmp_path, [])['host_locked'] is None
 
 
 def test_controller_observation_is_passive_and_only_counts_granted_flocks(tmp_path, monkeypatch):

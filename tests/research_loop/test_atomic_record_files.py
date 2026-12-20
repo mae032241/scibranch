@@ -5,6 +5,7 @@ import errno
 import os
 from pathlib import Path
 import stat
+import sys
 import threading
 
 import pytest
@@ -13,6 +14,48 @@ from execution_fixtures import execution_registry, remote_registry
 from scidiscovery.operations.execution import LocalFileDescriptor
 from scidiscovery.research_loop import atomic_files as files, contracts as c, experiments as e
 from scidiscovery.research_loop.protocol import CURRENT
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin full sync')
+def test_durable_publication_flushes_media_and_propagates_io_error(tmp_path, monkeypatch):
+    import fcntl
+    from scidiscovery import archive_io
+    original = fcntl.fcntl
+    seen = []
+    def record(fd, command, *args):
+        if command == fcntl.F_FULLFSYNC:
+            seen.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+        return original(fd, command, *args)
+
+    monkeypatch.setattr(fcntl, 'fcntl', record)
+    path = tmp_path/'state'
+    files.replace_ephemeral_bytes(path, b'live')
+    assert seen == []
+    files.replace_bytes(path, b'accepted')
+    archive_io.durable_json(tmp_path/'archive', {})
+    assert seen == [False, True, False, True]
+
+    def failure(fd, command, *args):
+        if command == fcntl.F_FULLFSYNC:
+            raise OSError(errno.EIO, 'media failure')
+        return original(fd, command, *args)
+
+    monkeypatch.setattr(fcntl, 'fcntl', failure)
+    with pytest.raises(OSError, match='media failure'):
+        files.replace_bytes(path, b'next')
+    assert path.read_bytes() == b'accepted'
+
+
+def test_missing_darwin_full_sync_preserves_previous_generation(tmp_path, monkeypatch):
+    import fcntl
+    path = tmp_path/'state'
+    path.write_bytes(b'accepted')
+    monkeypatch.setattr(sys, 'platform', 'darwin')
+    monkeypatch.delattr(fcntl, 'F_FULLFSYNC', raising=False)
+    with pytest.raises(OSError) as unavailable:
+        files.replace_bytes(path, b'next')
+    assert unavailable.value.errno == errno.ENOTSUP
+    assert path.read_bytes() == b'accepted'
 
 
 @pytest.mark.parametrize('replace', [False, True])
