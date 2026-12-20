@@ -1391,6 +1391,103 @@ def test_custom_launcher_pins_output_and_treats_paths_as_data(worker, tmp_path):
     result['release_view'](facts['root'], facts['work'])
 
 
+@pytest.mark.parametrize('location', ['git', 'editable', 'public', 'home', 'default-codex', 'active-codex'])
+def test_additional_write_protects_canonical_controls(worker, tmp_path, monkeypatch, location):
+    from scidiscovery.research_loop import experiments
+    facts, plan = worker
+    home = tmp_path / 'real-home'
+    base = tmp_path / 'project'
+    public = tmp_path / 'real-public'
+    actual = tmp_path / 'active-home'
+    for path in (home / '.codex', base / '.git', base / 'src', public, actual):
+        path.mkdir(parents=True)
+    (tmp_path / 'home-link').symlink_to(home)
+    (tmp_path / 'public-link').symlink_to(public)
+    monkeypatch.setenv('HOME', str(tmp_path / 'home-link'))
+    monkeypatch.setenv('CODEX_HOME', '')
+    facts['job'] = dict(facts['job'], project=dict(base_root=str(base)), public_root=str(tmp_path / 'public-link'))
+    root = {'git': base / '.git', 'editable': base / 'src', 'public': public,
+            'home': home, 'default-codex': home / '.codex', 'active-codex': actual}[location]
+    options = dict(workspace='workspace-write', sandbox_workspace_write=dict(writable_roots=[str(root)]))
+    with pytest.raises(experiments.UnsupportedExecution, match='protected'):
+        kwargs = dict(codex_home=actual) if location == 'active-codex' else {}
+        mac_input_view.additional_writes(plan, facts, (), options, None, **kwargs)
+
+
+@pytest.mark.parametrize('role,execute', [
+    *((role, False) for role in ('H', 'A', 'E', 'W', 'review')),
+    pytest.param('review', True, marks=[pytest.mark.process_e2e,
+        pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin Seatbelt')], id='sandbox'),
+    pytest.param('W', True, marks=[pytest.mark.process_e2e,
+        pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin Seatbelt')], id='worker-sandbox')])
+def test_project_overlay_permissions_and_scratch_follow_attempt(request, tmp_path, monkeypatch, role, execute):
+    from scidiscovery.research_loop import mac_codex, mac_project, native_app_server, project_layout
+    facts = request.getfixturevalue('review_inputs') if role == 'review' else request.getfixturevalue('worker')[0]
+    base = tmp_path / 'base'
+    (base / 'src').mkdir(parents=True)
+    project = dict(base_root=str(base), editable=['src'], scratch=['build'], outputs=['out'],
+                   base_identity=dict(object_format='sha1', commit='a' * 40))
+    monkeypatch.setattr(project_layout, 'verify_base', lambda *a, **kw: None)
+    facts['job'] = dict(facts['job'], project=project, role='A' if role == 'review' else role)
+    facts['policy'] = dict(project=project)
+    work = facts['work']
+    if role == 'W':
+        (work / 'project/src').mkdir(parents=True)
+    logical = work / 'inputs/project'
+    options = dict(workspace='workspace-write', network=False)
+    for attempt in (0, 1):
+        facts['native']['intent'] = dict(attempt=attempt)
+        with mac_input_view.task_view(facts, code_mounts=[], options=options) as (plan, targets):
+            flags = mac_codex.permission_flags(work, targets, plan,
+                executable=Path(sys.executable).resolve(), network=False)
+            config = native_app_server.tomllib.loads('\n'.join(flags[1::2]))
+            rules = config['permissions'][config['default_permissions']]['filesystem']
+            for slot in ('build', 'out'):
+                source = (logical / slot).resolve(strict=True)
+                grant = max((Path(p) for p in rules if source.is_relative_to(p)), key=lambda p: len(p.parts))
+                assert rules[str(grant)] == ('write' if role == 'W' else 'read')
+                assert any(source.is_relative_to(p) for p in plan.protected) == (role != 'W')
+            assert not (logical / 'build/old').exists()
+            other = mac_project.scratch_root(work, 1 - attempt)
+            assert not any(other.is_relative_to(slot) for slot in plan.write_slots)
+            if execute:
+                import subprocess
+                from scidiscovery.research_loop import mac_command
+                prefix = mac_command.command_prefix(read={work, *targets, *mac_command.python_environment()},
+                    write=plan.write_slots, protected=(*plan.protected, *plan.live_readonly))
+                probe = """from pathlib import Path
+import sys
+Path('work/ordinary').write_text('allowed')
+try:
+    Path(sys.argv[2]).mkdir(exist_ok=True)
+    (Path(sys.argv[2]) / 'seed').write_text('forbidden')
+except PermissionError:
+    pass
+else:
+    raise AssertionError('another attempt was writable')
+for name in ('inputs/project/build', 'inputs/project/out'):
+    directory = Path(name)
+    assert directory.is_dir()
+    for path in (directory, directory.resolve(strict=True)):
+        if sys.argv[1] == 'W':
+            (path / 'authorized').write_text('allowed')
+            continue
+        try:
+            (path / 'unauthorized').write_text('forbidden')
+        except PermissionError:
+            continue
+        raise AssertionError(path)
+"""
+                subprocess.run([*prefix, sys.executable, '-I', '-c', probe, role, str(other)],
+                               cwd=work, check=True, timeout=10)
+                assert (work / 'work/ordinary').read_text() == 'allowed'
+            if attempt == 0:
+                (logical / 'build/old').write_bytes(b'previous attempt')
+                prior = (logical / 'build/old').resolve()
+        mac_input_view.retire(facts['root'], work)
+    assert prior.read_bytes() == b'previous attempt'
+
+
 def test_explicit_additional_write_is_scoped(worker, tmp_path):
     from pathlib import Path
     from scidiscovery.research_loop import mac_codex, native_app_server

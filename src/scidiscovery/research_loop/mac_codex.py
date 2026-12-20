@@ -38,7 +38,7 @@ def permission_flags(work, targets, plan, *, executable, network):
             '-c', 'default_permissions='+json.dumps(PROFILE)]
 
 
-def prepare(sources, *, code_mounts, options, executable, context=None, skills=()):
+def prepare(sources, *, code_mounts, options, executable, context=None, skills=(), home=None):
     """Preflight the task scope before any native submission."""
     binding = sources['job'].get('skill_binding') or {}
     expected = [(name, Path(binding['root']) / name / 'SKILL.md') for name in binding.get('items', ())]
@@ -57,7 +57,7 @@ def prepare(sources, *, code_mounts, options, executable, context=None, skills=(
                 raise UnsupportedExecution('The exp runtime overlaps the private instance')
             targets = (*targets, *sorted(runtime))
         targets = (*targets, *(Path(row['path']).parent for row in skills))
-        plan = mac_input_view.additional_writes(plan, sources, targets, options, context)
+        plan = mac_input_view.additional_writes(plan, sources, targets, options, context, codex_home=home)
         return permission_flags(sources['work'], targets, plan, executable=executable,
                                 network=options['network'])
 
@@ -176,7 +176,7 @@ def launch_facts(backend, sources, *, home, args, code_mounts, context):
     binary = Path(program).absolute()
     skills = _selected_skills(sources, Path(home), context)
     flags = prepare(sources, skills=skills, code_mounts=code_mounts, options=options,
-                    executable=binary.resolve(strict=True), context=context)
+                    executable=binary.resolve(strict=True), context=context, home=home)
     if legacy:
         try:
             return dict(enforcement='mac_codex_exec', release_view=mac_input_view.retire,

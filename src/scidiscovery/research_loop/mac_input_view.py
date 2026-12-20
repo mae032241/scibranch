@@ -82,7 +82,7 @@ def _logical_input(work, path):
             views.wake_output(work, path))
 
 
-def _layout(work, entries):
+def _layout(work, entries, *, attempt=0):
     """Validate the complete logical tree before touching the workspace."""
     base = work / 'inputs'
     dirs = {base}
@@ -99,8 +99,9 @@ def _layout(work, entries):
             if entry.kind != 'project_slot' or not path.is_relative_to(base_view) or path == base_view:
                 raise ValueError('Invalid or overlapping input binding')
             relative = path.relative_to(base_view)
-            if source not in {work / root / relative for root in
-                              ('project', 'work/project-scratch', 'artifacts/project')}:
+            from . import mac_project
+            if source not in {root / relative for root in
+                              (work / 'project', mac_project.scratch_root(work, attempt), work / 'artifacts/project')}:
                 raise ValueError('Project link differs from the declared relative directory')
         leaves[path] = source
         dirs.update(p for p in path.parents if p != work and p.is_relative_to(work))
@@ -159,7 +160,7 @@ def _created_directories(record, base, directories):
     return created
 
 
-def prepare_links(root, work, entries):
+def prepare_links(root, work, entries, *, attempt=0):
     """Called under the node owner lease, before launching any untrusted process.
 
     Record each staged symlink before moving it into the workspace. An
@@ -167,7 +168,7 @@ def prepare_links(root, work, entries):
     Once ready, missing links are damage, never an invitation to recreate them.
     """
     work = views._exact(work)
-    dirs, leaves = _layout(work, entries)
+    dirs, leaves = _layout(work, entries, attempt=attempt)
     base = work / 'inputs'
     store = views._exact(views._binding(root, work).parent / 'mac-inputs')
     if os.path.lexists(store / 'retiring'):
@@ -312,7 +313,7 @@ def prepare(sources, plan, *, context=None):
         from . import mac_project
         entries.extend(mac_project.agent_entries(sources, writable=job['role'] == 'W' and bool(plan.write_slots),
                                                  context=context))
-    prepare_links(root, work, entries)
+    prepare_links(root, work, entries, attempt=sources['native']['intent'].get('attempt', 0))
     return tuple(entries)
 
 
@@ -470,21 +471,27 @@ def _check_writes(plan, context):
                 raise UnsupportedExecution('A writable slot contains an unqualified hard link')
 
 
-def additional_writes(plan, sources, targets, options, context):
+def additional_writes(plan, sources, targets, options, context, *, codex_home=None):
     roots = options.get('sandbox_workspace_write', {}).get('writable_roots', [])
     if not roots:
         return plan
     job = sources['job']
     if options['workspace'] != 'workspace-write' or job.get('formal_review') or sources.get('author'):
         raise UnsupportedExecution('Additional writable roots conflict with restricted task scope')
-    protected = {sources['root'], Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(),
-                 Path(os.environ.get('CODEX_HOME', Path.home() / '.codex')).resolve(), *targets}
+    home = Path.home().resolve()
+    protected = {sources['root'].resolve(), Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(),
+                 (home / '.codex').resolve(), *targets}
+    for path in (os.environ.get('CODEX_HOME'), codex_home):
+        if path:
+            protected.add(Path(path).expanduser().resolve())
     if job.get('public_root'):
-        protected.add(Path(job['public_root']))
+        protected.add(Path(job['public_root']).resolve())
+    if job.get('project'):
+        protected.add(Path(job['project']['base_root']).resolve())
     extra = tuple(dict.fromkeys(views._exact(path) for path in roots))
     for path in extra:
         if (not path.is_dir() or any(p.is_relative_to(path) or path.is_relative_to(p)
-                for p in protected) or Path.home().is_relative_to(path)):
+                for p in protected) or home.is_relative_to(path)):
             raise UnsupportedExecution('Additional writable directory overlaps a protected location')
     _check_writes(replace(plan, write_slots=extra), context)
     return replace(plan, write_slots=(*plan.write_slots, *extra))
@@ -543,6 +550,13 @@ def task_view(sources, *, code_mounts, options, context=None):
     attempt = sources['native']['intent'].get('attempt', 0)
     protected = (*plan.protected, work / 'work/.turn-input',
                  *(budget_notice.metadata_path(work, number) for number in range(attempt + 1)))
+    if job.get('project'):
+        from . import mac_project
+        scratch = mac_project.scratch_root(work, attempt)
+        if worker and plan.write_slots and job['project']['scratch']:
+            plan = replace(plan, write_slots=(*plan.write_slots, scratch))
+        elif not worker:
+            protected += (scratch, work / 'artifacts/project')
     if client and (worker or launcher is not None):
         if (options['workspace'] != 'workspace-write' or launcher != work/views.EXPERIMENT_BIN/'exp'
                 or not stat.S_ISREG(views._exact(launcher).lstat().st_mode)):

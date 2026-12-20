@@ -56,15 +56,21 @@ def bindings(project, destination, *, code, scratch, artifacts, context, frozen=
                                      'project_slot' if name in overlays else 'project_base')
 
 
+def scratch_root(work, attempt):
+    # Outside the general work slot, so a worker cannot seed a later attempt.
+    return work / f'project-scratch-{attempt:03d}'
+
+
 def agent_entries(sources, *, writable, context):
     work, job = sources['work'], sources['job']
     project = job['project']
     base = views._exact(project['base_root'])
     if (sources['root'].is_relative_to(base) or base.is_relative_to(sources['root'])
-            or Path.home().is_relative_to(base)):
+            or Path.home().resolve().is_relative_to(base)):
         raise UnsupportedExecution('Project overlaps the instance or home directory')
     return bindings(project, work / 'inputs/project', code=work / 'project' if writable else None,
-                    scratch=work / 'work/project-scratch', artifacts=work / 'artifacts', context=context)
+                    scratch=scratch_root(work, sources['native']['intent'].get('attempt', 0)),
+                    artifacts=work / 'artifacts', context=context)
 
 
 def experiment(project, run, export, output, scratch, context):
