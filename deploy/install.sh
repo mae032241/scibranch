@@ -271,7 +271,7 @@ publish_thin_cli() {
 move_install_tree() {
     # A reserved empty rollback directory may be replaced. A new publication
     # must never replace a competing entry or move inside a directory.
-    if [[ "$3" == replace ]]; then
+    if [[ "$3" == replace && "$OSTYPE" != darwin* ]]; then
         "$PYTHON" -IS -c 'import os, sys; os.replace(*sys.argv[1:])' "$1" "$2"
     elif [[ "$OSTYPE" == darwin* ]]; then
         "$PYTHON" -IBS - "$SOURCE_ROOT/src" "$1" "$2" <<'PY'
@@ -296,9 +296,18 @@ activate_packages() {
     fi
     [[ -n "$SKILL_STAGE" && -d "$SKILL_STAGE" ]] || die "validated skill stage is unavailable"
     if [[ "$INSTALL_MODE" == reinstall ]]; then
-        # Same-parent renames preserve even read-only directory roots unchanged.
-        SITE_ROLLBACK="$(mktemp -d "${INSTALL_ROOT}/.site.old.XXXXXX")"
-        SKILL_ROLLBACK="$(mktemp -d "${INSTALL_ROOT}/.skills.old.XXXXXX")"
+        if [[ "$OSTYPE" == darwin* ]]; then
+            # Darwin refuses replacing an empty directory with a read-only
+            # tree. Claim absent siblings atomically without chmod on originals.
+            local transaction="${TRANSACTION_ROOT##*/.transaction-}"
+            SITE_ORIGINAL_ID="$(/usr/bin/stat -f '%d:%i' "$SITE_ROOT")" || die "cannot identify original package tree"
+            SKILL_ORIGINAL_ID="$(/usr/bin/stat -f '%d:%i' "$SKILL_ROOT")" || die "cannot identify original skill tree"
+            SITE_ROLLBACK="$INSTALL_ROOT/.site.old.$transaction"
+            SKILL_ROLLBACK="$INSTALL_ROOT/.skills.old.$transaction"
+        else
+            SITE_ROLLBACK="$(mktemp -d "${INSTALL_ROOT}/.site.old.XXXXXX")"
+            SKILL_ROLLBACK="$(mktemp -d "${INSTALL_ROOT}/.skills.old.XXXXXX")"
+        fi
         move_install_tree "$SITE_ROOT" "$SITE_ROLLBACK" replace
         move_install_tree "$SKILL_ROOT" "$SKILL_ROLLBACK" replace
         rm -- "$CLI_ROOT/scid-research" "$CLI_ROOT/scid-experiment"
@@ -347,14 +356,33 @@ remove_install_tree() {
     rm -rf -- "$path"
 }
 
+owns_rollback_tree() {
+    [[ "$OSTYPE" == darwin* ]] || return 0
+    local expected path="${2:-$1}"
+    case "$1" in
+        "$SITE_ROLLBACK") expected="$SITE_ORIGINAL_ID" ;;
+        "$SKILL_ROLLBACK") expected="$SKILL_ORIGINAL_ID" ;;
+        *) return 1 ;;
+    esac
+    [[ -d "$path" && ! -L "$path" && "$(/usr/bin/stat -f '%d:%i' "$path")" == "$expected" ]]
+}
+
 restore_install_tree() {
     local holder="$1" target="$2" published="$3" stage="$4"
     [[ -n "$holder" ]] || return 0
+    if [[ "$OSTYPE" == darwin* && ! -e "$holder" && ! -L "$holder" ]]; then
+        # The original move may not have started.
+        owns_rollback_tree "$holder" "$target"
+        return
+    fi
+    owns_rollback_tree "$holder" || return 1
     if [[ "$published" -eq 1 || ( -n "$stage" && ! -e "$stage" && ! -L "$stage" ) ]]; then
         remove_install_tree "$target" || return
     fi
     if [[ ! -e "$target" && ! -L "$target" ]]; then
         move_install_tree "$holder" "$target" replace
+    elif [[ "$OSTYPE" == darwin* ]]; then
+        return 1  # Both paths are occupied. Preserve both for inspection.
     else
         # A failed old-tree move leaves only the reserved empty sibling.
         rmdir -- "$holder"
@@ -401,7 +429,7 @@ complete_install_transaction() {
     printf 'Install transaction evidence: %s\n' "$destination"
     for holder in "$SITE_ROLLBACK" "$SKILL_ROLLBACK"; do
         [[ -n "$holder" ]] || continue
-        if ! remove_install_tree "$holder"; then
+        if ! owns_rollback_tree "$holder" || ! remove_install_tree "$holder"; then
             printf 'Update committed; old package cleanup is pending at %s.\n' "$holder" >&2
             cleanup_pending=1
         fi

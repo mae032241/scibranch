@@ -282,6 +282,35 @@ def test_reinstall_adds_scid_to_owned_two_command_installation(original_install,
 
 
 @pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin claims absent rollback names")
+@pytest.mark.parametrize("displaced", [False, True])
+def test_reinstall_does_not_replace_another_rollback_directory(original_install, displaced):
+    environment, prefix, original_files = original_install
+    interference = '''eval "$(declare -f move_install_tree | sed '1s/move_install_tree/move_original_tree/')"
+move_install_tree() {
+    if [[ "$2" == "$SKILL_ROLLBACK" ]]; then
+        mkdir "$2"
+        if [[ "$DISPLACE" == yes ]]; then
+            mv "$1" "$INSTALL_ROOT/displaced"
+        fi
+    fi
+    move_original_tree "$@"
+}
+'''
+    result = shell({**environment, "DISPLACE": "yes" if displaced else "no"},
+                   STAGED_UPDATE + interference + "main reinstall\n")
+    assert result.returncode == 1, result.stderr
+    assert "Skill rollback needs inspection" in result.stderr
+    if displaced:
+        assert not (prefix / "skills").exists()
+        (prefix / "displaced").rename(prefix / "skills")
+    assert_original(original_files)
+    collision, = prefix.glob(".skills.old.*")
+    assert collision.is_dir() and not list(collision.iterdir())
+    assert not list(prefix.glob(".site.old.*"))
+
+
+@pytest.mark.process_e2e
 def test_reinstall_preserves_foreign_scid_appearing_during_publication(original_install):
     environment, prefix, original_files = original_install
     app_wrapper = Path(environment["HOME"]) / ".local/bin/scid"
