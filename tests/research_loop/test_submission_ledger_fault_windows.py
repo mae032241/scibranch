@@ -1,8 +1,8 @@
 """Protocol 34 Batch 5: 9 Fault-Window Acceptance Suite for the SQLite submission ledger.
 
 Covers all 9 required fault-window acceptance scenarios in the fast deterministic
-source lane plus real forked bridge.serve() + subprocess exp CLI round-trips in
-the process_e2e lane.
+source lane plus bridge.serve() and subprocess exp CLI round-trips using a
+forked Linux bridge or a fresh macOS interpreter in the process_e2e lane.
 """
 from __future__ import annotations
 
@@ -813,10 +813,8 @@ def test_fw4_two_w_steps_submit_s001_cross_attempt_recovery_without_crosstalk(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize('command', ['memo', 'research-declare'])
-def test_fw5_memo_and_research_declare_interrupted_after_publication(
-    tmp_path, monkeypatch, execution_registry, command
-):
+@pytest.fixture
+def interrupted_publication(tmp_path, monkeypatch, execution_registry, command):
     root = _prepare_instance(tmp_path)
     job = c.build_job(root, 1, 'W', [])
     _, config, config_path = _bind_attempt(root, 1, job, attempt=0)
@@ -855,6 +853,15 @@ def test_fw5_memo_and_research_declare_interrupted_after_publication(
     else:
         assert (record_dir / 'research/000001.json').is_file()
         assert not (record_dir / 'research.json').exists()
+    return server, ledger, raw_s001, staged_path
+
+
+@pytest.mark.parametrize('command', ['memo', 'research-declare'])
+def test_fw5_memo_and_research_declare_interrupted_after_publication(
+    interrupted_publication, monkeypatch, command
+):
+    server, ledger, raw_s001, staged_path = interrupted_publication
+    record_dir = Path(server.configuration['record_dir'])
 
     # Forbid re-executing e.main during recovery.
     monkeypatch.setattr(e, 'main', lambda *args: pytest.fail(f'Recovered {command} must not redispatch'))
@@ -887,6 +894,36 @@ def test_fw5_memo_and_research_declare_interrupted_after_publication(
     else:
         assert retry_reply['result']['research']['revision'] == 1
         assert sorted(p.name for p in (record_dir / 'research').iterdir()) == ['000001.json']
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Fresh macOS bridge interpreter')
+@pytest.mark.parametrize('command', ['memo', 'research-declare'])
+def test_mac_bridge_settles_interrupted_publication_before_ready(interrupted_publication, command):
+    server, ledger, raw, staged = interrupted_publication
+    record_dir = Path(server.configuration['record_dir'])
+    original = record_dir / ('memos/M001.json' if command == 'memo' else 'research/000001.json')
+    assert staged.samefile(original)
+    proof = e.proof(original)
+    bridge._publish(server.directory / 'submit.json', raw)
+    with bridge.serve(server.directory, server.config_path, server.work,
+                      launch=bridge.mac_launcher('local_execution:command')) as directory:
+        # Inspect immediately, before a client request can repair the missing acknowledgement.
+        row = ledger.get(1, 'S001')
+        assert row['state'] == 'completed' and not staged.exists()
+        reply = c.read(directory / 'response.json')
+        assert reply['request'] == json.loads(raw) and reply['code'] == 0
+        assert reply['result'] == row['response']
+        if command == 'research-declare':
+            assert c.read(record_dir / 'research.json')['revision'] == 1
+        code, result = _run_exp_cli(directory, ['resume', '--submission-ref', 'S001'])
+        assert code == 0 and result['status'] == row['response']['status']
+        if command == 'memo':
+            assert result['memo_id'] == 'M001'
+        else:
+            assert result['mechanism_ref'] == 'w001.alpha'
+    assert list(original.parent.iterdir()) == [original]
+    assert e.proof(original) == proof
 
 
 # ---------------------------------------------------------------------------
@@ -3612,7 +3649,7 @@ def test_fw9_same_version_fork_excludes_ledger_and_delivers_sqlite_scientific_ar
 
 
 @pytest.mark.process_e2e
-@pytest.mark.skipif(sys.platform != 'linux', reason='Bridge lifecycle uses Linux process identities')
+@pytest.mark.skipif(sys.platform != 'linux', reason='Requires fork-inherited launch callbacks')
 def test_process_e2e_cli_run_register_collect_and_cross_attempt_resume(tmp_path, execution_registry):
     resume_policy = dict(
         max_attempts=2, protocol='codex_exec_resume', usage_scope='turn', output_repair=True
@@ -3738,7 +3775,7 @@ def test_process_e2e_cli_run_register_collect_and_cross_attempt_resume(tmp_path,
 
 
 @pytest.mark.process_e2e
-@pytest.mark.skipif(sys.platform != 'linux', reason='Bridge lifecycle uses Linux process identities')
+@pytest.mark.skipif(sys.platform != 'linux', reason='Requires a fork-inherited local launcher')
 def test_process_e2e_cli_interrupted_publication_recovery_via_serve(
     tmp_path, monkeypatch, execution_registry
 ):

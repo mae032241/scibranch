@@ -44,7 +44,18 @@ jobs:
         run: |
           python scripts/run_tests.py --config scripts/test_resources_ci.json --lane functional --per-file \
             --output .test-evidence/ci-macos \
+            tests/operations/test_engineering_replay_and_resource.py \
             tests/operations/test_mac_release.py \
+            tests/operations/test_tcad_full_transport_records.py::test_transport_signals_before_reaping_and_keeps_original_exit \
+            tests/operations/test_tcad_full_transport_records.py::test_darwin_group_denial_requires_exited_leader \
+            tests/operations/test_tcad_full_transport_records.py::test_bundled_ssh_standin_stays_in_timed_out_command_group \
+            tests/operations/test_tcad_full_transport_records.py::test_explicit_transport_quota_and_timeout_are_preserved \
+            tests/operations/test_runtime_health_diagnostics.py::test_query_total_timeout_stops_command_and_its_child \
+            tests/harbor_execution/test_docker_backend.py::test_vm_cutoff_charges_clock_transport_and_uses_only_container_boot \
+            tests/harbor_execution/test_docker_backend.py::test_vm_pause_past_host_cutoff_never_launches \
+            tests/harbor_execution/test_docker_backend.py::test_vm_boot_and_clock_must_match_before_transfer \
+            tests/harbor_execution/test_harbor_agent.py::test_split_vm_keeps_host_research_and_collection_clocks_distinct \
+            tests/harbor_execution/test_host_children.py \
             tests/research_loop/test_mac_codex_scope.py \
             tests/research_loop/test_mac_command.py \
             tests/research_loop/test_mac_group.py \
@@ -52,8 +63,25 @@ jobs:
             tests/research_loop/test_mac_instance_archive.py \
             tests/research_loop/test_mac_local_command.py \
             tests/research_loop/test_mac_pi_host.py \
+            tests/research_loop/test_mac_workspace.py::test_mac_tcad_bridge_requires_command_transport \
+            tests/research_loop/test_mac_workspace.py::test_managed_worker_requires_bound_executor_and_exact_launcher \
+            tests/research_loop/test_mac_workspace.py::test_cold_history_uses_exact_task_cut_after_publication \
+            tests/research_loop/test_mac_workspace.py::test_cold_history_recovery_preserves_published_entity_pages \
+            tests/research_loop/test_local_input_sources.py::test_homebrew_runtime_captures_only_versioned_library_files \
+            tests/research_loop/test_local_input_sources.py::test_mac_python_uses_frozen_code_and_call_output \
             tests/research_loop/test_local_input_sources.py::test_mac_python_bridge_executes_without_inheriting_host_access \
-            tests/research_loop/test_native_app_server.py::test_mac_codex_symlink_keeps_launcher_and_grants_resolved_target
+            tests/research_loop/test_native_app_server.py::test_mac_codex_symlink_keeps_launcher_and_grants_resolved_target \
+            tests/research_loop/test_native_app_server.py::test_large_profile_preserves_every_grant_including_a_trailing_change \
+            tests/research_loop/test_native_app_server.py::test_oversized_inventory_reports_specific_pre_submission_failure \
+            tests/research_loop/test_native_app_server.py::test_late_oversized_inventory_does_not_replay_submitted_turn \
+            tests/research_loop/test_replay_reservation.py \
+            tests/research_loop/test_worker_bridge_readiness.py::test_serve_reaps_bridge_before_checking_cleanup \
+            tests/research_loop/test_execution_recovery_reliability.py::test_mac_bridge_restart_preserves_pending_and_confirms_shutdown \
+            tests/research_loop/test_submission_ledger_fault_windows.py::test_fw5_memo_and_research_declare_interrupted_after_publication \
+            tests/research_loop/test_submission_ledger_fault_windows.py::test_mac_bridge_settles_interrupted_publication_before_ready \
+            tests/research_loop/test_unexpected_interruption_recovery.py::test_runner_launch_reaps_its_own_child_without_blocking_dispatch \
+            tests/research_loop/test_unexpected_interruption_recovery.py::test_same_boot_runner_loss_without_outcome_or_billing_recovers_and_seals \
+            tests/research_loop/test_native_cli.py::test_screen_waits_for_original_runner_after_outcome
       - name: Upload test logs
         if: always()
         uses: actions/upload-artifact@v4
