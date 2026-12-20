@@ -13,7 +13,6 @@ from contextlib import ExitStack
 import os
 from pathlib import Path
 import selectors
-import signal
 import stat
 import subprocess
 import sys
@@ -2015,7 +2014,7 @@ def run_native(root: Path, step: int, attempt=0):
                     selector.register(process.stdin, selectors.EVENT_WRITE)
                 else:
                     process.stdin.close()
-                while selector.get_map() or process.poll() is None:
+                while runtime.poll_session(process) is None or selector.get_map():
                     turn_input_events=[]
                     for key, _ in selector.select(1):
                         if key.fileobj is process.stdin:
@@ -2196,17 +2195,7 @@ def run_native(root: Path, step: int, attempt=0):
             error=error or bridge_error
             cleanup='cleanup_unknown';stop='cleanup_unknown'
         if process is not None:
-            try:
-                if process_id is not None and runtime.process_matches(process_id, process_id['task_ref']):
-                    os.killpg(process_id['pgid'], signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                if process_id is not None and runtime.process_matches(process_id, process_id['task_ref']):
-                    os.killpg(process_id['pgid'], signal.SIGKILL)
-                process.wait(timeout=5)
+            runtime.stop_session(process, process_id)
             if process_id is not None:
                 native_cleanup = runtime.cleanup_owned_group(process_id)
                 cleanup = 'cleanup_unknown' if cleanup=='cleanup_unknown' else native_cleanup

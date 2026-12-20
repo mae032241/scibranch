@@ -7,7 +7,6 @@ import math
 import os
 from pathlib import Path
 import selectors
-import signal
 import subprocess
 import time
 
@@ -427,7 +426,7 @@ class LocalExecution:
                 with selectors.DefaultSelector() as selector:
                     selector.register(process.stdout,selectors.EVENT_READ);selector.register(process.stderr,selectors.EVENT_READ)
                     count=0
-                    while selector.get_map() or runtime.poll_session(process) is None:
+                    while runtime.poll_session(process) is None or selector.get_map():
                         for key,_ in selector.select(.1):
                             chunk=os.read(key.fileobj.fileno(),65536)
                             if not chunk:selector.unregister(key.fileobj);continue
@@ -454,13 +453,7 @@ class LocalExecution:
             finally:
                 # An identity/receipt/IO exception after Popen must not leave an
                 # unregistered running child. Preserve that original exception.
-                if process.returncode is None and not runtime.signal_child_group(process, identity, signal.SIGTERM):
-                    process.terminate()
-                try:process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    if not runtime.signal_child_group(process, identity, signal.SIGKILL):
-                        process.kill()
-                    process.wait(timeout=5)
+                runtime.stop_session(process, identity)
                 if identity is not None:
                     cleanup=runtime.cleanup_owned_group(identity)=='observed_group_cleaned'
                 returncode=process.returncode

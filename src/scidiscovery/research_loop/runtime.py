@@ -113,7 +113,40 @@ def signal_child_group(process, identity, number):
         os.killpg(identity['pgid'], number)
     except ProcessLookupError:
         return False
+    except PermissionError:
+        if sys.platform != 'darwin':
+            raise
+        # A lone zombie can give EPERM. This is not evidence of absence.
+        return False
     return True
+
+
+def stop_session(process, identity):
+    """Terminate an owned session, preserving the leader until group signalling."""
+    if process.returncode is not None:
+        return
+    if not signal_child_group(process, identity, signal.SIGTERM):
+        # Popen.terminate() may reap a fast exit before signalling.
+        if sys.platform == 'darwin' and poll_session(process) is not None:
+            return
+        process.terminate()
+    if sys.platform == 'darwin':
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            # wait() alone could recycle the PGID before a TERM-ignoring
+            # descendant is killed. poll_session uses WNOWAIT first.
+            if poll_session(process) is not None:
+                return
+            time.sleep(.02)
+    else:
+        try:
+            process.wait(timeout=5)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    if not signal_child_group(process, identity, signal.SIGKILL):
+        process.kill()
+    process.wait(timeout=5)
 
 
 def cleanup_owned_group(child):

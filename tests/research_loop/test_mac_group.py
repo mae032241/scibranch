@@ -112,3 +112,113 @@ def test_missing_session_requires_proven_exited_child(monkeypatch, case):
     expected = {'denied': PermissionError, 'unowned': ChildProcessError}
     with pytest.raises(expected.get(case, ProcessLookupError)):
         dp.snapshot(42, session_child=case != 'ordinary')
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin signal semantics')
+def test_zombie_signal_denial_does_not_confirm_group_cleanup(monkeypatch):
+    import signal
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import darwin_process
+
+    child = SimpleNamespace(pid=42, returncode=None)
+    owner = dict(pid=42, pgid=42, sid=42)
+    monkeypatch.setattr(darwin_process, 'owns_child', lambda pid: True)
+    def denied(group, number):
+        assert group == 42
+        raise PermissionError
+
+    monkeypatch.setattr(runtime.os, 'killpg', denied)
+    assert not runtime.signal_child_group(child, owner, signal.SIGTERM)
+    with pytest.raises(PermissionError):
+        darwin_process.group_absent(42)
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin wait before reap')
+@pytest.mark.parametrize('missing', [True, False])
+def test_term_exit_kills_residual_group_before_wait(monkeypatch, missing):
+    import signal
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import darwin_process
+
+    events = []
+    def wait(timeout=None):
+        events.append('reap')
+        child.returncode = 7
+        return 7
+
+    child = SimpleNamespace(pid=42, returncode=None, wait=wait)
+    owner = None if missing else dict(pid=42, pgid=42, sid=42)
+    monkeypatch.setattr(darwin_process, '_child_status', lambda pid: signal.SIGCHLD if missing or events else 0)
+    monkeypatch.setattr(runtime.os, 'killpg', lambda group, number: events.append((group, number)))
+    runtime.stop_session(child, owner)
+    runtime.stop_session(child, owner)
+    assert events == ([] if missing else [(42, signal.SIGTERM)]) + [(42, signal.SIGKILL), 'reap']
+    assert child.returncode == 7
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin wait before reap')
+def test_terminate_session_closes_pipe_held_by_term_ignoring_descendant():
+    import signal
+    import subprocess
+    import time
+    import selectors
+    from scidiscovery.research_loop import darwin_process
+
+    peer = 'import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); print("ready",flush=True); time.sleep(12)'
+    leader = 'import subprocess,sys,time; subprocess.Popen([sys.executable,"-c",sys.argv[1]]); time.sleep(12)'
+    with subprocess.Popen([sys.executable, '-c', leader, peer],
+                          start_new_session=True, stdout=subprocess.PIPE) as child:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(child.stdout, selectors.EVENT_READ)
+                assert selector.select(3) and child.stdout.readline() == b'ready\n'
+            owner = darwin_process.snapshot(child.pid, session_child=True)
+            runtime.stop_session(child, owner)
+            assert child.returncode == -signal.SIGTERM
+            assert child.communicate(timeout=1)[0] == b''
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                try:
+                    if darwin_process.group_absent(child.pid):
+                        return
+                except PermissionError:
+                    pass
+                time.sleep(.02)
+            pytest.fail('Session group remained after leader exit')
+        finally:
+            if child.returncode is None:
+                child.kill()
+
+
+@pytest.mark.parametrize('platform', ['linux', pytest.param('darwin', marks=pytest.mark.skipif(
+    sys.platform != 'darwin', reason='Darwin child status'))])
+def test_hung_session_escalates_after_term_grace(monkeypatch, platform):
+    import signal
+    import subprocess
+    from types import SimpleNamespace
+
+    events = []
+    def wait(timeout):
+        assert timeout == 5
+        if events == [signal.SIGTERM]:
+            raise subprocess.TimeoutExpired('fixture', timeout)
+        child.returncode = -signal.SIGKILL
+        return child.returncode
+
+    child = SimpleNamespace(pid=42, returncode=None, wait=wait)
+    owner = dict(pid=42, pgid=42, sid=42, task_ref='owner')
+    now = [0.]
+    monkeypatch.setattr(runtime, 'sys', SimpleNamespace(platform=platform))
+    monkeypatch.setattr(runtime, 'time', SimpleNamespace(monotonic=lambda: now[0],
+                        sleep=lambda delay: now.__setitem__(0, now[0]+1)))
+    monkeypatch.setattr(runtime, 'process_matches', lambda identity, binding: True)
+    if platform == 'darwin':
+        from scidiscovery.research_loop import darwin_process
+        monkeypatch.setattr(darwin_process, '_child_status', lambda pid: 0)
+    monkeypatch.setattr(runtime.os, 'killpg', lambda group, number: events.append(number))
+    runtime.stop_session(child, owner)
+    assert events == [signal.SIGTERM, signal.SIGKILL]
+    assert child.returncode == -signal.SIGKILL
+    if platform == 'darwin':
+        assert now == [5.]

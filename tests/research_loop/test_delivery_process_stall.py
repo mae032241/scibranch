@@ -72,13 +72,20 @@ def test_leaf_transport_cause_is_reported_once_without_replaying(tmp_path, monke
         def register(self, pipe, event):self.pipes[pipe.fileno()] = pipe
         def unregister(self, pipe):del self.pipes[pipe.fileno()]
         def get_map(self):return self.pipes
-        def select(self, timeout):return [(SimpleNamespace(fileobj=pipe), None) for pipe in self.pipes.values()]
+        def select(self, timeout):
+            assert polls, 'An inherited open pipe must not hide leader exit'
+            return [(SimpleNamespace(fileobj=pipe), None) for pipe in self.pipes.values()]
     monkeypatch.setattr(delivery.subprocess, 'Popen', launch)
     monkeypatch.setattr(delivery.selectors, 'DefaultSelector', Selector)
     pipes = {pipe.fileno(): pipe for pipe in (process.stdout, process.stderr)}
     monkeypatch.setattr(delivery.os, 'read', lambda descriptor, size: pipes[descriptor].read(size))
     monkeypatch.setattr(delivery.runtime, '_subreaper', lambda: None)
     monkeypatch.setattr(delivery.runtime, 'process_identity', lambda *args, session_child: dict(task_ref='f'*64, pgid=123))
+    polls = []
+    def poll(child):
+        polls.append(child.pid)
+        return child.poll()
+    monkeypatch.setattr(delivery.runtime, 'poll_session', poll)
     monkeypatch.setattr(delivery.runtime, 'process_matches', lambda *args: False)
     monkeypatch.setattr(delivery.runtime, 'cleanup_owned_group', lambda identity: 'observed_group_cleaned')
     ticks = iter([0., 2.])

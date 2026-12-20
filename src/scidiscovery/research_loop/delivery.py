@@ -1170,7 +1170,7 @@ def _call(spec, request, seconds, *, on_process=None, evidence=None, on_diagnost
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)
                 selector.register(process.stderr, selectors.EVENT_READ)
-                while selector.get_map() or runtime.poll_session(process) is None:
+                while runtime.poll_session(process) is None or selector.get_map():
                     remaining = deadline - host_clock.boottime()
                     if remaining <= 0:failed = True;break
                     for key, _ in selector.select(min(.1, remaining)):
@@ -1192,7 +1192,7 @@ def _call(spec, request, seconds, *, on_process=None, evidence=None, on_diagnost
                         runtime.signal_child_group(process, identity, signal.SIGKILL)
                     except (OSError, ValueError):
                         pass  # A failed group proof cannot forfeit direct child ownership.
-                    if process.poll() is None:process.kill()
+                    if runtime.poll_session(process) is None:process.kill()
                 process.wait(timeout=5)
                 if identity is not None:
                     cleanup_observation = runtime.cleanup_owned_group(identity)
