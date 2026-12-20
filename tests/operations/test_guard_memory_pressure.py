@@ -138,16 +138,24 @@ def test_darwin_sampler_observes_self_and_rejects_incomplete_table(monkeypatch):
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin exit observation')
 @pytest.mark.parametrize('reused', [False, True])
-def test_session_children_are_captured_before_reaping(monkeypatch, reused):
+@pytest.mark.parametrize('missing', [False, True])
+@pytest.mark.parametrize('child_start', [51, 49])
+def test_session_children_are_captured_before_reaping(monkeypatch, reused, missing, child_start):
     import psutil
     from types import SimpleNamespace
     from scripts import compiled_worker_process_guard as sampler
     root = sampler.ProcessIdentity(10, 'test', 50)
-    child = sampler.ProcessIdentity(11, 'test', 51)
+    child = sampler.ProcessIdentity(11, 'test', child_start)
     observed = {root}
     leader = root._replace(start_ticks=51) if reused else root
     table = {10: sampler._ProcessRecord(leader, 5, 0, -1, -1),
              11: sampler._ProcessRecord(child, 1, 10, 11, 10)}
+    if missing:
+        table.pop(10)
+    def direct(pid):
+        assert missing and pid == 10
+        return leader
+    monkeypatch.setattr(sampler, '_process_identity', direct)
     monkeypatch.setattr(sampler, '_process_table', lambda: table)
     monkeypatch.setattr(psutil, 'Process', lambda pid: SimpleNamespace(status=lambda: psutil.STATUS_ZOMBIE))
     def reap():
@@ -217,6 +225,38 @@ def test_darwin_missing_birth_time_cannot_prove_exit(monkeypatch):
         darwin_process.snapshot(42)
     with pytest.raises(psutil.AccessDenied):
         sampler._darwin_rss_kib(sampler.ProcessIdentity(42, 'boot', 1))
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin process snapshot')
+@pytest.mark.parametrize('state', ['zombie', 'live', 'gone', 'reused', 'denied'])
+def test_darwin_missing_owned_row_requires_positive_exit_evidence(monkeypatch, state):
+    from scripts import compiled_worker_process_guard as sampler
+
+    owner = sampler.ProcessIdentity(10, 'test', 50)
+    child = sampler.ProcessIdentity(11, 'test', 51)
+    table = {11: sampler._ProcessRecord(child, 10, 17, 10, 10)}
+
+    def record(pid, boot):
+        assert (pid, boot) == (10, 'test')
+        if state == 'denied':
+            raise PermissionError('cannot inspect peer')
+        if state == 'gone':
+            return None
+        if state == 'zombie':
+            return sampler._ProcessRecord(owner, 1, 0, -1, -1)
+        identity = owner._replace(start_ticks=52) if state == 'reused' else owner
+        return sampler._ProcessRecord(identity, 1, None, 10, 10)
+
+    monkeypatch.setattr(sampler, '_boot_id', lambda: 'test')
+    monkeypatch.setattr(sampler, '_process_record', record)
+    if state == 'zombie':
+        assert sampler._tree_sample(table, {owner}) == ({owner, child}, 17)
+    elif state in ('gone', 'reused'):
+        assert sampler._tree_sample(table, {owner}) == (set(), 0)
+    else:
+        detail = 'cannot inspect peer' if state == 'denied' else 'owned process.*10'
+        with pytest.raises(PermissionError, match=detail):
+            sampler._tree_sample(table, {owner})
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin task permissions')

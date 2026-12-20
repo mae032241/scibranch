@@ -181,8 +181,16 @@ def _tree_sample(table, owned, diagnostic=None):
     # zero RSS. Cleanup still uses the independent identity-only path.
     if sys.platform == "darwin":
         for identity in owned:
-            if identity.pid not in table and _process_identity(identity.pid) == identity:
-                raise PermissionError("Darwin process snapshot excludes an owned process")
+            if identity.pid in table:
+                continue
+            row = _process_record(identity.pid, _boot_id())
+            if row is None or row.identity != identity:
+                continue
+            # Only _darwin_record's confirmed zombie has known zero RSS.
+            # Keep its identity as an anchor for children still in the table.
+            if row.resident_kib != 0:
+                raise PermissionError(f"Darwin process snapshot excludes an owned process (pid={identity.pid})")
+            table[identity.pid] = row
     members = _tree_members(table, owned)
     samples = []
     for identity in members:
@@ -217,10 +225,12 @@ def _poll_process(process: subprocess.Popen, observed: set[ProcessIdentity]) -> 
             # remains unreaped, its numeric session ID cannot be reused.
             table = _process_table()
             leader = table.get(process.pid)
-            if leader and leader.identity in observed:
+            identity = leader.identity if leader else _process_identity(process.pid)
+            if identity in observed:
+                # A wall-clock rollback can put a later child's birth time
+                # before the leader's. The unreaped session is authoritative.
                 observed.update(r.identity for r in table.values()
-                                if r.session == process.pid and
-                                r.identity.start_ticks >= leader.identity.start_ticks)
+                                if r.session == process.pid and r.identity.boot_id == identity.boot_id)
             descendants = _tree_members(table, observed)
         else:
             exited = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
