@@ -438,6 +438,34 @@ def _acquire_current_call_facts(root, job):
     return rows, history._accept_managed_input_coverage(root, job, rows)
 
 
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin registered inputs')
+def test_online_eligibility_uses_reviewed_original_in_live_view(chain, capsys):
+    from scidiscovery.research_loop import access_plan, experiment_client, mac_input_view, qualification as q
+    from scidiscovery.research_loop import shared_input_views as views
+    root, backend, output, _, config, _ = _reviewed_execution(chain, capsys, opaque=True)
+    work = c.workspace(root, 6)
+    job = c.read_job(root / 'jobs/006.json')
+    facts = views.load_source_facts(root, job, work)
+    plan = access_plan.preview(facts, workspace='workspace-write', code_mounts=[])
+    mac_input_view.prepare(facts, plan)
+    ref, = job['execution_qualifications']
+    subject = review.subject_for_receipt(root, ref)
+    logical = work / subject['material']['path']
+    assert logical.is_symlink()
+    payload = experiment_client.payload_path(config, logical)
+    assert payload == output
+    request = dict(job=q._ref(root, root / 'jobs/006.json'),
+        native_intent=q._ref(root, c.host_record(work) / 'native-intent.json'),
+        subject=subject, review=ref, payload=q._identity(payload), target={})
+    authority.require_request_eligibility(root, request)
+    source = logical.readlink()
+    logical.unlink()
+    logical.symlink_to(source)
+    with pytest.raises(ValueError, match='link changed'):
+        authority.require_request_eligibility(root, request)
+    assert not backend.prepared and not backend.submits
+
+
 def test_self_contained_v2_terminal_keeps_exact_inputs_and_next_subject_review(chain, capsys, monkeypatch):
     from copy import deepcopy
     from scidiscovery.research_loop import history, preparation_recovery, qualification as q

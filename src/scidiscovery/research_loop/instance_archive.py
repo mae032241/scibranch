@@ -7,6 +7,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
+import sys
 
 from scidiscovery import archive_io as files
 from . import atomic_files
@@ -111,8 +112,9 @@ def _private_originals(root):
 
 def _inventory(root, *, head, context=None, inventory=None):
     """Walk only explicit owning namespaces; unknown roots are gaps, not trees."""
+    from . import mac_input_view
     private = _private_originals(root)
-    def walk(path, parts):
+    def walk(path, parts, *, work=None, record=None, pending=None):
         from . import storage_policy as storage
         storage.check(context)
         if inventory is not None:
@@ -124,6 +126,21 @@ def _inventory(root, *, head, context=None, inventory=None):
             yield dict(path=name, kind='excluded', reason=reason)
             return
         info = path.lstat()
+        if pending and str(path) in pending:
+            if not stat.S_ISLNK(info.st_mode) or not mac_input_view._logical_input(work, path):
+                raise files.ArchiveError('Registered input link replaced or misplaced: ' + name)
+            try:
+                # Establish only that this is the original derived link. Its
+                # target is neither a scientific selection nor an archive path.
+                source = Path(record['sources'][str(path)][0])
+                if source == path:
+                    raise ValueError('A workspace original cannot be a derived link')
+                mac_input_view._check_registered_material(record, work, path, source, allow_missing=False)
+            except (KeyError, IndexError, TypeError, ValueError, OSError) as error:
+                raise files.ArchiveError('Registered input link changed: ' + name) from error
+            pending.remove(str(path))
+            yield dict(path=name, kind='excluded', reason='verified_derived_input_link')
+            return
         if stat.S_ISLNK(info.st_mode):
             raise files.ArchiveError('Symbolic link in declared archive scope: ' + name)
         if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
@@ -145,8 +162,19 @@ def _inventory(root, *, head, context=None, inventory=None):
             yield dict(path=name, kind='file', **files.stat_file(path, context=context))
         else:
             yield dict(path=name, kind='directory', **identity)
+            if (sys.platform == 'darwin' and len(parts) == 3 and parts[:2] == ('project', 'nodes')
+                    and canonical_native_attempt(Path(parts[2])) and head.row('job/' + parts[2]) is not None):
+                try:
+                    record = mac_input_view.active_registration(root, path)
+                    if record is not None:
+                        work = path
+                        pending = set(record['links'])
+                except (KeyError, TypeError, ValueError, OSError) as error:
+                    raise files.ArchiveError('Invalid workspace input registration: ' + name) from error
             for child in sorted(path.iterdir(), key=lambda item: item.name):
-                yield from walk(child, (*parts, child.name))
+                yield from walk(child, (*parts, child.name), work=work, record=record, pending=pending)
+            if path == work and pending:
+                raise files.ArchiveError('Registered input link missing: ' + name)
     for child in sorted(root.iterdir(), key=lambda item: item.name):
         yield from walk(child, (child.name,))
 

@@ -1173,10 +1173,16 @@ def _shared_view_context(root, job, intent, limits, *, final_return=None, author
     return storage_policy.Deadline(seconds)
 
 
-def _cleanup_code_exports(root, exports, *, launch_started, process, cleanup, bridge_stopped):
+def _cleanup_code_exports(root, exports, *, launch_started, process, cleanup, bridge_stopped, work=None):
     """Only this runner's selected exports, after every actual reader stopped."""
     if not bridge_stopped or (launch_started and (process is None or cleanup != 'observed_group_cleaned')):
         return
+    if exports and work is not None and sys.platform == 'darwin':
+        from . import mac_input_view
+        # Publication can fail before the backend returns a release callback.
+        # A retry must find the same export inodes as the staged links.
+        if mac_input_view.registered(root, work):
+            return
     from . import code_versions, experiments as e, shared_input_views
     for export_step, call_id in dict.fromkeys(exports):
         try:
@@ -1655,7 +1661,7 @@ def run_native(root: Path, step: int, attempt=0):
     author_start_seconds=None
     author_start_tokens=None
     if is_author:
-        permit,author_context_facts=author_closeout.load_intent_eligibility(root,job,intent)
+        permit,author_context_facts=author_closeout.load_intent_eligibility(root,job,intent,input_policy=task_policy)
         author_start=author_closeout.turn_start_budget(root,job,intent,permit=permit)
         author_start_seconds=author_start['previous_seconds']
         author_start_tokens=author_start['previous_tokens']
@@ -2224,7 +2230,7 @@ def run_native(root: Path, step: int, attempt=0):
                 error = error or view_error
                 cleanup = stop = 'cleanup_unknown'
                 code_exports = []  # Keep the originals while a binding is uncertain.
-        _cleanup_code_exports(root, code_exports, launch_started=launch_started,
+        _cleanup_code_exports(root, code_exports, launch_started=launch_started, work=work,
             process=process, cleanup=cleanup, bridge_stopped=bridge_stopped)
     if (isinstance(error,control_budget.NodeBudgetUnavailable) and process is None
             and not launch_started and stop==error.reason and bridge_stopped):

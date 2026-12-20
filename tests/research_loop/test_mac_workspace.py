@@ -147,6 +147,15 @@ def test_parent_conclusion_keeps_selected_projection_and_owner(scene, tmp_path, 
         assert path.read_bytes() == before
         assert originals.resolve_root_ref(root, dict(path=str(path))).read_bytes() == before
         assert views.load_source_facts(root, job, work)['material_paths'][name].read_bytes() == before
+        c._validate_inputs(root, work, job)
+        if fork:
+            saved = work / 'saved-input'
+            path.rename(saved)
+            try:
+                with pytest.raises((ValueError, OSError)):
+                    c._validate_inputs(root, work, job)
+            finally:
+                saved.rename(path)
     mac_input_view.retire(root, work)
     assert expected.read_bytes() == before and not path.is_symlink()
     if projected:
@@ -164,6 +173,41 @@ def test_parent_conclusion_keeps_selected_projection_and_owner(scene, tmp_path, 
         os.utime(raw, ns=(info.st_atime_ns, info.st_mtime_ns))
         with pytest.raises(ValueError, match='digest changed'):
             views.load_source_facts(root, job, work)
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin live input validation')
+@pytest.mark.parametrize('kind', ['global', 'parent', 'direct'])
+def test_online_validation_requires_exact_registered_inputs(request, monkeypatch, kind):
+    from test_mount_fact_consumers import _reads
+    if kind == 'direct':
+        facts = request.getfixturevalue('review_inputs')
+        plan = access_plan.preview(facts, workspace='workspace-write', code_mounts=[])
+        name = facts['job']['direct_materials'][0]['path']
+    else:
+        facts, plan = request.getfixturevalue('worker')
+        name = 'inputs/global/objective.md' if kind == 'global' else 'inputs/parents/001/conclusion.json'
+    root, work, job = facts['root'], facts['work'], facts['job']
+    mac_input_view.prepare(facts, plan)
+    manifest = views._binding(root, work).parent / 'mac-inputs/bindings.json'
+    with monkeypatch.context() as patch:
+        counts = _reads(patch, {manifest})
+        c._validate_inputs(root, work, job)
+    assert counts == {manifest: 1}
+    path = work / name
+    source = path.readlink()
+    saved = work / 'original-link'
+    path.rename(saved)
+    for replacement in ('missing', 'copy', 'link'):
+        if replacement == 'copy':
+            path.write_bytes(source.read_bytes())
+        if replacement == 'link':
+            path.symlink_to(source)
+        with pytest.raises((OSError, ValueError)):
+            c._validate_inputs(root, work, job)
+        path.unlink(missing_ok=True)
+    saved.rename(path)
+    mac_input_view.retire(root, work)
+    c._validate_inputs(root, work, job)
 
 
 def test_rejects_wrong_public_conclusion(worker):
@@ -1134,8 +1178,118 @@ def test_author_uses_only_projected_inputs_without_overwriting_task(worker):
     assert (work / access_plan.AUTHOR_TASK).samefile(author['directory'] / 'science-task.json')
     parent = 'inputs/parents/001/conclusion.json'
     assert (work / parent).samefile(author['directory'] / parent)
+    if sys.platform == 'darwin':
+        c._validate_inputs(root, work, job)
+        assert author_closeout.validate_science_context(root, job, proof) == author['directory']
+        intent = dict(task_ref=c.record_ref(root / 'jobs/002.json'), author_context_version=1,
+                      author_closeout_science_context=proof)
+        restored = views.load_source_facts(root, job, work, native=dict(record=c.host_record(work), intent=intent),
+                                           author_facts=author)
+        assert restored['author'] is author
     mac_input_view.retire(root, work)
     assert (work / 'science-task.json').read_bytes() == task
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin Author input registration')
+def test_author_entry_reads_one_registration_and_checks_terminal_facts(worker, monkeypatch):
+    from scidiscovery.research_loop import author_closeout
+    from test_mount_fact_consumers import _reads
+    facts, _ = worker
+    root, job, work = facts['root'], facts['job'], facts['work']
+    record = c.host_record(work)
+    proof = author_closeout.science_context(root, job, record)
+    facts['author'] = author_closeout.load_science_context_facts(root, job, proof)
+    plan = access_plan.preview(facts, workspace='workspace-write', code_mounts=[])
+    mac_input_view.prepare(facts, plan)
+    config = record / 'experiment-config.json'
+    c.write(config, {})
+    c.write(record / 'continuations/001/experiment-config.json', {})
+    permit = dict(scope='author_closeout_only', original_experiment_config=author_closeout._ref(root, config))
+    intent = dict(attempt=1, author_context_version=1, author_closeout_science_context=proof)
+    observed = []
+    monkeypatch.setattr(author_closeout, 'verify_intent', lambda *args: (None, permit, permit))
+    monkeypatch.setattr(author_closeout, '_require_original_facts', lambda *args: observed.append('original'))
+    monkeypatch.setattr(author_closeout, 'terminal_facts', lambda *args: observed.append('terminal'))
+    manifest = views._binding(root, work).parent / 'mac-inputs/bindings.json'
+    counts = _reads(monkeypatch, {manifest})
+    accepted, context = author_closeout.load_intent_eligibility(root, job, intent)
+    assert accepted == permit and context['directory'] == facts['author']['directory']
+    assert counts == {manifest: 1} and observed == ['original', 'terminal']
+    mac_input_view.retire(root, work)
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin Author input registration')
+def test_author_rebuilds_incomplete_view_without_opening_it_to_execution(worker, monkeypatch):
+    from scidiscovery.research_loop import atomic_files, author_closeout, code_versions, native
+    facts, _ = worker
+    root, job, work = facts['root'], facts['job'], facts['work']
+    proof = author_closeout.science_context(root, job, c.host_record(work))
+    facts['author'] = author_closeout.load_science_context_facts(root, job, proof)
+    call = '0001-call'
+    export = root / 'code-export'
+    export.mkdir()
+    relative = 'work/retained-experiments/' + call + '/code'
+    display = dict(path=(facts['author']['directory'] / relative).relative_to(root).as_posix())
+    row = dict(item=dict(kind='source', code_version=dict(selection='directory'), display=display),
+               code_identity=(2, call))
+    facts['author']['entries'].append(row)
+    plan = access_plan.preview(facts, workspace='workspace-write', code_mounts=[(export, work / relative, 2, call)])
+    monkeypatch.setattr(code_versions, 'cleanup_export', lambda *a, **kw: export.rmdir())
+
+    def cleanup():
+        native._cleanup_code_exports(root, [(2, call)], launch_started=False, process=None,
+                                     cleanup=None, bridge_stopped=True, work=work)
+
+    with monkeypatch.context() as patch:
+        def interrupt(*args):
+            raise InterruptedError()
+        patch.setattr(atomic_files, 'rename_exclusive', interrupt)
+        with pytest.raises(InterruptedError):
+            mac_input_view.prepare(facts, plan)
+    for stage in ('publish', 'retire'):
+        cleanup()
+        assert export.is_dir()
+        with pytest.raises(ValueError, match='Inactive'):
+            c._validate_inputs(root, work, job)
+        with pytest.raises(ValueError, match='Inactive'):
+            mac_input_view.registered_sources(root, work)
+        facts['author'] = author_closeout.load_science_context_facts(root, job, proof)
+        facts['author']['entries'].append(row)
+        mac_input_view.prepare(facts, plan)
+        c._validate_inputs(root, work, job)
+        if stage == 'publish':
+            store = views._binding(root, work).parent / 'mac-inputs'
+            (store / 'retiring').touch()
+            (work / access_plan.AUTHOR_TASK).unlink()
+    mac_input_view.retire(root, work)
+    cleanup()
+    assert not export.exists()
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin Author compiler display')
+def test_author_display_accepts_only_sealed_compiler_slots(tmp_path):
+    work = tmp_path / 'node'
+    work.mkdir()
+    material = dict(path='inputs/parents/001/artifacts/client.json')
+    original = tmp_path / 'client.json'
+    original.write_text('client')
+    export = tmp_path / 'compiled.py'
+    export.write_text('source')
+    task = tmp_path / 'science-task.json'
+    task.write_text('{}')
+    path = work / material['path']
+    mac_input_view.prepare_links(tmp_path, work, [
+        views.InputBinding(work / access_plan.AUTHOR_TASK, task, 'author_task'),
+        views.InputBinding(path, export, 'code')])
+    verify = mac_input_view.input_display_check(tmp_path, work, preparing_author=True)
+    with pytest.raises(ValueError, match='accepted original'):
+        verify(material, original, sources={1: dict(seal={})})
+    sources = {1: dict(seal=dict(compiled_implementations=[dict(material=material)]))}
+    verify(material, original, sources=sources)
+    path.unlink()
+    path.symlink_to(export)
+    with pytest.raises(ValueError, match='link changed'):
+        verify(material, original, sources=sources)
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin custom exec transport')

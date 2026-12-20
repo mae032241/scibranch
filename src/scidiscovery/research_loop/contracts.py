@@ -16,6 +16,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
+import sys
 import tempfile
 from urllib.parse import unquote, urlsplit
 
@@ -872,11 +873,35 @@ def _parent_public(job, ref, *, source):
     return reported, scientific_projection(reported,str(Path(ref['path']).parent/'scientific-original.json'))
 
 
-def _accept_parent_public(root, job, ref, *, source):
+def _active_inputs(root, work, *, preparing_author=False):
+    if sys.platform == 'darwin':
+        from . import mac_input_view
+        return mac_input_view.input_display_check(root, work, preparing_author=preparing_author)
+    return None
+
+
+def _check_display(registration, work, row, original, *, sources=None):
+    target = work / row['path']
+    if registration is not None:
+        registration(row, original, sources=sources)
+    elif os.path.lexists(target) and regular(target).stat().st_size != row['size_bytes']:
+        raise ValueError('The material actually read by this role changed')
+
+
+def _accept_parent_public(root, job, ref, *, source, registration):
     """Accept the selected public file once, using the already parsed original."""
     _, public=_parent_public(job,ref,source=source)
-    target=workspace(root,job['step'])/ref['path']
-    if target.exists():
+    work=workspace(root,job['step'])
+    target=work/ref['path']
+    if registration is not None:
+        projected = public != source['payload']
+        original = target if projected else source['raw_path']
+        registration(ref, original, parent=True)
+        if original.stat().st_size != ref['size_bytes']:
+            raise ValueError('Direct scientific original changed')
+        if projected and regular(original).read_bytes() != json_bytes(public):
+            raise ValueError('Scientific parent view differs from its verified original')
+    elif os.path.lexists(target):
         path=regular(target)
         if path.stat().st_size != ref['size_bytes']:
             raise ValueError('Direct scientific original changed')
@@ -1996,12 +2021,13 @@ def science_view(job, root=None):
         if not job.get('formal_review'):
             from . import accepted_prefix
             sources,members={},{}
+            registration = _active_inputs(root, workspace(root, job['step']))
             for ref in job['direct_refs']:
                 step=int(Path(ref['path']).parts[2])
                 source=_load_parent_source(root,step,base=base,head=head,sources=sources,members=members,
                     prefix=accepted_prefix.for_job(job))
                 parents[step]=dict(facts=source,member=members[step],
-                    public=_accept_parent_public(root,job,ref,source=source))
+                    public=_accept_parent_public(root,job,ref,source=source,registration=registration))
         from . import formal_review
         owners=[row['facts']['owner'] for row in parents.values()]
         for reference in job.get('execution_qualifications', [])[:3]:
@@ -4021,7 +4047,7 @@ def _validate_assessment_handoff(root, job, *, base, head, sources, members):
                     raise ValueError('Assessment sources changed their exact W/H decision lineage')
 
 
-def _validate_inputs(root, work, job, *, _policy=None, _sources=None):
+def _validate_inputs(root, work, job, *, _policy=None, _sources=None, preparing_author=False):
     from . import accepted_budget
     base=settings(root)
     head=accepted_budget.load(root,base=base)
@@ -4029,7 +4055,7 @@ def _validate_inputs(root, work, job, *, _policy=None, _sources=None):
         raise ValueError('Scientific inputs differ from their accepted canonical job')
     policy=settings_for_job(root,job,base=base,head=head) if _policy is None else _policy
     return load_validated_input_facts(root,work,job,base=base,policy=policy,head=head,
-        sources=_sources)['document']
+        sources=_sources, preparing_author=preparing_author)['document']
 
 
 def validate_worker_delivery_owner(job, policy):
@@ -4046,7 +4072,7 @@ def validate_worker_review_consultation(job, policy):
         raise ValueError('Worker review consultation differs from its frozen configuration policy')
 
 
-def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None):
+def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None,preparing_author=False):
     from .protocol import require_job_format, require_settings_format
     require_job_format(job)
     require_settings_format(base)
@@ -4058,7 +4084,7 @@ def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None):
         from . import fork_runtime, fork_sources, formal_review, engineering
         selected=fork_sources.selected_task(root, material_sources=sources)
         facts=fork_runtime._load_selected_job_facts(root,work,job,base=base,policy=policy,head=head,
-            selected=selected)
+            selected=selected, preparing_author=preparing_author)
         document=facts['inputs']['document']
         review_binding=formal_review.validate_job(root, job, sources=facts['sources'])
         engineering.validate_job(root, job)
@@ -4204,22 +4230,21 @@ def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None):
         raise ValueError('Bound control diagnostics differ from their predecessor')
     if any(row['material'] not in job['direct_materials'] for row in expected):
         raise ValueError('Selected implementation is absent from bound materials')
+    registration = _active_inputs(root, work, preparing_author=preparing_author)
     global_paths={}
     for row in job['global_materials']:
         global_paths[row['path']]=originals.resolve_root_ref(root, dict(row,path=row['source']))
-        if (work/row['path']).exists() and regular(work/row['path']).stat().st_size!=row['size_bytes']:
-            raise ValueError('The global context read by this role changed')
+        _check_display(registration, work, row, global_paths[row['path']])
     if [row['path'] for row in job.get('direct_originals',[])]!=[row['path'] for row in job['direct_refs']]:
         raise ValueError('Scientific parent view lost its exact original')
     for ref in job['direct_refs']:
-        _accept_parent_public(root,job,ref,source=sources[int(Path(ref['path']).parts[2])])
+        _accept_parent_public(root,job,ref,source=sources[int(Path(ref['path']).parts[2])],
+                              registration=registration)
     for ref in job['direct_materials']:
         path = regular(inputs['material_paths'][ref['path']])
         if path.stat().st_size != ref['size_bytes']:
             raise ValueError('Scientific original changed')
-    for ref in job['direct_materials']:
-        if (work/ref['path']).exists() and regular(work/ref['path']).stat().st_size!=ref['size_bytes']:
-            raise ValueError('The direct material actually read by this role changed')
+        _check_display(registration, work, ref, path, sources=sources)
     return dict(document=document, sources=sources, inputs=inputs,task_view=task_view,global_paths=global_paths,
         review_binding=review_binding)
 

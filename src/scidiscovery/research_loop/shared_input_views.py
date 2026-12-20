@@ -768,19 +768,23 @@ def load_source_facts(root, job, work, *, target_work=None, native=None, input_p
     # mount. Navigation pages keep their existing non-original path semantics.
     from . import originals
     projections = set()
-    if sys.platform == 'darwin' and job.get('direct_refs'):
+    darwin_parents = sys.platform == 'darwin' and job.get('direct_refs')
+    if darwin_parents:
         from . import accepted_budget, contracts as c, mac_input_view
         if input_policy is None:
             base = c.settings(root)
             head = accepted_budget.load(root, base=base)
             input_policy = dict(base=base, head=head,
                 policy=c.settings_for_job(root, job, base=base, head=head) if policy is None else policy)
+    native = _load_native_facts(root, job, native=native, input_policy=input_policy)
+    if darwin_parents:
         task = originals.node_from_head(root, job['step'], head=input_policy['head'])
         for row in job['direct_refs']:
             name = originals.relative(row['path'])
             step = int(Path(name).parts[2])
             source, projected = originals.load_parent_display(task, job, row, producer=producers.get(step), context=context)
-            mac_input_view.verify_material(root, work, work / name, source, preparing=True)
+            if native['intent'].get('author_context_version') != 1:
+                mac_input_view.verify_material(root, work, work / name, source, preparing=True)
             material_paths[name] = source
             if projected:
                 projections.add(work / name)
@@ -788,7 +792,6 @@ def load_source_facts(root, job, work, *, target_work=None, native=None, input_p
         if row['path'] in material_paths or historical:continue
         material_paths[row['path']]=originals.material_path(root,
             dict(row,source=row.get('source',str(work/originals.relative(row['path'])))))
-    native = _load_native_facts(root, job, native=native, input_policy=input_policy)
     author = None
     if native['intent'].get('author_context_version') == 1:
         from . import accepted_budget, author_closeout, contracts as c

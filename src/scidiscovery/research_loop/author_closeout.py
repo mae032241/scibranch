@@ -48,7 +48,8 @@ def _load_context_inputs(root, job, *, input_policy=None):
         base = c.settings(root)
         head = accepted_budget.load(root, base=base)
         input_policy = dict(base=base, head=head, policy=c.settings_for_job(root, job, base=base, head=head))
-    inputs = c.load_validated_input_facts(root, c.workspace(root, job['step']), job, **input_policy)
+    inputs = c.load_validated_input_facts(root, c.workspace(root, job['step']), job,
+                                          preparing_author=True, **input_policy)
     return input_policy, inputs
 
 
@@ -482,7 +483,7 @@ def _require_original_science_for_job(root, value, *, job):
     """Verify retained workspace inputs and completed call facts for a hydrated job."""
     if job.get('step')!=value['step']:
         raise ValueError('Author closeout accepted a different scientific task')
-    c._validate_inputs(Path(root),c.workspace(root,value['step']),job)
+    c._validate_inputs(Path(root),c.workspace(root,value['step']),job,preparing_author=True)
     terminal_facts(root,value['step'])
     return value
 
@@ -627,21 +628,30 @@ def load_intent_eligibility(root, job, intent, *, verified=None, input_policy=No
     """Produce the original permit and accepted author view in this operation."""
     root=Path(root)
     if verified is None:
-        value=validate_intent(root,job,intent)
-        turn_two=value.get('scope')=='author_closeout_successor_only'
-        original=c.read(_check(root,value['original_permit'])) if turn_two else value
+        _,value,original=verify_intent(root,job,intent)
+        _require_original_facts(root,original)
+        if value['scope']=='author_closeout_successor_only':
+            _check_first_author_outcome(root,value)
+        if input_policy is None:
+            from . import accepted_budget
+            base=c.settings(root)
+            head=accepted_budget.load(root,base=base)
+            if c.read_accepted_job(root,job['step'],head=head)!=c.job_record(job):
+                raise ValueError('Author closeout accepted a different scientific task')
+            input_policy=dict(base=base,head=head,policy=c.settings_for_job(root,job,base=base,head=head))
     else:
         _,value,original=verified
-        turn_two=value.get('scope')=='author_closeout_successor_only'
         _validate_verified_intent(root,job,intent,verified)
-    if verified is None:
-        if not turn_two:_require_original_eligibility_for_job(root,original,job=job)
-        else:_require_successor_eligibility_for_job(root,value,job=job)
     attempt=intent['attempt']
-    if turn_two:_check(root,intent['author_closeout_facts'])
+    if value['scope']=='author_closeout_successor_only':_check(root,intent['author_closeout_facts'])
     if intent.get('worker_view_version')==1:_check(root,intent['author_closeout_science_facts'])
     context_facts = (load_science_context_facts(root,job,intent['author_closeout_science_context'],
         input_policy=input_policy) if intent.get('author_context_version')==1 else None)
+    if verified is None:
+        # The context owner already accepted this task's retained inputs.
+        if context_facts is None:
+            _load_context_inputs(root, job, input_policy=input_policy)
+        terminal_facts(root,job['step'])
     original_config=_check(root,original['original_experiment_config'])
     projection=c.regular(root/'native-evidence'/f'{job["step"]:03d}'/'continuations'/f'{attempt:03d}'/'experiment-config.json')
     if projection.read_bytes()!=original_config.read_bytes():
@@ -899,6 +909,11 @@ def _require_successor_identity_checks(root, value):
     root=Path(root);value=validate_successor(root,value)
     old=c.read(_check(root,value['original_permit']))
     _require_original_facts(root,old)
+    _check_first_author_outcome(root,value)
+    return value, old
+
+
+def _check_first_author_outcome(root,value):
     prior=root/'native-evidence'/f'{value["step"]:03d}'/'continuations'/f'{value["source_attempt"]:03d}'
     for name,ref in value['source_originals'].items():
         if _check(root,ref)!=prior/name:raise ValueError('Author successor source original changed')
@@ -912,7 +927,6 @@ def _require_successor_identity_checks(root, value):
                 or process.get('task_ref')!=_control(root,value['source_originals']['native-intent.json'])
                 or process.get('boot_id') is None or process.get('boot_id')!=intent.get('budget_slice',{}).get('boot_id')):
             raise ValueError('Author successor source process identity changed')
-    return value, old
 
 
 def _require_successor_eligibility_for_job(root, value, *, job):

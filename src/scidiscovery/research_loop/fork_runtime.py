@@ -421,7 +421,7 @@ def validate_selected_job(root, work, job):
     _load_selected_job_facts(root,work,job,base=base,policy=policy,head=head,selected=selected)
 
 
-def _load_selected_job_facts(root, work, job, *, base, policy, head, selected):
+def _load_selected_job_facts(root, work, job, *, base, policy, head, selected, preparing_author=False):
     """Own selected-job reads and validation, then return accepted facts."""
     from . import contracts as c, execution_authority, handoff_state, originals
     expected, facts = _load_selected_base_facts(root,selected,base=base,policy=policy,head=head)
@@ -438,14 +438,22 @@ def _load_selected_job_facts(root, work, job, *, base, policy, head, selected):
                 or c.read(c.regular(user_guidance._path(root, statement['guidance_id']))) != statement):
             raise ValueError('Fork advice differs from its exact applied user original')
     source=selected['source']
+    registration = c._active_inputs(root, work, preparing_author=preparing_author)
     for ref in job.get('global_materials', []):
         # Relative globals still name the selected ancestor's declared input.
         logical = f'project/nodes/{source.step:03d}/' + ref['path']
-        originals.resolve_ref(source, dict(path=logical, size_bytes=ref['size_bytes']))
+        original = originals.resolve_ref(source, dict(path=logical, size_bytes=ref['size_bytes']))
+        if registration is not None:
+            registration(ref, original)
     for ref in [*job.get('direct_refs',[]),
             *job.get('history',{}).get('execution_recovery_materials',[])]:
-        originals.resolve_ref(source,dict(ref,path=f'project/nodes/{source.step:03d}/'+ref['path']))
-    handoff_state.material_paths(root, job, sources=facts['sources'])
+        original = originals.resolve_ref(source,dict(ref,path=f'project/nodes/{source.step:03d}/'+ref['path']))
+        if registration is not None:
+            registration(ref, original, parent=ref in job['direct_refs'])
+    materials = handoff_state.material_paths(root, job, sources=facts['sources'])
+    if registration is not None:
+        for ref in job['direct_materials']:
+            registration(ref, materials[ref['path']], sources=facts['sources'])
     for ref in job.get('direct_originals',job.get('direct_refs',[])):
         step=int(Path(ref['path']).parts[2])
         parent=facts['sources'].get(step)

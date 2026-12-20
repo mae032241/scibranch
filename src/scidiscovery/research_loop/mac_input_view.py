@@ -579,14 +579,68 @@ def _read_targets(work, entries, plan, context):
     return tuple(sorted(targets))
 
 
+def _registration(root, work, *, preparing_author=False):
+    store = views._exact(views._binding(root, work).parent / 'mac-inputs')
+    if not store.exists():
+        return None, False, False
+    retiring = os.path.lexists(store / 'retiring')
+    if retiring:
+        contracts.regular(views._exact(store / 'retiring'))
+    ready = os.path.lexists(store / 'ready')
+    if ready:
+        contracts.regular(views._exact(store / 'ready'))
+    record = contracts.read(contracts.regular(views._exact(store / 'bindings.json')))
+    if record.get('version') != 2 or record['workspace'] != views._identity(work):
+        raise ValueError('Inactive experiment input view')
+    if (not ready or retiring) and not preparing_author:
+        raise ValueError('Inactive experiment input view')
+    return record, not ready or retiring, retiring
+
+
+def active_registration(root, work):
+    """Science and archive observations require completed publication."""
+    return _registration(root, work)[0]
+
+
+def input_display_check(root, work, *, preparing_author):
+    """Check a live display without substituting it for a scientific original."""
+    from .access_plan import AUTHOR_TASK
+    record, incomplete, retiring = _registration(root, work, preparing_author=preparing_author)
+    if record is None:
+        return None
+
+    def check(path, original):
+        _check_registered_material(record, work, path, original, allow_missing=incomplete, pruning=retiring)
+
+    task = work / AUTHOR_TASK
+    directory = None
+    if str(task) in record['sources']:
+        display = Path(record['sources'][str(task)][0])
+        check(task, display)
+        directory = display.parent
+    elif incomplete:
+        raise ValueError('Incomplete non-Author input view')
+
+    def verify(row, original, *, parent=False, sources=None):
+        path = work / row['path']
+        if directory is not None:
+            # The Author context owner independently checks framework bytes
+            # and compiler proofs. Only their registered displays belong here.
+            if parent:
+                original = directory / row['path']
+            elif sources and Path(row['path']).parts[:2] == ('inputs', 'parents'):
+                producer = sources[int(Path(row['path']).parts[2])]
+                if any(item['material'] == row for item in producer['seal'].get('compiled_implementations', ())):
+                    original = Path(record['sources'][str(path)][0])
+        check(path, original)
+    return verify
+
+
 def registered_sources(root, work):
     """Recheck the host registration before sharing the view with an experiment."""
-    store = views._exact(views._binding(root, work).parent / 'mac-inputs')
-    contracts.regular(views._exact(store / 'ready'))
-    record = contracts.read(contracts.regular(views._exact(store / 'bindings.json')))
-    if (record.get('version') != 2 or record['workspace'] != views._identity(work)
-            or os.path.lexists(store / 'retiring')):
-        raise ValueError('Inactive experiment input view')
+    record = active_registration(root, work)
+    if record is None:
+        raise ValueError('Missing experiment input view')
     targets = {}
     for name, (original, identity) in record['sources'].items():
         logical, source = Path(name), Path(original)
