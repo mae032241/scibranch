@@ -2466,7 +2466,8 @@ def docker_only(*args, **kwargs):
 
 
 def mac_launcher(executor):
-    if executor == 'docker_execution:experiment':
+    from .mac_input_view import DOCKER_EXECUTORS
+    if executor in DOCKER_EXECUTORS:
         return docker_only
     if executor == 'local_execution:command':
         from .mac_command import local_python

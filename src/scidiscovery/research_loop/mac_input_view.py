@@ -566,13 +566,17 @@ def additional_writes(plan, sources, targets, options, context, *, codex_home=No
     return plan
 
 
+# Retained Harbor templates keep their original executor and receipt identity.
+DOCKER_EXECUTORS = frozenset({'docker_execution:experiment', 'harbor_execution:experiment'})
+
+
 def managed_executor(job, policy):
     from .python_environment import is_python_command
     if job.get('experiment_mode') != 'local' or (policy or {}).get('experiment_mode') != 'local':
         return None
     selected = policy.get('execution_config') or {}
     executor = selected.get('executor')
-    if executor == 'docker_execution:experiment':
+    if executor in DOCKER_EXECUTORS:
         return executor
     if (executor == 'local_execution:command'
             and is_python_command(selected.get('configuration', {}).get('run_argv'))):

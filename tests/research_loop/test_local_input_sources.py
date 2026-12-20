@@ -199,6 +199,7 @@ def test_mac_retained_script_binds_only_original_call(tmp_path, entry):
         mac_command._retained_script(config, accepted, tmp_path/'work', [sys.executable, '/other'], str(run))
 
 
+@pytest.mark.process_e2e
 def test_mac_alternate_python_uses_selected_runtime(tmp_path):
     from scidiscovery.research_loop import mac_command, mac_input_view, python_environment
     interpreter = tmp_path / 'python3'

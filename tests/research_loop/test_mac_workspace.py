@@ -668,8 +668,9 @@ def test_live_handoff_fixture_uses_nonparent_and_published_original(tmp_path, mo
     assert not mac_input_view.registered(root, c.workspace(root, 6))
 
 
-def test_managed_worker_requires_bound_executor_and_exact_launcher(worker):
-    from scidiscovery.research_loop import worker_execution_bridge as bridge
+@pytest.mark.parametrize('executor', ['docker_execution:experiment', 'harbor_execution:experiment'])
+def test_managed_worker_requires_bound_executor_and_exact_launcher(worker, executor, monkeypatch):
+    from scidiscovery.research_loop import backends, worker_execution_bridge as bridge
     from scidiscovery.research_loop.experiments import UnsupportedExecution
     facts, _ = worker
     work = facts['work']
@@ -680,7 +681,12 @@ def test_managed_worker_requires_bound_executor_and_exact_launcher(worker):
     with pytest.raises(UnsupportedExecution, match='Unsupported native'):
         with mac_input_view.task_view(facts, code_mounts=[], options=options):
             pytest.fail('An unbound interpreter must not receive a Worker view')
-    policy['execution_config']['executor'] = 'docker_execution:experiment'
+    policy['execution_config']['executor'] = executor
+    assert mac_input_view.managed_executor(job, policy) == executor
+    assert bridge.mac_launcher(executor) is bridge.docker_only
+    with monkeypatch.context() as darwin:
+        darwin.setattr(sys, 'platform', 'darwin')
+        assert backends.Codex(dict(policy, native_launcher_argv=['codex'])).experiment_tool() is None
     with pytest.raises(UnsupportedExecution, match='task-bound'):
         with mac_input_view.task_view(facts, code_mounts=[], options=options):
             pytest.fail('Missing exp launcher')
