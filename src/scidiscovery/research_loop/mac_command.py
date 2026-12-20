@@ -28,7 +28,7 @@ _NETWORK = """(allow network-outbound (remote tcp) (remote udp) (literal "/priva
 """
 
 
-def command_prefix(*, read, write, protected, output=None, hidden=(), network=False):
+def command_prefix(*, read, write, protected, output=None, hidden=(), network=False, experiment=False):
     """Pass paths as parameters, never as Seatbelt language fragments."""
     writable = set(write)
     files = {output} if output else set()
@@ -38,6 +38,9 @@ def command_prefix(*, read, write, protected, output=None, hidden=(), network=Fa
     parents = {parent for path in paths for parent in path.parents}
     names = {path: f'P{i}' for i, path in enumerate(sorted(paths | parents))}
     rules = [_BASE]
+    if experiment:
+        # Local subprocess timeouts need to signal children in this sandbox.
+        rules.append('(allow signal (target same-sandbox))')
     if network:
         rules.append(_NETWORK)
 
@@ -226,7 +229,7 @@ def local_python(config, accepted, command, cwd):
             raise UnsupportedExecution('Experiment artifacts must be separate from the inputs')
         outputs = ({output / 'project' / name for name in project['outputs']} if project else {output})
         prefix = command_prefix(read={view, *read, work / 'inputs', *inputs, *libraries},
-                                write={*outputs, scratch}, protected=())
+                                write={*outputs, scratch}, protected=(), experiment=True)
         invocation = [*argv, '-B', '-E', '-s', str(script), *command[len(argv)+1:]]
         argv = ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', f'HOME={scratch}', f'TMPDIR={scratch}',
                 'LANG=en_US.UTF-8', *prefix, *invocation]

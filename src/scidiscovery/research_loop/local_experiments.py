@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import selectors
 import subprocess
+import sys
 import time
 
 from scidiscovery.operations.execution import (AdapterCapability, ExecutionInterfaceRegistration,
@@ -412,12 +413,23 @@ class LocalExecution:
             from . import worker_execution_bridge
             command,cwd,finish=worker_execution_bridge.local_process_launch(self.config,accepted,command,cwd,
                 operation_context=storage.Deadline(max(.001,deadline-time.monotonic())))
-            if expired():
-                raise TimeoutError('Original reserved experiment deadline reached before launch')
             from . import shared_input_views
             with shared_input_views.popen_arguments(command) as (launch_command,pass_fds):
-                process=subprocess.Popen(launch_command,cwd=cwd,stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,start_new_session=True,pass_fds=pass_fds)
+                # On Darwin fd 0 belongs to the bridge's parent-death monitor.
+                stdin = subprocess.DEVNULL if sys.platform == 'darwin' else None
+                try:
+                    if expired():
+                        raise TimeoutError('Original reserved experiment deadline reached before launch')
+                    process=subprocess.Popen(launch_command,cwd=cwd,stdin=stdin,stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,start_new_session=True,pass_fds=pass_fds)
+                except OSError as error:
+                    # No process owns the prepared view. This is not a terminal receipt.
+                    if finish is not None:
+                        try:
+                            finish(None, True, False)
+                        except OSError as cleanup_error:
+                            raise error from cleanup_error
+                    raise
             identity=None
             try:
                 identity=runtime.process_identity(process.pid,dict(path=str(directory/'accepted.json')), session_child=True)
