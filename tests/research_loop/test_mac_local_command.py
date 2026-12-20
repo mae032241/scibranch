@@ -1,5 +1,6 @@
 """Darwin Local launch boundaries, without a model or a scientific solver."""
 import os
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,58 @@ def local_case(tmp_path, monkeypatch):
     monkeypatch.setattr(worker_execution_bridge, 'local_process_launch',
         lambda *args, **kwargs: mac_command.local_python(*args))
     return subject, accepted, source, receipts
+
+
+def test_standalone_cwd_projects_only_inputs_and_artifacts(local_case):
+    subject, accepted, source, _ = local_case
+    work = Path(accepted['cwd'])
+    (work / 'unrelated').write_text('private')
+    argv, cwd, finish = mac_command.local_python(subject.config, accepted, accepted['command'], accepted['cwd'])
+    run = Path(cwd)
+    try:
+        assert run != work and set(run.iterdir()) == {run / 'inputs', run / 'artifacts'}
+        for name in ('inputs', 'artifacts'):
+            assert (run / name).samefile(work / name)
+        assert argv[-1] == str(source)
+        params = {Path(path): name for name, path in
+                  (item[2:].split('=', 1) for item in argv if item.startswith('-D'))}
+        profile = argv[argv.index('-p') + 1]
+        assert f'(subpath (param "{params[work]}"))' not in profile
+        assert f'(subpath (param "{params[run.parent]}"))' in profile
+    finally:
+        finish(0, True, True)
+    assert not run.exists() and (work / 'unrelated').is_file()
+
+
+@pytest.mark.parametrize('scope', ['parents/002', 'global'])
+def test_local_script_requires_exact_registered_input(local_case, scope):
+    from scidiscovery.research_loop.shared_input_views import InputBinding
+    subject, accepted, snapshot, _ = local_case
+    snapshot.unlink()
+    work = Path(accepted['cwd'])
+    root = work.parents[2]
+    original = root / 'original.py'
+    original.write_text('pass')
+    logical = work / 'inputs' / scope / 'source.py'
+    mac_input_view.retire(root, work)
+    mac_input_view.prepare_links(root, work, [InputBinding(logical, original, 'material')])
+    accepted.update(source_script=str(logical), script=experiments.proof(original))
+    argv, cwd, finish = mac_command.local_python(subject.config, accepted, accepted['command'], accepted['cwd'])
+    try:
+        assert argv[-1] == str(logical)
+        assert (Path(cwd) / logical.relative_to(work)).samefile(original)
+    finally:
+        finish(0, True, True)
+    accepted['script']['size_bytes'] += 1
+    with pytest.raises(experiments.IntegrityError, match='accepted original'):
+        mac_command.local_python(subject.config, accepted, accepted['command'], accepted['cwd'])
+
+
+def test_ipc_grant_requires_experiment_writable_directory(tmp_path):
+    for experiment, write in ((False, {tmp_path}), (True, {tmp_path / 'scratch'})):
+        with pytest.raises(experiments.UnsupportedExecution, match='Local IPC'):
+            mac_command.command_prefix(read={tmp_path}, write=write, protected=(),
+                                       experiment=experiment, ipc_directory=tmp_path)
 
 
 def test_experiment_signal_scope_is_local_only(local_case):
@@ -243,14 +296,27 @@ def test_local_ipc_and_loopback_follow_attempt(local_case, monkeypatch, network)
     import socket
     subject, accepted, source, receipts = local_case
     _bind_attempt(local_case, monkeypatch, network=network)
+    work = Path(accepted['cwd'])
+    private = work / 'unrelated'
+    private.write_text('private')
     source.write_text('''import errno, multiprocessing, os, socket, sys
 from multiprocessing.connection import Listener, Client
 
 def child(address):
+    assert os.path.isdir("inputs")
+    with open("artifacts/child", "w") as result:
+        result.write(os.getcwd())
     with Client(address, family="AF_UNIX") as link:
         link.send(42)
 
 if __name__ == "__main__":
+    assert set(os.listdir(os.getcwd())) == {"inputs", "artifacts"}
+    try:
+        open(sys.argv[4]).close()
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("private workspace file readable")
     with socket.socket() as tcp:
         tcp.settimeout(1)
         status = tcp.connect_ex(("127.0.0.1", int(sys.argv[1])))
@@ -275,11 +341,14 @@ if __name__ == "__main__":
         tcp.listen()
         outside.bind(peer + '/outside')
         outside.listen()
-        accepted['command'].extend([str(tcp.getsockname()[1]), str(network), outside.getsockname()])
+        accepted['command'].extend([str(tcp.getsockname()[1]), str(network), outside.getsockname(), str(private)])
         subject._execute('check', accepted)
     terminal = receipts['terminal.json']
     assert terminal['returncode'] == 0, (source.parent / 'stderr.raw').read_text()
     assert terminal['cleanup_confirmed'] and terminal['transport_complete']
+    artifact = work / 'artifacts/child'
+    assert artifact.stat().st_mode & 0o077 == 0
+    assert not Path(artifact.read_text()).exists()
 
 
 @pytest.mark.process_e2e
@@ -294,7 +363,7 @@ def test_local_homebrew_python_stdlib_extensions(local_case, monkeypatch):
         pytest.skip('No Homebrew python3 installation')
     subject.config['run_argv'][0] = accepted['command'][0] = str(python)
     _bind_attempt(local_case, monkeypatch, network=False)
-    source.write_text('''import lzma, multiprocessing, sqlite3, ssl
+    source.write_text('''import _decimal, lzma, multiprocessing, sqlite3, ssl
 assert ssl.OPENSSL_VERSION and sqlite3.sqlite_version and lzma.compress(b"42")
 ''')
     subject._execute('check', accepted)

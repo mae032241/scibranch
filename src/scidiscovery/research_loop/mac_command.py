@@ -33,6 +33,8 @@ def command_prefix(*, read, write, protected, read_files=(), output=None, hidden
                    experiment=False, ipc_directory=None):
     """Pass paths as parameters, never as Seatbelt language fragments."""
     writable = set(write)
+    if ipc_directory is not None and (not experiment or ipc_directory not in writable):
+        raise UnsupportedExecution('Local IPC requires a writable experiment directory')
     files = {output} if output else set()
     paths = set(read) | set(read_files) | writable | set(protected) | files | set(hidden)
     if any(not path.is_absolute() or path == Path('/') or '..' in path.parts for path in paths):
@@ -64,6 +66,22 @@ def command_prefix(*, read, write, protected, read_files=(), output=None, hidden
     add('deny file-read* file-write*', hidden)
     return ['/usr/bin/sandbox-exec', *(f'-D{name}={path}' for path, name in names.items()),
             '-p', '\n'.join(rules)]
+
+
+def _launcher_files(launcher, executable):
+    """Include leaf symlinks between a venv and its versioned Python binary."""
+    files = {launcher, executable}
+    current = launcher.parent.resolve(strict=True) / launcher.name
+    # resolve(strict=True) already rejected loops. Bound the second walk if
+    # the operator changes the installation while we compile these grants.
+    seen = set()
+    while current != executable:
+        if current in seen or not current.is_symlink():
+            raise UnsupportedExecution('Python launcher changed during preparation')
+        seen.add(current)
+        target = current.parent / current.readlink()
+        current = target.parent.resolve(strict=True) / target.name
+    return files | seen
 
 
 def python_environment(roots=None):
@@ -235,7 +253,7 @@ def local_python(config, accepted, command, cwd, *, permissions=None):
     # for exec and grant only the selected file and its target, never their bin dirs.
     launcher = Path(argv[0])
     executable = launcher.resolve(strict=True)
-    programs = {launcher, executable}
+    programs = _launcher_files(launcher, executable)
     capture = grants.get('experiment_runtime')
     if capture is not None:
         if str(executable) != capture['launcher_target']:
@@ -298,16 +316,24 @@ def local_python(config, accepted, command, cwd, *, permissions=None):
                 (run / 'artifacts').symlink_to(output)
         else:
             run, script, read, output = _retained_script(frozen, accepted, work, command, cwd)
-            # Direct wake inputs have no per-call source.py. Run their checked logical
+            # Direct registered inputs have no per-call source.py. Run their checked logical
             # name without exposing the host record path in argv.
             if 'entry' not in accepted and 'script' in accepted and accepted['script']['path'] != str(script):
                 logical = Path(accepted['source_script'])
                 original = bindings.get(logical)
-                if (not views.wake_output(work, logical) or original is None
+                if (not (logical.is_relative_to(work / 'inputs') or views.wake_output(work, logical))
+                        or original is None
                         or experiments.proof(original) != accepted['script']):
-                    raise experiments.IntegrityError('Wake script differs from its accepted original')
+                    raise experiments.IntegrityError('Input script differs from its accepted original')
                 script = logical
                 read = {script}
+            if run == work:
+                # Darwin getcwd() needs a readable directory for multiprocessing
+                # spawn. Keep the task root private, as for versioned commands.
+                run = view / 'work'
+                run.mkdir()
+                (run / 'inputs').symlink_to(work / 'inputs')
+                (run / 'artifacts').symlink_to(output)
         views._exact(output)
         if not output.is_dir() or any(p.is_relative_to(output) or output.is_relative_to(p) for p in inputs):
             raise UnsupportedExecution('Experiment artifacts must be separate from the inputs')
@@ -319,7 +345,7 @@ def local_python(config, accepted, command, cwd, *, permissions=None):
         invocation = [*argv, '-B', '-E', '-s', str(script), *command[len(argv)+1:]]
         argv = ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', f'HOME={scratch}', f'TMPDIR={scratch}',
                 f'XDG_RUNTIME_DIR={scratch}', 'PYTHONDONTWRITEBYTECODE=1', 'LANG=en_US.UTF-8',
-                *prefix, '/bin/sh', '-c', 'umask 077; exec "$@"', 'scid-local', *invocation]
+                *prefix, '/bin/bash', '--noprofile', '--norc', '-c', 'umask 077; exec "$@"', 'scid-local', *invocation]
     except BaseException as error:
         try:
             shutil.rmtree(view)

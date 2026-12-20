@@ -128,14 +128,38 @@ def test_selected_launcher_and_target_are_literal_reads(alternate_python):
             for entry in (path, path.parent):
                 assert f'(subpath (param "{parameters[entry]}"))' not in profile
         assert 'network-outbound' not in profile
-        assert argv[argv.index('/bin/sh'):] == [
-            '/bin/sh', '-c', 'umask 077; exec "$@"', 'scid-local', str(launcher),
+        assert argv[argv.index('/bin/bash'):] == [
+            '/bin/bash', '--noprofile', '--norc', '-c', 'umask 077; exec "$@"', 'scid-local', str(launcher),
             '-I', '-B', '-E', '-s', accepted['command'][2], argument]
         finish(None, False, False)
         assert scratch.exists()
     finally:
         finish(1, True, False)
     assert not scratch.parent.exists()
+
+
+def test_python_venv_chain_reads_only_intermediate_launchers(alternate_python, tmp_path):
+    config, accepted, launcher, target, launch = alternate_python
+    prefix = tmp_path / 'prefix'
+    prefix.mkdir()
+    entry = prefix / 'python3'
+    entry.symlink_to(target)
+    alias = tmp_path / 'opt'
+    alias.symlink_to(prefix)
+    launcher.unlink()
+    launcher.symlink_to(alias / 'python3')
+    argv, _, finish = launch(config, accepted, accepted['command'], accepted['cwd'])
+    try:
+        params = {Path(path): name for name, path in
+                  (item[2:].split('=', 1) for item in argv if item.startswith('-D'))}
+        profile = argv[argv.index('-p') + 1]
+        for path in (launcher, entry, target):
+            literal = f'(literal (param "{params[path]}"))'
+            assert any(line.startswith('(allow file-read* ') and literal in line
+                       for line in profile.splitlines())
+            assert f'(subpath (param "{params[path.parent]}"))' not in profile
+    finally:
+        finish(0, True, True)
 
 
 def test_selected_launcher_cannot_read_a_private_target(alternate_python, tmp_path):

@@ -31,7 +31,7 @@ if request['phase'] == 'roots':
     result = list(dict.fromkeys(roots))
 elif request['phase'] == 'dylibs':
     import ctypes, importlib.util
-    for module in ('_ssl', '_hashlib', '_sqlite3', '_lzma', '_bz2', '_multiprocessing', 'zlib'):
+    for module in ('_ssl', '_hashlib', '_sqlite3', '_decimal', '_lzma', '_bz2', '_multiprocessing', 'zlib'):
         if importlib.util.find_spec(module) is not None:
             importlib.import_module(module)
     dyld = ctypes.CDLL(None)
