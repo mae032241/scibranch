@@ -31,7 +31,7 @@ def accepted_interrupted_native(tmp_path, monkeypatch, *, after_wake=False, mete
     first = execution.origin(root, 1)
     now = budget.clock_stamp()
     old = dict(at_unix=now['at_unix']-(now['at_boottime']+20 if closed_clock else 10),
-        at_boottime=100., boot_id='original-host-boot')
+        at_boottime=100., boot_id='5f0f032e-0a31-4978-b906-5773a1cf6858')
     with monkeypatch.context() as previous_boot:
         previous_boot.setattr(budget, 'clock_stamp', lambda: dict(old))
         c.write(root/'host-started.json', old)
@@ -91,6 +91,31 @@ def accepted_interrupted_native(tmp_path, monkeypatch, *, after_wake=False, mete
     if meter:
         originals.append(record/'usage.json')
     return root, record, {path: path.read_bytes() for path in originals}
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin reboot receipts')
+@pytest.mark.parametrize('case', ['previous', 'invalid', 'reserved', 'disagree'])
+def test_node_state_classifies_prior_receipts_once_without_pid_probe(tmp_path, monkeypatch, case):
+    root, record, _ = accepted_interrupted_native(tmp_path, monkeypatch)
+    paths = (record/'runner-process.json', record/'native-process.json')
+    read = c.read
+    seen = []
+    def acquire(path, *args, **kwargs):
+        value = read(path, *args, **kwargs)
+        if path in paths:
+            seen.append(path)
+            if case == 'invalid':
+                return dict(value, boot_id='damaged')
+            if case == 'reserved':
+                return dict(value, pid=1, pgid=1, sid=1)
+            if case == 'disagree' and path == paths[1]:
+                return dict(value, boot_id='7fb57e39-2543-4933-9b0e-ae762114b1df')
+        return value
+
+    monkeypatch.setattr(c, 'read', acquire)
+    monkeypatch.setattr(runtime, 'process_identity', lambda *_: pytest.fail('foreign PID probed'))
+    assert runtime.node_state(root, 1) == ('interrupted' if case == 'previous' else 'unknown')
+    assert seen == list(paths)
 
 
 @pytest.mark.parametrize('after_wake', [False, True], ids=['original', 'execution-wake'])

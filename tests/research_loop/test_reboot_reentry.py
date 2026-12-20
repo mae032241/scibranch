@@ -30,7 +30,7 @@ def interrupted_instance(tmp_path, monkeypatch, *, formal_review=False, output_o
     if not final:job = c.build_job(root, 1, 'H', [])
     current = budget.clock_stamp()
     old = dict(at_unix=current['at_unix'] - (current['at_boottime'] + 20. if closed_clock else 10.),
-        at_boottime=100., boot_id='previous-host-boot')
+        at_boottime=100., boot_id='7fb57e39-2543-4933-9b0e-ae762114b1df')
     with monkeypatch.context() as clock:
         clock.setattr(budget, 'clock_stamp', lambda: dict(old))
         if final:

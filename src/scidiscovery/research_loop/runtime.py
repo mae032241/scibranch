@@ -221,24 +221,33 @@ def _bound_group_identity(identity, task_ref):
             or identity['pid'] != identity['pgid'] or identity['pid'] != identity['sid'])
 
 
+def _darwin_group_boot_valid(identity, current):
+    """A reserved group or corrupt receipt cannot prove a reboot."""
+    from uuid import UUID
+    if identity['pgid'] <= 1:
+        return False
+    original = identity['boot_id']
+    if original == current:
+        return True
+    try:
+        return str(UUID(original)) == original and str(UUID(current)) == current
+    except ValueError:
+        return False
+
+
 def _group_resolution(identity, task_ref):
     """Resolve an invalid or past owner before touching reusable numeric IDs."""
     if not _bound_group_identity(identity, task_ref):
         return 'cleanup_unknown'
     if sys.platform == 'darwin':
-        from uuid import UUID
-        if identity['pgid'] <= 1:
-            return 'cleanup_unknown'
         try:
             current = host_clock.boot_id()
-            original = identity['boot_id']
-            if original != current:
-                # A corrupt receipt must not become positive reboot evidence.
-                if str(UUID(original)) != original:
-                    return 'cleanup_unknown'
-                return 'observed_group_cleaned'
         except (OSError, ValueError):
             return 'cleanup_unknown'
+        if not _darwin_group_boot_valid(identity, current):
+            return 'cleanup_unknown'
+        if identity['boot_id'] != current:
+            return 'observed_group_cleaned'
     return None
 
 
@@ -287,7 +296,8 @@ def probe_owned_processes(receipts, binding, *, current_boot):
         return dict(status='unknown',reason='original_process_receipt_unavailable')
     observed={}
     for name,identity in receipts.items():
-        if not _bound_group_identity(identity,binding):
+        if (not _bound_group_identity(identity,binding)
+                or sys.platform == 'darwin' and not _darwin_group_boot_valid(identity, current_boot)):
             return dict(status='unknown',reason='original_process_identity_invalid')
         if identity['boot_id'] != current_boot:
             observed[name]='previous_boot';continue
@@ -416,34 +426,27 @@ def node_state(root, step):
         if intent.get('continuation_kind') in {'reentry','automatic_recovery'} and not any(
                 (record / name).exists() for name in ('runner-process.json','native-process.json')):
             return 'unstarted'  # Reuse this accepted identity and its exact recovery scope.
+        current_boot = host_clock.boot_id()
+        prior_boots = []
         for name in ('runner-process.json','native-process.json'):
             try:receipt=contracts.read(contracts.regular(record/name))
             except (OSError,ValueError,TypeError):continue
-            if process_live(receipt,binding):
+            if not _bound_group_identity(receipt, binding):
+                continue
+            if sys.platform == 'darwin' and not _darwin_group_boot_valid(receipt, current_boot):
+                continue
+            if receipt['boot_id'] != current_boot:
+                prior_boots.append(receipt['boot_id'])
+            elif process_live(receipt,binding):
                 return 'running'
-        if interrupted(record, binding):
+        # Only matching prior owners prove interruption. An outcome may
+        # have been published while we acquired the two original receipts.
+        if (len(prior_boots) == 2 and prior_boots[0] == prior_boots[1]
+                and not (record / 'native-outcome.json').exists()):
             return 'interrupted'
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return 'unknown'
-
-
-def interrupted(record, binding):
-    """A reboot ends these local writers; it says nothing about external calls."""
-    if (record / 'native-outcome.json').exists():
-        return False
-    current_boot = budget.clock_stamp()['boot_id']
-    try:
-        receipts = [contracts.read(contracts.regular(record / name))
-                    for name in ('runner-process.json', 'native-process.json')]
-        return all(receipt.get('task_ref') == binding
-                   and isinstance(receipt.get('boot_id'), str) and receipt['boot_id']
-                   and receipt['boot_id'] != current_boot
-                   and all(type(receipt.get(key)) is int and receipt[key] > 0
-                           for key in ('pid', 'start_ticks', 'pgid', 'sid', 'ppid'))
-                   for receipt in receipts) and receipts[0]['boot_id'] == receipts[1]['boot_id']
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
 
 
 from .instance_owner import effect as owner_effect

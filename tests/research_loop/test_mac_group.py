@@ -225,11 +225,11 @@ def test_hung_session_escalates_after_term_grace(monkeypatch, platform):
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin boot identity')
-@pytest.mark.parametrize('case', ['previous', 'unavailable', 'invalid', 'unbound', 'reserved'])
+@pytest.mark.parametrize('case', ['previous', 'unavailable', 'invalid', 'bad_current', 'unbound', 'reserved'])
 def test_boot_boundary_precedes_numeric_group_operations(monkeypatch, case):
     import uuid
 
-    current = str(uuid.uuid4())
+    current = 'invalid' if case == 'bad_current' else str(uuid.uuid4())
     identity = dict(pid=42, pgid=42, sid=42, ppid=1, start_ticks=2, task_ref='operation',
                     boot_id='invalid' if case == 'invalid' else str(uuid.uuid4()))
     if case == 'unbound':
@@ -246,6 +246,7 @@ def test_boot_boundary_precedes_numeric_group_operations(monkeypatch, case):
         pytest.fail('A foreign or unproven boot cannot authorize PID or group probes')
 
     monkeypatch.setattr(runtime.host_clock, 'boot_id', boot)
+    monkeypatch.setattr(runtime, 'process_identity', forbidden)
     monkeypatch.setattr(runtime, 'process_matches', forbidden)
     monkeypatch.setattr(runtime, '_observed_group_members', forbidden)
     monkeypatch.setattr(runtime.os, 'killpg', forbidden)
@@ -256,6 +257,9 @@ def test_boot_boundary_precedes_numeric_group_operations(monkeypatch, case):
     expected = 'observed_group_cleaned' if previous else 'cleanup_unknown'
     assert runtime.cleanup_owned_group(identity) == expected
     assert runtime.stop_bound_group(identity, 'operation') == expected
+    probe = runtime.probe_owned_processes({'owner': identity}, 'operation',
+        current_boot=None if case == 'unavailable' else current)
+    assert probe['status'] == ('stopped' if previous else 'unknown')
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin delivery recovery')
