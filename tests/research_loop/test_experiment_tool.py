@@ -240,22 +240,27 @@ def test_experiment_stdio_call_returns_the_bound_commands_terminal_receipt(tmp_p
     query = ['query', '--call-id', call_id]
 
     def reply_to_client():
-        calls = []
         deadline = time.monotonic() + 6
-        while len(calls) < 2 and time.monotonic() < deadline:
-            submit = directory / 'submit.json'
-            message = json.loads(submit.read_bytes()) if submit.exists() else {}
-            if message.get('submission_ref') == f'S{len(calls)+1:03d}':
-                arguments = message['arguments']
-                calls.append(arguments)
-                first = len(calls) == 1
-                handoff = dict(pending_handoff if first else {'action': 'consume_terminal'}, call_id=call_id)
-                response = dict(code=0, request=message, submission_ref=message['submission_ref'],
-                    result=dict(status='running' if first else 'collected', call_id=call_id, handoff=handoff))
-                bridge._publish(directory / 'response.json', bridge._encoded(response))
-            else:
+
+        def receive(name):
+            path = directory / name
+            while not path.exists():
+                if time.monotonic() >= deadline:
+                    pytest.fail(f'No client request in {name}')
                 time.sleep(0.01)
-        return calls
+            return json.loads(path.read_bytes())
+
+        submission = receive('submit.json')
+        pending = dict(status='running', call_id=call_id, handoff=dict(pending_handoff, call_id=call_id))
+        bridge._publish(directory / 'response.json', bridge._encoded(dict(
+            code=0, request=submission, submission_ref=submission['submission_ref'], result=pending)))
+
+        # An original-call query uses its own nonce and leaves the durable slot intact.
+        observation = receive('observation-request.json')
+        terminal = dict(status='collected', call_id=call_id, handoff=dict(action='consume_terminal', call_id=call_id))
+        bridge._publish(directory / 'observation-response.json', bridge._encoded(dict(
+            code=0, request=observation, nonce=observation['nonce'], result=terminal)))
+        return [submission['arguments'], observation['arguments']]
 
     requests = [
         request(1, 'initialize', protocolVersion='2025-06-18'),
@@ -266,14 +271,17 @@ def test_experiment_stdio_call_returns_the_bound_commands_terminal_receipt(tmp_p
     with ThreadPoolExecutor(max_workers=1) as executor:
         host = executor.submit(reply_to_client)
         completed = subprocess.run([sys.executable, '-m', 'scidiscovery.research_loop.experiment_tool',
-            '--launcher', str(launcher)], cwd=tmp_path, text=True, capture_output=True, check=True,
+            '--launcher', str(launcher), '--client-timeout-seconds', '6'],
+            cwd=tmp_path, text=True, capture_output=True, check=True,
             input=''.join(json.dumps(item) + '\n' for item in requests), timeout=8)
         assert host.result() == [argv, query]
+    assert json.loads((directory / 'submit.json').read_bytes()) == dict(submission_ref='S001', arguments=argv)
     replies = [json.loads(line) for line in completed.stdout.splitlines()]
     assert [reply['id'] for reply in replies] == [1, 2, 3, 4]
     assert replies[1]['result']['tools'][0]['name'] == 'exp'
     assert not replies[2]['result']['isError']
     receipt = json.loads(replies[2]['result']['content'][0]['text'])
+    assert receipt['original_submission_ref'] == 'S001'
     assert (receipt['status'], receipt['call_id'], receipt['handoff']['action']) == (
         'collected', call_id, 'consume_terminal')
     assert replies[3]['result']['isError']

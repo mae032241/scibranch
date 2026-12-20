@@ -11,18 +11,21 @@ permissions:
 
 jobs:
   test:
+    name: test (${{ matrix.os }}, ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
-        include:
+        os: [macos-latest, ubuntu-latest]
+        python-version: ["3.12", "3.10"]
+        full:
+          - ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        exclude:
           - os: macos-latest
-            python-version: "3.12"
-          - os: ubuntu-latest
             python-version: "3.10"
-          - os: ubuntu-latest
-            python-version: "3.12"
+          - full: false
+            python-version: "3.10"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -30,21 +33,25 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - name: System dependencies
-        if: runner.os == 'Linux'
+        if: matrix.full && runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y poppler-utils bubblewrap
       - name: Install packages
         run: |
           python -m pip install --upgrade pip 'setuptools>=68' wheel
           python -m pip install -e '.[test]'
-          python -m pip install -e plugins/tcad_artifact
           python -m pip install -e plugins/docker_execution -e plugins/harbor_execution
+      - name: Full suite dependencies
+        if: matrix.full
+        run: |
+          python -m pip install -e plugins/tcad_artifact
           python -m pip install -r skills/curve-analysis/requirements.txt -r skills/scientific-paper-evidence/requirements.txt
       - name: Check the offline core wheel in an isolated environment
+        if: matrix.full
         run: |
           python scripts/run_tests.py --config scripts/test_resources_ci.json --lane installed \
             --require-passes --output .test-evidence/ci-installed tests/installation/test_packaging.py
       - name: Source and process lifecycle tests
-        if: runner.os == 'Linux'
+        if: matrix.full && runner.os == 'Linux'
         run: python scripts/run_tests.py --config scripts/test_resources_ci.json --lane functional --per-file --output .test-evidence/ci-functional
       - name: Prepare uv-managed CPython for local execution tests
         if: runner.os == 'macOS'
@@ -55,8 +62,25 @@ jobs:
           interpreter="$(uv python find --managed-python --no-python-downloads --system --no-project cpython@3.12)"
           "$interpreter" -V
           echo "UV_PYTHON_INSTALL_DIR=$UV_PYTHON_INSTALL_DIR" >> "$GITHUB_ENV"
+      - name: Daily bridge and process checks
+        if: ${{ !matrix.full }}
+        run: |
+          unset SCIBRANCH_TEST_HOMEBREW_PYTHON
+          targets=(
+            tests/research_loop/test_git_bridge_cache.py::test_bridge_publish_syncs_only_durable_submission
+            tests/harbor_execution/test_runner.py::test_subreaper_refusal_retains_empty_streams_before_spawn
+            tests/harbor_execution/test_host_children.py::test_native_preparation_cannot_start_after_stop
+            tests/harbor_execution/test_host_children.py::test_host_prelaunch_stop_never_spawns
+            tests/harbor_execution/test_host_children.py::test_host_supervisor
+            tests/research_loop/test_experiment_tool.py::test_experiment_stdio_call_returns_the_bound_commands_terminal_receipt
+          )
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            targets+=(tests/research_loop/test_mac_local_command.py)
+          fi
+          python scripts/run_tests.py --config scripts/test_resources_ci.json --lane functional --per-file \
+            --require-passes --output .test-evidence/ci-daily "${targets[@]}"
       - name: macOS host and bridge regression tests
-        if: runner.os == 'macOS'
+        if: matrix.full && runner.os == 'macOS'
         run: |
           unset SCIBRANCH_TEST_HOMEBREW_PYTHON
           python scripts/run_tests.py --config scripts/test_resources_ci.json --lane functional --per-file \
@@ -136,6 +160,8 @@ jobs:
             tests/harbor_execution/test_docker_backend.py::test_vm_boot_and_clock_must_match_before_transfer \
             tests/harbor_execution/test_harbor_agent.py::test_split_vm_keeps_host_research_and_collection_clocks_distinct \
             tests/harbor_execution/test_host_children.py \
+            tests/harbor_execution/test_runner.py::test_subreaper_refusal_retains_empty_streams_before_spawn \
+            tests/research_loop/test_experiment_tool.py::test_experiment_stdio_call_returns_the_bound_commands_terminal_receipt \
             tests/research_loop/test_mac_codex_scope.py \
             tests/research_loop/test_atomic_record_files.py::test_durable_publication_flushes_media_and_propagates_io_error \
             tests/research_loop/test_mac_command.py \
