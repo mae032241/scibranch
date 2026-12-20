@@ -1,10 +1,13 @@
 """Exact pending-marker reconciliation with inert bytes and no child processes."""
 import copy
 import json
+from pathlib import Path
+import sys
 
 import pytest
 
 from cov_execution import delivery as cov_delivery
+from scidiscovery.research_loop.protocol import CURRENT
 
 
 @pytest.mark.parametrize('with_stat', [False, True])
@@ -63,6 +66,36 @@ def _snapshot(paths):
         result[path] = ((info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns),
             str(path.readlink()) if path.is_symlink() else path.read_bytes() if path.is_file() else None)
     return result
+
+
+@pytest.mark.parametrize('platform', ['darwin', 'linux'])
+def test_missing_namespace_preserves_pending_targets_and_operation(tmp_path, monkeypatch, platform):
+    request, runs, submission, artifact, marker = _scene(tmp_path)
+    pending = runs/'rootless-delivery-operation.json.rootless-pending'
+    pending.write_text(json.dumps(marker))
+    original = _snapshot(_paths(runs, submission, artifact))
+    python = Path(sys.executable)
+    request.update(stage=str(tmp_path), config=dict(python=str(python)), deadline_boottime=100.,
+        inputs=[dict(label='runtime-python', path=str(python.resolve()), invoked_path=str(python))])
+    adapter = str(Path(cov_delivery.__file__).resolve())
+    monkeypatch.setattr(sys, 'platform', platform)
+    def forbidden(*args):
+        pytest.fail('Missing Linux isolation must not start or invoke any delivery leaf')
+    monkeypatch.setattr(cov_delivery.os, 'execv', forbidden)
+    monkeypatch.setattr(cov_delivery, 'leaf', forbidden)
+    monkeypatch.setattr(cov_delivery.shutil, 'which', forbidden if platform == 'darwin' else lambda _: None)
+    with pytest.raises(ValueError, match='Execution scope requires current'):
+        cov_delivery.isolate(dict(request, phase='promote'), adapter)
+    request.update(scope=dict(handoff_protocol=CURRENT))
+    note = 'cov_linux_namespace_required' if platform == 'darwin' else 'cov_bwrap_unavailable'
+    with pytest.raises(ValueError, match=note):
+        cov_delivery.isolate(dict(request, phase='resolve'), adapter)
+    for phase, status in [('replay','unsupported'), ('audit','unclassified'), ('smoke','unknown'),
+                          ('promote','failed'), ('confirm','unknown')]:
+        reply = cov_delivery.isolate(dict(request, phase=phase), adapter)
+        assert reply == dict(status=status, note=note, operation_id=request['operation_id'],
+            artifact_ref=request['artifact_ref'], candidate_id=request['candidate_id'])
+    assert _snapshot(original) == original
 
 
 @pytest.mark.parametrize('pending', [False, True])

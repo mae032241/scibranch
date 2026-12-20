@@ -407,6 +407,8 @@ def _current_guard(request):
 
 def leaf(request):
     _current_guard(request)
+    if sys.platform != 'linux':
+        raise ValueError('Cov delivery leaf requires its Linux namespace')
     phase = request['phase']
     if phase == 'resolve':
         cfg = request['config']
@@ -508,9 +510,16 @@ def isolate(request, adapter):
         raise ValueError('Replay requires its original absolute deadline')
     if runtime is None or python.absolute() != Path(runtime['invoked_path']) or python.resolve() != Path(runtime['path']):
         raise ValueError('Frozen task interpreter changed')
-    bwrap = shutil.which('bwrap')
+    bwrap = shutil.which('bwrap') if sys.platform == 'linux' else None
     if bwrap is None:
-        raise ValueError('Delivery requires the qualified namespace launcher')
+        # No isolated leaf has started. Refusing this promotion is conclusive,
+        # but a failed confirmation says nothing about the prior submission.
+        note = 'cov_linux_namespace_required' if sys.platform != 'linux' else 'cov_bwrap_unavailable'
+        status = {'promote': 'failed', 'confirm': 'unknown', 'smoke': 'unknown',
+                  'audit': 'unclassified', 'replay': 'unsupported'}.get(request['phase'])
+        if status is None:
+            raise ValueError(note)
+        return _reply(request, status, note)
     args = [bwrap, '--unshare-user', '--unshare-pid', '--unshare-net', '--unshare-ipc', '--unshare-uts',
             '--die-with-parent', '--new-session', '--clearenv', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp']
     base = Path(runtime['path']).parent.parent
@@ -568,7 +577,9 @@ if __name__ == '__main__':
         import tempfile
         with tempfile.TemporaryFile(mode='w+',encoding='utf-8') as stream:
             json.dump(request,stream,allow_nan=False);stream.flush();stream.seek(0);os.dup2(stream.fileno(),0)
-            isolate(request, str(Path(sys.argv[2]).resolve()))
+            # Successful launch replaces this process. Only a pre-launch
+            # refusal returns a reply here.
+            print(json.dumps(isolate(request, str(Path(sys.argv[2]).resolve())), allow_nan=False))
     elif sys.argv[1:] == ['--leaf']:
         print(json.dumps(leaf(request), allow_nan=False))
     else:

@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 import time
@@ -85,8 +86,11 @@ class CovExecution(LocalExecution):
         if command_options is not None:
             raise e.CommandOptionsError('Selected executor does not support --experiment-dir or script arguments; read its public capabilities and use the declared invocation')
         channel=self.config.get('receipt_channel')
-        if self.config.get('worker_view_version')==1 and channel!='public_runner_main':
-            raise e.UnsupportedExecution('Retained receipt channel has no qualified scientific execution namespace')
+        if self.config.get('worker_view_version')==1:
+            if channel!='public_runner_main':
+                raise e.UnsupportedExecution('Retained receipt channel has no qualified scientific execution namespace')
+            if sys.platform != 'linux':
+                raise e.UnsupportedExecution('Managed Cov requires a qualified Linux execution namespace')
         if channel not in {'public_runner_main','backend_file'}:
             raise e.UnsupportedExecution('Cov execution needs an explicit independent receipt channel; preserved calls remain read-only')
         return cov._parent(self.config,parent,new)
@@ -163,6 +167,10 @@ class CovExecution(LocalExecution):
             completed = json.loads(e.read(directory / 'completed.json'))
             if cov.output_unavailable(completed):
                 return dict(status='unsupported',note='cov_output_unavailable',cleanup_confirmed=True)
+            # The delivery owner launches with PATH=os.defpath. A missing
+            # namespace must not consume an export or start a replay process.
+            if sys.platform != 'linux' or shutil.which('bwrap', path=os.defpath) is None:
+                return dict(status='unsupported', note='cov_replay_requires_linux_bwrap', cleanup_confirmed=True)
             runtime = accepted['replay_runtime']
             reference(runtime)
             if Path(runtime['invoked_path']).resolve() != Path(runtime['path']):
@@ -256,37 +264,58 @@ class CovExecution(LocalExecution):
                 completion='Timeout or failed leaf; bounded execution did not produce a verified result.')
         if (not isinstance(value, dict) or any(value.get(key) != request[key]
                 for key in ('operation_id', 'candidate_id', 'artifact_ref'))
-                or value.get('status') not in {'sample_replay_ok', 'dependency_error', 'inconclusive'}):
+                or value.get('status') not in {'sample_replay_ok', 'dependency_error', 'inconclusive', 'unsupported'}):
             return dict(status='unknown', note='invalid_sample_replay_result', cleanup_confirmed=True)
+        if value['status'] == 'unsupported':
+            return dict(status='unsupported', note=value['note'], cleanup_confirmed=True)
         return {key: value[key] for key in ('status', 'note', 'diagnostic', 'diagnostic_omitted_bytes', 'samples', 'stage')} | dict(
             cleanup_confirmed=True, diagnostic_originals=diagnostics)
 
     def completion(self,directory,accepted,returncode,cleanup,transport_complete, *, context=None):
         terminal=json.loads(e.read(directory/'terminal.json'))
-        if any(terminal.get(key)!=accepted.get(key) for key in ('call_id','scope','mechanism_binding')):
-            raise e.IntegrityError('Cov terminal differs from its original accepted call')
-        if (terminal.get('returncode')!=returncode or terminal.get('cleanup_confirmed') is not cleanup
+        if (type(terminal.get('returncode')) is not type(returncode) or terminal.get('returncode')!=returncode
+                or terminal.get('cleanup_confirmed') is not cleanup
                 or terminal.get('transport_complete') is not transport_complete):
             raise e.IntegrityError('Cov completion differs from its original terminal facts')
-        try:
-            rows=cov._rows(Path(self.config['runs_root'])/'results.jsonl')
-            cov_receipt.recover_pending(directory,accepted,terminal,rows)
-            result=cov._receipt(directory,accepted,rows,returncode,cleanup,transport_complete=transport_complete,
-                storage_root=self.records.storage_root(), policy=self.config.get('storage_policy'), context=context)
-        except (OSError,json.JSONDecodeError,cov._LedgerShapeError):
-            result=None
+        return self._completion(directory,accepted,terminal,context=context)
+
+    def _completion(self,directory,accepted,terminal,*,context):
+        if any(terminal.get(key)!=accepted.get(key) for key in ('call_id','scope','mechanism_binding')):
+            raise e.IntegrityError('Cov terminal differs from its original accepted call')
+        returncode=terminal.get('returncode')
+        # A stopped command can have a definitive failure before it ever
+        # produced a row. An unrelated damaged ledger cannot change that exit.
+        result=None
+        if (terminal.get('cleanup_confirmed') is True and terminal.get('transport_complete') is True
+                and type(returncode) is int and returncode in (0,1)):
+            try:
+                rows=cov._rows(Path(self.config['runs_root'])/'results.jsonl')
+                cov_receipt.recover_pending(directory,accepted,returncode,rows)
+                result=cov._receipt(directory,accepted,rows,terminal,
+                    storage_root=self.records.storage_root(), policy=self.config.get('storage_policy'), context=context)
+            except (OSError,cov._LedgerShapeError):
+                result=None
         if result is None:
-            result=super().completion(directory,accepted,returncode,cleanup,transport_complete,context=context)
             source=[accepted['script']]
             if 'code_version' in accepted:
                 root=e._code_version_binding(self.records.config,accepted)
                 if e._code_export_entry(root,accepted) is not None:source=[]
-            result.update(change_intent=accepted['change_intent'],
+            else:
+                cov._check(accepted['script'])
+            result=dict(call_id=accepted['call_id'],scope=accepted['scope'],parent=accepted['parent'],
+                candidate_id=None,run_id=None,model=None,status=e.local_process_status(terminal),
+                change_intent=accepted['change_intent'],
                 proofs=[e.proof(directory/name) for name in ('accepted.json','stdout.raw','stderr.raw','terminal.json')]
                     +source,
                 result=dict(status='unavailable',metrics=[],outputs=[],diagnostic='cov_receipt_unavailable'),
                 returncode=returncode,wall_seconds=terminal.get('wall_seconds'),
                 note='Original execution terminal retained; Cov output unavailable without an exact completed public receipt; no replay')
+            error=e.local_process_error(terminal)
+            if error is not None:result['public_error']=error
+            if 'timeout_seconds' in accepted:
+                result.update(timeout_seconds=accepted['timeout_seconds'],elapsed_seconds=terminal['wall_seconds'],
+                    terminal_reason=error['code'] if error is not None else 'execution_completed')
+        if 'mechanism_binding' in accepted:result['mechanism_binding']=accepted['mechanism_binding']
         return result
 
     def command(self,accepted):
@@ -308,7 +337,7 @@ class CovExecution(LocalExecution):
     @e.record_effect
     def result(self,call_id):
         directory=self.records.directory(call_id);accepted=self.records.accepted(call_id)
-        result=cov._completed(directory,verify_source='code_version' not in accepted,current=True)
+        result,_=cov._completion_facts(directory,accepted,verify_source='code_version' not in accepted,current=True)
         if result is None and (directory/'terminal.json').exists():
             with ExitStack() as writer:
                 try:writer.enter_context(self._execution_writer_lease(call_id))
@@ -317,13 +346,11 @@ class CovExecution(LocalExecution):
                         public_error=dict(code='completion_writer_busy',diagnostic='The original completion writer still owns this call; no second execution was submitted.'))
                 # The original writer or another recovery reader may have
                 # completed since our first read. Only its saved result wins.
-                result=cov._completed(directory,verify_source='code_version' not in accepted,current=True)
+                result,_=cov._completion_facts(directory,accepted,verify_source='code_version' not in accepted,current=True)
                 if result is None:
                     terminal=json.loads(e.read(directory/'terminal.json'))
-                    result=self.completion(directory,accepted,terminal.get('returncode'),
-                        terminal.get('cleanup_confirmed'),terminal.get('transport_complete'))
+                    result=self._completion(directory,accepted,terminal,context=None)
                     self.records.publish(call_id,'completed.json',result)
-                    result=cov._completed(directory,verify_source='code_version' not in accepted,current=True)
         return result if result is not None else dict(status='unknown',call_id=call_id,note='Original call has no completion',
             public_error=e.local_process_error(None))
 

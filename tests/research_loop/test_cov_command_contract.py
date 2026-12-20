@@ -282,3 +282,27 @@ def test_cov_optional_replay_input_failure_preserves_science_bindings_without_di
         on_process=forbidden)==dict(status='unsupported',note='exact_public_replay_inputs_unavailable',cleanup_confirmed=True)
     assert (case.record/'accepted.json').read_bytes()==saved
     assert not any((case.record/name).exists() for name in ('engineering-replay','receipt.json','process.json'))
+
+
+@pytest.mark.parametrize('platform', ['darwin', 'linux'])
+def test_cov_namespace_checks_preserve_retained_call_and_budget(tmp_path, monkeypatch, platform):
+    from scidiscovery.research_loop import host_clock, delivery
+    case = _fixed_cov_call(tmp_path, monkeypatch)
+    case.config.update(worker_view_version=1, receipt_channel='public_runner_main', parents=[])
+    case.accepted.update(replay_runtime={}, engineering_check=dict(deadline_boottime=110.))
+    (case.record/'accepted.json').write_bytes(e.encoded(case.accepted))
+    (case.record/'completed.json').write_bytes(e.encoded(dict(status='known_success')))
+    before = {path:path.read_bytes() for path in case.record.iterdir()}
+    monkeypatch.setattr(sys, 'platform', platform)
+    monkeypatch.setattr(host_clock, 'boottime', lambda:100.)
+    def forbidden(*args, **kwargs):
+        pytest.fail('Unavailable replay reached an execution boundary')
+    monkeypatch.setattr(delivery, '_call', forbidden)
+    monkeypatch.setattr(cov_experiments.shutil, 'which', forbidden if platform == 'darwin' else lambda *a,**kw:None)
+    if platform == 'darwin':
+        with pytest.raises(e.UnsupportedExecution, match='Linux execution namespace'):
+            case.adapter.validate_request(new=True)
+    outcome = cov_experiments.CovExecution.replay_check.__wrapped__(case.adapter, case.accepted['call_id'],
+        deadline_boottime=110., on_process=forbidden)
+    assert outcome == dict(status='unsupported', note='cov_replay_requires_linux_bwrap', cleanup_confirmed=True)
+    assert {path:path.read_bytes() for path in case.record.iterdir()} == before

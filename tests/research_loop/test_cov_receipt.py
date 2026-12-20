@@ -440,6 +440,56 @@ def test_cov_ambiguous_ledger_keeps_its_integrity_error(tmp_path,monkeypatch):
     assert not (case.record/'completed.json').exists()
 
 
+def test_cov_boolean_does_not_match_terminal_exit_zero(tmp_path,monkeypatch):
+    case = _fixed_cov_completion(tmp_path,monkeypatch)
+    with pytest.raises(experiments.IntegrityError, match='original terminal facts'):
+        case.adapter.completion(case.record,case.accepted,False,True,True)
+    assert not (case.record/'row.json').exists()
+
+
+def test_cov_terminal_recovery_reads_once_without_process_receipt(tmp_path, monkeypatch):
+    case = _fixed_cov_completion(tmp_path,monkeypatch,status='unknown')
+    (case.record/'process.json').unlink()
+    case.accepted['timeout_seconds']=4
+    (case.record/'accepted.json').write_bytes(experiments.encoded(case.accepted))
+    terminal=case.record/'terminal.json'
+    terminal.write_bytes(experiments.encoded(dict(json.loads(terminal.read_bytes()),
+        returncode=-15,deadline_reached=True,wall_seconds=4.1,transport_complete=False,timeout_seconds=4)))
+    reads=[]
+    original=Path.read_bytes
+    def counted(path):
+        if path in (terminal,case.record/'completed.json'):reads.append(path.name)
+        return original(path)
+    monkeypatch.setattr(Path,'read_bytes',counted)
+    result=case.adapter.result(case.accepted['call_id'])
+    assert reads==['terminal.json']
+    assert result==json.loads(original(case.record/'completed.json'))
+    assert result['status']=='known_failed' and result['returncode']==-15
+    assert result['terminal_reason']==result['public_error']['code']=='execution_time_limit'
+    assert result['timeout_seconds']==4 and result['elapsed_seconds']==4.1
+    assert result['candidate_id'] is result['model'] is None
+    assert cov_lineage._completed(case.record)==result
+
+
+@pytest.mark.parametrize('cleanup,expected', [(True, 'known_failed'), (False, 'unknown')])
+def test_cov_incomplete_transport_separates_exit_from_pending_receipt(tmp_path,monkeypatch,cleanup,expected):
+    case = _fixed_cov_completion(tmp_path,monkeypatch)
+    pending = case.record/'receipt.pending'
+    (case.record/'receipt.json').rename(pending)
+    terminal = json.loads((case.record/'terminal.json').read_bytes())
+    terminal.update(returncode=-15, cleanup_confirmed=cleanup, transport_complete=False)
+    (case.record/'terminal.json').write_bytes(experiments.encoded(terminal))
+    originals = {path:path.read_bytes() for path in (pending,case.record/'terminal.json',case.record/'accepted.json')}
+    monkeypatch.setattr(cov_lineage, '_rows', lambda *_:pytest.fail('Interrupted transport cannot accept a ledger row'))
+    result = case.adapter.result(case.accepted['call_id'])
+    assert result['status'] == expected
+    assert result['returncode'] == -15 and result['result']['status'] == 'unavailable'
+    assert result['public_error']['code'] == ('execution_nonzero_exit' if cleanup else 'execution_cleanup_unknown')
+    assert result['candidate_id'] is result['model'] is None
+    assert not (case.record/'receipt.json').exists()
+    assert all(path.read_bytes() == data for path,data in originals.items())
+
+
 @pytest.mark.parametrize('damage',['none','partial','foreign','ledger','cleanup','transport','returncode'])
 def test_cov_completion_recovers_only_same_stopped_pending_receipt(tmp_path,monkeypatch,damage):
     case=_fixed_cov_completion(tmp_path,monkeypatch)
@@ -481,7 +531,7 @@ def test_pending_recovery_preserves_existing_receipt(tmp_path,monkeypatch,matchi
     if not matching:value['call_id']='other-call'
     data=cov_receipt.encoded(value);pending.write_bytes(data)
     terminal=json.loads((case.record/'terminal.json').read_bytes())
-    cov_receipt.recover_pending(case.record,case.accepted,terminal,[case.row])
+    cov_receipt.recover_pending(case.record,case.accepted,terminal['returncode'],[case.row])
     assert final.read_bytes()==original
     if matching:assert not pending.exists()
     else:assert pending.read_bytes()==data
@@ -520,18 +570,10 @@ def test_cov_terminal_only_reconciliation_preserves_execution_without_candidate(
         validate_context(qualified,case.accepted,None)
 
 
-@pytest.mark.parametrize('returncode',[0,1])
-@pytest.mark.parametrize('ledger',['missing','invalid-json','invalid-row'])
-def test_cov_unavailable_context_survives_core_lineage_without_candidate(tmp_path,monkeypatch,returncode,ledger):
+def _observe_and_build(case,monkeypatch):
     from types import SimpleNamespace
     from cov_execution.experiments import validate_context
     from scidiscovery.research_loop import history, lineage, originals, protocol
-    case=_fixed_cov_completion(tmp_path,monkeypatch,status='unknown')
-    terminal=json.loads((case.record/'terminal.json').read_bytes());terminal['returncode']=returncode
-    (case.record/'terminal.json').write_bytes(experiments.encoded(terminal))
-    result=case.adapter.result(case.accepted['call_id'])
-    if ledger!='missing':
-        (case.root/'runs/results.jsonl').write_bytes(b'{invalid\n' if ledger=='invalid-json' else b'null\n')
     def archive(name):
         proof=experiments.proof(case.root/name)
         return dict(proof,path=name,snapshot=name,retention='archived')
@@ -543,22 +585,57 @@ def test_cov_unavailable_context_survives_core_lineage_without_candidate(tmp_pat
     job=dict(step=1,role='W',direct_refs=[])
     observation=cov_lineage.observe(dict(root=str(case.root),step=1,config=dict(
         runs='runs',calls='project/nodes',evaluation_key='fixture')))
-    assert observation['candidates']==[] and observation['coverage']['status']=='partial'
+    assert observation['coverage']['status']=='partial'
     assert all(set(proof)=={'path','size_bytes'} for proof in observation['contexts'][0]['proofs'])
     monkeypatch.setattr(experiments,'registration',lambda *_:(SimpleNamespace(context_validator=validate_context),None))
     contexts=lineage.contexts(case.root,job,observation['contexts'],archive)
-    context=contexts[0]
-    assert context['status']==('known_success' if returncode==0 else 'known_failed')
-    assert context['returncode']==returncode and context['result']==result['result']
-    assert context['candidate_id'] is context['run_id'] is context['model'] is None
     observation['contexts']=contexts
     monkeypatch.setattr(history,'read_observation',lambda *_:observation)
     monkeypatch.setattr(originals,'node',lambda *_:SimpleNamespace(origin_identity={},inherited=False))
     monkeypatch.setattr(originals,'identity_key',lambda *_:'exact-fixture-origin')
     sources=[(job,dict(summary='Native terminal only',limitations=[]),dict(observations=True,raw_ref={}),None)]
-    graph=lineage.build(case.root,2,sources=sources,search_state=dict(mechanisms={}))
+    def build():
+        return lineage.build(case.root,2,sources=sources,search_state=dict(mechanisms={}))
+    return observation,build
+
+
+@pytest.mark.parametrize('tail',[b'{"run_id":2,',b'{"run_id":2,"message":"\xe4\xb8',None])
+def test_cov_sealed_row_survives_later_ledger_damage(tmp_path,monkeypatch,tail):
+    case=_fixed_cov_completion(tmp_path,monkeypatch)
+    result=case.adapter.result(case.accepted['call_id'])
+    assert result['status']=='known_success' and result['candidate_id']=='run-1'
+    ledger=case.root/'runs/results.jsonl'
+    if tail is None:ledger.unlink()
+    else:
+        with ledger.open('ab') as stream:stream.write(tail)
+    observation,build=_observe_and_build(case,monkeypatch)
+    candidate,=observation['candidates']
+    assert candidate['id']=='run-1' and candidate['metric']==case.row['val_score']
+    assert candidate['evidence']==[str((case.record/'row.json').relative_to(case.root))]
+    graph=build()
+    assert graph['coverage']=='partial' and set(graph['candidates'])=={'run-1'}
+    assert graph['candidates']['run-1']['context']['call_id']==case.accepted['call_id']
+
+
+@pytest.mark.parametrize('returncode',[0,1])
+@pytest.mark.parametrize('ledger',['missing','invalid-json','invalid-row','truncated-utf8'])
+def test_cov_unavailable_context_survives_core_lineage_without_candidate(tmp_path,monkeypatch,returncode,ledger):
+    case=_fixed_cov_completion(tmp_path,monkeypatch,status='unknown')
+    terminal=json.loads((case.record/'terminal.json').read_bytes());terminal['returncode']=returncode
+    (case.record/'terminal.json').write_bytes(experiments.encoded(terminal))
+    if ledger!='missing':
+        data = {'invalid-json':b'{invalid\n','invalid-row':b'null\n','truncated-utf8':b'{"message":"\xe4\xb8'}[ledger]
+        (case.root/'runs/results.jsonl').write_bytes(data)
+    result=case.adapter.result(case.accepted['call_id'])
+    observation,build=_observe_and_build(case,monkeypatch)
+    assert observation['candidates']==[]
+    context=observation['contexts'][0]
+    assert context['status']==('known_success' if returncode==0 else 'known_failed')
+    assert context['returncode']==returncode and context['result']==result['result']
+    assert context['candidate_id'] is context['run_id'] is context['model'] is None
+    graph=build()
     assert graph['candidates']=={} and graph['relations']==[] and graph['coverage']=='partial'
     assert observation['contexts'][0]['result']['status']=='unavailable'
     unmarked=dict(context);unmarked.pop('result');observation['contexts']=[unmarked]
     with pytest.raises(ValueError,match='Context has no observed candidate'):
-        lineage.build(case.root,2,sources=sources,search_state=dict(mechanisms={}))
+        build()

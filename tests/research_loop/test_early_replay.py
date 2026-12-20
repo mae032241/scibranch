@@ -32,6 +32,7 @@ def _replay_isolate_argv(tmp_path,monkeypatch):
             invoked_path=str(python),label='runtime-python')],
         object_refs={'source.py':dict(path=str(source),size_bytes=source.stat().st_size)})
     calls=[]
+    monkeypatch.setattr(cov_delivery.sys,'platform','linux')
     monkeypatch.setattr(cov_delivery.shutil,'which',lambda name:'/argv-only/bwrap')
     monkeypatch.setattr(cov_delivery.os,'execv',lambda binary,argv:calls.append((binary,list(argv))))
     def forbidden(*args,**kwargs):pytest.fail('Replay isolate argv test reached a subprocess')

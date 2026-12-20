@@ -73,7 +73,10 @@ def _rows(path):
     if path.exists():
         from scidiscovery.research_loop import contracts as c
         with c.regular(path).open(encoding='utf-8') as stream:
-            rows=[json.loads(line) for line in stream if line.strip()]
+            try:
+                rows=[json.loads(line) for line in stream if line.strip()]
+            except (UnicodeDecodeError,json.JSONDecodeError) as error:
+                raise _LedgerShapeError('Public ledger has incomplete UTF-8 or JSON') from error
     if any(not isinstance(row,dict) or 'run_id' not in row for row in rows):
         raise _LedgerShapeError('Public ledger output requires run row objects')
     ids = [row['run_id'] for row in rows]
@@ -129,10 +132,19 @@ def output_unavailable(result):
 
 
 def _completed(directory, *, verify_assets=True, verify_source=True, current=False):
-    path = directory/'completed.json'
-    if not path.exists():return None
-    result = json.loads(_read(path))
+    if not (directory/'completed.json').exists():return None
     accepted = json.loads(_read(directory/'accepted.json'))
+    result,_ = _completion_facts(directory, accepted, verify_assets=verify_assets,
+        verify_source=verify_source, current=current)
+    return result
+
+
+def _completion_facts(directory, accepted, *, verify_assets=True, verify_source=True, current=False):
+    """Return the saved completion and its exact, verified public row together."""
+    path = directory/'completed.json'
+    if not path.exists():return None,None
+    result = json.loads(_read(path))
+    row = None
     controls={directory/name for name in ('accepted.json','stdout.raw','stderr.raw','receipt.json','row.json','terminal.json')}
     source=Path(accepted['script']['path'])
     temporary=None
@@ -149,10 +161,11 @@ def _completed(directory, *, verify_assets=True, verify_source=True, current=Fal
         if Path(proof['path']) in controls or (verify_assets
                 and (Path(proof['path']) != source or verify_source)):
             _check(proof)
-    if result['model'] is not None and verify_assets:_check(result['model'])
     if result.get('mechanism_binding')!=accepted.get('mechanism_binding'):
         raise IntegrityError('Completion changed accepted scientific mechanism')
-    if result['call_id'] != accepted['call_id'] or result['scope'] != accepted['scope'] or result['parent'] != accepted['parent'] or result['change_intent'] != accepted['change_intent']:
+    if (result['call_id'] != directory.name or result['call_id'] != accepted['call_id']
+            or result['scope'] != accepted['scope'] or result['parent'] != accepted['parent']
+            or result['change_intent'] != accepted['change_intent']):
         raise IntegrityError('Completion differs from accepted scientific context')
     if output_unavailable(result):
         terminal=json.loads(_read(directory/'terminal.json'))
@@ -199,8 +212,8 @@ def _completed(directory, *, verify_assets=True, verify_source=True, current=Fal
     elif result['status']!='unknown' or any(result[key] is not None for key in ('candidate_id','run_id','model')):
         raise IntegrityError('Unknown completion acquired an experiment identity')
     if current and output_unavailable(result):
-        return experiments.local_terminal_result(accepted,result,terminal)
-    return result
+        result=experiments.local_terminal_result(accepted,result,terminal)
+    return result,row
 
 
 def _calls(config):
@@ -249,34 +262,30 @@ def _receipt_row(directory,accepted):
     return value['row']
 
 
-def _receipt(directory, accepted, rows, returncode, cleanup, transport_complete=True, *, storage_root, policy, context):
-    if not transport_complete:return None
+def _receipt(directory, accepted, rows, terminal, *, storage_root, policy, context):
+    """The completion owner has accepted the same-call terminal and transport."""
     row=_receipt_row(directory,accepted)
     if not isinstance(row,dict) or type(row.get('run_id')) is not int or row.get('script') != accepted['source_script']:
         return None
     matches = [item for item in rows if item.get('run_id') == row['run_id']]
     if len(matches) != 1 or matches[0] != row:return None
-    if cleanup is not True or type(returncode) is not int or returncode not in (0,1) or row.get('ok') is not (returncode == 0):return None
-    terminal=json.loads(_read(directory/'terminal.json'))
-    if (terminal.get('returncode')!=returncode or type(terminal.get('returncode')) is not int
-            or terminal.get('cleanup_confirmed') is not True or terminal.get('transport_complete') is not True
-            or any(terminal.get(key)!=accepted.get(key) for key in ('call_id','scope','mechanism_binding'))):
-        return None
+    if row.get('ok') is not (terminal['returncode'] == 0):return None
     if (directory/'completed.json').exists():
         return _completed(directory,verify_source='code_version' not in accepted)
-    if 'code_version' not in accepted and any(
-            _proof(Path(accepted['script']['path']),context=context).get(key)!=value
-            for key,value in accepted['script'].items()):
-        raise IntegrityError('Executed source snapshot changed')
     if 'code_version' in accepted:
         from scidiscovery.research_loop import experiments
         frozen_config=dict(accepted['config_record'],execution_interface=accepted['interface'])
         root=experiments._code_version_binding(frozen_config,accepted)
         if experiments._code_export_entry(root,accepted) is None:
             raise IntegrityError('Executed code lost its accepted export binding')
-    elif any(_proof(Path(accepted['source_script']),context=context).get(key)!=value for key,value in
-            dict(path=accepted['prepared']['local_path'],size_bytes=accepted['prepared']['size_bytes']).items()):
-        raise IntegrityError('Executed source changed')
+    else:
+        snapshot=_proof(Path(accepted['script']['path']),context=context)
+        if any(snapshot.get(key)!=value for key,value in accepted['script'].items()):
+            raise IntegrityError('Executed source snapshot changed')
+        source=snapshot if accepted['source_script']==snapshot['path'] else _proof(Path(accepted['source_script']),context=context)
+        if (source['path']!=accepted['prepared']['local_path']
+                or source['size_bytes']!=accepted['prepared']['size_bytes']):
+            raise IntegrityError('Executed source changed')
     model = None
     if row['ok']:
         path = Path(row.get('model_path',''))
@@ -414,24 +423,24 @@ def observe(request):
         raise IntegrityError('Observer requires the original scientific task namespace')
     partial=False
     try:rows=_rows(root/config['runs']/'results.jsonl')
-    except (json.JSONDecodeError,_LedgerShapeError):
+    except _LedgerShapeError:
         rows=[];partial=True  # Invalid public output cannot erase retained contexts.
     known=set(request.get('known_candidates',[]))
+    known_contexts=set(request.get('known_contexts',[]))
+    ledger_ids={row['run_id'] for row in rows}
+    retained={}
     contexts=[];models={}
     from scidiscovery.research_loop import experiment_client
     directories = [directory for node in sorted((root/config['calls']).glob('*'))
         if node.name.isdecimal()
         for directory in sorted((experiment_client.record_directory(root, int(node.name)) / 'calls').glob('*'))]
     for directory in directories:
-        result = _completed(directory,verify_assets=False)
         accepted=json.loads(_read(directory/'accepted.json'))
-        if (result is not None and result['scope']['step']==request['step']
-                and result['call_id'] not in set(request.get('known_contexts',[]))):
-            result=_completed(directory)
+        include=accepted['scope']['step']==request['step'] and accepted['call_id'] not in known_contexts
+        result,row = _completion_facts(directory,accepted,verify_assets=include)
         if result is not None:
             result['proofs'].append(_proof(directory/'completed.json'))
         if result is None:
-            accepted=json.loads(_read(directory/'accepted.json'))
             result=dict(call_id=accepted['call_id'],scope=accepted['scope'],status='unknown',candidate_id=None,run_id=None,model=None,
                 parent=accepted['parent'],change_intent=accepted['change_intent'],proofs=[_proof(directory/'accepted.json')],note='Accepted original without exact completion')
         if result['status']=='unknown' and 'mechanism_binding' in accepted:result['mechanism_binding']=accepted['mechanism_binding']
@@ -445,8 +454,14 @@ def observe(request):
             result['source_code_version']=version
         if result['status']=='known_success' and result.get('model') is not None:
             models[result['candidate_id']]=dict(result['model'])
-        if result['scope']['step'] != request['step']:continue
-        if result and result['call_id'] not in set(request.get('known_contexts',[])):
+        if include:
+            # A later interrupted append can destroy the shared ledger. Only
+            # this sealed call's independently verified row can stand in for it.
+            if row is not None and row['run_id'] not in ledger_ids and result['candidate_id'] not in known:
+                if row['run_id'] in retained:
+                    raise IntegrityError('Retained public run identities are ambiguous')
+                retained[row['run_id']]=(row,str((directory/'row.json').relative_to(root)))
+                partial=True
             # _completed checks full private identities. The public observer
             # contract carries only original locators and sizes for core to archive.
             result['proofs']=[dict(path=str(Path(proof['path']).relative_to(root)),size_bytes=proof['size_bytes'])
@@ -456,11 +471,13 @@ def observe(request):
                     size_bytes=result['model']['size_bytes'])
             contexts.append(result)
     candidates=[]
-    for row in rows:
+    observations=[(row,str(Path(config['runs'])/'results.jsonl')) for row in rows]
+    observations.extend(retained.values())
+    for row,evidence in observations:
         cid=f'run-{row["run_id"]}'
         if cid in known:continue
         candidates.append(dict(id=cid,label=f'Public experiment {row["run_id"]}',implementation=None,evaluation_key=config['evaluation_key'],
-            metric=row.get('val_score'),direction='max',status='ok' if row.get('ok') is True else 'failed',evidence=[str(Path(config['runs'])/'results.jsonl')]))
+            metric=row.get('val_score'),direction='max',status='ok' if row.get('ok') is True else 'failed',evidence=[evidence]))
     bound={item['candidate_id'] for item in contexts if item['candidate_id']}
     partial=partial or any(row['id'] not in bound for row in candidates) or any(
         item['status']=='unknown' or output_unavailable(item) for item in contexts)

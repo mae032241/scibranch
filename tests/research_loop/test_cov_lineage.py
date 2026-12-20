@@ -175,6 +175,7 @@ def test_selected_delivery_objects_are_overlaid_readonly(tmp_path,monkeypatch):
     def capture(binary,args):
         argv.extend(args)
         raise CapturedExec()
+    monkeypatch.setattr(delivery.sys,'platform','linux')
     monkeypatch.setattr(delivery.shutil,'which',lambda name:'/qualified/bwrap' if name=='bwrap' else None)
     monkeypatch.setattr(delivery.os,'execv',capture)
     with pytest.raises(CapturedExec):delivery.isolate(request,str(Path(delivery.__file__).resolve()))

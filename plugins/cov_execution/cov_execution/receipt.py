@@ -96,13 +96,9 @@ def publish(path, data, *, pending=None):
     _publish_pending(pending,path)
 
 
-def recover_pending(directory, accepted, terminal, rows):
-    """Finish only this stopped call's complete legacy envelope; never run a command."""
+def recover_pending(directory, accepted, returncode, rows):
+    """Completion has established the stopped call and complete transport."""
     final=directory/'receipt.json';pending=directory/'receipt.pending'
-    if (any(terminal.get(key)!=accepted.get(key) for key in ('call_id','scope','mechanism_binding'))
-            or terminal.get('cleanup_confirmed') is not True or terminal.get('transport_complete') is not True
-            or type(terminal.get('returncode')) is not int or terminal['returncode'] not in (0,1)):
-        return
     try:
         original(pending,MAX_BYTES)
         data=pending.read_bytes()
@@ -115,7 +111,7 @@ def recover_pending(directory, accepted, terminal, rows):
     if (not isinstance(row,dict) or value!=envelope(accepted,row)
             or type(row.get('run_id')) is not int or row['run_id']<1
             or row.get('script')!=accepted['source_script']
-            or row.get('ok') is not (terminal['returncode']==0)
+            or row.get('ok') is not (returncode==0)
             or [item for item in rows if item.get('run_id')==row['run_id']]!=[row]):
         return
     if final.exists() or final.is_symlink():
