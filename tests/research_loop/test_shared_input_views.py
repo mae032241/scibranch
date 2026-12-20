@@ -803,16 +803,25 @@ def test_run_version_gate_keeps_formal_review_exception(version, formal_review):
             c.require_task_view_version(job)
 
 
-def test_input_plan_preserves_selection_without_mount_or_host_aliases(layout):
+@pytest.mark.parametrize('parent', [False, True])
+def test_input_plan_preserves_selection_without_mount_or_host_aliases(layout, parent):
     root, work, source, alias, canonical = layout
     job = history_job(root)
-    job['direct_refs'] = [dict(path='inputs/parents/001/conclusion.json', source=str(source))]
-    facts = views.load_source_facts(root, job, work)
+    logical = 'inputs/parents/001/conclusion.json' if parent else 'inputs/original.txt'
+    if parent and sys.platform == 'darwin':
+        # Model the task owner's accepted display. The plan must use its
+        # selected path even when the input row names another hard link.
+        base = views.load_source_facts(root, job, work)
+        job = dict(job, direct_refs=[dict(path=logical, source=str(alias))])
+        facts = dict(base, job=job, material_paths={logical: source})
+    else:
+        job['direct_refs' if parent else 'global_materials'] = [dict(path=logical, source=str(source))]
+        facts = views.load_source_facts(root, job, work)
     before = set(root.rglob('*'))
     plan = views.input_plan_from_facts(facts, code_mounts=[])
     assert set(root.rglob('*')) == before
     assert [(row.destination.relative_to(work).as_posix(), row.kind) for row in plan] == [
-        ('inputs/history', 'history_prefix'), ('inputs/parents/001/conclusion.json', 'material')]
+        ('inputs/history', 'history_prefix'), (logical, 'material')]
     assert plan[1].source == source
     assert not {alias, canonical, source.parent}.intersection(row.source for row in plan)
     mounted = views.load_mount_facts(root, job, work, source_facts=facts, private=True)
