@@ -442,7 +442,7 @@ def _toml(value):
 def render_configuration(template, bindings, *, max_seconds, model_name,
                          closeout_seconds=None, wall_deadline=None, available_seconds=None,
                          native_research_deadline=None, native_collection_deadline=None,
-                         workspace_projection=None):
+                         workspace_projection=None, container_boot_id=None):
     """Render explicit host-only bindings into an ordinary user-owned TOML."""
     if not isinstance(template, str) or len(template.encode("utf-8")) > MAX_STATUS_BYTES:
         raise ValueError("configuration template exceeds its read bound")
@@ -482,14 +482,18 @@ def render_configuration(template, bindings, *, max_seconds, model_name,
     if (isinstance(container_root, str)
             and PurePosixPath(container_root).is_relative_to("/app")):
         raise ValueError("container_root must be an exact trial scratch directory outside /app")
-    # A newly rendered local, same-boot profile uses same-turn waiting. A
-    # remote Docker boot retains its existing epoch/async default; explicit
-    # user selections and loaded legacy configuration bytes remain intact.
-    if (wall_deadline is not None and native_research_deadline is None
-            and provider.get("same_turn_wait") is True):
+    # A translated VM cutoff cannot establish a shared clock for same-turn waiting.
+    if "container_boot_id" in provider:
+        raise ValueError("the original template must leave container_boot_id to this run")
+    if container_boot_id is not None:
+        if native_research_deadline is None or container_boot_id == native_research_deadline["boot_id"]:
+            raise ValueError("container_boot_id requires a distinct host research clock")
+        provider["container_boot_id"] = container_boot_id
+    same_turn = wall_deadline is None or (native_research_deadline is not None and container_boot_id is None)
+    if not same_turn and provider.get("same_turn_wait") is True:
         raise ValueError("same_turn_wait requires the original same-boot research cutoff; "
             "select same_turn_wait = false for this remote Docker runtime")
-    provider.setdefault("same_turn_wait", wall_deadline is None or native_research_deadline is not None)
+    provider.setdefault("same_turn_wait", same_turn)
     if native_research_deadline is not None:
         if native_research_deadline != wall_deadline:
             raise ValueError("native research cutoff must be the exact host wall_deadline")
@@ -1086,19 +1090,18 @@ class SciDiscoveryHarborAgent(BaseAgent):
         completed = False
         async def active():
             nonlocal completed
-            native_research_deadline = None
+            container_boot_id = None
             if research_deadline is not None:
                 # This read-only preflight belongs to the same total trial
                 # budget. Docker contexts may point at a different Linux boot;
                 # never interpret a host BOOTTIME cutoff on that remote clock.
-                try:
-                    native_boot = await _command([*self.binding["docker_argv"], "exec", "--user", self.binding["user"],
-                        self.binding["container_id"], "/bin/sh", "-c", "cat /proc/sys/kernel/random/boot_id"],
-                        timeout=transport_timeout(15))
-                except (RuntimeError, TimeoutError, asyncio.TimeoutError):
-                    native_boot = ""
-                if native_boot.strip() == research_deadline["boot_id"]:
-                    native_research_deadline = research_deadline
+                native_boot = await _command([*self.binding["docker_argv"], "exec", "--user", self.binding["user"],
+                    self.binding["container_id"], "/bin/sh", "-c", "cat /proc/sys/kernel/random/boot_id"],
+                    timeout=transport_timeout(15))
+                if len(native_boot.split()) != 1:
+                    raise ValueError("original Linux container boot identity unavailable")
+                if native_boot.strip() != research_deadline["boot_id"]:
+                    container_boot_id = native_boot.strip()
             for original, name in self.shape["public_files"]:
                 await asyncio.wait_for(environment.download_file(original, public / name),
                     transport_timeout(120, total_only=True))
@@ -1127,10 +1130,10 @@ class SciDiscoveryHarborAgent(BaseAgent):
                 max_seconds=self.max_seconds, model_name=self.model_name,
                 closeout_seconds=self.closeout_seconds, wall_deadline=research_deadline,
                 available_seconds=None if started_boot is None else self._total_cutoff-boottime(),
-                native_research_deadline=native_research_deadline,
-                native_collection_deadline=(dict(boot_id=native_research_deadline["boot_id"],
+                native_research_deadline=research_deadline, container_boot_id=container_boot_id,
+                native_collection_deadline=(dict(boot_id=research_deadline["boot_id"],
                     at_boottime=self._transport_cutoff - EXPORT_SECONDS - WORKER_STOP_SECONDS)
-                    if native_research_deadline is not None else None),
+                    if research_deadline is not None else None),
                 workspace_projection=self.shape.get("workspace_projection"))
             provider = parsed["executor"]["config"].get("configuration", {})
             if (provider.get("python_argv", [CONTAINER_PYTHON, "-B", "-u"]) != self.shape["argv"]

@@ -123,16 +123,21 @@ still requires same-call collection and original-output verification before
 
 Newly rendered host-entry configurations default to same-turn waiting when no
 boot-bound cutoff is needed, or the original container shares the host's verified
-boot. A finite host research cutoff with an unverified native boot uses the
-epoch/async path and rejects an explicit same-turn request. For a verified
-same-boot research cutoff, the host also binds
+boot. For a new trial reserving closeout time, the host requires a readable
+Linux container boot identity before preparing the instance. It binds
 `research_deadline = {boot_id, at_boottime}` to that exact original BOOTTIME
 deadline and `collection_deadline` to an earlier cutoff than host-runner exit,
 leaving time to return the receipt and export state.
 Experiment execution and collection thus have separate BOOTTIME limits that
 survive UTC clock changes. Completed authorized outputs can be collected in the
 remaining closeout window, under `collection_seconds` and `collection_deadline`.
-Legacy and remote profiles retain their original `deadline_epoch` path. The
+When Docker runs in a different VM, the host freezes its separate
+`container_boot_id` and requires asynchronous execution. Each dispatch samples
+Linux uptime and translates only the remaining host research allowance to
+that VM's BOOTTIME. A changed VM boot prevents launch. A changed host boot
+prevents dispatch and new collection. Sampling charges response latency to
+the call. Subsequent VM suspension or drift can still separate the clocks.
+Legacy epoch-only profiles retain their original `deadline_epoch` path. The
 task-bound Worker tool also waits on verified queryable originals during its
 bounded segment on those profiles. If the call is still pending, it returns
 the original receipt and any authorised host-wake handoff.

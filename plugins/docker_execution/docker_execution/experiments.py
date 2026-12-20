@@ -31,9 +31,15 @@ from .runner import validate_review_probe_candidate
 _RESULT_DECLARATION_BYTES = e.MAX_BYTES
 _TERMINAL = frozenset({"succeeded", "failed", "cancelled"})
 _STATES = _TERMINAL | {"submitted", "running", "cancelling", "unknown"}
+
+
+class CollectionBootChanged(TimeoutError):
+    """The accepted collection deadline cannot be compared on this host boot."""
+
+
 _BACKEND_FIELDS = ("container_id", "docker_argv", "python_argv", "container_root", "max_seconds",
     "deadline_epoch", "environment", "user", "max_log_bytes", "runner_mode", "research_deadline", "collection_deadline",
-    "workspace_projection")
+    "workspace_projection", "container_boot_id")
 
 
 @dataclass(frozen=True)
@@ -78,7 +84,8 @@ class DockerExecution:
         # Preserve the existing exact symbolic-call target bytes: the optional
         # new mode is bound only when it was explicitly configured.
         self._target = {key: self.config.get(key) for key in _BACKEND_FIELDS
-                        if key not in {"runner_mode", "research_deadline", "collection_deadline", "workspace_projection"}
+                        if key not in {"runner_mode", "research_deadline", "collection_deadline",
+                                       "workspace_projection", "container_boot_id"}
                         or key in self.config}
         self.backend = backend if backend is not None else self._make_backend(
             {key: self.config[key] for key in _BACKEND_FIELDS if key in self.config})
@@ -342,12 +349,19 @@ class DockerExecution:
         return self._retain_native(facts, value)
 
     @staticmethod
-    def _timeout_feedback(native):
-        if native.get("reason") != "timeout":
+    def _terminal_feedback(native):
+        reason = native.get("reason")
+        if reason == "probe_sigsys":
+            code = "probe_sigsys"
+            diagnostic = ("The protected probe received SIGSYS. Check the native Linux syscall ABI and "
+                "seccomp support, especially for emulated amd64. No unprotected retry was attempted.")
+        elif reason == "timeout":
+            code = "execution_time_limit"
+            diagnostic = "The original experiment reached its execution deadline. Available outputs remain retained; query or collect this same call without relaunching it."
+        else:
             return {}
-        return dict(public_error=dict(code="execution_time_limit",
-            diagnostic="The original experiment reached its execution deadline. Available outputs remain retained; query or collect this same call without relaunching it.",
-            terminal_observed=True, terminal_reason="timeout", returncode=native.get("returncode"),
+        return dict(public_error=dict(code=code, diagnostic=diagnostic,
+            terminal_observed=True, terminal_reason=reason, returncode=native.get("returncode"),
             cleanup_confirmed=native.get("cleanup_confirmed") is True,
             elapsed_seconds=native.get("elapsed_seconds")))
 
@@ -401,13 +415,12 @@ class DockerExecution:
                 raise e.UnsupportedExecution("No exact accepted dispatch lease; submission is not permitted")
             code_root, entry = self._code(accepted)
             seconds = min(self.config["max_seconds"], accepted.get("timeout_seconds", float("inf")))
-            host_cutoff = accepted.get("execution_research_deadline") if "timeout_seconds" in accepted else None
+            bound_dispatch = "timeout_seconds" in accepted or "container_boot_id" in self.config
+            host_cutoff = accepted.get("execution_research_deadline") if bound_dispatch else None
             if host_cutoff is not None:
                 if host_clock.boot_id() != host_cutoff["boot_id"]:
                     raise e.UnsupportedExecution("Original research cutoff belongs to another host boot")
-                # This is the host's already accepted budget fact, even when
-                # Docker uses another boot. Send only its remaining duration
-                # through the epoch fallback, never that foreign BOOTTIME.
+                # Legacy epoch-only profiles still need the remaining duration.
                 seconds = min(seconds, max(0., host_cutoff["at_boottime"] - host_clock.boottime()))
             deadline = min(time.time() + seconds, self.config.get("deadline_epoch") or float("inf"))
             # This durable original precedes the first possibly uncertain Docker
@@ -415,7 +428,7 @@ class DockerExecution:
             intent = dict(call_id=submission.name, scope=accepted["scope"], prepared=accepted["prepared"],
                 target=self._target, deadline_epoch=deadline)
             research = self.config.get("research_deadline")
-            if "timeout_seconds" in accepted and research is not None:
+            if research is not None and bound_dispatch:
                 if host_clock.boot_id() != research["boot_id"]:
                     raise e.UnsupportedExecution("Original research cutoff belongs to another host boot")
                 cutoff = min(host_clock.boottime() + seconds, research["at_boottime"])
@@ -460,7 +473,7 @@ class DockerExecution:
             result["terminal_reason"] = native.get("reason")
             if "elapsed_seconds" in native:
                 result["elapsed_seconds"] = native["elapsed_seconds"]
-            result.update(self._timeout_feedback(native))
+            result.update(self._terminal_feedback(native))
         if native["state"] == "unknown":
             result["public_error"] = dict(code="native_terminal_missing",
                 diagnostic="The original container call has no confirmed native terminal returncode and descendant-cleanup receipt. "
@@ -508,7 +521,7 @@ class DockerExecution:
         if deadline is None:
             return time.time, self.config.get("deadline_epoch")
         if host_clock.boot_id() != deadline["boot_id"]:
-            raise TimeoutError("Original trial collection clock belongs to another boot")
+            raise CollectionBootChanged("Original trial collection clock belongs to another boot")
         return host_clock.boottime, deadline["at_boottime"]
 
     @staticmethod
@@ -662,7 +675,7 @@ class DockerExecution:
             completed["terminal_reason"] = native["reason"]
         if "elapsed_seconds" in native:
             completed["elapsed_seconds"] = native["elapsed_seconds"]
-        completed.update(self._timeout_feedback(native))
+        completed.update(self._terminal_feedback(native))
         if result.get("status") in {"missing", "invalid", "unavailable"} or result.get("diagnostics"):
             completed["note"] += " Correct the result declaration or unavailable artifacts in a new experiment; retained result diagnostics identify the affected fields. Available observations remain retained."
         truncated = native.get("log_truncated")
@@ -742,7 +755,12 @@ class DockerExecution:
                         code, note = "collection_storage_limit", "Output collection reached the frozen storage limit; preserve the known native outcome and request an explicit retention limit change before retrying this call's collection."
                     else:
                         code, note = "collection_transport_unavailable", "Output transfer is unavailable; preserve the known native outcome and retry collection for this exact call when transport is available."
-                    cause = e._diagnostic(error, "Task-container output collection failed", config=self.config, detail=True)
+                    if isinstance(error, CollectionBootChanged):
+                        note = "Keep the original terminal receipt. The host clock changed before collection."
+                        cause = e._diagnostic(error, "Original trial collection clock belongs to another boot",
+                                              config=self.config, detail=False)
+                    else:
+                        cause = e._diagnostic(error, "Task-container output collection failed", config=self.config, detail=True)
                     public_error = dict(code=type(error).__name__, diagnostic=cause,
                         returncode=native.get("returncode"), terminal_observed=True,
                         cleanup="observed_group_cleaned")

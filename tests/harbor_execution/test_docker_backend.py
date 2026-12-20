@@ -131,6 +131,46 @@ def test_launch_keeps_earliest_original_dispatch_host_and_research_cutoffs(
         assert "deadline_centiseconds=" + str(int(request["deadline_epoch"] * 100)) in settings
 
 
+@pytest.mark.parametrize("runner_mode", ["python", "shell"])
+def test_vm_cutoff_charges_clock_transport_and_uses_only_container_boot(tmp_path, monkeypatch, runner_mode):
+    monkeypatch.setattr(host_clock, "boot_id", lambda: "host")
+    times = iter([100., 100.25, 101.])
+    monkeypatch.setattr(host_clock, "boottime", lambda: next(times))
+    transport = FakeTransport([{"Id": CONTAINER, "State": {"Running": True}},
+        (0, b"vm\n500.50 998.72\n", b""), {"created": True},
+        (0, b"", b""), (0, b"", b""), _state()])
+    monkeypatch.setattr(module, "run_bounded", transport)
+    backend = module.DockerBackend(_config(runner_mode=runner_mode, container_boot_id="vm",
+        research_deadline=dict(boot_id="host", at_boottime=102.),
+        collection_deadline=dict(boot_id="host", at_boottime=150.)))
+    backend.launch("call-1", tmp_path, "entry.py", [], deadline_epoch=1.,
+        execution_deadline=dict(boot_id="host", at_boottime=103.))
+    probe, options = transport.commands[1]
+    assert probe[-4:] == [CONTAINER, "cat", "/proc/sys/kernel/random/boot_id", "/proc/uptime"]
+    assert options["timeout"] == 1.75
+    prepare = transport.commands[2][0]
+    request = next(json.loads(part) for part in prepare if part.startswith('{"call_id":'))
+    assert request["execution_deadline"] == dict(boot_id="vm", at_boottime=501.5)
+    if runner_mode == "shell":
+        assert prepare[-1] == "vm"
+        assert "execution_deadline_centiseconds=50150" in prepare[-2]
+
+
+@pytest.mark.parametrize("sample,reason", [(b"rebooted\n80.00 4.20", "boot changed"),
+    (b"vm\nnan 4.20", "Invalid container boot clock")])
+def test_vm_boot_and_clock_must_match_before_transfer(tmp_path, monkeypatch, sample, reason):
+    monkeypatch.setattr(host_clock, "boot_id", lambda: "host")
+    monkeypatch.setattr(host_clock, "boottime", lambda: 100.)
+    transport = FakeTransport([{"Id": CONTAINER, "State": {"Running": True}}, (0, sample, b"")])
+    monkeypatch.setattr(module, "run_bounded", transport)
+    backend = module.DockerBackend(_config(container_boot_id="vm",
+        research_deadline=dict(boot_id="host", at_boottime=120.),
+        collection_deadline=dict(boot_id="host", at_boottime=150.)))
+    with pytest.raises(module.BackendError, match=reason):
+        backend.launch("call-1", tmp_path, "entry.py", [], deadline_epoch=time.time() + 30)
+    assert len(transport.commands) == 2
+
+
 def test_duplicate_transfer_claim_never_copies_or_launches_again(tmp_path, monkeypatch):
     transport = FakeTransport([{"Id": CONTAINER, "State": {"Running": True}}, {"created": False},
                                {"Id": CONTAINER, "State": {"Running": True}}, {"runner_present": True}, _state()])

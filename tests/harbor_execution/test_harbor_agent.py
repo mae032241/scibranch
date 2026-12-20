@@ -346,6 +346,32 @@ def test_render_binds_exact_supported_research_clock_and_preserves_total_deadlin
     assert explicit['executor']['config']['configuration']['collection_deadline'] == total
 
 
+def test_split_vm_keeps_host_research_and_collection_clocks_distinct(entry, monkeypatch, tmp_path):
+    agent, environment, events = _fake_agent(entry, monkeypatch, tmp_path)
+    agent.max_seconds = 5400
+    agent.closeout_seconds = 600
+    agent.config_template_text = TEMPLATE.read_text().replace('max_seconds = 1800', 'max_seconds = 5400')
+    monkeypatch.setattr(entry, 'boot_id', lambda: 'host')
+    monkeypatch.setattr(entry, 'boottime', lambda: 1000.)
+
+    async def command(argv, **kwargs):
+        if argv[:2] == ['docker', 'exec']:
+            return 'vm\n'
+        assert 'config-check' in argv
+        raise RuntimeError('stop before preparation')
+
+    monkeypatch.setattr(entry, '_command', command)
+    with pytest.raises(RuntimeError, match='stop before preparation'):
+        asyncio.run(agent.run('objective', environment, types.SimpleNamespace()))
+    parsed = tomllib.loads((agent.private_root / 'research.toml').read_text())
+    provider = parsed['executor']['config']['configuration']
+    assert provider['container_boot_id'] == 'vm' and provider['same_turn_wait'] is False
+    assert provider['research_deadline'] == dict(boot_id='host', at_boottime=5800.)
+    assert provider['collection_deadline'] == dict(boot_id='host',
+        at_boottime=6400. - entry.CLEANUP_SECONDS - entry.EXPORT_SECONDS - entry.WORKER_STOP_SECONDS)
+    assert events == ['container-stopped']
+
+
 def test_render_rejects_reservation_that_cannot_fit_delivery_and_export(entry):
     deadline = dict(boot_id='same-boot', at_boottime=5800.)
     with pytest.raises(ValueError, match='cannot fit'):

@@ -48,3 +48,13 @@ Both lists are required and may be empty. Each call creates `./project` under it
 When both run limits are omitted, new research uses `max(1, floor(min(initial research seconds / 8, 900)))` seconds by default; unlimited research uses 900 seconds. The separate `max_seconds` hard cap is the initial research allowance, or 86400 seconds for unlimited research. Set `default_timeout_seconds` and `max_seconds` explicitly to override them. With unlimited research and no explicit cap, the automatic cap is at least the explicit default. An explicit `max_seconds` alone preserves its historical default and cap.
 
 Use `--timeout-seconds N` for a longer or shorter per-call limit, within the hard cap and remaining research deadline. For an interrupted submission, query or collect the original call by its ID, or use `exp resume --submission-ref <ref>` if only the submission reference is available. The [managed execution contract](../../docs/RESEARCH_LOOP_CONTRACTS.md) describes these commands and their receipts.
+
+For a separate Linux VM, bind `container_boot_id` to the original container's
+`/proc/sys/kernel/random/boot_id`, set `same_turn_wait = false` and specify
+`research_deadline` and `collection_deadline` as host `{boot_id, at_boottime}`
+values. The runner receives its own boot ID and Linux uptime plus the host
+allowance remaining after sampling. Independent suspension or drift can
+separate these clocks after dispatch. Collection uses the original host
+clock. A protected Python probe terminated by SIGSYS reports `probe_sigsys`.
+Check syscall and seccomp support on the original runtime, particularly
+for translated amd64 images. The runner never retries without protection.

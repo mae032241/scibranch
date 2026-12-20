@@ -13,7 +13,7 @@ _FIELDS = frozenset({"container_id", "docker_argv", "python_argv", "container_ro
     "max_seconds", "default_timeout_seconds", "deadline_epoch", "environment", "user", "max_log_bytes",
     "max_file_bytes", "max_total_bytes", "max_output_files", "max_result_bytes",
     "collection_seconds", "runner_mode", "same_turn_wait", "research_deadline", "collection_deadline",
-    "workspace_projection"})
+    "workspace_projection", "container_boot_id"})
 _DEFAULTS = dict(docker_argv=["docker"], python_argv=["/usr/local/bin/python", "-B", "-u"],
     max_seconds=60, max_log_bytes=None, max_file_bytes=None,
     max_total_bytes=None, max_output_files=128, max_result_bytes=None,
@@ -48,6 +48,14 @@ def validate(configuration, *, host=False):
         research, total = value["research_deadline"], value["collection_deadline"]
         if research["boot_id"] != total["boot_id"] or research["at_boottime"] > total["at_boottime"]:
             raise ValueError("research and collection deadlines require the same original boot and ordered cutoffs")
+    if "container_boot_id" in value:
+        boot = value["container_boot_id"]
+        if (not isinstance(boot, str) or not boot or boot.split() != [boot]
+                or "research_deadline" not in value or "collection_deadline" not in value
+                or boot == value["research_deadline"]["boot_id"]
+                or value.get("same_turn_wait")):
+            raise ValueError("container_boot_id requires research_deadline and collection_deadline "
+                             "on a distinct host boot and asynchronous execution")
     if value.get("runner_mode", "python") not in {"python", "shell"}:
         raise ValueError("runner_mode must be python or shell")
     if not isinstance(value.get("container_id"), str) or not re.fullmatch(r"[0-9a-f]{64}", value["container_id"]):

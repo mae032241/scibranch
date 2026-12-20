@@ -241,6 +241,45 @@ def test_boot_bound_requested_timeout_starts_at_dispatch_and_survives_reconcilia
     assert len(backend.launches) == 1
 
 
+@pytest.mark.parametrize("remaining", ["research_deadline", "collection_deadline"])
+def test_vm_requires_both_host_cutoffs_without_changing_legacy_bindings(remaining):
+    from docker_execution.config import validate
+    legacy = dict(container_id=CONTAINER, container_root="/tmp/scid-trial",
+        **{remaining: dict(boot_id="host", at_boottime=120.)})
+    assert "container_boot_id" not in validate(legacy)
+    with pytest.raises(ValueError, match="research_deadline and collection_deadline"):
+        validate(dict(legacy, container_boot_id="vm"))
+
+
+@pytest.mark.parametrize("executor", ["harbor_execution:experiment", "docker_execution:experiment"])
+def test_vm_dispatch_preserves_host_deadline_and_reboot_blocks_only_new_collection(
+        tmp_path, registered, monkeypatch, executor):
+    boot = host_clock.boot_id()
+    now = host_clock.boottime()
+    cutoff = dict(boot_id=boot, at_boottime=now + 2)
+    _, adapter, backend, prepared, accepted = case(tmp_path, registered, dict(
+        container_boot_id="vm", research_deadline=cutoff,
+        collection_deadline=dict(boot_id=boot, at_boottime=now + 40)), executor=executor)
+    dispatch(adapter, prepared, accepted)
+    assert backend.execution_deadlines == [cutoff]
+    assert adapter._target["container_boot_id"] == "vm"
+    backend.terminal(prepared.name)
+    monkeypatch.setattr(host_clock, "boot_id", lambda: "new-host")
+    result = adapter.result(prepared.name)
+    assert result["native_state"] == "succeeded"
+    assert "another boot" in result["public_error"]["diagnostic"]
+    assert adapter.submit(prepared) == (prepared.name, "succeeded")
+    assert len(backend.launches) == 1 and not backend.reads
+
+
+def test_protected_probe_signal_preserves_known_failure_and_cleanup():
+    feedback = HarborExecution._terminal_feedback(dict(reason="probe_sigsys", returncode=-31,
+        cleanup_confirmed=True))["public_error"]
+    assert feedback["returncode"] == -31 and feedback["cleanup_confirmed"] is True
+    assert "SIGSYS" in feedback["diagnostic"]
+    assert not HarborExecution._terminal_feedback(dict(reason="exited", returncode=-31))
+
+
 def test_real_cli_run_accepts_harbor_timeout_without_local_directory_option(
         tmp_path, registered, monkeypatch, capsys):
     config, adapter, backend, prepared, accepted = case(tmp_path, registered, dict(max_seconds=30))

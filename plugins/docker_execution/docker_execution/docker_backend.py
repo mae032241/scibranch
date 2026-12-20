@@ -291,6 +291,27 @@ class DockerBackend:
                     cleanup_confirmed=cleanup_confirmed,
                     native_identity={"container_id": self.container_id})
 
+    def _container_deadline(self, boot, cutoff):
+        remaining = cutoff - host_clock.boottime()
+        if remaining <= 0:
+            raise BackendError("Original execution cutoff reached before container clock sampling")
+        sample = self._run(self._exec(["cat", "/proc/sys/kernel/random/boot_id", "/proc/uptime"]),
+            timeout=min(TRANSPORT_SECONDS, remaining))
+        if sample.returncode:
+            raise BackendError("Container boot clock unavailable", returncode=sample.returncode,
+                               stderr=sample.stderr)
+        # /proc/uptime rounds BOOTTIME down. Charge all response latency to
+        # the call by observing the host's remaining allowance *after* receipt.
+        parts = sample.stdout.split()
+        if len(parts) != 3 or not re.fullmatch(rb"[0-9]+\.[0-9]+", parts[1]):
+            raise BackendError("Invalid container boot clock sample")
+        if parts[0] != boot.encode():
+            raise BackendError("Original container boot changed before execution")
+        uptime = float(parts[1])
+        if not math.isfinite(uptime) or uptime <= 0:
+            raise BackendError("Invalid container uptime")
+        return dict(boot_id=boot, at_boottime=uptime + max(0., cutoff - host_clock.boottime()))
+
     def launch(self, call_id, code_root, entry, arguments, *, deadline_epoch, execution_deadline=None,
                scoped_selection=False, review_probe_candidate=None, extract_probe=False):
         root = self._root(call_id)
@@ -357,7 +378,10 @@ class DockerBackend:
                 # Configurations predating the boot-bound total retain their
                 # exact epoch fallback and omitted contract fields.
                 cutoff = min(cutoff, now_boot + max(0., deadline - time.time()))
-            request["execution_deadline"] = dict(boot_id=research["boot_id"], at_boottime=cutoff)
+            if "container_boot_id" in self.config:
+                request["execution_deadline"] = self._container_deadline(self.config["container_boot_id"], cutoff)
+            else:
+                request["execution_deadline"] = dict(boot_id=research["boot_id"], at_boottime=cutoff)
         elif execution_deadline is not None:
             raise ValueError("boot-bound dispatch requires the original research clock")
         encoded = json.dumps(request, allow_nan=False, separators=(",", ":"))
@@ -412,10 +436,10 @@ class DockerBackend:
             with tempfile.TemporaryDirectory(prefix="scid-review-candidate-") as temporary:
                 staged = Path(temporary) / "candidate"
                 with staged.open("xb") as destination:
+                    remaining = cutoff - host_clock.boottime() if research is not None else deadline - time.time()
                     verify_review_probe_candidate("/", review_probe_candidate["path"][1:],
                         review_probe_candidate, destination=destination,
-                        deadline_monotonic=time.monotonic() + min(TRANSPORT_SECONDS,
-                            max(0., deadline - time.time())))
+                        deadline_monotonic=time.monotonic() + min(TRANSPORT_SECONDS, max(0., remaining)))
                 result = self._run(self.docker_argv + ["cp", str(staged),
                     self.container_id + ":" + root + "/candidate"])
                 if result.returncode:

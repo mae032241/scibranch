@@ -221,9 +221,20 @@ emit() {
   printf '{"call_id":"%s","state":"%s","reason":"%s","returncode":%s,"cleanup_confirmed":%s,"started_at":%s,"finished_at":%s,"elapsed_seconds":%s,"deadline_epoch":%s,"native_identity":{"container_id":"%s"},"log_truncated":%s}\n' \
     "$call_id" "$state" "$reason" "$code" "$cleaned" "$started" "$finished" "$elapsed" "$deadline_epoch" "$container_id" "$log_truncated"
 }
-status() {
+original_boot() {
+  [[ -n ${execution_boot_id-} ]] || return 0
+  local native_boot
+  read -r native_boot < /proc/sys/kernel/random/boot_id && [[ "$native_boot" == "$execution_boot_id" ]]
+}
+report_call() {
   if [[ -f "$control/terminal.json" ]]; then cat "$control/terminal.json"; return; fi
   if [[ -f "$control/unresolved.json" ]]; then cat "$control/unresolved.json"; return; fi
+  # Launch already checked the boot before its claim. A later query or cancel
+  # may see a restored scratch directory and a reused PID on a different boot.
+  if [[ "$operation" != launch ]] && ! original_boot; then
+    emit unknown original_research_clock_unavailable null false; return
+  fi
+  if [[ "$operation" == cancel ]]; then : > "$control/cancel"; fi
   if [[ -f "$control/supervisor.pid" ]]; then
     local pid; read -r pid < "$control/supervisor.pid"
     if kill -0 "$pid" 2>/dev/null; then
@@ -240,19 +251,11 @@ case "$operation" in
     # after the execution slot is acquired, with its deadline and cancellation.
     project_workspace || { printf '%s\n' 'Workspace projection failed.' >&2; exit 1; }
     exec "${science_argv[@]}" ;;
-  status) status ;;
-  cancel)
-    if [[ ! -f "$control/terminal.json" && ! -f "$control/unresolved.json" ]]; then
-      : > "$control/cancel"
-    fi
-    status ;;
+  status|cancel) report_call ;;
   launch)
     validate_probe_request || exit 5
-    if [[ -n ${execution_boot_id-} ]]; then
-      read -r native_boot < /proc/sys/kernel/random/boot_id
-      if [[ "$native_boot" != "$execution_boot_id" ]]; then
-        emit unknown original_research_clock_unavailable null false; exit 0
-      fi
+    if ! original_boot; then
+      emit unknown original_research_clock_unavailable null false; exit 0
     fi
     # A durable one-time claim survives any uncertain Docker reply. Neither
     # status nor an existing claim can start another scientific process.
@@ -263,15 +266,12 @@ case "$operation" in
       [[ -f "$control/supervisor.pid" || -f "$control/terminal.json" || -f "$control/unresolved.json" ]] && break
       sleep .05
     done
-    status ;;
+    report_call ;;
   supervise)
     validate_probe_request || exit 5
-    if [[ -n ${execution_boot_id-} ]]; then
-      read -r native_boot < /proc/sys/kernel/random/boot_id
-      if [[ "$native_boot" != "$execution_boot_id" ]]; then
-        emit unknown original_research_clock_unavailable null false > "$control/unresolved.json.part"
-        mv "$control/unresolved.json.part" "$control/unresolved.json"; exit 0
-      fi
+    if ! original_boot; then
+      emit unknown original_research_clock_unavailable null false > "$control/unresolved.json.part"
+      mv "$control/unresolved.json.part" "$control/unresolved.json"; exit 0
     fi
     printf '%s\n' "$$" > "$control/supervisor.pid.part"
     mv "$control/supervisor.pid.part" "$control/supervisor.pid"
@@ -1049,6 +1049,9 @@ def supervise(call_root):
             stream.flush()
             os.fsync(stream.fileno())
             stream.close()
+    if (reason == "exited" and returncode == -signal.SIGSYS
+            and ("review_probe_candidate" in request or request.get("extract_probe") is True)):
+        reason = "probe_sigsys"
     state = "unknown" if not cleanup_confirmed else "cancelled" if reason == "cancelled" else (
         "succeeded" if reason == "exited" and returncode == 0 else "failed")
     terminal = dict(call_id=request["call_id"], state=state,

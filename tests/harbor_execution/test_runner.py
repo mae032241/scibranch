@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -260,6 +261,74 @@ def test_shell_one_second_per_call_cap_preserves_available_output_and_early_exit
         if not (control / "terminal.json").exists():
             command("cancel")
             terminal()
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize("operation", ["status", "cancel"])
+def test_shell_vm_reboot_preserves_receipts_and_ignores_reused_pid(tmp_path, operation):
+    control = tmp_path / "control"
+    control.mkdir()
+    script = control / "runner.sh"
+    script.write_text(runner.SHELL_RUNNER.replace("/proc/sys/kernel/random/boot_id", '"$control/boot_id"'))
+    (control / "request.sh").write_text(
+        "call_id=vm-call\ncontainer_id=" + "a" * 64 + "\ndeadline_epoch=50\ndeadline_seconds=50\n"
+        "execution_boot_id=original\nexecution_deadline_seconds=40\n")
+    (control / "supervisor.pid").write_text(f"{os.getpid()}\n")
+
+    def observe():
+        result = subprocess.run(["/bin/bash", str(script), operation, str(tmp_path)],
+            capture_output=True, timeout=5, check=True)
+        return json.loads(result.stdout)
+
+    boot = control / "boot_id"
+    cancel = control / "cancel"
+    for current in (None, "rebooted"):
+        if current:
+            boot.write_text(current + "\n")
+        observed = observe()
+        assert observed["state"] == "unknown" and observed["cleanup_confirmed"] is False
+        assert observed["reason"] == "original_research_clock_unavailable"
+        assert not cancel.exists()
+    for filename in ("terminal.json", "unresolved.json"):
+        receipt = control / filename
+        receipt.write_text(json.dumps({"original": filename}))
+        assert observe() == {"original": filename}
+        assert not cancel.exists()
+        receipt.unlink()
+    boot.write_text("original\n")
+    assert observe()["state"] == ("running" if operation == "status" else "cancelling")
+    assert cancel.exists() is (operation == "cancel")
+
+
+@pytest.mark.parametrize("probe", ["extract", "review", "ordinary"])
+def test_supervisor_classifies_sigsys_only_for_protected_probes(tmp_path, monkeypatch, probe):
+    root = _call(tmp_path, "raise AssertionError('must not execute')\n")
+    path = root / "control/request.json"
+    request = runner.read_json(path)
+    if probe == "extract":
+        request["extract_probe"] = True
+    elif probe == "review":
+        request.update(scoped_selection=True, review_probe_candidate=dict(
+            reference="candidate", size_bytes=0, sha256="0" * 64))
+    runner.atomic_json(path, request)
+
+    def closed_pipe():
+        read, write = os.pipe()
+        os.close(write)
+        return os.fdopen(read, "rb")
+
+    child = SimpleNamespace(pid=123, stdout=closed_pipe(), stderr=closed_pipe(),
+        poll=lambda: -runner.signal.SIGSYS)
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda *args, **kwargs: child)
+    monkeypatch.setattr(runner, "process_identity", lambda pid: dict(pid=pid))
+    monkeypatch.setattr(runner, "_subreaper", lambda: None)
+    monkeypatch.setattr(runner, "_reap_adopted", lambda: None)
+    monkeypatch.setattr(runner, "_owned_descendants", lambda: [])
+    assert runner.supervise(root) == 0
+    terminal = runner.read_json(root / "control/terminal.json")
+    assert terminal["state"] == "failed" and terminal["cleanup_confirmed"] is True
+    assert terminal["returncode"] == -runner.signal.SIGSYS
+    assert terminal["reason"] == ("exited" if probe == "ordinary" else "probe_sigsys")
 
 
 def test_boot_mismatch_cannot_prepare_or_claim_native_launch(tmp_path, monkeypatch):
