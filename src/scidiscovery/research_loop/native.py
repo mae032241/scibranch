@@ -2001,7 +2001,7 @@ def run_native(root: Path, step: int, attempt=0):
                     launch_started = False
                     raise
                 progress_observation = _NativeProgress(time.monotonic())
-            process_id = runtime.process_identity(process.pid, execution.identity(root, step, attempt))
+            process_id = runtime.process_identity(process.pid, execution.identity(root, step, attempt), session_child=True)
             write(record / "native-process.json", process_id)
             request = memoryview(backend.request(prompt, profile=profile, work=work, schema=schema_path,formal_review=bool(job.get('formal_review')),response_schema=response_schema))
             # Startup events can fill stdout before the launcher consumes its

@@ -157,7 +157,7 @@ def test_author_closeout_transport_retains_original_evidence(tmp_path, monkeypat
             return self.returncode
 
     monkeypatch.setattr(native.subprocess, 'Popen', CaptureProcess)
-    monkeypatch.setattr(runtime, 'process_identity', lambda pid, binding: dict(task_ref=binding))
+    monkeypatch.setattr(runtime, 'process_identity', lambda pid, binding, *, session_child: dict(task_ref=binding))
     monkeypatch.setattr(runtime, 'process_matches', lambda *args: False)
     monkeypatch.setattr(runtime, 'cleanup_owned_group', lambda *args: 'observed_group_cleaned')
     outcome = native.run_native(root, 1, attempt)

@@ -58,3 +58,57 @@ def test_session_poll_closes_unsampled_descendant_without_losing_exit_status():
                 pass
             time.sleep(.02)
         pytest.fail('Unobserved child still occupies the original group')
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin zombie identity')
+def test_exited_detached_child_keeps_session_identity_until_reaped():
+    import os
+    import signal
+    import subprocess
+    import time
+    from scidiscovery.research_loop import darwin_process
+
+    with subprocess.Popen([sys.executable, '-c', 'raise SystemExit(7)'], start_new_session=True) as child:
+        deadline = time.monotonic() + 3
+        while darwin_process._child_status(child.pid) != signal.SIGCHLD:
+            assert time.monotonic() < deadline
+            time.sleep(.01)
+        identity = darwin_process.snapshot(child.pid, session_child=True)
+        assert identity['state'] == 'Z' and identity['ppid'] == os.getpid()
+        assert identity['pid'] == identity['pgid'] == identity['sid'] == child.pid
+        assert identity['start_ticks'] > 0
+        assert runtime.poll_session(child) == 7
+        assert not darwin_process.owns_child(child.pid)
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin zombie identity')
+@pytest.mark.parametrize('case', ['ordinary', 'unowned', 'pending', 'reused', 'running', 'denied', 'exited'])
+def test_missing_session_requires_proven_exited_child(monkeypatch, case):
+    import signal
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import darwin_process as dp
+
+    starts = iter([1., 2. if case == 'reused' else 1.])
+    def observe(pid):
+        return SimpleNamespace(create_time=lambda: next(starts), ppid=lambda: 2,
+            status=lambda: dp.psutil.STATUS_RUNNING if case == 'running' else dp.psutil.STATUS_ZOMBIE)
+
+    def missing(pid):
+        raise PermissionError if case == 'denied' else ProcessLookupError
+
+    monkeypatch.setattr(dp.psutil, 'Process', observe)
+    monkeypatch.setattr(dp.os, 'getpgid', missing)
+    def child_status(pid):
+        if case == 'unowned':
+            raise ChildProcessError
+        return 0 if case == 'pending' else signal.SIGCHLD
+
+    monkeypatch.setattr(dp, '_child_status', child_status)
+    if case == 'exited':
+        owner = dp.snapshot(42, session_child=True)
+        assert owner['pgid'] == owner['sid'] == 42 and owner['state'] == 'Z'
+        return
+    expected = {'denied': PermissionError, 'unowned': ChildProcessError}
+    with pytest.raises(expected.get(case, ProcessLookupError)):
+        dp.snapshot(42, session_child=case != 'ordinary')

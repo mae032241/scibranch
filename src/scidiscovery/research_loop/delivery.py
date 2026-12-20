@@ -1163,7 +1163,7 @@ def _call(spec, request, seconds, *, on_process=None, evidence=None, on_diagnost
         cleanup_observation = None
         child_completed = False
         try:
-            identity = runtime.process_identity(process.pid, request['operation_id'])
+            identity = runtime.process_identity(process.pid, request['operation_id'], session_child=True)
             if on_process is not None:
                 on_process(request['phase'], identity)
             deadline = replay_deadline if replay_deadline is not None else host_clock.boottime() + seconds

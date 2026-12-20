@@ -41,10 +41,10 @@ def _capability_channel():
     return proof.fileno()
 
 
-def process_identity(pid, task_ref):
+def process_identity(pid, task_ref, *, session_child=False):
     if sys.platform == "darwin":
         from .darwin_process import snapshot
-        return dict(snapshot(pid), boot_id=host_clock.boot_id(), task_ref=task_ref)
+        return dict(snapshot(pid, session_child=session_child), boot_id=host_clock.boot_id(), task_ref=task_ref)
     # comm may contain spaces and parentheses; fields follow its final ')'.
     fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
     return dict(pid=pid, boot_id=host_clock.boot_id(),

@@ -78,7 +78,7 @@ def test_leaf_transport_cause_is_reported_once_without_replaying(tmp_path, monke
     pipes = {pipe.fileno(): pipe for pipe in (process.stdout, process.stderr)}
     monkeypatch.setattr(delivery.os, 'read', lambda descriptor, size: pipes[descriptor].read(size))
     monkeypatch.setattr(delivery.runtime, '_subreaper', lambda: None)
-    monkeypatch.setattr(delivery.runtime, 'process_identity', lambda *args: dict(task_ref='f'*64, pgid=123))
+    monkeypatch.setattr(delivery.runtime, 'process_identity', lambda *args, session_child: dict(task_ref='f'*64, pgid=123))
     monkeypatch.setattr(delivery.runtime, 'process_matches', lambda *args: False)
     monkeypatch.setattr(delivery.runtime, 'cleanup_owned_group', lambda identity: 'observed_group_cleaned')
     ticks = iter([0., 2.])

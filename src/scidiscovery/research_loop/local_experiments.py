@@ -421,7 +421,7 @@ class LocalExecution:
                     stderr=subprocess.PIPE,start_new_session=True,pass_fds=pass_fds)
             identity=None
             try:
-                identity=runtime.process_identity(process.pid,dict(path=str(directory/'accepted.json')))
+                identity=runtime.process_identity(process.pid,dict(path=str(directory/'accepted.json')), session_child=True)
                 if execution_deadline is not None:identity['execution_deadline']=execution_deadline
                 self.records.publish(call_id,'process.json',identity)
                 with selectors.DefaultSelector() as selector:

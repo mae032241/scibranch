@@ -1652,7 +1652,8 @@ def test_fw6_local_published_startup_windows_preserve_accepted_original_without_
             poll=lambda: 0, wait=lambda timeout: 0,
         )
 
-    def stop_before_process_receipt(pid, task_ref):
+    def stop_before_process_receipt(pid, task_ref, *, session_child):
+        assert session_child
         assert pid == 987654321
         raise _SimulatedCrash('Popen returned before process.json could be published')
 

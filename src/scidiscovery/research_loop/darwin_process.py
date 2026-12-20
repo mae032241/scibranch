@@ -7,14 +7,27 @@ import os
 import psutil
 
 
-def snapshot(pid: int) -> dict:
+def snapshot(pid: int, *, session_child=False) -> dict:
+    """session_child is reserved for the sole waiter after start_new_session."""
     if pid <= 0:
         raise ValueError("Expected a positive PID")
     try:
         process = psutil.Process(pid)
         start = process.create_time()
-        pgid, sid = os.getpgid(pid), os.getsid(pid)
-        parent, status = process.ppid(), process.status()
+        try:
+            pgid, sid = os.getpgid(pid), os.getsid(pid)
+        except ProcessLookupError:
+            # Darwin hides both IDs once a child exits. Successful setsid at
+            # launch fixes both to pid, but only until this owner reaps it.
+            if not session_child or _child_status(pid) != signal.SIGCHLD:
+                raise
+            status = process.status()
+            if status != psutil.STATUS_ZOMBIE:
+                raise
+            pgid = sid = pid
+        else:
+            status = process.status()
+        parent = process.ppid()
         # A new object avoids psutil's cached birth time after PID reuse.
         if psutil.Process(pid).create_time() != start:
             raise ProcessLookupError(errno.ESRCH, "Process exited or PID reused", pid)
