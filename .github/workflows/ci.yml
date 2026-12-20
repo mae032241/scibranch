@@ -35,6 +35,7 @@ jobs:
           python -m pip install -e '.[test]'
           python -m pip install -e plugins/cov_execution
           python -m pip install -e plugins/tcad_artifact
+          python -m pip install -e plugins/docker_execution -e plugins/harbor_execution
           python -m pip install -r skills/curve-analysis/requirements.txt -r skills/scientific-paper-evidence/requirements.txt
       - name: Source and process lifecycle tests
         if: runner.os == 'Linux'
@@ -45,6 +46,9 @@ jobs:
           python scripts/run_tests.py --config scripts/test_resources_ci.json --lane functional --per-file \
             --output .test-evidence/ci-macos \
             tests/operations/test_engineering_replay_and_resource.py \
+            tests/operations/test_guard_memory_pressure.py::test_darwin_missing_owned_row_requires_positive_exit_evidence \
+            tests/operations/test_runtime_health_diagnostics.py::test_darwin_short_address_is_private_and_removed_on_error \
+            tests/operations/test_runtime_health_diagnostics.py::test_long_darwin_socket_uses_configured_path_and_keeps_live_owner \
             tests/operations/test_mac_release.py \
             tests/operations/test_tcad_full_transport_records.py::test_transport_signals_before_reaping_and_keeps_original_exit \
             tests/operations/test_tcad_full_transport_records.py::test_darwin_group_denial_requires_exited_leader \
@@ -57,7 +61,12 @@ jobs:
             tests/harbor_execution/test_harbor_agent.py::test_split_vm_keeps_host_research_and_collection_clocks_distinct \
             tests/harbor_execution/test_host_children.py \
             tests/research_loop/test_mac_codex_scope.py \
+            tests/research_loop/test_atomic_record_files.py::test_durable_publication_flushes_media_and_propagates_io_error \
             tests/research_loop/test_mac_command.py \
+            tests/research_loop/test_mac_delivery.py \
+            tests/research_loop/test_mac_project_boundaries.py \
+            tests/research_loop/test_python_environment.py::test_probe_keeps_leader_until_group_cleanup \
+            tests/research_loop/test_python_environment.py::test_real_probe_bounds_diagnostics_and_lifetime \
             tests/research_loop/test_mac_group.py \
             tests/research_loop/test_mac_input_view.py \
             tests/research_loop/test_mac_instance_archive.py \
@@ -67,6 +76,13 @@ jobs:
             tests/research_loop/test_mac_workspace.py::test_managed_worker_requires_bound_executor_and_exact_launcher \
             tests/research_loop/test_mac_workspace.py::test_cold_history_uses_exact_task_cut_after_publication \
             tests/research_loop/test_mac_workspace.py::test_cold_history_recovery_preserves_published_entity_pages \
+            tests/research_loop/test_mac_workspace.py::test_cold_fork_recovery_uses_child_seed_for_inherited_tip \
+            tests/research_loop/test_mac_workspace.py::test_parent_conclusion_keeps_selected_projection_and_owner \
+            tests/research_loop/test_mac_workspace.py::test_interrupted_layout_can_change_before_launch \
+            tests/research_loop/test_mac_workspace.py::test_incomplete_publication_accepts_only_marker_temporary_files \
+            tests/research_loop/test_mac_workspace.py::test_author_permit_keeps_retained_originals_read_only \
+            tests/research_loop/test_mac_workspace.py::test_worker_launch_requires_scoped_rpc_and_trusted_hooks \
+            tests/research_loop/test_mac_workspace.py::test_author_rebuilds_incomplete_view_without_opening_it_to_execution \
             tests/research_loop/test_local_input_sources.py::test_homebrew_runtime_captures_only_versioned_library_files \
             tests/research_loop/test_local_input_sources.py::test_mac_python_uses_frozen_code_and_call_output \
             tests/research_loop/test_local_input_sources.py::test_mac_python_bridge_executes_without_inheriting_host_access \

@@ -136,7 +136,7 @@ FORBIDDEN_PATTERNS = (
     (
         re.compile(
             r"(?:/home/(?!user(?:/|$)|tcad(?:/|$))[A-Za-z0-9._-]+/|"
-            r"(?<!\b[a-z]:)/Users/(?!user(?:/|$))[\w.-]+|"
+            r"""(?<!\b[a-z]:)/Users/(?!user(?:/|['"]|$))[\w.-]+|"""
             r"C:[/\\]Users[/\\](?!user(?:[/\\]|$))[A-Za-z0-9._-]+[/\\])",
             re.IGNORECASE,
         ),

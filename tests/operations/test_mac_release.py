@@ -55,5 +55,8 @@ def test_release_scan_rejects_mac_home_paths(tmp_path, home):
     fixture.write_text(home)
     with pytest.raises(RuntimeError, match="machine-specific user home path: fixture.txt"):
         release._scan_release(tmp_path)
-    fixture.write_text("/Users/user/example C:/Users/run.py")
+    fixture.write_text(""""/Users/user" '/Users/user' /Users/user/example C:/Users/run.py""")
     release._scan_release(tmp_path)
+    fixture.write_text('"/Users/' + 'user.local"')
+    with pytest.raises(RuntimeError, match='machine-specific user home path'):
+        release._scan_release(tmp_path)
