@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from contextlib import nullcontext
 import json
 import logging
 import math
@@ -444,27 +445,40 @@ class LocalExecution:
         log_inventory = storage.Inventory(limits)
         log_limited = False;deadline_reached=False
         finish = process = identity = None
+        waiting_for_receipt = False
         try:
             with (directory/'stdout.raw').open('xb') as out,(directory/'stderr.raw').open('xb') as err:
                 command=self.command(accepted)
                 from . import worker_execution_bridge
                 command,cwd,finish=worker_execution_bridge.local_process_launch(self.config,accepted,command,cwd,
                     operation_context=storage.Deadline(max(.001,deadline-time.monotonic())))
+                binding = getattr(finish, 'mac_shm_binding', None) if sys.platform == 'darwin' else None
+                waiting_for_receipt = binding is not None
                 from . import shared_input_views
                 launch_error = None
                 try:
                     with shared_input_views.popen_arguments(command) as (launch_command,pass_fds):
                         # On Darwin fd 0 belongs to the bridge's parent-death monitor.
                         stdin = subprocess.DEVNULL if sys.platform == 'darwin' else None
+                        if waiting_for_receipt:
+                            stdin = subprocess.PIPE
                         if expired():
                             raise TimeoutError('Original reserved experiment deadline reached before launch')
                         process=subprocess.Popen(launch_command,cwd=cwd,stdin=stdin,stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,start_new_session=True,pass_fds=pass_fds)
-                    identity=runtime.process_identity(process.pid,dict(path=str(directory/'accepted.json')), session_child=True)
-                    if execution_deadline is not None:identity['execution_deadline']=execution_deadline
-                    if sys.platform == 'darwin' and (binding := getattr(finish, 'mac_shm_binding', None)):
-                        identity['mac_shm_binding'] = binding
-                    self.records.publish(call_id,'process.json',identity)
+                    with process.stdin if waiting_for_receipt else nullcontext():
+                        identity=runtime.process_identity(process.pid,dict(path=str(directory/'accepted.json')), session_child=True)
+                        if execution_deadline is not None:identity['execution_deadline']=execution_deadline
+                        if waiting_for_receipt:
+                            identity['mac_shm_binding'] = binding
+                        self.records.publish(call_id,'process.json',identity)
+                        if waiting_for_receipt and not expired():
+                            waiting_for_receipt = False
+                            try:
+                                os.write(process.stdin.fileno(), b'\n')
+                            except BrokenPipeError:
+                                # The launcher failed before exec. Drain its diagnostics.
+                                waiting_for_receipt = True
                     with selectors.DefaultSelector() as selector:
                         selector.register(process.stdout,selectors.EVENT_READ);selector.register(process.stderr,selectors.EVENT_READ)
                         count=0
@@ -517,15 +531,17 @@ class LocalExecution:
         except BaseException as error:
             # Never retire a view while a writer may still own it. A failed
             # receipt cannot serve as evidence of complete output transport.
-            if finish is not None and (process is None or cleanup):
+            # Before the newline only the trusted launcher could have run.
+            if finish is not None and (process is None or cleanup or
+                    waiting_for_receipt and process.returncode is not None):
                 try:
-                    finish(returncode, True, False)
+                    finish(None if waiting_for_receipt else returncode, True, False)
                 except OSError as cleanup_error:
                     raise error from cleanup_error
             raise
         # Output publication can fail after the child and its writers stopped.
         # Retain those execution facts before invoking the output adapter.
-        if finish is not None:finish(returncode,cleanup,transport_complete)
+        if finish is not None:finish(None if waiting_for_receipt else returncode,cleanup,transport_complete)
         # After confirmed cleanup, output retention needs its own finite IO
         # window. An expired execution limit must not erase timeout evidence.
         completion_context=storage.Deadline(min(65,e.collection_operation_seconds(self.config))

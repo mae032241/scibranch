@@ -398,10 +398,15 @@ def local_python(config, accepted, command, cwd, *, permissions=None):
                                 ipc_directory=scratch if ipc else None, shm_name=shm_name,
                                 network=grants.get('experiment_network') is True)
         invocation = [*argv, '-B', '-E', '-s', str(script), *command[len(argv)+1:]]
+        bootstrap = 'umask 077; exec "$@"'
+        if shm_name is not None:
+            # The bridge sends one newline after publishing the group/name binding.
+            # EOF (including bridge death) must never start the experiment.
+            bootstrap = 'read -r && exec </dev/null || exit 125; ' + bootstrap
         argv = ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', f'HOME={scratch}', f'TMPDIR={scratch}',
                 f'XDG_RUNTIME_DIR={scratch}', 'PYTHONDONTWRITEBYTECODE=1', 'LANG=en_US.UTF-8',
                 *([f'SCIBRANCH_SHM_NAME={shm_name}'] if shm_name else []),
-                *prefix, '/bin/bash', '--noprofile', '--norc', '-c', 'umask 077; exec "$@"', 'scid-local', *invocation]
+                *prefix, '/bin/bash', '--noprofile', '--norc', '-c', bootstrap, 'scid-local', *invocation]
         if shm_name is not None:
             from . import atomic_files
             directory = experiments.Records(frozen).directory(accepted['call_id'])

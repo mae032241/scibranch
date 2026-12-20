@@ -312,6 +312,48 @@ def test_local_shm_scopes_name_and_cleanup_to_one_stopped_call(local_case, monke
         assert not pending.exists() and len(removed) == len(names)
 
 
+@pytest.mark.parametrize('fault', ['identity', 'publish'])
+def test_local_shm_failed_identity_never_releases_launcher(local_case, monkeypatch, fault):
+    import _posixshmem
+    from scidiscovery.research_loop import runtime
+    subject, accepted, source, _ = local_case
+    _bind_attempt(local_case, monkeypatch, network=False)
+    reader, writer = os.pipe()
+    process = SimpleNamespace(pid=123, stdin=os.fdopen(writer, 'wb'), returncode=None,
+        stdout=open(os.devnull, 'rb'), stderr=open(os.devnull, 'rb'))
+    views = []
+    def spawn(command, **options):
+        assert options['stdin'] == subprocess.PIPE
+        views.append(Path(options['cwd']))
+        return process
+    def fail(*args, **kwargs):
+        raise OSError('identity unavailable')
+    monkeypatch.setattr(subprocess, 'Popen', spawn)
+    monkeypatch.setattr(runtime, 'process_identity', fail if fault == 'identity' else lambda *a, **kw: dict(pid=123))
+    monkeypatch.setattr(runtime, 'stop_session', lambda child, identity: setattr(child, 'returncode', 125))
+    monkeypatch.setattr(runtime, 'cleanup_owned_group', lambda identity: 'observed_group_cleaned')
+    monkeypatch.setattr(_posixshmem, 'shm_unlink', lambda name: pytest.fail('unreleased name'))
+    subject.records.publish = fail
+    with os.fdopen(reader, 'rb') as gate, process.stdin, process.stdout, process.stderr:
+        with pytest.raises(OSError, match='identity unavailable'):
+            subject._execute('check', accepted)
+        assert process.stdin.closed and gate.read() == b''
+    assert not views[0].exists() and not (source.parent / mac_command.SHM_PENDING).exists()
+
+
+@pytest.mark.process_e2e
+def test_local_shm_bridge_eof_never_starts_python(local_case, monkeypatch):
+    subject, accepted, source, _ = local_case
+    launch = _bind_attempt(local_case, monkeypatch, network=False)
+    source.write_text('raise AssertionError("unexpected execution")')
+    command, cwd, finish = launch(subject.config, accepted, accepted['command'], accepted['cwd'])
+    try:
+        result = subprocess.run(command, cwd=cwd, input=b'', capture_output=True, timeout=5)
+        assert result.returncode == 125, result.stderr
+    finally:
+        finish(None, True, False)
+
+
 @pytest.mark.parametrize('terminal', [True, False])
 def test_local_shm_watchdog_needs_stopped_owner(local_case, monkeypatch, tmp_path, terminal, request):
     import _posixshmem
@@ -581,6 +623,7 @@ if __name__ == "__main__":
 
 @pytest.mark.process_e2e
 def test_local_shared_memory_spawn_and_host_isolation(local_case, monkeypatch):
+    import _multiprocessing
     import _posixshmem
     import secrets
     subject, accepted, source, receipts = local_case
@@ -591,7 +634,7 @@ def test_local_shared_memory_spawn_and_host_isolation(local_case, monkeypatch):
         issued.append(next(arg.partition('=')[2] for arg in command if arg.startswith('-DSHM=')))
         return command, cwd, finish
     monkeypatch.setattr(worker_execution_bridge, 'local_process_launch', observe)
-    source.write_text('''import _posixshmem, multiprocessing, os, sys
+    source.write_text('''import _multiprocessing, _posixshmem, multiprocessing, os, sys
 from multiprocessing.shared_memory import SharedMemory
 
 def child():
@@ -603,6 +646,7 @@ def child():
         shm.close()
 
 if __name__ == "__main__":
+    assert os.path.samestat(os.fstat(0), os.stat('/dev/null')) and not sys.stdin.read(1)
     name = os.environ["SCIBRANCH_SHM_NAME"]
     context = multiprocessing.get_context("spawn")
     shm = SharedMemory(name=name, create=True, size=1)
@@ -630,6 +674,19 @@ if __name__ == "__main__":
         pass
     else:
         raise AssertionError("host shared memory unlinked")
+    semaphore = sys.argv[2]
+    try:
+        _multiprocessing.SemLock._rebuild(0, 1, 1, semaphore)
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("host semaphore opened")
+    try:
+        _multiprocessing.sem_unlink(semaphore)
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("host semaphore unlinked")
     create = os.O_CREAT | os.O_EXCL | os.O_RDWR
     adjacent = "/" + name + "x"
     try:
@@ -646,8 +703,12 @@ if __name__ == "__main__":
     peer = '/scid-' + secrets.token_hex(12)
     os.close(_posixshmem.shm_open(peer, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
     try:
-        accepted['command'].append(peer)
-        subject._execute('check', accepted)
+        semaphore = _multiprocessing.SemLock(1, 1, 1, '/scid-' + secrets.token_hex(12), False)
+        try:
+            accepted['command'].extend([peer, semaphore.name])
+            subject._execute('check', accepted)
+        finally:
+            _multiprocessing.sem_unlink(semaphore.name)
         terminal = receipts['terminal.json']
         assert terminal['returncode'] == 0, (source.parent / 'stderr.raw').read_text()
         assert terminal['cleanup_confirmed'] and terminal['transport_complete']
@@ -705,13 +766,22 @@ def test_homebrew_selection_finds_versioned_python_and_requires_explicit_pin(tmp
 
 
 @pytest.mark.process_e2e
-def test_local_homebrew_python_stdlib_extensions(local_case, monkeypatch):
+@pytest.mark.parametrize('venv', [False, True], ids=['formula', 'venv'])
+def test_local_homebrew_python_stdlib_extensions(local_case, monkeypatch, tmp_path, venv):
     subject, accepted, source, receipts = local_case
     python = _homebrew_python()
+    if venv:
+        environment = tmp_path / 'selected'
+        subprocess.run([python, '-I', '-B', '-m', 'venv', '--without-pip', '--symlinks', environment],
+                       check=True, timeout=20)
+        python = environment / 'bin/python'
+        accepted['command'].append(str(environment))
     subject.config['run_argv'][0] = accepted['command'][0] = str(python)
     _bind_attempt(local_case, monkeypatch, network=False)
-    source.write_text('''import _decimal, lzma, multiprocessing, os, sqlite3, ssl
+    source.write_text('''import _decimal, lzma, multiprocessing, os, sqlite3, ssl, sys
 from multiprocessing.shared_memory import SharedMemory
+if len(sys.argv) > 1:
+    assert sys.prefix != sys.base_prefix and os.path.samefile(sys.prefix, sys.argv[1])
 assert ssl.OPENSSL_VERSION and sqlite3.sqlite_version and lzma.compress(b"42")
 shm = SharedMemory(name=os.environ["SCIBRANCH_SHM_NAME"], create=True, size=1)
 shm.close()
