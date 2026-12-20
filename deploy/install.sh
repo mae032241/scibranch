@@ -25,7 +25,7 @@ REINSTALL_SKILLS_PUBLISHED=0
 TRANSACTION_ROOT=""
 ROLLBACK_ARMED=0
 declare -a SELECTED_PLUGINS=()
-declare -a SELECTED_PLUGIN_DISTRIBUTIONS=()
+SELECTED_PLUGIN_DISTRIBUTIONS=""
 
 die() {
     printf 'ERROR: %s\n' "$*" >&2
@@ -37,24 +37,30 @@ die() {
 
 validate_thin_paths() {
     local path
+    [[ -n "$PYTHON" && "$PYTHON" = /* && -x "$PYTHON" ]] || die "base Python is unavailable: ${PYTHON}"
+    "$PYTHON" -IS - "$INSTALL_ROOT" "$CLI_ROOT" "$BACKUP_ROOT" <<'PY' || die "thin deployment paths must be absolute and canonical"
+import os
+import sys
+
+for path in sys.argv[1:]:
+    if not os.path.isabs(path) or os.path.realpath(path) != path:
+        sys.exit(1)
+PY
     for path in "$INSTALL_ROOT" "$CLI_ROOT" "$BACKUP_ROOT"; do
-        [[ "$path" = /* && "$(realpath -m -- "$path")" == "$path" ]] || die "thin deployment paths must be absolute and canonical"
         [[ ! -L "$path" && ( ! -e "$path" || -d "$path" ) ]] || die "thin deployment paths must be directories, not symlinks or other file types: ${path}"
     done
-    [[ -n "$PYTHON" && "$PYTHON" = /* && -x "$PYTHON" ]] || die "base Python is unavailable: ${PYTHON}"
 }
 
 require_thin_sources() {
-    local path plugin_ids plugin_distributions
+    local path plugins
     validate_thin_paths
-    for path in pyproject.toml LICENSE README.md deploy/plugin_selection.py deploy/python_dependencies.py deploy/install_transaction.py src/scidiscovery/app_cli.py src/scidiscovery/research_loop/cli.py skills/sentaurus-tcad-code/SKILL.md skills/curve-analysis/SKILL.md skills/scientific-paper-evidence/SKILL.md; do
+    for path in pyproject.toml LICENSE README.md deploy/plugin_selection.py deploy/python_dependencies.py deploy/install_transaction.py src/scidiscovery/app_cli.py src/scidiscovery/research_loop/cli.py src/scidiscovery/research_loop/atomic_files.py skills/sentaurus-tcad-code/SKILL.md skills/curve-analysis/SKILL.md skills/scientific-paper-evidence/SKILL.md; do
         [[ -f "$SOURCE_ROOT/$path" ]] || die "missing thin source: ${path}"
     done
     if [[ -n "$PLUGIN_SPECIFICATION" ]]; then
-        plugin_ids="$("$PYTHON" "$SOURCE_ROOT/deploy/plugin_selection.py" --source-root "$SOURCE_ROOT" --plugins "$PLUGIN_SPECIFICATION" --field id)" || die "SCID_PLUGINS validation failed"
-        plugin_distributions="$("$PYTHON" "$SOURCE_ROOT/deploy/plugin_selection.py" --source-root "$SOURCE_ROOT" --plugins "$PLUGIN_SPECIFICATION" --field distribution)" || die "SCID_PLUGINS distribution resolution failed"
-        mapfile -t SELECTED_PLUGINS <<<"$plugin_ids"
-        mapfile -t SELECTED_PLUGIN_DISTRIBUTIONS <<<"$plugin_distributions"
+        plugins="$("$PYTHON" "$SOURCE_ROOT/deploy/plugin_selection.py" --source-root "$SOURCE_ROOT" --plugins "$PLUGIN_SPECIFICATION" --field paired)" || die "SCID_PLUGINS validation failed"
+        IFS=, read -r -a SELECTED_PLUGINS <<<"$plugins"
+        SELECTED_PLUGIN_DISTRIBUTIONS="${plugins#*$'\n'}"
     fi
 }
 
@@ -85,8 +91,16 @@ validate_thin_targets() {
 thin_deployment_lock() {
     local path="$CLI_ROOT/.scidiscovery-thin-install.lock"
     [[ ! -L "$path" && ( ! -e "$path" || -f "$path" ) ]] || die "unsafe thin deployment lock"
-    exec 9>"$path"
-    flock -n 9 || die "another thin deployment owns these command paths"
+    # The shell retains the locked open file description when Python exits.
+    exec 9>>"$path"
+    "$PYTHON" -IS - <<'PY'
+import fcntl
+
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    raise SystemExit("ERROR: another thin deployment owns these command paths")
+PY
 }
 
 require_sources() {
@@ -95,7 +109,8 @@ require_sources() {
 
 validate_source() {
     local plugin pythonpath="${SOURCE_ROOT}/src"
-    for plugin in "${SELECTED_PLUGINS[@]}"; do
+    # Bash 3.2 treats an empty array as unset under nounset.
+    for plugin in ${SELECTED_PLUGINS[@]+"${SELECTED_PLUGINS[@]}"}; do
         pythonpath+=":${SOURCE_ROOT}/plugins/${plugin}"
     done
     PYTHONNOUSERSITE=1 PYTHONPATH="$pythonpath" "$PYTHON" -c 'import scidiscovery.app_cli, scidiscovery.research_loop.cli, scidiscovery.research_loop.experiments, scidiscovery.browser_access, scidiscovery.research_loop.instance_ui'
@@ -114,10 +129,9 @@ preview() {
 }
 
 validate_distribution_cohort() {
-    local stage="$1" selected_distributions
+    local stage="$1"
     [[ -d "$stage" ]] || die "package cohort stage is unavailable: ${stage}"
-    selected_distributions="$(IFS=,; printf '%s' "${SELECTED_PLUGIN_DISTRIBUTIONS[*]}")"
-    SCID_SELECTED_DISTRIBUTIONS="$selected_distributions" \
+    SCID_SELECTED_DISTRIBUTIONS="$SELECTED_PLUGIN_DISTRIBUTIONS" \
         PYTHONNOUSERSITE=1 PYTHONPATH="$stage" "$PYTHON" - "$stage" <<'PY'
 import os
 from importlib.metadata import PackageNotFoundError, distribution
@@ -161,7 +175,7 @@ PY
 }
 
 install_packages() {
-    local stage source_stage source_root plugin plugin_root selected_distributions
+    local stage source_stage source_root plugin plugin_root unsafe_skills
     local -a package_roots
     if [[ ! -d "$INSTALL_ROOT" ]]; then
         install -d -m 0755 "$INSTALL_ROOT"
@@ -179,7 +193,7 @@ install_packages() {
         cp -a "$SOURCE_ROOT/README.zh-CN.md" "$source_root/"
     cp -a "$SOURCE_ROOT/src/scidiscovery" "$source_root/src/"
     package_roots=("$source_root")
-    for plugin in "${SELECTED_PLUGINS[@]}"; do
+    for plugin in ${SELECTED_PLUGINS[@]+"${SELECTED_PLUGINS[@]}"}; do
         plugin_root="${source_stage}/plugin-${plugin}"
         install -d "$plugin_root"
         cp -a "$SOURCE_ROOT/plugins/${plugin}/." "$plugin_root/"
@@ -194,7 +208,6 @@ install_packages() {
         --target "$stage" "${package_roots[@]}"
     rm -rf "$source_stage"
     SOURCE_STAGE=""
-    selected_distributions="$(IFS=,; printf '%s' "${SELECTED_PLUGIN_DISTRIBUTIONS[*]}")"
     validate_distribution_cohort "$stage"
     probe_thin_package "$stage"
     PYTHONNOUSERSITE=1 PYTHONPATH="$stage" "$PYTHON" -m \
@@ -207,7 +220,8 @@ install_packages() {
     cp -a "$SOURCE_ROOT/skills/." "$SKILL_STAGE/"
     find "$SKILL_STAGE" -type d -name __pycache__ -prune -exec rm -rf {} +
     find "$SKILL_STAGE" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
-    [[ -z "$(find "$SKILL_STAGE" ! -type d ! -type f -print -quit)" ]] || die "skill assets must be ordinary files and directories"
+    unsafe_skills="$(find "$SKILL_STAGE" ! -type d ! -type f -print)"
+    [[ -z "$unsafe_skills" ]] || die "skill assets must be ordinary files and directories"
     chmod -R a-w "$SKILL_STAGE"
     find "$SKILL_STAGE" -type d -exec chmod a+rx {} +
 }
@@ -246,11 +260,31 @@ publish_thin_cli() {
     temporary="$(mktemp "$CLI_ROOT/.thin-cli.XXXXXX")"
     thin_cli_wrapper "$2" > "$temporary"
     chmod 0755 "$temporary"
-    if ! ln -- "$temporary" "$CLI_ROOT/$1"; then
+    # Link the exact command name. ln treats a competing directory as a parent.
+    if ! "$PYTHON" -IS -c 'import os, sys; os.link(*sys.argv[1:])' "$temporary" "$CLI_ROOT/$1"; then
         rm -f -- "$temporary"
         die "thin command appeared during publication: $1"
     fi
     rm -- "$temporary"
+}
+
+move_install_tree() {
+    # A reserved empty rollback directory may be replaced. A new publication
+    # must never replace a competing entry or move inside a directory.
+    if [[ "$3" == replace ]]; then
+        "$PYTHON" -IS -c 'import os, sys; os.replace(*sys.argv[1:])' "$1" "$2"
+    elif [[ "$OSTYPE" == darwin* ]]; then
+        "$PYTHON" -IBS - "$SOURCE_ROOT/src" "$1" "$2" <<'PY'
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from scidiscovery.research_loop.atomic_files import rename_exclusive
+
+rename_exclusive(sys.argv[2], sys.argv[3])
+PY
+    else
+        mv -T -n -- "$1" "$2"
+    fi
 }
 
 activate_packages() {
@@ -265,23 +299,23 @@ activate_packages() {
         # Same-parent renames preserve even read-only directory roots unchanged.
         SITE_ROLLBACK="$(mktemp -d "${INSTALL_ROOT}/.site.old.XXXXXX")"
         SKILL_ROLLBACK="$(mktemp -d "${INSTALL_ROOT}/.skills.old.XXXXXX")"
-        mv -T -- "$SITE_ROOT" "$SITE_ROLLBACK"
-        mv -T -- "$SKILL_ROOT" "$SKILL_ROLLBACK"
+        move_install_tree "$SITE_ROOT" "$SITE_ROLLBACK" replace
+        move_install_tree "$SKILL_ROOT" "$SKILL_ROLLBACK" replace
         rm -- "$CLI_ROOT/scid-research" "$CLI_ROOT/scid-experiment"
         if [[ "$app_wrapper_existed" -eq 1 ]]; then
             [[ -f "$CLI_ROOT/scid" && ! -L "$CLI_ROOT/scid" ]] && cmp -s <(thin_cli_wrapper scidiscovery.app_cli) "$CLI_ROOT/scid" || die "reinstall command owner changed: scid"
             rm -- "$CLI_ROOT/scid"
         fi
     fi
-    mv -T -n -- "$SKILL_STAGE" "$SKILL_ROOT"
+    move_install_tree "$SKILL_STAGE" "$SKILL_ROOT" publish
     [[ ! -e "$SKILL_STAGE" ]] || die "skill source appeared during publication; preserve it: ${SKILL_ROOT}"
     REINSTALL_SKILLS_PUBLISHED=1
     SKILL_STAGE=""
-    mv -T -n -- "$PACKAGE_STAGE" "$SITE_ROOT"
+    move_install_tree "$PACKAGE_STAGE" "$SITE_ROOT" publish
     [[ ! -e "$PACKAGE_STAGE" ]] || die "thin prefix appeared during publication; preserve it: ${SITE_ROOT}"
     REINSTALL_SITE_PUBLISHED=1
     PACKAGE_STAGE=""
-    chmod -R a+rX,a-w -- "$SITE_ROOT"
+    chmod -R a+rX,a-w "$SITE_ROOT"
     publish_thin_cli scid-research scidiscovery.research_loop.cli
     publish_thin_cli scid-experiment scidiscovery.research_loop.experiments
     publish_thin_cli scid scidiscovery.app_cli
@@ -309,7 +343,7 @@ remove_install_tree() {
     local path="$1"
     [[ ! -e "$path" && ! -L "$path" ]] && return 0
     [[ -d "$path" && ! -L "$path" ]] || return 1
-    chmod -R u+rwX -- "$path" || return
+    chmod -R u+rwX "$path" || return
     rm -rf -- "$path"
 }
 
@@ -320,7 +354,7 @@ restore_install_tree() {
         remove_install_tree "$target" || return
     fi
     if [[ ! -e "$target" && ! -L "$target" ]]; then
-        mv -T -- "$holder" "$target"
+        move_install_tree "$holder" "$target" replace
     else
         # A failed old-tree move leaves only the reserved empty sibling.
         rmdir -- "$holder"

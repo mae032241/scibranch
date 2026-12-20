@@ -187,20 +187,16 @@ remove_install_tree() {
 @pytest.mark.parametrize("failure, status", [("second-old-move", 46), ("site-publish-move", 47)])
 def test_reinstall_directory_move_failure_restores_exact_originals(original_install, failure, status):
     environment, prefix, original_files = original_install
-    move_failure = '''mv() {
-    local argument source="" destination=""
-    for argument in "$@"; do
-        [[ "$argument" == -* ]] && continue
-        source="$destination"
-        destination="$argument"
-    done
+    move_failure = '''eval "$(declare -f move_install_tree | sed '1s/move_install_tree/move_original_tree/')"
+move_install_tree() {
+    local source="$1" destination="$2"
     if [[ "$FAIL_AT" == second-old-move && "$source" == "$SKILL_ROOT" && "$destination" == "$SKILL_ROLLBACK" ]]; then
         return 46
     fi
     if [[ "$FAIL_AT" == site-publish-move && "$source" == "$PACKAGE_STAGE" && "$destination" == "$SITE_ROOT" ]]; then
         return 47
     fi
-    command mv "$@"
+    move_original_tree "$@"
 }
 '''
     result = shell({**environment, "FAIL_AT": failure}, STAGED_UPDATE + move_failure + "main reinstall\n")
@@ -291,9 +287,10 @@ def test_reinstall_preserves_foreign_scid_appearing_during_publication(original_
     app_wrapper = Path(environment["HOME"]) / ".local/bin/scid"
     del original_files[app_wrapper]
     app_wrapper.unlink()
-    interference = '''mv() {
-    command mv "$@" || return
-    if [[ "$*" == *"$SKILL_ROLLBACK" ]]; then
+    interference = '''eval "$(declare -f move_install_tree | sed '1s/move_install_tree/move_original_tree/')"
+move_install_tree() {
+    move_original_tree "$@" || return
+    if [[ "$2" == "$SKILL_ROLLBACK" ]]; then
         printf 'foreign command appeared\\n' > "$CLI_ROOT/scid"
     fi
 }

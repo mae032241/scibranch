@@ -103,14 +103,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-root", required=True)
     parser.add_argument("--plugins", required=True)
-    parser.add_argument("--field", choices=("id", "distribution"), default="id")
+    parser.add_argument("--field", choices=("id", "distribution", "paired"), default="id")
     arguments = parser.parse_args(argv)
     try:
         plugins = resolve_plugins(arguments.source_root, arguments.plugins)
     except (OSError, ValueError, tomllib.TOMLDecodeError) as error:
         parser.error(str(error))
-    for plugin in plugins:
-        print(plugin.plugin_id if arguments.field == "id" else plugin.distribution)
+    if arguments.field == "paired":
+        # Keep the validated directory IDs separate from package metadata.
+        print(",".join(plugin.plugin_id for plugin in plugins))
+        print(",".join(plugin.distribution for plugin in plugins))
+    else:
+        for plugin in plugins:
+            print(plugin.plugin_id if arguments.field == "id" else plugin.distribution)
     return 0
 
 

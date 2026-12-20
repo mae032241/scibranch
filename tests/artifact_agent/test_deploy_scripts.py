@@ -31,12 +31,107 @@ def test_primary_installer_has_valid_shell_syntax() -> None:
     assert completed.returncode == 0, completed.stderr
 
 
+@pytest.fixture
+def thin_shell(tmp_path: Path):
+    deploy = Path(__file__).resolve().parents[2] / "deploy"
+    environment = {
+        **os.environ,
+        "SCID_DEPLOY_MODE": "thin",
+        "SCID_PYTHON": sys.executable,
+        "SCID_INSTALL_ROOT": str(tmp_path / "install root"),
+        "SCID_BACKUP_ROOT": str(tmp_path / "backups"),
+        "SCID_BIN_ROOT": str(tmp_path / "commands"),
+        "SCID_PLUGINS": "",
+    }
+
+    def run(body: str, **settings: str):
+        return subprocess.run(
+            ["/bin/bash", "-c", 'source "$1"\n' + body, "bash", str(deploy / "install.sh")],
+            env={**environment, **settings},
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+
+    return run
 
 
+@pytest.mark.process_e2e
+@pytest.mark.parametrize("plugins", ["", "docker_execution,harbor_execution"])
+def test_thin_system_bash_previews_only_selected_plugins(tmp_path, thin_shell, plugins):
+    result = thin_shell("""
+validate_base_python() { :; }
+main --dry-run
+if [[ -n "$PLUGIN_SPECIFICATION" ]]; then
+    printf 'plugin=%s\\n' "${SELECTED_PLUGINS[@]}"
+fi
+printf 'distributions=%s\\n' "$SELECTED_PLUGIN_DISTRIBUTIONS"
+""", SCID_PLUGINS=plugins)
+    assert result.returncode == 0, result.stderr
+    expected = plugins.split(",") if plugins else []
+    lines = [line for line in result.stdout.splitlines() if line.startswith("plugin=")]
+    assert lines == [f"plugin={name}" for name in expected]
+    distributions = ",".join("scidiscovery-" + name.replace("_", "-") for name in expected)
+    assert result.stdout.endswith(f"distributions={distributions}\n")
+    assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.process_e2e
+def test_thin_system_bash_reinstall_status_rejects_redirected_parent(tmp_path, thin_shell):
+    parent = tmp_path / "redirect"
+    parent.symlink_to(tmp_path, target_is_directory=True)
+    body = 'exec "$BASH" "$SOURCE_ROOT/deploy/reinstall.sh" status'
+    result = thin_shell(body)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.count("absent or owned by another configuration") == 3
+    result = thin_shell(body, SCID_BIN_ROOT=str(parent / "commands"))
+    assert result.returncode == 1
+    assert "absolute and canonical" in result.stderr
+    assert not (tmp_path / "commands").exists()
 
 
+@pytest.mark.process_e2e
+def test_thin_system_bash_owns_lock_until_shell_exit(thin_shell):
+    result = thin_shell("""
+mkdir "$CLI_ROOT"
+thin_deployment_lock
+"$BASH" "$SOURCE_ROOT/deploy/install.sh" uninstall
+""")
+    assert result.returncode == 1
+    assert "another thin deployment owns these command paths" in result.stderr
+    result = thin_shell("main uninstall")
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.process_e2e
+def test_thin_system_bash_publishes_exact_entry_only(tmp_path, thin_shell):
+    result = thin_shell("""
+mkdir "$CLI_ROOT" "$CLI_ROOT/scid" "$INSTALL_ROOT" "$INSTALL_ROOT/stage"
+move_install_tree "$INSTALL_ROOT/stage" "$SITE_ROOT" publish
+publish_thin_cli scid-research scidiscovery.research_loop.cli
+publish_thin_cli scid scidiscovery.app_cli
+""")
+    assert result.returncode == 1
+    assert "thin command appeared during publication: scid" in result.stderr
+    assert (tmp_path / "install root/site").is_dir()
+    commands = tmp_path / "commands"
+    assert os.access(commands / "scid-research", os.X_OK)
+    assert not list((commands / "scid").iterdir())
+    assert not list(commands.glob(".thin-cli.*"))
+
+
+@pytest.mark.process_e2e
+def test_thin_system_bash_publication_preserves_competing_directory(tmp_path, thin_shell):
+    result = thin_shell("""
+PACKAGE_STAGE="$INSTALL_ROOT/new-site"
+SKILL_STAGE="$INSTALL_ROOT/new-skills"
+mkdir -p "$PACKAGE_STAGE" "$SKILL_STAGE"
+validate_thin_targets() { mkdir "$SKILL_ROOT"; }
+activate_packages
+""")
+    assert result.returncode != 0
+    root = tmp_path / "install root"
+    assert (root / "new-skills").is_dir()
+    assert not list((root / "skills").iterdir())
+    assert not (root / "site").exists()
 
 
 @pytest.mark.process_e2e

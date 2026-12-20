@@ -9,6 +9,6 @@ if [[ "${SCID_DEPLOY_MODE:-thin}" != thin ]]; then
     exit 2
 fi
 case "$MODE" in
-    status|--dry-run|install|reinstall) exec "$SOURCE_ROOT/deploy/install.sh" "$MODE" ;;
+    status|--dry-run|install|reinstall) exec "$BASH" "$SOURCE_ROOT/deploy/install.sh" "$MODE" ;;
     *) printf 'Usage: %s [--dry-run|install|reinstall|status]\n' "${0##*/}" >&2; exit 2 ;;
 esac
