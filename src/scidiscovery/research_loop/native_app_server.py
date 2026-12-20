@@ -1133,8 +1133,10 @@ class Transport:
                     profile = self.declaration['config']['permissions'][NATIVE_PROFILE]
                     writes = {path for path, mode in profile['filesystem'].items() if mode == 'write'}
                     policy = result.get('sandbox') or {}
+                    # Only readOnly may omit networkAccess when networking is disabled.
+                    network = policy.get('networkAccess', None if writes else False)
                     if (policy.get('type') != ('workspaceWrite' if writes else 'readOnly')
-                            or policy.get('networkAccess') is not profile['network']['enabled']
+                            or network is not profile['network']['enabled']
                             or set(policy.get('writableRoots', [])) != writes
                             or writes and (policy.get('excludeTmpdirEnvVar') is not True
                                            or policy.get('excludeSlashTmp') is not True)):

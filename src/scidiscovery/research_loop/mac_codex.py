@@ -171,10 +171,12 @@ def launch_facts(backend, sources, *, home, args, code_mounts, context):
     program = shutil.which(backend.launcher[0])
     if not program:
         raise UnsupportedExecution('The selected Codex executable is unavailable')
-    binary = Path(program).resolve(strict=True)
+    # Keep the selected codex entry point for exec and all RPC processes.
+    # An npm link can resolve to codex.js. Only the read grant needs that target.
+    binary = Path(program).absolute()
     skills = _selected_skills(sources, Path(home), context)
     flags = prepare(sources, skills=skills, code_mounts=code_mounts, options=options,
-                    executable=binary, context=context)
+                    executable=binary.resolve(strict=True), context=context)
     if legacy:
         try:
             return dict(enforcement='mac_codex_exec', release_view=mac_input_view.retire,

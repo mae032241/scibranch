@@ -1965,10 +1965,61 @@ def test_queued_activity_crossing_stall_interval_is_processed_before_new_interru
     assert d['pending'].read_text()=='{}'
 
 
-def profile_argv(work):
+@pytest.mark.parametrize('legacy', [False, True])
+def test_mac_codex_symlink_keeps_launcher_and_grants_resolved_target(tmp_path, monkeypatch, legacy):
+    from contextlib import nullcontext
+    from scidiscovery.research_loop import access_plan, budget_notice, mac_codex, mac_input_view
+    from scidiscovery.research_loop.storage_policy import Deadline
+
+    root = tmp_path.resolve()
+    home, work = root / 'home', root / 'task'
+    home.mkdir()
+    (work / 'work').mkdir(parents=True)
+    target = root / 'codex.js'
+    target.touch(mode=0o700)
+    launcher = root / 'bin' / 'codex'
+    launcher.parent.mkdir()
+    launcher.symlink_to('../codex.js')
+    monkeypatch.setenv('PATH', str(launcher.parent))
+    options = None if legacy else backends._native_options({})
+    backend = backends.Codex(dict(native_launcher_argv=['codex'], native_options=options),
+                             schema_transport='prompt')
+    args = backend.launch(dict(model='fixture'), work, root / 'pending', None, 'test')
+    plan = access_plan.AccessPlan((), None, (work / 'work',), (), ())
+    monkeypatch.setattr(mac_input_view, 'task_view', lambda *a, **kw: nullcontext((plan, ())))
+    context = Deadline(10)
+    facts = mac_codex.launch_facts(backend, dict(root=root, work=work, job={}, native={}),
+                                   home=home, args=args, code_mounts=[], context=context)
+    if legacy:
+        command = backend.wrap_launch(args, facts)
+    else:
+        backend.stage_notice(work)
+        probes = []
+
+        def inventory(argv, directory, env, **kwargs):
+            probes.append(argv[0])
+            return dict(mcp_servers={})
+
+        monkeypatch.setattr(budget_notice, 'read_config', inventory)
+        monkeypatch.setattr(budget_notice, 'list_hooks', inventory)
+        monkeypatch.setattr(budget_notice, 'validate_hook_trust', lambda *a, **kw: None)
+        command, _ = backend.prepare_launch(args, work, 0, {}, facts, context)
+        assert probes == [str(launcher), str(launcher)]
+        command = command[command.index('--')+1:]
+    declaration = rpc.invocation(command)
+    assert declaration['command'][0] == str(launcher)
+    rules = declaration['config']['permissions'][rpc.NATIVE_PROFILE]['filesystem']
+    assert rules[str(target)] == 'read'
+    assert str(launcher) not in rules
+    with pytest.raises(ValueError, match='standard Codex launcher'):
+        rpc.invocation([str(target), *command[1:]])
+
+
+def profile_argv(work, *, writable=True):
+    mode = 'write' if writable else 'read'
     return ['codex', 'exec', '-C', str(work), '--output-last-message', str(work/'pending'),
             '--model', 'fixture', '-c', 'default_permissions="scid-native"',
-            '-c', 'permissions.scid-native.filesystem={":minimal"="read","/sample"="write"}',
+            '-c', 'permissions.scid-native.filesystem={":minimal"="read","/sample"="'+mode+'"}',
             '-c', 'permissions.scid-native.network.enabled=false']
 
 
@@ -2004,6 +2055,33 @@ def test_named_profile_wire_requires_config_and_thread_agreement(tmp_path, resum
     assert sent[-1]['method'] == 'turn/start'
 
 
+@pytest.mark.parametrize('resumed', [False, True])
+@pytest.mark.parametrize('policy,accepted', [
+    ({}, True), (dict(networkAccess=False), True), (dict(networkAccess=True), False),
+    (dict(networkAccess=None), False), (dict(networkAccess=0), False),
+    (dict(writableRoots=['/sample']), False)])
+def test_read_only_named_profile_network_and_roots(tmp_path, resumed, policy, accepted):
+    args = profile_argv(tmp_path, writable=False)
+    if resumed:
+        args.extend(['resume', 'thread-one'])
+    d = rpc.invocation(args)
+    sent = []
+    transport = rpc.Transport(d, emit=lambda _: None, send=sent.append)
+    transport.receive(dict(id=1, result={}), 'private')
+    transport.receive(dict(id='profile', result=dict(config=worker_config(d))), 'private')
+    reply = started(d)
+    reply['result'].update(activePermissionProfile=dict(id=rpc.NATIVE_PROFILE),
+                           sandbox=dict(type='readOnly', **policy))
+    message = rpc.metadata_json(json.dumps(reply).encode())
+    if accepted:
+        transport.receive(message, 'private')
+        assert sent[-1]['method'] == 'turn/start'
+    else:
+        with pytest.raises(ValueError, match='did not match declaration'):
+            transport.receive(message, 'private')
+        assert all(item['method'] != 'turn/start' for item in sent)
+
+
 @pytest.mark.parametrize('change', ['extra', 'network', 'default', 'thread', 'missing'])
 def test_named_profile_stops_before_prompt_on_drift(tmp_path, change):
     d = rpc.invocation(profile_argv(tmp_path))
@@ -2035,7 +2113,7 @@ def test_named_profile_rejects_legacy_override(tmp_path):
 
 
 @pytest.mark.parametrize('change', ['enabled', 'implicit', 'missing', 'plugin', 'notify', 'web',
-                                    'mode', 'hooks', 'roots', 'network'])
+                                    'mode', 'hooks', 'roots', 'network', 'missing_network'])
 @pytest.mark.parametrize('resumed', [False, True])
 def test_worker_denies_inherited_capabilities_before_submission(tmp_path, change, resumed):
     args = profile_argv(tmp_path)
@@ -2069,14 +2147,16 @@ def test_worker_denies_inherited_capabilities_before_submission(tmp_path, change
         if change == 'hooks':
             assert sent[-1]['method'] == 'hooks/list'
             transport.receive(dict(id='worker-hooks', result={}), 'private')
-        assert change in ('roots', 'network')
+        assert change in ('roots', 'network', 'missing_network')
         reply = started(d)
         reply['result']['activePermissionProfile'] = dict(id='scid-native')
         reply['result']['sandbox'].update(writableRoots=['/extra' if change == 'roots' else '/sample'],
             networkAccess=change == 'network', excludeTmpdirEnvVar=True, excludeSlashTmp=True)
+        if change == 'missing_network':
+            del reply['result']['sandbox']['networkAccess']
         transport.receive(reply, 'private')
     assert all(m['method'] != 'turn/start' for m in sent)
-    if change not in ('roots', 'network'):
+    if change not in ('roots', 'network', 'missing_network'):
         assert all(not m['method'].startswith('thread/') for m in sent)
 
 
