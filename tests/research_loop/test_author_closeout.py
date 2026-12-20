@@ -1,5 +1,7 @@
 """Bounded author recovery preserves terminal calls and denies native effects."""
 
+import sys
+
 import pytest
 
 from execution_fixtures import execution_registry, remote_registry
@@ -171,6 +173,13 @@ def test_author_closeout_turn1_and_turn2_recover_with_wait_fn_and_typed_incomple
     accepted_budget.accept_native(root, 1, record, intent0)
     experiments.configure(root, 1, 'remote_execution:fixture', {}, work / 'work/experiment-config.json')
     cfg = c.read(record / 'experiment-config.json')
+    if sys.platform == 'darwin':
+        from scidiscovery.research_loop import access_plan, mac_input_view, shared_input_views
+        options = dict(workspace='workspace-write', web='disabled')
+        original = shared_input_views.load_source_facts(root, job, work,
+            native=dict(record=record, intent=intent0), policy=settings)
+        with mac_input_view.task_view(original, code_mounts=[], options=options):
+            assert (work / 'inputs/global/objective.md').samefile(objective)
     experiments.dispatch(
         cfg,
         work / 'inputs/global/objective.md',
@@ -184,6 +193,8 @@ def test_author_closeout_turn1_and_turn2_recover_with_wait_fn_and_typed_incomple
         ),
     )
 
+    if sys.platform == 'darwin':
+        mac_input_view.retire(root, work)
     boot_id = budget.clock_stamp()['boot_id']
     receipt0 = dict(pid=999999999, start_ticks=1, pgid=999999999, sid=999999999, ppid=1,
         boot_id=boot_id, task_ref=c.record_ref(root / 'jobs/001.json'))
@@ -244,12 +255,34 @@ def test_author_closeout_turn1_and_turn2_recover_with_wait_fn_and_typed_incomple
         c.write(turn_record / 'native-outcome.json', out)
         return turn_meter
 
+    def check_darwin_author_view(rec, intent):
+        permit, context = author_closeout.load_intent_eligibility(root, job, intent)
+        assert permit['scope'] == ('author_closeout_only' if intent['attempt'] == 1
+                                   else 'author_closeout_successor_only')
+        sources = shared_input_views.load_source_facts(root, job, work,
+            native=dict(record=rec, intent=intent), input_policy=context['input_policy'],
+            author_facts=context)
+        task = (work / 'science-task.json').read_bytes()
+        retained = work / 'work/retained-experiments'
+        with mac_input_view.task_view(sources, code_mounts=[], options=options) as (plan, _):
+            assert (work / access_plan.AUTHOR_TASK).samefile(context['directory'] / 'science-task.json')
+            assert retained in plan.live_readonly
+            output, = (entry for entry in plan.inputs if entry.destination.is_relative_to(retained)
+                       and entry.destination.name == 'original')
+            assert output.destination == output.source and not output.source.is_symlink()
+        mac_input_view.retire(root, work)
+        assert not mac_input_view.registered(root, work)
+        assert output.source.read_bytes() == objective.read_bytes()
+        assert (work / 'science-task.json').read_bytes() == task
+
     # 1. Start author turn 1 with wait_fn and HEAD publication; simulate transient failure.
     seen_starts = []
     def fake_runtime_start(inst, step, attempt=0):
         seen_starts.append(attempt)
         rec = execution.record(inst, step, attempt)
         cur_intent = c.read(rec / 'native-intent.json')
+        if sys.platform == 'darwin':
+            check_darwin_author_view(rec, cur_intent)
         if attempt == 1:
             write_turn_files(rec, cur_intent, returncode=1, stop_reason='native_failure_event',
                 native_failure=native_recovery.classify(dict(type='turn.failed', code='rate_limit_exceeded')))
