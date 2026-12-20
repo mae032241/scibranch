@@ -9,6 +9,53 @@ import pytest
 
 from scripts import compiled_worker_process_guard as process_guard
 from scripts import run_tests as guard
+from tests.operations import process_state
+
+
+def test_cleanup_probe_detects_running_process():
+    assert process_state.live(os.getpid())
+    assert process_state.pid_present(os.getpid())
+
+
+@pytest.mark.parametrize('state', [(0, 0), (42, 0)])
+def test_unreaped_direct_child_fails_cleanup(monkeypatch, state):
+    monkeypatch.setattr(os, 'waitpid', lambda pid, options: state)
+    with pytest.raises(AssertionError, match='not reaped'):
+        process_state.assert_reaped(42)
+
+
+def test_missing_procfs_cannot_prove_cleanup(monkeypatch):
+    from types import SimpleNamespace
+
+    def missing(path):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(process_state, 'sys', SimpleNamespace(platform='linux'))
+    monkeypatch.setattr(Path, 'read_bytes', missing)
+    assert process_state.live(os.getpid())
+
+    def denied(pid, number):
+        raise PermissionError
+
+    monkeypatch.setattr(process_state, 'os', SimpleNamespace(kill=denied))
+    with pytest.raises(PermissionError):
+        process_state.live(os.getpid())
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin process states')
+def test_darwin_descendant_probe_distinguishes_zombie_and_denial(monkeypatch):
+    import psutil
+
+    monkeypatch.setattr(psutil.Process, 'status', lambda process: psutil.STATUS_ZOMBIE)
+    assert not process_state.live(os.getpid())
+    assert process_state.pid_present(os.getpid())
+
+    def denied(process):
+        raise psutil.AccessDenied(process.pid)
+
+    monkeypatch.setattr(psutil.Process, 'status', denied)
+    with pytest.raises(psutil.AccessDenied):
+        process_state.live(os.getpid())
 
 
 def test_resource_attribution_is_one_bounded_identity_checked_sample(monkeypatch):
@@ -47,7 +94,7 @@ def test_actual_resource_stop_keeps_private_attribution_and_original_cleanup(tmp
     assert any(row['pid']==result['child_pid'] for row in sample['processes'])
     assert len(sample['processes'])<=16 and sample['omitted_count']>=0
     assert json.loads((output/'resource.json').read_text())['memory_stop_sample']==sample
-    assert not Path(f'/proc/{result["child_pid"]}').exists()
+    process_state.assert_reaped(result['child_pid'])
     assert limits['observed_tree_rss_stop_bytes']==1
 
 

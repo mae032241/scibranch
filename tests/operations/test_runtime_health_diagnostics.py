@@ -6,6 +6,7 @@ import pytest
 from scidiscovery.operation_contract import DiagnosticError, contract_diagnostic
 from scidiscovery.plugin_runtime.diagnostics import exception_facts
 from scidiscovery.plugin_runtime.transport import forward_request
+from tests.operations.process_state import assert_reaped, assert_stopped
 
 
 def test_configuration_repair_is_safe_and_distinct_from_scientific_rejection():
@@ -110,22 +111,20 @@ print(json.dumps({'schema_version':2, 'operation':request['operation'], 'ok':Tru
 @pytest.mark.process_e2e
 @pytest.mark.parametrize("operation", ["capabilities", "execution_policy", "status"])
 def test_query_total_timeout_stops_command_and_its_child(tmp_path, operation):
-    import os
-    from pathlib import Path
-    import signal
     import subprocess
     import sys
     import time
     from tcad_artifact.command_adapter import CommandAdapterConfig, CommandTCADExecutorAdapter
+    # Both processes self-expire even on failure. Never signal a recycled PID.
     script = '''import json, os, sys, time
 request = json.load(sys.stdin)
 assert request['payload'] == ({'run_id':'existing-job'} if request['operation']=='status' else {})
 child = os.fork()
 if child == 0:
-    time.sleep(30)
+    time.sleep(5)
 else:
     print(json.dumps([os.getpid(), child]), flush=True)
-    time.sleep(30)
+    time.sleep(5)
 '''
     adapter = CommandTCADExecutorAdapter(CommandAdapterConfig(executable=sys.executable,
         arguments=("-c", script), query_timeout_seconds=.5, operation_timeout_seconds=30),
@@ -137,15 +136,7 @@ else:
     assert isinstance(cause, subprocess.TimeoutExpired)
     assert 0 < cause.timeout <= .5
     assert time.monotonic() - started < 3
-    pids = json.loads(cause.stdout)
-    try:
-        for pid in pids:
-            stat = Path(f"/proc/{pid}/stat")
-            assert not stat.exists() or stat.read_text().split()[2] == "Z"
-    finally:
-        # Cleanup remains explicit if a regression leaves a descendant running.
-        for pid in pids:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+    command, descendant = json.loads(cause.stdout)
+    assert command != descendant
+    assert_reaped(command)
+    assert_stopped(descendant)

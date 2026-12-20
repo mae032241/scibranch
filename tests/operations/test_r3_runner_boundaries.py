@@ -1,8 +1,5 @@
 """Small real local processes and files; no TCAD binary, installer, or SSH host."""
 import json
-import os
-from pathlib import Path
-import signal
 import subprocess
 import sys
 import time
@@ -10,9 +7,11 @@ import time
 import pytest
 
 from tcad_artifact import remote_runner_py36
+from tests.operations.process_state import assert_stopped, pid_present
 from tests.operations.tcad_policy_fixtures import policy_fields
 
 
+# Solver and child have bounded lifetimes even if the worker fails.
 FAKE_SOLVER = '''
 from pathlib import Path
 import os, signal, subprocess, sys, time
@@ -38,14 +37,7 @@ elif mode == "parent_exit":
 '''
 
 
-def _live(pid):
-    try:
-        # A killed orphan can remain a zombie until container init reaps it.
-        return Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1][0] != "Z"
-    except FileNotFoundError:
-        return False
-
-
+@pytest.mark.skipif(sys.platform != 'linux', reason='Remote worker requires Linux /proc boot and process identities')
 @pytest.mark.parametrize("mode", ["wall", "files", "stdout", "parent_exit"])
 def test_real_runner_enforces_shared_limits_and_reaps_children(tmp_path, mode):
     work = tmp_path / "work"
@@ -67,46 +59,35 @@ def test_real_runner_enforces_shared_limits_and_reaps_children(tmp_path, mode):
         "import runpy,sys; raise SystemExit(runpy.run_path(sys.argv[1])['_run_worker']({},sys.argv[2]))",
         remote_runner_py36.__file__, str(tmp_path)]
     started = time.monotonic()
-    try:
-        completed = subprocess.run(command, capture_output=True, timeout=15)
-        elapsed = time.monotonic() - started
-        manifest = json.loads((tmp_path / "output_manifest.json").read_text())
-        assert elapsed < 8, (elapsed, manifest)
-        assert (tmp_path / "done").is_file() and not (tmp_path / "running").exists()
-        assert manifest["resource_usage"]["accounting"] == "sampled_logical_files"
-        assert manifest["resource_usage"]["hard_quota"] is False
-        child_pid = int((work / "child.pid").read_text())
-        solver_pid = int((tmp_path / "solver_pid").read_text())
-        until = time.monotonic() + 1
-        while (_live(child_pid) or _live(solver_pid)) and time.monotonic() < until:
-            time.sleep(0.02)
-        assert not _live(child_pid) and not _live(solver_pid), "runner left solver descendants alive"
-        if mode == "parent_exit":
-            assert completed.returncode == 0 and manifest["terminal_state"] == "succeeded", manifest
+    completed = subprocess.run(command, capture_output=True, timeout=15)
+    elapsed = time.monotonic() - started
+    manifest = json.loads((tmp_path / "output_manifest.json").read_text())
+    assert elapsed < 8, (elapsed, manifest)
+    assert (tmp_path / "done").is_file() and not (tmp_path / "running").exists()
+    assert manifest["resource_usage"]["accounting"] == "sampled_logical_files"
+    assert manifest["resource_usage"]["hard_quota"] is False
+    child_pid = int((work / "child.pid").read_text())
+    solver_pid = int((tmp_path / "solver_pid").read_text())
+    assert not pid_present(solver_pid)
+    assert_stopped(child_pid)
+    if mode == "parent_exit":
+        assert completed.returncode == 0 and manifest["terminal_state"] == "succeeded", manifest
+    else:
+        assert completed.returncode == 124 and manifest["terminal_state"] == "failed", manifest
+        expected = "wall_time_exceeded" if mode == "wall" else "total_storage_exceeded"
+        assert manifest["error"] == expected, manifest
+    if mode == "wall":
+        assert (work / "case-one.done").exists() and (work / "case-two.started").exists()
+        assert not (work / "case-two.done").exists(), "case two received a reset wall budget"
+    elif mode in {"files", "stdout"}:
+        usage = manifest["resource_usage"]
+        assert usage["observed_storage_high_water_bytes"] > job["limits"]["max_storage_bytes"]
+        assert usage["storage_overshoot_bytes"] > 0
+        if mode == "files":
+            assert all((work / name).stat().st_size < job["limits"]["max_storage_bytes"]
+                       for name in ("first.bin", "second.bin")), "must exercise aggregate files, not one-file cap"
         else:
-            assert completed.returncode == 124 and manifest["terminal_state"] == "failed", manifest
-            expected = "wall_time_exceeded" if mode == "wall" else "total_storage_exceeded"
-            assert manifest["error"] == expected, manifest
-        if mode == "wall":
-            assert (work / "case-one.done").exists() and (work / "case-two.started").exists()
-            assert not (work / "case-two.done").exists(), "case two received a reset wall budget"
-        elif mode in {"files", "stdout"}:
-            usage = manifest["resource_usage"]
-            assert usage["observed_storage_high_water_bytes"] > job["limits"]["max_storage_bytes"]
-            assert usage["storage_overshoot_bytes"] > 0
-            if mode == "files":
-                assert all((work / name).stat().st_size < job["limits"]["max_storage_bytes"]
-                           for name in ("first.bin", "second.bin")), "must exercise aggregate files, not one-file cap"
-            else:
-                assert (tmp_path / "worker.log").stat().st_size >= 32768
-    finally:
-        # Defensive cleanup on a failed assertion/worker crash; no real solver exists.
-        pid_file = tmp_path / "solver_pid"
-        if pid_file.exists():
-            try:
-                os.killpg(int(pid_file.read_text()), signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            assert (tmp_path / "worker.log").stat().st_size >= 32768
 
 
 # These tests exercise real supervised child lifecycle and restart behavior.
