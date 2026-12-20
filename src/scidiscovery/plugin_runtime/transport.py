@@ -7,6 +7,8 @@ import json
 import os
 import socket
 import stat
+import sys
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -17,6 +19,22 @@ MAX_REQUEST_BYTES = 1024 * 1024
 DEFAULT_IDLE_TIMEOUT_S = 5.0
 DEFAULT_MAX_CONNECTIONS = 16
 SOCKET_PROBE_TIMEOUT_S = 0.25
+
+
+@contextmanager
+def _socket_address(path: Path) -> Iterator[str]:
+    # Darwin's sun_path has 104 bytes including the trailing NUL. Only the
+    # syscall needs a short spelling. Keep ownership and locking at path.
+    if sys.platform != "darwin" or len(os.fsencode(path)) < 104:
+        yield str(path)
+        return
+    with tempfile.TemporaryDirectory(dir="/tmp") as private:
+        parent = Path(private) / "d"
+        parent.symlink_to(path.absolute().parent, target_is_directory=True)
+        address = parent / path.name
+        if len(os.fsencode(address)) >= 104:
+            raise OSError(errno.ENAMETOOLONG, "Unix socket filename too long for a short address")
+        yield str(address)
 
 
 class UnixSocketDaemon:
@@ -48,7 +66,8 @@ class UnixSocketDaemon:
         with _exclusive_socket_lock(self.socket_path):
             _prepare_socket_path(self.socket_path)
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
-                server.bind(str(self.socket_path))
+                with _socket_address(self.socket_path) as address:
+                    server.bind(address)
                 os.chmod(self.socket_path, self.socket_mode)
                 owner = _socket_identity(self.socket_path)
                 server.listen(self.max_connections)
@@ -162,14 +181,18 @@ def _prepare_socket_path(socket_path: Path) -> None:
 def _socket_is_live(socket_path: Path) -> bool:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
         probe.settimeout(SOCKET_PROBE_TIMEOUT_S)
-        try:
-            probe.connect(str(socket_path))
-        except OSError as exc:
-            if exc.errno in (errno.ECONNREFUSED, errno.ENOENT):
-                return False
-            raise RuntimeError(
-                f"cannot safely determine socket ownership: {socket_path}"
-            ) from exc
+        with _socket_address(socket_path) as address:
+            try:
+                probe.connect(address)
+            except OSError as exc:
+                # A missing temporary alias says nothing about the listener.
+                if exc.errno == errno.ECONNREFUSED or (
+                    exc.errno == errno.ENOENT and address == str(socket_path)
+                ):
+                    return False
+                raise RuntimeError(
+                    f"cannot safely determine socket ownership: {socket_path}"
+                ) from exc
     return True
 
 
@@ -328,8 +351,9 @@ def forward_request(socket_path: Path, raw: bytes, *, timeout: float) -> dict | 
                 if value <= 0:
                     raise TimeoutError("proxy response deadline exhausted")
                 client.settimeout(value)
-            remaining()
-            client.connect(str(socket_path.expanduser().absolute()))
+            with _socket_address(socket_path.expanduser().absolute()) as address:
+                remaining()
+                client.connect(address)
             remaining()
             sending = True
             client.sendall(raw.rstrip(b"\r\n") + b"\n")

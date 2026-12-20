@@ -1,4 +1,5 @@
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +21,66 @@ def test_configuration_repair_is_safe_and_distinct_from_scientific_rejection():
     rejection = ValueError("denied")
     rejection.failure_stage = "pre_execution_rejected"
     assert exception_facts(rejection, layer="execution", action="start")["recovery"]["stage"] == "pre_execution_rejected"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin sockaddr_un length")
+def test_long_darwin_socket_uses_configured_path_and_keeps_live_owner(tmp_path, monkeypatch):
+    import os
+    import stat
+    from scidiscovery.plugin_runtime import transport
+
+    path = tmp_path / ("工作区" * 16) / "control.sock"
+    monkeypatch.setenv("TMPDIR", str(path.parent))
+    before = os.getcwd()
+
+    class Stop(Exception):
+        pass
+
+    def ready():
+        assert path.is_socket() and stat.S_IMODE(path.stat().st_mode) == 0o600
+        def missing_directory(**kwargs):
+            raise FileNotFoundError(2, "temporary directory unavailable")
+        with monkeypatch.context() as fault:
+            fault.setattr(transport.tempfile, "TemporaryDirectory", missing_directory)
+            with pytest.raises(FileNotFoundError, match="temporary directory unavailable"):
+                transport._prepare_socket_path(path)
+        assert path.is_socket()
+        with pytest.raises(RuntimeError, match="already listening"):
+            transport._prepare_socket_path(path)
+        assert forward_request(path, b'{"method":"notifications/initialized"}', timeout=1) is None
+        assert os.getcwd() == before
+        raise Stop
+
+    with pytest.raises(Stop):
+        transport.UnixSocketDaemon(path, None, on_ready=ready).serve_forever()
+    assert not path.exists()
+    assert path.with_name("control.sock.lock").is_file()
+    with pytest.raises(FileNotFoundError) as exc:
+        forward_request(path, b'{"method":"tools/call"}', timeout=1)
+    assert exc.value.failure_stage == "connection"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin sockaddr_un length")
+def test_darwin_short_address_is_private_and_removed_on_error(tmp_path):
+    import errno
+    import stat
+    from pathlib import Path
+    from scidiscovery.plugin_runtime import transport
+
+    path = tmp_path / ("x" * 108) / "control.sock"
+    path.parent.mkdir()
+    with pytest.raises(ConnectionRefusedError):
+        with transport._socket_address(path) as address:
+            alias = Path(address).parent
+            assert alias.samefile(path.parent)
+            assert stat.S_IMODE(alias.parent.stat().st_mode) == 0o700
+            raise ConnectionRefusedError
+    assert not alias.parent.exists()
+    assert path.parent.is_dir()
+    with pytest.raises(OSError) as error:
+        forward_request(path.with_name("x" * 110), b'{"method":"tools/call"}', timeout=1)
+    assert error.value.errno == errno.ENAMETOOLONG
+    assert error.value.failure_stage == "connection"
 
 
 def test_failed_connection_is_known_unsent_but_send_timeout_is_not(monkeypatch):

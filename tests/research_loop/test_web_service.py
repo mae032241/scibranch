@@ -27,6 +27,30 @@ def service(tmp_path, monkeypatch):
     web_service.stop(state_dir=state)
 
 
+def test_missing_identity_reports_start_failure_and_restores_handlers(tmp_path, monkeypatch):
+    import json
+    old = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGINT)}
+    monkeypatch.setattr(web_service, '_identity', lambda pid: None)
+    reader, writer = os.pipe()
+    try:
+        with pytest.raises(RuntimeError, match='Web host failed to start'):
+            web_service._run(tmp_path, tmp_path, 0, writer)
+        assert all(signal.getsignal(number) == handler for number, handler in old.items())
+        assert web_service.select.select([reader], [], [], 0)[0]
+        assert 'diagnostic' in json.loads(os.read(reader, 65536))['error']
+        log = (tmp_path / 'service.log').read_text()
+        assert 'process identity' in log and 'requires Linux' not in log
+        assert not (tmp_path / 'service.json').exists()
+    finally:
+        for number, handler in old.items():
+            signal.signal(number, handler)
+        os.close(reader)
+        try:
+            os.close(writer)
+        except OSError:
+            pass
+
+
 def test_status_and_stop_do_not_create_state(tmp_path):
     state = tmp_path / 'absent'
     assert web_service.status(state_dir=state) == {'status': 'stopped'}

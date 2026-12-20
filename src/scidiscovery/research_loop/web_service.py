@@ -1,6 +1,6 @@
 """One local Web host, independent of scientific controller lifetimes.
 
-The lock is inherited through startup, while Linux boot/start identities prevent
+The lock is inherited through startup, while host boot/start identities prevent
 stale records from targeting reused PIDs. This is a same-user soft boundary.
 """
 from __future__ import annotations
@@ -185,9 +185,6 @@ def _run(directory, workspace, port, ready_fd=None):
     stopped = threading.Event()
     old_signals = {number: signal.signal(number, lambda *_: stopped.set())
         for number in (signal.SIGTERM, signal.SIGINT)}
-    owner = _identity(os.getpid())
-    if owner is None:
-        raise RuntimeError('Web service requires Linux process identity support')
     published = False
 
     def ready(endpoint):
@@ -205,6 +202,9 @@ def _run(directory, workspace, port, ready_fd=None):
             ready_fd = None
 
     try:
+        owner = _identity(os.getpid())
+        if owner is None:
+            raise RuntimeError('Web service cannot verify its host process identity')
         from . import instance_ui
         instance_ui.serve(workspace, secret_file=directory / 'secret.key', port=port,
             workspace=True, multi_workspace=True, approval_host=False,
