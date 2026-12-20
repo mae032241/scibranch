@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from scidiscovery.research_loop import project_layout as layout
+from scidiscovery.research_loop import host_git, project_layout as layout
 from scidiscovery.research_loop.storage_policy import StorageQuotaExceeded
 
 
@@ -16,7 +16,7 @@ def git(root, *arguments, allowed=(0,)):
     environment = dict(PATH=os.defpath, HOME=os.devnull, GIT_CONFIG_NOSYSTEM='1',
         GIT_CONFIG_GLOBAL=os.devnull, GIT_AUTHOR_NAME='Test', GIT_AUTHOR_EMAIL='test@example.invalid',
         GIT_COMMITTER_NAME='Test', GIT_COMMITTER_EMAIL='test@example.invalid', LC_ALL='C')
-    result = subprocess.run(['git', '-C', str(root), *arguments], env=environment,
+    result = subprocess.run([host_git.executable(), '-C', str(root), *arguments], env=environment,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
     assert result.returncode in allowed, result.stderr.decode(errors='replace')
     return result
@@ -407,7 +407,7 @@ def test_rejects_unmerged_index_and_gitlink(tmp_path):
                '100644 ' + blob + ' 2\tdata.txt\n').encode()
     environment = dict(PATH=os.defpath, HOME=os.devnull, GIT_CONFIG_NOSYSTEM='1',
                        GIT_CONFIG_GLOBAL=os.devnull)
-    subprocess.run(['git', '-C', str(root), 'update-index', '--index-info'], env=environment,
+    subprocess.run([host_git.executable(), '-C', str(root), 'update-index', '--index-info'], env=environment,
                    input=payload, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
     with pytest.raises(ValueError, match='unmerged'):
         layout.files(frozen)

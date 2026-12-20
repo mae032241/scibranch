@@ -14,12 +14,12 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import selectors
-import shutil
 import signal
 import stat
 import subprocess
 import tempfile
 
+from . import host_git
 from .storage_policy import Deadline, Inventory, StorageQuotaExceeded
 
 
@@ -167,7 +167,7 @@ def _git(private, arguments, *, context, data=b'', index=None, input_limit=10485
     if not streaming and input_limit is not None and len(data) > input_limit:
         raise StorageQuotaExceeded('Code Git input limit exceeded')
     _unchanged(private.anchors)
-    binary = shutil.which('git', path=os.defpath)
+    binary = host_git.executable()
     if binary is None:
         raise ValueError('Code versions require host Git')
     env = dict(PATH=os.defpath, HOME=os.devnull, XDG_CONFIG_HOME=os.devnull, LC_ALL='C',

@@ -10,6 +10,11 @@ macOS requires `psutil>=6,<8`. We recommend Python 3.12 and a local filesystem s
 Durable writes require `F_FULLFSYNC`. Passive lock observation is unavailable
 when Python lacks `F_OFD_GETLK`. Run from a terminal that can read the system boot UUID.
 
+- For project snapshots and code versions, macOS checks the Git formula under
+  `/opt/homebrew/opt/git/bin` and `/usr/local/opt/git/bin` before the system search
+  path. Install Git there or make system Git available. The operator's shell
+  `PATH` does not select the executable. A registered launcher that owns Linux
+  read-only mounts requires a Linux host.
 - Codex needs a compatible native sandbox and an exact skill inventory. A local Python experiment needs an absolute interpreter path and `/usr/bin/sandbox-exec`. Its outbound network access requires both `workspace-write` and an explicit `network = true` in the frozen role permissions.
 - When a new local Python call grants named shared memory, the parent can create one object with `SharedMemory(name=os.environ["SCIBRANCH_SHM_NAME"], create=True, size=n)`. A spawned child opens that name without `create=True`. Close every handle and unlink the object once in the parent. If the variable is absent, the call has no grant. Automatic names, other names and named semaphores are outside this grant.
 - Use Pi only for trusted work. The `mac_pi_host` launcher runs with the user's filesystem and network access. Read-only access is a task convention. Neither Pi mode provides complete native authorship proof. Configure credentials in Pi's own home. Research tasks do not inherit API key variables.

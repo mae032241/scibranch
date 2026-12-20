@@ -243,6 +243,9 @@ freezes provider/interface/module identity in `native_capabilities.native_launch
 including when no Skills are selected. Protocol 34 keeps this registered launcher
 on the host for preparation and its original submission service; its final scientific
 launch must apply the shared-input read-only mounts after all writable mappings.
+This registration requires Linux. macOS rejects new configurations and updates
+that select it. An existing frozen attempt retains its provider identity and
+records an unsupported shared-input view before model submission.
 Other launcher argv retain the generic final-process protection. This declares native loading capability;
 it does not select a scientific execution backend or enable external execution.
 Conflicting or changed frozen bindings fail before model launch. Unmatched argv

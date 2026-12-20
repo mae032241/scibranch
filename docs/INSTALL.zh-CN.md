@@ -10,6 +10,7 @@ macOS 必须安装 `psutil>=6,<8`。建议使用 Python 3.12 和 APFS 等本地�
 持久化写入依赖 `F_FULLFSYNC`。Python 缺少 `F_OFD_GETLK` 时，无法被动观测锁。
 请在能读取系统启动 UUID 的终端中运行。
 
+- 项目快照和代码版本依次在 `/opt/homebrew/opt/git/bin`、`/usr/local/opt/git/bin` 和系统默认搜索路径查找 Git，不读取当前终端的 `PATH`。请确保 Homebrew Git 或系统 Git 可用。由注册模块负责 Linux 只读挂载的启动器需要 Linux 宿主。
 - Codex 需要兼容的原生沙箱，并核对实际启用的技能清单。本地 Python 实验需要解释器绝对路径和 `/usr/bin/sandbox-exec`。仅当角色冻结的权限同时指定 `workspace-write` 和 `network = true` 时，才允许实验联网。
 - 新的本地 Python 调用若获准使用命名共享内存，父进程可用 `SharedMemory(name=os.environ["SCIBRANCH_SHM_NAME"], create=True, size=n)` 创建一个对象。子进程用同名打开，省略 `create=True`。各进程都要关闭句柄，父进程负责调用一次 `unlink()`。变量缺失表示本次调用没有该权限。授权不包括自动生成的名称、其他名称或命名信号量。
 - Pi 仅适用于可信任务。`mac_pi_host` 使用当前用户的文件系统和网络权限，没有操作系统级隔离。只读是任务约定，两种模式均不提供完整原生作者证明。请在 Pi 自己的主目录中配置凭据，科研任务进程不继承 API 密钥环境变量。

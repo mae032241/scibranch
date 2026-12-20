@@ -11,12 +11,12 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import selectors
-import shutil
 import signal
 import stat
 import subprocess
 import sys
 
+from . import host_git
 from .storage_policy import Deadline, StorageQuotaExceeded
 
 MAX_ROOTS = 64
@@ -154,7 +154,7 @@ def _controls_unchanged(anchors, controls):
 
 def _git(root, arguments, *, context, output_limit=4096, worktree=True):
     """Run read-only worktree Git with isolated environment and bounded pipes."""
-    binary = shutil.which('git', path=os.defpath)
+    binary = host_git.executable()
     if binary is None:
         raise ValueError('Project inputs require host Git')
     env = dict(PATH=os.defpath, HOME=os.devnull, XDG_CONFIG_HOME=os.devnull,

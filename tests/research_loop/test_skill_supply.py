@@ -256,8 +256,14 @@ def test_registered_module_supply_is_generic_and_keeps_exact_provider_identity(t
             assert filters['group'] == 'scidiscovery.execution_interfaces'
             return [Entry()] if filters.get('name', 'fixture_provider') == 'fixture_provider' else []
     monkeypatch.setattr(skill_supply.importlib.metadata, 'entry_points', lambda: Entries())
-    root, source = prepare(tmp_path, launcher=[sys.executable, '-B', '-I', '-m', 'fixture_launcher.module',
-        '--config', str(tmp_path / 'operator.json')])
+    launcher = [sys.executable, '-B', '-I', '-m', 'fixture_launcher.module',
+        '--config', str(tmp_path / 'operator.json')]
+    if sys.platform == 'darwin':
+        with pytest.raises(ValueError, match='Linux readonly mounts.*macOS'):
+            prepare(tmp_path, launcher=launcher)
+        assert not (tmp_path / 'instance').exists()
+        return
+    root, source = prepare(tmp_path, launcher=launcher)
     settings = c.settings(root)
     assert settings['experiment_mode'] == 'external' and 'execution_config' not in settings
     job = c.build_job(root, 1, 'H', [])

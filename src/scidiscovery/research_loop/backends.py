@@ -378,6 +378,10 @@ def configuration(backend='codex', launcher=None, native_options=None, *, existi
     if existing is not None and retained is ...:
         raise ValueError('Frozen native namespace launcher contract is missing')
     namespace=adapter.launcher_contract(list(launcher),retained=retained)
+    # Existing attempts still need their exact owner and the native runner's
+    # pre-submission receipt when its readonly capability check fails.
+    if namespace is not None and sys.platform == 'darwin':
+        raise ValueError('Registered final namespace launchers require Linux readonly mounts, unavailable on macOS')
     frozen['native_capabilities'] = dict(native_launcher_contract=namespace,response_schema_transport=adapter.schema_transport,
         session_resume=adapter.supports_resume, complete_native_authorship=adapter.complete_authorship)
     return frozen

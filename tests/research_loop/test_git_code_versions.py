@@ -4,14 +4,61 @@ import os
 import random
 import shutil
 import stat
+from types import SimpleNamespace
 
 import pytest
+
+from scidiscovery.research_loop import host_git
+
+
+@pytest.mark.parametrize('platform', ['darwin', 'linux'])
+def test_host_git_uses_only_fixed_search_paths(monkeypatch, platform):
+    monkeypatch.setattr(host_git, 'sys', SimpleNamespace(platform=platform))
+    monkeypatch.setenv('PATH', '/untrusted/bin')
+    paths = []
+
+    def which(command, *, path):
+        assert command == 'git'
+        paths.append(path)
+        return None
+
+    monkeypatch.setattr(shutil, 'which', which)
+    assert host_git.executable() is None
+    expected = os.defpath
+    if platform == 'darwin':
+        expected = '/opt/homebrew/opt/git/bin:/usr/local/opt/git/bin:' + expected
+    assert paths == [expected]
+
+
+@pytest.mark.parametrize('prefix', ['/opt/homebrew', '/usr/local'])
+def test_homebrew_git_reaches_both_consumers_without_expanding_child_path(tmp_path, monkeypatch, prefix):
+    from scidiscovery.research_loop import code_versions, project_layout
+    monkeypatch.setattr(host_git, 'sys', SimpleNamespace(platform='darwin'))
+    monkeypatch.setenv('PATH', '/untrusted/bin')
+    directory = prefix + '/opt/git/bin'
+
+    def which(command, *, path):
+        return directory + '/git' if command == 'git' and directory in path.split(os.pathsep) else None
+
+    commands = []
+
+    def unavailable(command, *, env, **kwargs):
+        commands.append((command[0], env['PATH']))
+        raise OSError('selected executable failed')
+
+    monkeypatch.setattr(shutil, 'which', which)
+    monkeypatch.setattr(code_versions.subprocess, 'Popen', unavailable)
+    with pytest.raises(OSError, match='selected executable failed'):
+        code_versions._private(tmp_path, 1, 'call', create=True, context=None)
+    with pytest.raises(OSError, match='selected executable failed'):
+        project_layout._git(tmp_path, ('rev-parse', 'HEAD'), context=None)
+    assert commands == [(directory + '/git', os.defpath)] * 2
 
 
 @pytest.fixture
 def helper(tmp_path):
     from scidiscovery.research_loop import code_versions
-    assert shutil.which('git', path=os.defpath), 'code version checks require host Git'
+    assert host_git.executable(), 'code version checks require host Git'
     yield code_versions
     root = tmp_path / 'instance'
     if root.is_dir():

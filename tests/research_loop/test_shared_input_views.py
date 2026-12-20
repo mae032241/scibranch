@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -273,7 +274,6 @@ def test_dynamic_publisher_refuses_replaced_root_and_parent(layout):
 
 @pytest.mark.parametrize('platform, reason', [('linux', 'bwrap'), ('darwin', 'Linux readonly mounts')])
 def test_missing_capability_never_returns_bare_argv(layout,monkeypatch,platform,reason):
-    from types import SimpleNamespace
     monkeypatch.setattr(views, 'sys', SimpleNamespace(platform=platform))
     root,work,*_=layout
     monkeypatch.setattr(views.shutil,'which',lambda _:None)
@@ -444,7 +444,6 @@ def test_host_publishers_refuse_same_name_replacement_before_any_publish(layout,
 
 
 def test_public_output_compile_refuses_before_builder_or_shared_publication(layout,monkeypatch):
-    from types import SimpleNamespace
     from scidiscovery.research_loop import execution_authority, execution_inputs
     root,work,*_=layout
     views.dynamic_root(root,work,'retained-implementations')
@@ -507,8 +506,9 @@ def registered_namespace(monkeypatch):
     return registrations,identity
 
 
-def test_registered_final_namespace_identity_is_frozen_without_any_skill_selection(registered_namespace):
+def test_registered_final_namespace_identity_is_frozen_without_any_skill_selection(registered_namespace,monkeypatch):
     from scidiscovery.research_loop import backends,skill_supply
+    monkeypatch.setattr(backends,'sys',SimpleNamespace(platform='linux'))
     argv=['python','-B','-I','-m','namespace_fixture.launcher','--config','/private/launcher.json','--']
     settings=backends.configuration('codex',argv,{})
     contract=settings['native_capabilities']['native_launcher_contract']
@@ -517,14 +517,53 @@ def test_registered_final_namespace_identity_is_frozen_without_any_skill_selecti
     assert backends.configuration('codex',argv,{},existing=settings)['native_capabilities']==settings['native_capabilities']
 
 
+def test_registered_final_namespace_requires_linux_mounts_even_without_skills(registered_namespace,monkeypatch):
+    from scidiscovery.research_loop import backends,skill_supply
+    argv=['python','-m','namespace_fixture.launcher','--config','/private/launcher.json']
+    monkeypatch.setattr(backends,'sys',SimpleNamespace(platform='linux'))
+    settings=backends.configuration('codex',argv,{})
+    monkeypatch.setattr(backends,'sys',SimpleNamespace(platform='darwin'))
+    for existing in (None,settings):
+        with pytest.raises(ValueError,match='Linux readonly mounts.*macOS'):
+            backends.configuration('codex',argv,{},existing=existing)
+    assert skill_supply.namespace_launcher(settings)==settings['native_capabilities']['native_launcher_contract']
+
+
+def test_registered_final_namespace_retains_prelaunch_receipt_on_mac(tmp_path,registered_namespace,monkeypatch):
+    from scidiscovery.research_loop import backends,controller,native,native_recovery
+    from test_agent_backends import intent
+    public=tmp_path/'public';public.mkdir()
+    objective=public/'objective';objective.write_text('Retain the original task.')
+    root=tmp_path/'instance'
+    argv=['python','-m','namespace_fixture.launcher','--config','/private/launcher.json']
+    with monkeypatch.context() as linux:
+        linux.setattr(backends,'sys',SimpleNamespace(platform='linux'))
+        controller.prepare(root,objective,public,argv,model='fixture',reasoning_effort='high',
+            max_tokens=1000,max_seconds=60,max_steps=3,search_policy=None,experiment_mode='external')
+    record=intent(root)
+    original=(record/'native-intent.json').read_bytes()
+    monkeypatch.setattr(backends,'sys',SimpleNamespace(platform='darwin'))
+    monkeypatch.setattr(views,'sys',SimpleNamespace(platform='darwin'))
+    monkeypatch.setattr(subprocess,'Popen',lambda *a,**k:pytest.fail('Unexpected native submission'))
+    with pytest.raises(UnsupportedExecution,match='Linux readonly mounts'):
+        native.run_native(root,1)
+    outcome=c.native_outcome(record)
+    assert outcome['stop_reason']=='shared_input_view_unsupported'
+    assert outcome['shared_inputs']['enforcement']=='not_started'
+    assert native_recovery.never_started(outcome)
+    assert (record/'native-intent.json').read_bytes()==original
+
+
 @pytest.mark.parametrize('damage',['version','module','missing'])
-def test_registered_final_namespace_changes_fail_closed_on_dispatch_and_configuration_update(registered_namespace,damage):
+def test_registered_final_namespace_changes_fail_closed_on_dispatch_and_configuration_update(registered_namespace,damage,monkeypatch):
     from scidiscovery.operations.execution import ExecutionInterfaceRegistration
     from scidiscovery.operations.runtime_plugins import RuntimePluginFactory
     from scidiscovery.research_loop import backends,skill_supply
     registrations,identity=registered_namespace
     argv=['python','-m','namespace_fixture.launcher','--config','/private/launcher.json']
-    settings=backends.configuration('codex',argv,{})
+    with monkeypatch.context() as linux:
+        linux.setattr(backends,'sys',SimpleNamespace(platform='linux'))
+        settings=backends.configuration('codex',argv,{})
     if damage=='version':
         registrations[0]=ExecutionInterfaceRegistration('namespace_fixture','2',RuntimePluginFactory(lambda _:None),
             native_launcher_module='namespace_fixture.launcher')
@@ -538,6 +577,7 @@ def test_registered_final_namespace_changes_fail_closed_on_dispatch_and_configur
 
 @pytest.mark.parametrize('argv',[
     ['python','-c','opaque local wrapper'],
+    ['python','-m','unregistered.launcher','--config','/private/launcher.json'],
     ['python','-m','namespace_fixture.launcher','--config','/private/launcher.json','--','suffix'],
     ['arbitrary-local-command','--custom-policy']])
 def test_opaque_local_argv_remains_on_common_wrapper_without_registration_gate(registered_namespace,argv):
