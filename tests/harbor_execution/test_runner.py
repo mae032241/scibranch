@@ -361,6 +361,22 @@ def test_protected_probe_wrong_syscall_abi_stops_before_entry(tmp_path):
         _stop(root)
 
 
+def test_subreaper_refusal_retains_empty_streams_before_spawn(tmp_path, monkeypatch):
+    root = _call(tmp_path, "raise AssertionError('must not execute')\n")
+    monkeypatch.setattr(runner, "process_identity", lambda pid: dict(pid=pid))
+    monkeypatch.setattr(runner.ctypes, "CDLL", lambda *a, **kw: SimpleNamespace(prctl=lambda *args: -1))
+    monkeypatch.setattr(runner.ctypes, "get_errno", lambda: errno.EINVAL)
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected spawn"))
+    assert runner.supervise(root) == 0
+    terminal = runner.status(root)
+    assert terminal["state"] == "failed" and terminal["reason"] == "subreaper_unavailable"
+    assert terminal["subreaper_errno"] == errno.EINVAL
+    assert terminal["returncode"] is None and terminal["cleanup_confirmed"] is True
+    assert "science" not in terminal["native_identity"]
+    for name in ("stdout.raw", "stderr.raw"):
+        assert (root / "control" / name).read_bytes() == b""
+
+
 @pytest.mark.parametrize("probe", ["extract", "review", "ordinary"])
 def test_supervisor_classifies_sigsys_only_for_protected_probes(tmp_path, monkeypatch, probe):
     root = _call(tmp_path, "raise AssertionError('must not execute')\n")

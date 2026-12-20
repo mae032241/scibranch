@@ -58,3 +58,7 @@ separate these clocks after dispatch. Collection uses the original host
 clock. A protected Python probe terminated by SIGSYS reports `probe_sigsys`.
 Check syscall and seccomp support on the original runtime, particularly
 for translated amd64 images. The runner never retries without protection.
+If Linux rejects `PR_SET_CHILD_SUBREAPER`, the Python runner reports
+`subreaper_unavailable` before starting the entry script. The original
+call retains empty output streams and a failed receipt with no child exit
+code. Use a runtime that supports descendant tracking for future calls.

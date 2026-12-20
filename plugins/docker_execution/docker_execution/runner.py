@@ -847,10 +847,14 @@ def cancel(call_root):
     return status(call_root)
 
 
+class _SubreaperUnavailable(OSError):
+    pass
+
+
 def _subreaper():
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # Linux PR_SET_CHILD_SUBREAPER.
-        raise OSError(ctypes.get_errno(), "native descendant ownership unavailable")
+        raise _SubreaperUnavailable(ctypes.get_errno(), "native descendant ownership unavailable")
 
 
 def _owned_descendants():
@@ -987,15 +991,17 @@ def supervise(call_root, vm_cutoff=None):
     sizes = {"stdout": 0, "stderr": 0}
     truncated = {"stdout": False, "stderr": False}
     reason, cleanup_confirmed, returncode = "runner_error", False, None
+    subreaper_errno = None
     cleanup_started = None
     execution_lock = None
     timeout_reader = None
     try:
-        _subreaper()
-        atomic_json(control / "identity.json", identity)
+        # Even a refused subreaper request needs both streams for collection.
         for name in sizes:
             fd = os.open(control / (name + ".raw"), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             logs[name] = os.fdopen(fd, "wb")
+        _subreaper()
+        atomic_json(control / "identity.json", identity)
         execution_lock, waiting_reason = _acquire_execution_slot(
             call_root, request, clock, deadline, deadline_monotonic)
         if waiting_reason is not None:
@@ -1056,6 +1062,10 @@ def supervise(call_root, vm_cutoff=None):
                     break
             if reason == "exited" and returncode == 124 and os.read(timeout_reader, 1) == b"T":
                 reason = "timeout"
+    except _SubreaperUnavailable as error:
+        # No scientific child has been spawned.
+        subreaper_errno = error.errno
+        reason, cleanup_confirmed = "subreaper_unavailable", True
     except BaseException:
         # Retain unknown cleanup on an internal failure. The exact Harbor
         # owner can quarantine/stop the original container; never fake exit 0.
@@ -1098,6 +1108,8 @@ def supervise(call_root, vm_cutoff=None):
                     elapsed_seconds=time.monotonic() - started_monotonic,
                     deadline_epoch=request["deadline_epoch"], cleanup_confirmed=cleanup_confirmed,
                     native_identity=identity, log_bytes=sizes, log_truncated=truncated)
+    if subreaper_errno is not None:
+        terminal["subreaper_errno"] = subreaper_errno
     try:
         atomic_json(control / ("terminal.json" if cleanup_confirmed else "unresolved.json"), terminal)
     finally:

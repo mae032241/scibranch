@@ -549,6 +549,53 @@ def test_unavailable_host_boot_preserves_terminal_until_same_call_collection(
     assert len(backend.launches) == 1 and not backend.cancels
 
 
+def subreaper_refusal(tmp_path, registered):
+    config, adapter, backend, prepared, accepted = case(tmp_path, registered)
+    dispatch(adapter, prepared, accepted)
+    backend.terminal(prepared.name, "failed")
+    backend.native[prepared.name].update(reason="subreaper_unavailable", subreaper_errno=22, returncode=None,
+        log_bytes=dict(stdout=0, stderr=0), log_truncated=dict(stdout=False, stderr=False))
+    backend.files = {"control/stdout.raw": b"", "control/stderr.raw": b""}
+    return config, adapter, backend, prepared.name
+
+
+def test_subreaper_refusal_collects_only_original_streams(tmp_path, registered):
+    config, adapter, backend, call = subreaper_refusal(tmp_path, registered)
+    feedback = adapter.status_details(call)["public_error"]
+    assert feedback["code"] == "subreaper_unavailable" and "PR_SET_CHILD_SUBREAPER" in feedback["diagnostic"]
+    assert "Linux errno 22" in feedback["diagnostic"]
+    assert feedback["returncode"] is None and feedback["cleanup_confirmed"] is True
+    result = adapter.result(call)
+    assert result["public_error"] == feedback and result["result"]["status"] == "not_started"
+    observed = e.record_observation(config, adapter, call)
+    assert observed["status"] == "known_failed"
+    assert e.reconcile_saved_observation(config, adapter, call) == observed
+    assert backend.reads == [(call, name) for name in backend.files] and len(backend.launches) == 1
+
+
+def test_subreaper_refusal_rejects_nonempty_stream(tmp_path, registered):
+    _, adapter, backend, call = subreaper_refusal(tmp_path, registered)
+    backend.files["control/stderr.raw"] = b"unexpected"
+    with pytest.raises(e.IntegrityError, match="streams contradict"):
+        adapter.result(call)
+    directory = adapter.records.directory(call)
+    assert (directory / "stderr.raw").read_bytes() == b"unexpected"
+    assert not (directory / "completed.json").exists()
+
+
+@pytest.mark.parametrize("conflict", [
+    dict(state="succeeded", returncode=0), dict(returncode=-15), dict(subreaper_errno=True),
+    dict(log_bytes=dict(stdout=1, stderr=0)), dict(log_truncated=dict(stdout=False, stderr=True)),
+    dict(native_identity=dict(container_id=CONTAINER, science=dict(pid=123))),
+])
+def test_subreaper_refusal_rejects_conflicting_execution_facts(tmp_path, registered, conflict):
+    _, adapter, backend, call = subreaper_refusal(tmp_path, registered)
+    backend.native[call].update(conflict)
+    with pytest.raises(e.IntegrityError, match="subreaper refusal"):
+        adapter.status_details(call)
+    assert not (adapter.records.directory(call) / "terminal.json").exists()
+
+
 def test_protected_probe_signal_preserves_known_failure_and_cleanup():
     feedback = HarborExecution._terminal_feedback(dict(reason="probe_sigsys", returncode=-31,
         cleanup_confirmed=True))["public_error"]

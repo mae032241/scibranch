@@ -344,6 +344,12 @@ class DockerExecution:
             raise e.IntegrityError("Original native container identity changed")
         if value["state"] in _TERMINAL and (value.get("cleanup_confirmed") is not True or not identity):
             raise e.IntegrityError("Native terminal lacks confirmed original writer shutdown")
+        if value.get("reason") == "subreaper_unavailable" and (
+                value["state"] != "failed" or value.get("returncode") is not None or "science" in identity
+                or value.get("log_bytes") != dict(stdout=0, stderr=0)
+                or value.get("log_truncated") != dict(stdout=False, stderr=False)
+                or type(value.get("subreaper_errno")) is not int or value["subreaper_errno"] <= 0):
+            raise e.IntegrityError("Invalid original subreaper refusal")
         if value.get("reason") in _HOST_REFUSALS and (
                 value["state"] != "failed" or value.get("launch_sent") is not False
                 or value.get("returncode") is not None or value.get("started_at") is not None
@@ -421,6 +427,12 @@ class DockerExecution:
             diagnostic = ("The protected probe process received SIGSYS. This signal alone does not establish "
                 "the cause or whether the entry script ran. Check the Linux syscall ABI and seccomp support "
                 "on the original runtime, especially for emulated amd64. No unprotected retry was attempted.")
+        elif reason == "subreaper_unavailable":
+            code = reason
+            diagnostic = ("The Linux runner could not enable PR_SET_CHILD_SUBREAPER to track descendants. "
+                f"Linux errno {native['subreaper_errno']}. "
+                "The entry script did not start. Check support in the original runtime, especially "
+                "for translated images. No retry was attempted.")
         elif reason == _LAUNCH_CUTOFF:
             code = "execution_time_limit"
             diagnostic = _LAUNCH_DIAGNOSTIC
@@ -689,7 +701,10 @@ class DockerExecution:
         value = None
         result = None
         debug_probe = accepted.get("debug_probe") is True
-        if refused:
+        subreaper_failed = native.get("reason") == "subreaper_unavailable"
+        if subreaper_failed and any(item["size_bytes"] for item in logs):
+            raise e.IntegrityError("Original streams contradict subreaper refusal")
+        if refused or subreaper_failed:
             result = dict(status="not_started", metrics=[], outputs=[])
         elif debug_probe:
             result = dict(status="debug_probe", metrics=[], outputs=[])
@@ -781,6 +796,8 @@ class DockerExecution:
             note="Observed original task-container execution and declared results; scientific validity remains unqualified.")
         if refused:
             completed["note"] = diagnostic + " The retained streams are from the host dispatcher."
+        elif subreaper_failed:
+            completed["note"] = "The container supervisor stopped before starting the entry script."
         elif debug_probe:
             completed["note"] = "Observed original debug-probe execution; only stdout and stderr are retained."
         completed["note"] = _timed_note(native, completed["note"])
