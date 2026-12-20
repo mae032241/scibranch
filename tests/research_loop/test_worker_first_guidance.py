@@ -1380,7 +1380,7 @@ def test_native_probe_reuses_selected_runtime_without_widening_permissions(tmp_p
     job_path=tmp_path/'jobs/002.json';job_path.parent.mkdir()
     job_path.write_text(json.dumps(job),encoding='utf-8')
     monkeypatch.setattr(native,'workspace',lambda *args:work)
-    monkeypatch.setattr(native,'_load_published_native_task',lambda *args,**kwargs:(job,settings,{}))
+    monkeypatch.setattr(native,'_load_published_native_task',lambda *args,**kwargs:(job,settings,{},{}))
     monkeypatch.setattr(native.execution,'record',lambda *args:tmp_path/'record')
     monkeypatch.setattr(native_execution,'load_native_facts',lambda *args,**kwargs:dict(intent={}))
     monkeypatch.setattr(author_closeout,'author_intent',lambda intent:False)

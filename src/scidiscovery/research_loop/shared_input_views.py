@@ -767,6 +767,23 @@ def load_source_facts(root, job, work, *, target_work=None, native=None, input_p
     # Bind exact current input originals at the source owner, not once per Local
     # mount. Navigation pages keep their existing non-original path semantics.
     from . import originals
+    projections = set()
+    if sys.platform == 'darwin' and job.get('direct_refs'):
+        from . import accepted_budget, contracts as c, mac_input_view
+        if input_policy is None:
+            base = c.settings(root)
+            head = accepted_budget.load(root, base=base)
+            input_policy = dict(base=base, head=head,
+                policy=c.settings_for_job(root, job, base=base, head=head) if policy is None else policy)
+        task = originals.node_from_head(root, job['step'], head=input_policy['head'])
+        for row in job['direct_refs']:
+            name = originals.relative(row['path'])
+            step = int(Path(name).parts[2])
+            source, projected = originals.load_parent_display(task, job, row, producer=producers.get(step), context=context)
+            mac_input_view.verify_material(root, work, work / name, source, preparing=True)
+            material_paths[name] = source
+            if projected:
+                projections.add(work / name)
     for row, historical in _input_rows(job):
         if row['path'] in material_paths or historical:continue
         material_paths[row['path']]=originals.material_path(root,
@@ -792,7 +809,7 @@ def load_source_facts(root, job, work, *, target_work=None, native=None, input_p
                 raise _unsupported('author facts belong to another exact context')
     elif author_facts is not _UNLOADED_AUTHOR and author_facts is not None:
         raise _unsupported('author facts have no selected context')
-    facts = dict(root=root, job=job, work=work, target=target, native=native,
+    facts = dict(root=root, job=job, work=work, target=target, native=native, projected_parents=projections,
         author=author, wake=_load_wake_facts(root, job, native) if include_wake else [], review_code=[],
         material_paths=material_paths, material_identities=material_identities,
         material_seals={step:row['seal']['materials'] for step,row in producers.items() if 'seal' in row},

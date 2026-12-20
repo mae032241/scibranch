@@ -394,13 +394,13 @@ def managed_material_parts(path):
     return None
 
 
-def _fork_global_input(source, job, binding, *, context=None):
-    """Follow an unchanged fork global alias to its declared scientific original."""
+def _fork_input_owner(source, job, binding, field):
+    """Follow only an unchanged declaration through the selected task chain."""
     seen = set()
     while job.get('fork_source') is not None:
         key = (identity_key(source.origin_identity), source.step)
         if key in seen:
-            raise ValueError('Fork global input has a cyclic task origin')
+            raise ValueError('Fork input has a cyclic task origin')
         seen.add(key)
         reference = job['fork_source']['job']
         parent = source_for_ref(source, reference)
@@ -411,15 +411,47 @@ def _fork_global_input(source, job, binding, *, context=None):
         expected = Path(proof['path'])
         if ((path if path.is_absolute() else logical/path) != expected
                 or 'size_bytes' in reference and reference['size_bytes'] != proof['size_bytes']):
-            raise ValueError('Fork global input changed its exact original task reference')
+            raise ValueError('Fork input changed its exact original task reference')
         parent_job = sealed_task_members(parent, event, names=('job',))['job']
-        rows = [row for row in parent_job.get('global_materials', []) if row['path'] == binding['path']]
+        rows = [row for row in parent_job.get(field, []) if row['path'] == binding['path']]
         if len(rows) != 1 or rows[0] != binding:
-            raise ValueError('Fork global input differs from its exact original declaration')
+            raise ValueError('Fork input differs from its exact original declaration')
         source, job = parent, parent_job
+    return source
+
+
+def _fork_global_input(source, job, binding, *, context=None):
+    source = _fork_input_owner(source, job, binding, 'global_materials')
     selected = Path(binding['source'])
     actual = selected if selected.is_absolute() else Path(source.original_root)/selected
     return _check_identity(files.check_path(actual), binding, context=context)
+
+
+def load_parent_display(task, job, ref, *, producer, context):
+    """Select the sealed raw conclusion or the exact public bytes for this task."""
+    from . import contracts as c
+    step = int(PurePosixPath(ref['path']).parts[2])
+    if producer is None:
+        owner = (node_from_head(task.storage_root, step, head=task.accepted_head)
+                 if task.accepted_head is not None else dependency(task, step))
+        seal = _json(source_record(owner, 'result-identity.json'))
+        raw = resolve_ref(owner, seal['raw_ref'], context=context)
+    else:
+        seal, raw = producer['seal'], producer['raw_path']
+    if producer is not None and 'payload' in producer and producer.get('raw_binding_sha256') == seal.get('raw_sha256'):
+        original = producer['payload']
+    else:
+        evidence = {}
+        original = c.read_scientific_source(raw, evidence=evidence)['payload']
+        c._verify_raw_binding(seal, raw, raw_sha256=evidence['raw_sha256'])
+    _, public = c._parent_public(job, ref, source=dict(payload=original))
+    if public == original:
+        return _check_identity(raw, ref, context=context), False
+    publisher = _fork_input_owner(task, job, ref, 'direct_refs')
+    projection = files.check_path(publisher.logical_workspace / relative(ref['path']))
+    if c.regular(projection, limit=ref['size_bytes']).read_bytes() != c.json_bytes(public):
+        raise ValueError('Selected public scientific projection changed')
+    return _check_identity(projection, ref, context=context), True
 
 
 def _logical_input(root, path, *, source=None, context=None):
@@ -474,16 +506,8 @@ def _logical_input(root, path, *, source=None, context=None):
         return _check_identity(files.check_path(actual),rows[0],context=context)
     direct=[row for row in job.get('direct_refs',[]) if row['path']==logical]
     if len(direct)==1:
-        producer=int(PurePosixPath(logical).parts[2])
-        owner=dependency(source,producer) if source is not None else node(root,producer)
-        seal=_json(source_record(owner,'result-identity.json'))
-        raw=resolve_ref(owner,seal['raw_ref'],context=context)
-        from . import contracts as c, candidate_refs
-        original=c.read_scientific_output(raw)
-        public=c.scientific_projection(candidate_refs.public_science_fields(original,
-            candidate_refs.for_job(job)),str(PurePosixPath(logical).parent/'scientific-original.json'))
-        if public!=original:raise ValueError('Selected public scientific projection is unavailable')
-        return _check_identity(raw,direct[0],context=context)
+        task = source if source is not None else node_from_head(root, step, head=head)
+        return load_parent_display(task, job, direct[0], producer=None, context=context)[0]
     return None
 
 
@@ -567,7 +591,9 @@ def resolve_root_ref(root, ref, *, context=None, observed=None):
                     raise ValueError('Unselected wake output')
                 mac_input_view.verify_material(root, work, actual, bound, preparing=True)
                 return _check_identity(bound, ref, context=context, observed=observed)
-            if parts[3] == 'inputs' and mac_input_view.registered(root, work):
+            parent_display = (len(parts) == 7 and parts[3:5] == ('inputs', 'parents')
+                              and parts[5].isdecimal() and parts[6] == 'conclusion.json')
+            if parts[3] == 'inputs' and (parent_display or mac_input_view.registered(root, work)):
                 bound = _logical_input(root, path, context=context)
                 if bound is not None:
                     mac_input_view.verify_material(root, work, actual, bound, preparing=True)

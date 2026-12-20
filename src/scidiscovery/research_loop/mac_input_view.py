@@ -284,6 +284,10 @@ def prepare(sources, plan, *, context=None):
         relative = entry.destination.relative_to(work / 'inputs')
         if (entry.kind != 'author' and len(relative.parts) == 3 and relative.parts[0] == 'parents'
                 and relative.name == 'conclusion.json' and relative.parts[1] in originals_by_step):
+            # Only raw inputs alias the public original.
+            if entry.destination in sources['projected_parents']:
+                entries.append(entry)
+                continue
             public = contracts.regular(views._exact(originals_by_step[relative.parts[1]]))
             if not views._exact(entry.source).samefile(public):
                 raise ValueError('Public conclusion differs from its accepted original')

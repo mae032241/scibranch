@@ -1034,12 +1034,12 @@ def _load_published_native_task(root, step, *, material_sources):
     job = handoff_state.material_inputs(root, retained, sources=material_sources, base=base)
     policy = configuration_updates.policy_for_job(root, job, base=base, head=head)
     _contracts.require_task_view_version(job)
-    return job, require_settings_format(policy), frozen['science_task']
+    return job, require_settings_format(policy), frozen['science_task'], dict(base=base, head=head, policy=policy)
 
 
 def execute_native(root: Path, step: int, *, final_report=None):
     """Submit once, then wait for the same durable local runner."""
-    job, settings, _ = _load_published_native_task(root, step, material_sources={})
+    job, settings, _, _ = _load_published_native_task(root, step, material_sources={})
     record = execution.record(root, step)
     record.mkdir(parents=True, exist_ok=True)
     job_path = root / "jobs" / f"{step:03d}.json"
@@ -1387,7 +1387,7 @@ def run_native(root: Path, step: int, attempt=0):
     work = workspace(root, step)
     job_path = root / 'jobs' / f'{step:03d}.json'
     producer_sources={}
-    job, settings, task = _load_published_native_task(root, step, material_sources=producer_sources)
+    job, settings, task, task_policy = _load_published_native_task(root, step, material_sources=producer_sources)
     record = execution.record(root, step, attempt)
     record.mkdir(parents=True, exist_ok=True)
     native_facts=native_execution.load_native_facts(record,task_ref=record_ref(job_path))
@@ -1933,7 +1933,7 @@ def run_native(root: Path, step: int, attempt=0):
                 native=native_facts,policy=settings,context=view_context,
                 include_wake=namespace_launcher is None,author_facts=author_context_facts,
                 material_sources=producer_sources,
-                input_policy=author_context_facts['input_policy'] if author_context_facts is not None else None)
+                input_policy=author_context_facts['input_policy'] if author_context_facts is not None else task_policy)
             selected_code=shared_input_views.materialize_selected_code(root,
                 shared_input_views.selected_code_from_facts(view_sources),context=view_context,exports=code_exports)
             if experiment_config is not None and not is_author:

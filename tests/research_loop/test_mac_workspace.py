@@ -98,6 +98,73 @@ def test_unfinished_publication_cannot_supply_a_new_snapshot(worker):
         mac_input_view.prepare(facts, plan)
 
 
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin parent input registration')
+@pytest.mark.parametrize('fork,projected', [(False, True), (True, False), (True, True)])
+def test_parent_conclusion_keeps_selected_projection_and_owner(scene, tmp_path, monkeypatch, fork, projected):
+    import json
+    import os
+    from scidiscovery.research_loop import accepted_budget, controller, fork_runtime, fork_service, native, originals
+    from test_candidate_response_contract import response
+    from test_history_handoff import source
+    from test_mount_fact_consumers import _reads
+    from test_portfolio_contract import raw_author
+
+    source(scene)
+    _, _, record = raw_author(scene, parents=(2,))
+    payload = response()
+    if projected:
+        payload['extra_science'] = ['overflow-sentinel']
+    raw = record / 'science-output.json'
+    raw.write_bytes(json.dumps(payload).replace('"overflow-sentinel"', '1e999').encode())
+    outcome = record / 'native-outcome.json'
+    c.write(outcome, dict(c.read(outcome), raw_ref=c.file_ref(raw)))
+    c.seal_result(scene, 3)
+    job = c.build_job(scene, 4, 'H', [3])
+    root = scene
+    name = 'inputs/parents/003/conclusion.json'
+    expected = c.workspace(scene, 4) / name if projected else raw
+    before = expected.read_bytes()
+    if fork:
+        with controller._writer(scene):
+            pass
+        root = tmp_path / 'child'
+        limits = dict(max_tokens=1000, max_seconds=60, max_steps=4)
+        preview = fork_service.preview(scene, 4, root, budget=limits)
+        fork_service.create(scene, 4, root, budget=limits, expected_preview_id=preview['preview_id'],
+                            operation_id='mac-parent-view')
+        job = fork_runtime.build_selected_job(root, 4)
+    work = c.workspace(root, 4)
+    path = work / name
+    producers = {}
+    job, policy, _, inputs = native._load_published_native_task(root, 4, material_sources=producers)
+    with monkeypatch.context() as patch:
+        counts = _reads(patch, {root / 'jobs/004.json', root / accepted_budget.HEAD, raw})
+        facts = views.load_source_facts(root, job, work, policy=policy, input_policy=inputs, material_sources=producers)
+    assert counts == {raw: 1}
+    assert facts['material_paths'][name].read_bytes() == before
+    with mac_input_view.task_view(facts, code_mounts=[], options=dict(workspace='workspace-write')):
+        assert path.read_bytes() == before
+        assert originals.resolve_root_ref(root, dict(path=str(path))).read_bytes() == before
+        assert views.load_source_facts(root, job, work)['material_paths'][name].read_bytes() == before
+    mac_input_view.retire(root, work)
+    assert expected.read_bytes() == before and not path.is_symlink()
+    if projected:
+        expected.chmod(0o600)
+        for altered in (before.replace(b'Bounded comparison', b'Changed comparison'),
+                        before.replace(b'    "omitted_count": 0', b'"omitted_count": false')):
+            assert altered != before and len(altered) == len(before)
+            expected.write_bytes(altered)
+            with pytest.raises(ValueError, match='projection changed'):
+                views.load_source_facts(root, job, work)
+        expected.write_bytes(before)
+        info = raw.stat()
+        raw.chmod(0o600)
+        raw.write_bytes(raw.read_bytes().replace(b'1e999', b'2e999'))
+        os.utime(raw, ns=(info.st_atime_ns, info.st_mtime_ns))
+        with pytest.raises(ValueError, match='digest changed'):
+            views.load_source_facts(root, job, work)
+
+
 def test_rejects_wrong_public_conclusion(worker):
     facts, plan = worker
     node, = mac_input_view.history_nodes(facts, plan)
