@@ -2235,6 +2235,10 @@ def _science_view(job, root, *, parent_sources, policy, qualified_materials, exe
             if 'managed_execution_wait' in job else {}),
         'outputs': 'artifacts/', 'scratch': 'work/',
     }.items() if value}
+    if job.get('project_view') == 'macos_links_v1':
+        view['project'].update(base_root='inputs/project',
+            base_view='Use paths relative to inputs/project/ for base files. The view uses links and excludes the root .git directory. Follow the declared write limits.',
+            code='Use project/ for the Worker draft within declared editable directories. Managed runs use frozen code in a private project tree. Use paths relative to the working directory instead of resolving links.')
     indexes=(view.get('lineage') or {}).get('indexes',{})
     view['reading_order']=(('Retained research: lineage.indexes.research. ' if indexes.get('research') else '')
         +'Omitted history: lineage.indexes and next_page; aliases name one original, readable without client query support.')
@@ -3171,6 +3175,9 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         job['consultation_question']=parent_facts[evidence_return['step']]['payload']['consultation_question']
     if policy.get('project') is not None:
         job['project'] = json.loads(json.dumps(policy['project']))
+        # Rebuilding a frozen task must not depend on the current reader's OS.
+        if sys.platform == 'darwin' and review_binding is None:
+            job['project_view'] = 'macos_links_v1'
     if role=='W' and job.get('project') is not None:
         job['project_code_seed']=_seed_project_code(root,job,work,context=input_inventory.context)
     if revision is not None:

@@ -1732,7 +1732,8 @@ def run_native(root: Path, step: int, attempt=0):
             and (requester_outcome.get('technical_diagnostic') or {}).get('original_call_state')!='not_submitted'
             and (requester_outcome.get('native_activity_observed') is True
                 or requester_outcome.get('terminal_observed') is True)))
-    if sys.platform == 'darwin' and job.get('project') is not None:
+    if sys.platform == 'darwin' and job.get('project') is not None and 'project_view' not in job:
+        # Older tasks still describe the physical base and need a path correction.
         prompt = ('Use inputs/project/ as the project base on macOS. Use project/ for the Worker editable '
                   'draft. Managed experiments run in a private project tree. Use relative paths.\n' + prompt)
     if sys.platform == 'darwin' and author_context_facts is not None:

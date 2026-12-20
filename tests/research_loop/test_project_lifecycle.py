@@ -104,6 +104,13 @@ def project_instance(tmp_path,monkeypatch,request):
 def test_first_project_worker_seeds_only_tracked_editable_bytes_and_preserves_reentry(project_instance):
     root,project,_,_=project_instance
     job=c.build_job(root,2,'W',[1]);work=c.workspace(root,2);draft=work/'project'
+    task = c.read(work/'science-task.json')
+    assert job['project']['base_root'] == project['base_root']
+    if sys.platform == 'darwin':
+        assert task['project']['base_root'] == 'inputs/project'
+        assert project['base_root'] not in str(task)
+    else:
+        assert task['project']['base_root'] == project['base_root']
     assert (draft/'src/main.py').read_bytes()==_PAYLOAD
     assert (draft/'tools/helper.py').read_bytes()==b'VALUE = 1\n'
     assert stat.S_IMODE((draft/'tools/helper.py').stat().st_mode)==0o755
@@ -246,6 +253,16 @@ def test_mac_project_view_and_frozen_launch(project_instance, monkeypatch, execu
     root, project, options, execution = project_instance
     job = c.build_job(root, 2, 'W', [1])
     work = c.workspace(root, 2)
+    task = c.read(work/'science-task.json')
+    assert task['project']['base_root'] == 'inputs/project'
+    assert project['base_root'] not in str(task)
+    assert 'Worker draft' in task['project']['code']
+    with monkeypatch.context() as reader:
+        reader.setattr(sys, 'platform', 'linux')
+        assert c.science_view(job, root)['project'] == task['project']
+    original = dict(job)
+    original.pop('project_view')
+    assert c.science_view(original, root)['project']['base_root'] == project['base_root']
     record = c.host_record(work)
     intent = dict(task_ref=c.record_ref(root / 'jobs/002.json'))
     c.write(record / 'native-intent.json', intent)
