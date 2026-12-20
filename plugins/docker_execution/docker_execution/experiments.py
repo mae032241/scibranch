@@ -703,20 +703,24 @@ class DockerExecution:
                 if relative in attempted:
                     continue
                 attempted.add(relative)
+                created = []
                 try:
                     parent = root
                     for part in path.parts[1:-1]:
                         parent /= part
                         if parent not in directories:
                             parent.mkdir()
-                            directories.add(parent)
+                            created.append(parent)
                     (parent / path.name).touch(exist_ok=False)
                 except OSError as error:
                     if error.errno not in (errno.EEXIST, errno.ENAMETOOLONG):
                         raise
+                    for directory in reversed(created):
+                        directory.rmdir()
                     code = "declared_output_path_conflict" if error.errno == errno.EEXIST else "declared_output_path_invalid"
                     author_diagnostics.append(dict(field=field, code=code))
                     continue
+                directories.update(created)
                 selected.append((field, name, relative))
         return selected
 

@@ -178,6 +178,34 @@ if manifest.exists():
         assert (target / request['operation_id'] / 'artifact').read_bytes() == b'exact artifact'
 
 
+def test_delivery_rejects_real_ancestor_of_future_root_through_symlink(tmp_path):
+    target = tmp_path / 'parent'
+    nested = target / 'nested'
+    nested.mkdir(parents=True)
+    link = tmp_path / 'link'
+    link.symlink_to(nested, target_is_directory=True)
+    with pytest.raises(ValueError, match='control root'):
+        adapter.directory_target(dict(directory=str(target)), root=link / 'future')
+    assert not (nested / 'future').exists()
+
+
+def test_delivery_skips_non_directory_darwin_alternate(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, 'platform', 'darwin')
+    root = tmp_path / 'instance'
+    target = tmp_path / 'delivery'
+    target.mkdir()
+    alternate = Path('/System/Volumes/Data') / root.relative_to('/')
+    stat = Path.stat
+
+    def alternate_stat(path, *args, **kwargs):
+        if path == alternate:
+            raise NotADirectoryError
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'stat', alternate_stat)
+    assert adapter.directory_target(dict(directory=str(target)), root=root / 'future') == target
+
+
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin path aliases')
 def test_delivery_protects_control_and_originals_across_aliases(tmp_path, monkeypatch):
     # Exercise the real volume, including case-sensitive APFS on CI.
@@ -192,6 +220,8 @@ def test_delivery_protects_control_and_originals_across_aliases(tmp_path, monkey
             adapter.directory_target(dict(directory=ancestor), root=target)
     with pytest.raises(ValueError, match='control root'):
         adapter.directory_target(dict(directory='/System/Volumes/Data/usr'), root=Path('/usr/local/example'))
+    with pytest.raises(ValueError, match='control root'):
+        adapter.directory_target(dict(directory='/System/Volumes/Data/usr'), root=Path('/usr'))
     with pytest.raises(ValueError, match='control root'):
         adapter.directory_target(dict(directory='/usr'), root=Path('/system/volumes/data/usr/local/example'))
     spec = dict(directory=str(alias))

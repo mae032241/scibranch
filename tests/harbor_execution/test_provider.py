@@ -1025,15 +1025,18 @@ def test_collection_keeps_other_outputs_after_host_path_limit(tmp_path, register
     scientific_files(backend)
     # Valid container components, but the destination prefix puts this
     # near-4096-byte name beyond both Linux and macOS path limits.
-    long_name = "/".join(["x" * 254] * 16)
-    backend.files["work/artifacts/tail"] = b"available"
+    long_name = "shared/tail/" + "/".join(["x" * 253] * 16)
+    # Only the failed declaration's new directories may be discarded.
+    retained = ["shared/first", "shared/tail", "shared/last"]
+    for name in retained:
+        backend.files["work/artifacts/" + name] = name.encode()
     backend.files["work/artifacts/result.json"] = e.encoded(dict(version=1, metrics=[],
-        outputs=[dict(path="artifacts/" + name) for name in (long_name, "tail")]))
+        outputs=[dict(path="artifacts/" + name) for name in (retained[0], long_name, *retained[1:])]))
     backend.terminal(prepared.name, "failed")
     completed = adapter.result(prepared.name)
     assert completed["status"] == "known_failed"
-    assert [row["name"] for row in completed["outputs"]] == ["result.json", "tail"]
-    assert any(item["code"] == "declared_output_path_invalid" and item["field"] == "outputs[0]"
+    assert [row["name"] for row in completed["outputs"]] == ["result.json", *retained]
+    assert any(item["code"] == "declared_output_path_invalid" and item["field"] == "outputs[1]"
                for item in completed["result"]["diagnostics"])
 
 

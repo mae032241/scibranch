@@ -25,8 +25,13 @@ def directory_target(target, *, root=None, originals=()):
         raise ValueError('Delivery requires one explicit local target directory')
     directory = Path(target['directory'])
     observation = dict(resolved=directory.resolve(), is_directory=directory.is_dir())
+    roots = set()
     if root is not None:
-        originals = (*originals, Path(root).absolute())
+        # Protect both the configured path and the real ancestors of a
+        # not-yet-created instance (e.g. /tmp points into /private on macOS).
+        configured = Path(root).absolute()
+        roots = {configured, configured.resolve()}
+        originals = (*originals, *roots)
     # The isolated leaf runs without package imports. Compare the actual
     # directory identity across APFS case, Unicode and Data volume aliases.
     overlap = any(path.is_relative_to(directory) for path in originals)
@@ -45,13 +50,13 @@ def directory_target(target, *, root=None, originals=()):
                          if str(prefix).casefold() == str(data).casefold()
                          else data / path.relative_to('/'))
             ancestors.update(alternate.parents)
-        if root is not None:
-            ancestors.add(Path(root).absolute())
+            if path in roots:
+                ancestors.update((path, alternate))
         for parent in ancestors:
             try:
                 info = parent.stat()
-            except FileNotFoundError:
-                continue  # A new instance root may not have been created yet.
+            except (FileNotFoundError, NotADirectoryError):
+                continue  # The alternate hierarchy need not exist.
             if os.path.samestat(info, target_stat):
                 overlap = True
                 break
