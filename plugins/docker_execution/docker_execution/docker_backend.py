@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shlex
 import stat
+import subprocess
 import tempfile
 import time
 
@@ -24,6 +25,10 @@ class BackendError(RuntimeError):
     def __init__(self, message, **facts):
         super().__init__(message)
         self.facts = facts
+
+
+class LaunchDeadlineReached(BackendError):
+    """The host cutoff elapsed before sending the runner launch command."""
 
 
 class FileMissing(BackendError):
@@ -294,9 +299,14 @@ class DockerBackend:
     def _container_deadline(self, boot, cutoff):
         remaining = cutoff - host_clock.boottime()
         if remaining <= 0:
-            raise BackendError("Original execution cutoff reached before container clock sampling")
-        sample = self._run(self._exec(["cat", "/proc/sys/kernel/random/boot_id", "/proc/uptime"]),
-            timeout=min(TRANSPORT_SECONDS, remaining))
+            raise LaunchDeadlineReached("Original execution cutoff reached before container clock sampling")
+        try:
+            sample = self._run(self._exec(["cat", "/proc/sys/kernel/random/boot_id", "/proc/uptime"]),
+                timeout=min(TRANSPORT_SECONDS, remaining))
+        except BackendError as error:
+            if isinstance(error.__cause__, subprocess.TimeoutExpired) and host_clock.boottime() >= cutoff:
+                raise LaunchDeadlineReached("Original execution cutoff reached during container clock sampling") from error
+            raise
         if sample.returncode:
             raise BackendError("Container boot clock unavailable", returncode=sample.returncode,
                                stderr=sample.stderr)
@@ -312,7 +322,7 @@ class DockerBackend:
             raise BackendError("Invalid container uptime")
         remaining = cutoff - host_clock.boottime()
         if remaining <= 0:
-            raise BackendError("Original execution cutoff reached during container clock sampling")
+            raise LaunchDeadlineReached("Original execution cutoff reached during container clock sampling")
         return dict(boot_id=boot, at_boottime=uptime + remaining)
 
     def launch(self, call_id, code_root, entry, arguments, *, deadline_epoch, execution_deadline=None,
@@ -440,9 +450,14 @@ class DockerBackend:
                 staged = Path(temporary) / "candidate"
                 with staged.open("xb") as destination:
                     remaining = cutoff - host_clock.boottime() if research is not None else deadline - time.time()
-                    verify_review_probe_candidate("/", review_probe_candidate["path"][1:],
-                        review_probe_candidate, destination=destination,
-                        deadline_monotonic=time.monotonic() + min(TRANSPORT_SECONDS, max(0., remaining)))
+                    try:
+                        verify_review_probe_candidate("/", review_probe_candidate["path"][1:],
+                            review_probe_candidate, destination=destination,
+                            deadline_monotonic=time.monotonic() + min(TRANSPORT_SECONDS, max(0., remaining)))
+                    except TimeoutError as error:
+                        if "container_boot_id" in self.config and host_clock.boottime() >= cutoff:
+                            raise LaunchDeadlineReached("Original host execution cutoff reached during candidate transfer") from error
+                        raise
                 result = self._run(self.docker_argv + ["cp", str(staged),
                     self.container_id + ":" + root + "/candidate"])
                 if result.returncode:
@@ -460,7 +475,7 @@ class DockerBackend:
         # A suspended VM can still show time left on the sampled clock after
         # uploads. Preserve the transfer claim without sending a late launch.
         if "container_boot_id" in self.config and host_clock.boottime() >= cutoff:
-            raise BackendError("Original host execution cutoff reached during transfer; launch not sent")
+            raise LaunchDeadlineReached("Original host execution cutoff reached during transfer; launch not sent")
         return self._validate_state(call_id, self._json(self._runner(call_id, "launch")))
 
     def _validate_state(self, call_id, value):

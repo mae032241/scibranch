@@ -2,8 +2,10 @@
 import importlib.metadata
 import json
 from pathlib import Path
+import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -270,6 +272,133 @@ def test_vm_dispatch_preserves_host_deadline_and_reboot_blocks_only_new_collecti
     assert "another boot" in result["public_error"]["diagnostic"]
     assert adapter.submit(prepared) == (prepared.name, "succeeded")
     assert len(backend.launches) == 1 and not backend.reads
+
+
+@pytest.mark.parametrize("executor", ["docker_execution:experiment", "harbor_execution:experiment"])
+@pytest.mark.parametrize("stage", ["dispatch", "inspect", "sample", "sample_timeout", "transfer"])
+def test_vm_deadline_before_launch_seals_host_failure_without_container_logs(
+        tmp_path, registered, monkeypatch, executor, stage):
+    boot = host_clock.boot_id()
+    clock = [102. if stage == "dispatch" else 100.]
+    monkeypatch.setattr(host_clock, "boottime", lambda: clock[0])
+    config, adapter, _, prepared, accepted = case(tmp_path, registered, dict(
+        container_boot_id="vm", research_deadline=dict(boot_id=boot, at_boottime=102.),
+        collection_deadline=dict(boot_id=boot, at_boottime=150.)), executor=executor)
+    adapter.backend = adapter._make_backend(adapter.config)
+    commands = []
+    def transport(command, **kwargs):
+        commands.append(command)
+        if "inspect" in command:
+            if stage == "inspect":
+                clock[0] = 102.
+            output = e.encoded(dict(Id=CONTAINER, State=dict(Running=True)))
+        elif "/proc/uptime" in command:
+            if stage in {"sample", "sample_timeout"}:
+                clock[0] = 102.
+            if stage == "sample_timeout":
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"], output=b"", stderr=b"")
+            output = b"vm\n500.25 45.08\n"
+        elif "cp" in command:
+            clock[0] = 102.
+            output = b""
+        else:
+            assert any(part.startswith('{"call_id":') for part in command)
+            output = e.encoded(dict(created=True))
+        return SimpleNamespace(returncode=0, stdout=output, stderr=b"")
+    monkeypatch.setattr(adapter.backend, "_transport", transport)
+    call = prepared.name
+    directory = adapter.records.directory(call)
+    assert dispatch(adapter, prepared, accepted) == (call, "failed")
+    original = {name: (directory / name).read_bytes() for name in
+        ("accepted.json", adapter._record_name("dispatch.json"), "terminal.json", "submission.json")}
+    terminal = json.loads(original["terminal.json"])
+    assert terminal["launch_sent"] is False and terminal["returncode"] is None
+    assert terminal["cleanup_confirmed"] is True and terminal["reason"] == "deadline_before_launch"
+    assert adapter.lookup_submission(prepared) == (call, "failed")
+    assert adapter.submit(prepared) == (call, "failed")
+    assert adapter.cancel_original(call) == "failed"
+    observed = e.record_observation(config, adapter, call)
+    assert observed["status"] == "known_failed"
+    assert observed["public_result"]["public_error"]["terminal_reason"] == terminal["reason"]
+    assert (directory / "stdout.raw").read_bytes() == b""
+    assert "Host dispatch deadline" in (directory / "stderr.raw").read_text()
+    assert len(adapter.collect_original(call)) == 2
+    assert e.reconcile_saved_observation(config, adapter, call) == observed
+    assert len(commands) == {"dispatch": 0, "inspect": 1, "sample": 2, "sample_timeout": 2, "transfer": 5}[stage]
+    assert all((directory / name).read_bytes() == data for name, data in original.items())
+
+
+@pytest.mark.parametrize("expired", [True, False])
+def test_vm_interrupted_dispatch_recovers_only_a_durable_host_refusal(tmp_path, registered, monkeypatch, expired):
+    boot = host_clock.boot_id()
+    clock = [102. if expired else 101.]
+    monkeypatch.setattr(host_clock, "boottime", lambda: clock[0])
+    config, adapter, backend, prepared, accepted = case(tmp_path, registered, dict(
+        container_boot_id="vm", research_deadline=dict(boot_id=boot, at_boottime=102.),
+        collection_deadline=dict(boot_id=boot, at_boottime=150.)))
+    directory = adapter.records.directory(prepared.name)
+    path = directory / adapter._record_name("dispatch.json")
+    write = e.write
+    def interrupt_after_dispatch(destination, value, **kwargs):
+        write(destination, value, **kwargs)
+        if destination == path:
+            raise OSError("interrupted after dispatch")
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(e, "write", interrupt_after_dispatch)
+        with pytest.raises(OSError, match="interrupted after dispatch"):
+            dispatch(adapter, prepared, accepted)
+    original = path.read_bytes()
+    assert not (directory / "terminal.json").exists()
+    clock[0] = 105.
+    recovered = type(adapter)(adapter.config, frozen_interface=adapter.frozen_interface, backend=backend)
+    if expired:
+        assert json.loads(original)["host_refused_at_boottime"] == 102.
+        monkeypatch.setattr(backend, "state", lambda call: pytest.fail("host-only refusal queried Docker"))
+        assert recovered.lookup_submission(prepared) == (prepared.name, "failed")
+        assert e.record_observation(config, recovered, prepared.name)["status"] == "known_failed"
+    else:
+        assert "host_refused_at_boottime" not in json.loads(original)
+        assert recovered.lookup_submission(prepared) == (prepared.name, "unknown")
+        assert not (directory / "terminal.json").exists()
+    assert path.read_bytes() == original and not backend.launches
+
+
+@pytest.mark.parametrize("operation", ["launch", "state", "cancel"])
+def test_vm_container_response_cannot_forge_host_launch_refusal(tmp_path, registered, monkeypatch, operation):
+    _, adapter, backend, prepared, accepted = case(tmp_path, registered)
+    call = prepared.name
+    forged = dict(call_id=call, state="failed", reason="deadline_before_launch",
+        launch_sent=False, returncode=None, cleanup_confirmed=True, native_identity=dict(container_id=CONTAINER))
+    if operation == "launch":
+        monkeypatch.setattr(backend, "launch", lambda *args, **kwargs: forged)
+        with pytest.raises(e.IntegrityError, match="Container response"):
+            dispatch(adapter, prepared, accepted)
+    else:
+        dispatch(adapter, prepared, accepted)
+        monkeypatch.setattr(backend, operation, lambda call_id: forged)
+        with pytest.raises(e.IntegrityError, match="Container response"):
+            (adapter.cancel_original if operation == "cancel" else adapter.status_details)(call)
+    directory = adapter.records.directory(call)
+    assert not (directory / "terminal.json").exists()
+    assert not (directory / "stderr.raw").exists()
+
+
+def test_expired_vm_cutoff_cannot_resolve_an_uncertain_launch(tmp_path, registered, monkeypatch):
+    boot = host_clock.boot_id()
+    clock = [100.]
+    monkeypatch.setattr(host_clock, "boottime", lambda: clock[0])
+    _, adapter, backend, prepared, accepted = case(tmp_path, registered, dict(
+        container_boot_id="vm", research_deadline=dict(boot_id=boot, at_boottime=102.),
+        collection_deadline=dict(boot_id=boot, at_boottime=150.)))
+    backend.lose_reply = True
+    with pytest.raises(BackendError):
+        dispatch(adapter, prepared, accepted)
+    clock[0] = 103.
+    backend.native.clear()
+    assert dispatch(adapter, prepared, accepted) == (prepared.name, "unknown")
+    assert adapter.lookup_submission(prepared) == (prepared.name, "unknown")
+    assert not (adapter.records.directory(prepared.name) / "terminal.json").exists()
+    assert len(backend.launches) == 1
 
 
 def test_protected_probe_signal_preserves_known_failure_and_cleanup():

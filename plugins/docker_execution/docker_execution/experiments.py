@@ -11,7 +11,7 @@ from pathlib import Path, PurePosixPath
 import time
 import tempfile
 
-from scidiscovery.research_loop import host_clock
+from scidiscovery.research_loop import atomic_files, host_clock
 from scidiscovery.operations.execution import (AdapterCapability, ExecutionInterfaceRegistration,
     LifecycleCapabilities, LocalFileDescriptor, execution_status)
 from scidiscovery.operations.runtime_plugins import RuntimePluginContribution, RuntimePluginFactory
@@ -22,7 +22,7 @@ from scidiscovery.research_loop.experiment_client import frozen_code_directory_c
 from scidiscovery.research_loop.local_experiments import LocalExecution, RESULT_SCHEMA, artifact_directory
 
 from .config import configure, validate
-from .docker_backend import BackendError, DockerBackend, FileMissing, FileInvalid
+from .docker_backend import BackendError, DockerBackend, FileMissing, FileInvalid, LaunchDeadlineReached
 from .runner import validate_review_probe_candidate
 
 
@@ -31,6 +31,8 @@ from .runner import validate_review_probe_candidate
 _RESULT_DECLARATION_BYTES = e.MAX_BYTES
 _TERMINAL = frozenset({"succeeded", "failed", "cancelled"})
 _STATES = _TERMINAL | {"submitted", "running", "cancelling", "unknown"}
+_LAUNCH_CUTOFF = "deadline_before_launch"
+_LAUNCH_DIAGNOSTIC = "Host dispatch deadline reached before sending the runner launch command. No experiment process started."
 
 
 class CollectionBootChanged(TimeoutError):
@@ -284,6 +286,11 @@ class DockerExecution:
                 or type(bound["at_boottime"]) not in (int, float)
                 or not 0 < bound["at_boottime"] < float("inf")):
             raise e.IntegrityError("Original dispatch execution deadline changed")
+        if "host_refused_at_boottime" in value:
+            refused = value["host_refused_at_boottime"]
+            if (bound is None or bound["boot_id"] != self.config.get("research_deadline", {}).get("boot_id")
+                    or type(refused) not in (int, float) or not bound["at_boottime"] <= refused < float("inf")):
+                raise e.IntegrityError("Original host dispatch refusal lacks an expired cutoff")
 
     def _check_terminal(self, accepted, intent, value):
         if value is None:
@@ -295,6 +302,8 @@ class DockerExecution:
                 or value.get("mechanism_binding") != accepted.get("mechanism_binding")
                 or value["state"] not in _TERMINAL or value.get("cleanup_confirmed") is not True):
             raise e.IntegrityError("Original native terminal binding changed")
+        if "host_refused_at_boottime" in intent and value.get("reason") != _LAUNCH_CUTOFF:
+            raise e.IntegrityError("Native terminal contradicts the original host dispatch refusal")
 
     def _refresh_native(self, facts):
         """Refresh only at a state/submission writer boundary, never acceptance."""
@@ -317,12 +326,27 @@ class DockerExecution:
             raise e.IntegrityError("Original native container identity changed")
         if value["state"] in _TERMINAL and (value.get("cleanup_confirmed") is not True or not identity):
             raise e.IntegrityError("Native terminal lacks confirmed original writer shutdown")
+        if value.get("reason") == _LAUNCH_CUTOFF and (
+                value["state"] != "failed" or value.get("launch_sent") is not False
+                or value.get("returncode") is not None or value.get("started_at") is not None
+                or identity != dict(container_id=self.config["container_id"])):
+            raise e.IntegrityError("Original host launch refusal contradicts native execution facts")
 
     def _retain_native(self, facts, value):
-        accepted = facts.accepted
-        self._validate_native(value, accepted["call_id"])
+        self._validate_native(value, facts.accepted["call_id"])
+        if value.get("reason") == _LAUNCH_CUTOFF or "launch_sent" in value:
+            raise e.IntegrityError("Container response cannot assert a host launch refusal")
         if value["state"] not in _TERMINAL:
             return value
+        return self._publish_terminal(facts, value)
+
+    def _refuse_launch(self, facts):
+        return self._publish_terminal(facts, dict(call_id=facts.accepted["call_id"], state="failed",
+            reason=_LAUNCH_CUTOFF, launch_sent=False, returncode=None, cleanup_confirmed=True,
+            native_identity=dict(container_id=self.config["container_id"])))
+
+    def _publish_terminal(self, facts, value):
+        accepted = facts.accepted
         with self.records.lease(self._record_name("state-") + accepted["call_id"] + ".lock"):
             saved = self._load_receipt(self.records.directory(accepted["call_id"]) / "terminal.json")
             self._check_terminal(accepted, facts.intent, saved)
@@ -343,6 +367,8 @@ class DockerExecution:
             return facts.terminal
         if facts.intent is None:
             return dict(call_id=accepted["call_id"], state="accepted", returncode=None)
+        if "host_refused_at_boottime" in facts.intent:
+            return self._refuse_launch(facts)
         # The common operation owner publishes a cleaned exception diagnosis.
         # A transport exception must not become a bare native unknown state.
         value = self.backend.state(accepted["call_id"])
@@ -355,6 +381,9 @@ class DockerExecution:
             code = "probe_sigsys"
             diagnostic = ("The protected probe received SIGSYS. Check the native Linux syscall ABI and "
                 "seccomp support, especially for emulated amd64. No unprotected retry was attempted.")
+        elif reason == _LAUNCH_CUTOFF:
+            code = "execution_time_limit"
+            diagnostic = _LAUNCH_DIAGNOSTIC
         elif reason == "timeout":
             code = "execution_time_limit"
             diagnostic = "The original experiment reached its execution deadline. Available outputs remain retained; query or collect this same call without relaunching it."
@@ -442,6 +471,11 @@ class DockerExecution:
                 else:
                     cutoff = min(cutoff, host_clock.boottime() + max(0., deadline - time.time()))
                 intent["execution_deadline"] = dict(boot_id=research["boot_id"], at_boottime=cutoff)
+                # Persist any already-known refusal in the same atomic write.
+                # A later clock reading cannot disambiguate an old dispatch.
+                now = host_clock.boottime()
+                if now >= cutoff:
+                    intent["host_refused_at_boottime"] = now
             e.write(self.records.directory(submission.name) / self._record_name("dispatch.json"), intent)
             facts = replace(facts, intent=intent)
             launch_options = dict(deadline_epoch=deadline)
@@ -455,8 +489,17 @@ class DockerExecution:
                 launch_options["scoped_selection"] = True
             if "review_probe_candidate" in accepted:
                 launch_options["review_probe_candidate"] = accepted["review_probe_candidate"]
-            value = self.backend.launch(submission.name, code_root, entry, accepted["arguments"], **launch_options)
-            state = self._retain_native(facts, value)["state"]
+            try:
+                if "host_refused_at_boottime" in intent or (
+                        "execution_deadline" in intent and host_clock.boottime() >= intent["execution_deadline"]["at_boottime"]):
+                    raise LaunchDeadlineReached(_LAUNCH_DIAGNOSTIC)
+                value = self.backend.launch(submission.name, code_root, entry, accepted["arguments"], **launch_options)
+            except LaunchDeadlineReached:
+                # Only the first dispatch owner can attest that launch was
+                # never sent. A missing response or runner cannot prove this.
+                state = self._refuse_launch(facts)["state"]
+            else:
+                state = self._retain_native(facts, value)["state"]
             return self.records.bind_external(submission.name, submission.name, state)
 
     @e.record_effect
@@ -571,15 +614,32 @@ class DockerExecution:
         context = storage.Deadline(seconds)
         inventory = storage.Inventory(self.config.get("storage_policy"), context=context)
         retained = {}
-        logs = [self._transfer(accepted, "control/" + name + ".raw", directory / (name + ".raw"),
-            retained, context, inventory, total_deadline) for name in ("stdout", "stderr")]
+        refused = native.get("reason") == _LAUNCH_CUTOFF
+        if refused:
+            # The local projection protocol retains both streams. Only the
+            # host dispatcher produced a diagnostic; no runner logs exist.
+            logs = []
+            for name, data in (("stdout", b""), ("stderr", (_LAUNCH_DIAGNOSTIC + "\n").encode())):
+                self._collection_remaining(context, total_deadline)
+                inventory.entry()
+                inventory.file(len(data))
+                path = directory / (name + ".raw")
+                with storage.mutation(self.records.storage_root(), len(data), policy=self.config.get("storage_policy"),
+                        context=context, target=path):
+                    atomic_files.publish_bytes(path, data, existing_ok=True)
+                logs.append(e.proof(path, context=context))
+        else:
+            logs = [self._transfer(accepted, "control/" + name + ".raw", directory / (name + ".raw"),
+                retained, context, inventory, total_deadline) for name in ("stdout", "stderr")]
         outputs = []
         author_diagnostics = []
         cli_declaration = accepted.get("result_declaration")
         value = None
         result = None
         debug_probe = accepted.get("debug_probe") is True
-        if debug_probe:
+        if refused:
+            result = dict(status="not_started", metrics=[], outputs=[])
+        elif debug_probe:
             result = dict(status="debug_probe", metrics=[], outputs=[])
         else:
             output_root = artifact_directory(self.records.config, call_id)
@@ -667,7 +727,9 @@ class DockerExecution:
             candidate_id=None, run_id=None, model=None, parent=accepted["parent"], change_intent=None,
             returncode=native.get("returncode"), outputs=outputs, result=result, proofs=proofs,
             note="Observed original task-container execution and declared results; scientific validity remains unqualified.")
-        if debug_probe:
+        if refused:
+            completed["note"] = _LAUNCH_DIAGNOSTIC + " The retained streams are from the host dispatcher."
+        elif debug_probe:
             completed["note"] = "Observed original debug-probe execution; only stdout and stderr are retained."
         if "timeout_seconds" in accepted:
             completed["timeout_seconds"] = accepted["timeout_seconds"]
