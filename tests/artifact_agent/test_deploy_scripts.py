@@ -241,11 +241,23 @@ import tarfile
 
 root = pathlib.Path(os.environ["SCID_FAKE_REMOTE_ROOT"])
 root.mkdir(parents=True)
-assert "tcad@192.0.2.34" in sys.argv
+assert sys.argv[1:-1] == [
+    "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+    "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=unused-known-hosts",
+    "-i", "unused-test-key", "-o", "HostKeyAlias=test-vm", "tcad@192.0.2.34",
+]
+assert "tar --warning=no-timestamp --no-same-owner" in sys.argv[-1]
+members = []
 with tarfile.open(fileobj=sys.stdin.buffer, mode="r|*") as archive:
     for member in archive:
-        assert member.mtime == 0
+        assert member.mtime == member.uid == member.gid == 0
+        assert not member.uname and not member.gname and not member.pax_headers
+        members.append((member.name, member.mode))
         archive.extract(member, root)
+assert members == [
+    ("bin", 0o750), ("bin/scidiscovery-tcad-ssh-runner", 0o750),
+    ("config", 0o750), ("config/runner.json", 0o640),
+]
 print("fake SSH extraction: pass")
 """,
         encoding="utf-8",
@@ -260,7 +272,9 @@ print("fake SSH extraction: pass")
     environment = {
         **os.environ,
         "SCID_PROJECT_ROOT": str(project_root),
+        "SCID_PYTHON": sys.executable,
         "SCID_SSH_EXE": str(fake_ssh),
+        "SCID_SSH_DESTINATION": "",
         "SCID_SSH_IDENTITY": "unused-test-key",
         "SCID_SSH_DESTINATION_FALLBACK": "tcad@192.0.2.10",
         "SCID_VMRUN_EXE": str(fake_vmrun),
@@ -272,7 +286,7 @@ print("fake SSH extraction: pass")
         "SCID_FAKE_REMOTE_ROOT": str(remote_root),
     }
     completed = subprocess.run(
-        [str(project_root / "deploy/install_ssh_tcad_runner.sh"), "install"],
+        ["/bin/bash", str(project_root / "deploy/install_ssh_tcad_runner.sh"), "install"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -395,10 +409,15 @@ import sys
 import tarfile
 
 root = pathlib.Path(os.environ["SCID_FAKE_REMOTE_ROOT"])
-assert "tcad@192.0.2.34" in sys.argv
+assert sys.argv[1:-1] == [
+    "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=yes",
+    "-p", "22", "-o", "HostKeyAlias=test-vm",
+    "-o", "UserKnownHostsFile=" + str(root.parents[1] / "known hosts"), "tcad@192.0.2.34",
+]
 with tarfile.open(fileobj=sys.stdin.buffer, mode="r|*") as archive:
     names = []
     for member in archive:
+        assert member.mtime == member.uid == member.gid == 0
         names.append(member.name)
         archive.extract(member, root)
     assert names == [
@@ -423,7 +442,7 @@ print("fake SSH code-only extraction: pass")
                 "destination_resolver": [str(resolver)],
                 "port": 22,
                 "host_key_alias": "test-vm",
-                "known_hosts_file": str(tmp_path / "known_hosts"),
+                "known_hosts_file": str(tmp_path / "known hosts"),
                 "remote_helper": str(remote_runner),
                 "remote_config": str(remote_config),
                 "remote_exchange_root": str(remote_root / "exchange"),
@@ -437,6 +456,7 @@ print("fake SSH code-only extraction: pass")
 
     completed = subprocess.run(
         [
+            "/bin/bash",
             str(project_root / "deploy/install_ssh_tcad_runner.sh"),
             "upgrade-code",
         ],
@@ -459,6 +479,95 @@ print("fake SSH code-only extraction: pass")
         project_root
         / "plugins/tcad_artifact/tcad_artifact/remote_runner_py36.py"
     ).read_bytes()
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize("failure,expected_status", [
+    ("exit", 37), ("timeout", 124), ("binding", 1),
+    ("not-executable", 126), ("missing-interpreter", 127),
+    ("SIGHUP", 129), ("SIGTERM", 143), ("SIGINT", 130),
+])
+def test_ssh_runner_failure_preserves_status_and_cleans_up(tmp_path, failure, expected_status):
+    project_root = Path(__file__).resolve().parents[2]
+    scratch = tmp_path / "temporary files"
+    scratch.mkdir()
+    fake_ssh = tmp_path / "ssh"
+    environment = {}
+    # An orphaned child would hold the captured output pipes open past the test timeout.
+    script = "#!/bin/sh\necho ssh-called >&2\nexit 37\n"
+    if failure == "timeout":
+        script = "#!/bin/sh\necho ssh-called >&2\ntrap '' TERM\nsleep 15 &\nwait\n"
+    elif failure == "missing-interpreter":
+        script = f"#!{tmp_path}/missing-interpreter\n"
+    elif failure.startswith("SIG"):
+        script = "#!/bin/sh\nexec sleep 15\n"
+        # Interrupt the supervisor after exec succeeds but before Popen returns.
+        # A second interruption must not prevent the group from being killed.
+        (tmp_path / "sitecustomize.py").write_text("""
+import os
+import signal
+import subprocess
+import sys
+
+class InterruptOnLaunch(subprocess.Popen):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.args[0] == os.environ["TEST_FAKE_SSH"]:
+            print("ssh-called", file=sys.stderr)
+            os.kill(os.getpid(), getattr(signal, os.environ["TEST_INTERRUPT"]))
+
+kill_group = os.killpg
+def interrupt_cleanup(pid, signum):
+    os.kill(os.getpid(), signal.SIGINT)
+    kill_group(pid, signum)
+    print("group-killed", file=sys.stderr)
+
+subprocess.Popen = InterruptOnLaunch
+os.killpg = interrupt_cleanup
+""", encoding="utf-8")
+        environment = {
+            "PYTHONPATH": str(tmp_path),
+            "TEST_FAKE_SSH": str(fake_ssh),
+            "TEST_INTERRUPT": failure,
+        }
+    fake_ssh.write_text(script, encoding="utf-8")
+    fake_ssh.chmod(0o640 if failure == "not-executable" else 0o750)
+    transport = tmp_path / "transport.json"
+    transport.write_text(json.dumps({
+        "max_transfer_bytes": 1024 * 1024,
+        "ssh_executable": str(fake_ssh),
+        "destination": "tcad@192.0.2.10",
+        "remote_helper": "/home/tcad/bin/scidiscovery-tcad-ssh-runner",
+        "remote_config": "/home/tcad/config/runner.json",
+        "remote_exchange_root": "/home/tcad/exchange",
+        "operation_timeout_seconds": 1,
+    }), encoding="utf-8")
+    transport.chmod(0o666 if failure == "binding" else 0o640)
+    completed = subprocess.run(
+        ["/bin/bash", str(project_root / "deploy/install_ssh_tcad_runner.sh"), "upgrade-code"],
+        env={
+            **os.environ,
+            **environment,
+            "TMPDIR": str(scratch),
+            "SCID_PROJECT_ROOT": str(project_root),
+            "SCID_PYTHON": sys.executable,
+            "SCID_TCAD_TRANSPORT_CONFIG": str(transport),
+        },
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    assert completed.returncode == expected_status, completed.stderr
+    started = failure not in {"binding", "not-executable", "missing-interpreter"}
+    assert completed.stderr.count("ssh-called") == int(started)
+    if failure.startswith("SIG"):
+        assert "group-killed" in completed.stderr
+    if expected_status in (126, 127):
+        assert "Cannot start SSH" in completed.stderr
+    if failure == "binding":
+        assert "must not be group/world writable" in completed.stderr
+    if failure == "timeout":
+        assert "timed out after 1s" in completed.stderr
+    assert "unbound variable" not in completed.stderr
+    assert not list(scratch.iterdir())
 
 
 @pytest.mark.process_e2e
@@ -525,12 +634,14 @@ def test_ssh_runner_full_install_reuses_active_transport(
         f"""#!{sys.executable}
 import io
 import os
+import shlex
 import subprocess
 import sys
 import tarfile
 
 assert "tcad@192.0.2.44" in sys.argv
 payload = sys.stdin.buffer.read()
+assert payload[257:265] == b"ustar\\x0000"
 with tarfile.open(fileobj=io.BytesIO(payload), mode="r:*") as archive:
     names = archive.getnames()
 assert names == [
@@ -539,9 +650,16 @@ assert names == [
     "config",
     "config/runner.json",
 ]
+# Only the simulated Linux endpoint needs GNU tar and sha256sum.
+remote = shlex.split(sys.argv[-1])
+assert remote[:2] == ["bash", "-lc"]
+assert "tar --warning=no-timestamp --no-same-owner" in remote[2]
+if sys.platform == "darwin":
+    remote = ["/bin/bash", "-c",
+        'tar() {{ shift; /usr/bin/tar "$@"; }}\\n'
+        'sha256sum() {{ /usr/bin/shasum -a 256 "$@"; }}\\n' + remote[2]]
 completed = subprocess.run(
-    sys.argv[-1],
-    shell=True,
+    remote,
     input=payload,
     stdout=subprocess.PIPE,
     stderr=subprocess.PIPE,
@@ -593,6 +711,7 @@ raise SystemExit(completed.returncode)
 
     completed = subprocess.run(
         [
+            "/bin/bash",
             str(project_root / "deploy/install_ssh_tcad_runner.sh"),
             "install-from-transport",
         ],

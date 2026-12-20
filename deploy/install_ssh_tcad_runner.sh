@@ -44,7 +44,7 @@ validate_local() {
         exit 66
     }
     [[ -n "$SSH_EXE" && -x "$SSH_EXE" ]] || {
-        printf 'Windows SSH client is unavailable: %s\n' "$SSH_EXE" >&2
+        printf 'Local SSH client is unavailable: %s\n' "$SSH_EXE" >&2
         exit 66
     }
     [[ -f "$RUNNER_SOURCE" && -f "$CONFIG_SOURCE" ]] || {
@@ -104,13 +104,13 @@ validate_code_upgrade() {
     validate_runner_syntax
     PYTHONNOUSERSITE=1 \
         PYTHONPATH="${PROJECT_ROOT}/src:${PROJECT_ROOT}/plugins/tcad_artifact" \
-        "$PYTHON" - "$TRANSPORT_CONFIG" <<'PY'
+        "$PYTHON" - "$TRANSPORT_CONFIG" "${1:-}" <<'PY'
 import os
 import stat
 import sys
 from pathlib import Path, PurePosixPath
 
-from tcad_artifact.ssh_transport import SSHTCADTransportConfig
+from tcad_artifact.ssh_transport import SSHTCADTransportConfig, SSHRemoteClient
 
 source = Path(sys.argv[1]).absolute()
 metadata = os.lstat(source)
@@ -127,25 +127,9 @@ if PurePosixPath(config.remote_config) != root / "config" / "runner.json":
     raise SystemExit("remote_config must remain under the runner root")
 if PurePosixPath(config.remote_exchange_root) != root / "exchange":
     raise SystemExit("remote_exchange_root must remain under the runner root")
-print("TCAD runner code-only upgrade validation: pass")
-PY
-}
-
-load_code_upgrade_binding() {
-    local output="$1"
-    PYTHONNOUSERSITE=1 \
-        PYTHONPATH="${PROJECT_ROOT}/src:${PROJECT_ROOT}/plugins/tcad_artifact" \
-        "$PYTHON" - "$TRANSPORT_CONFIG" >"$output" <<'PY'
-import sys
-from pathlib import Path, PurePosixPath
-
-from tcad_artifact.ssh_transport import SSHTCADTransportConfig, SSHRemoteClient
-
-config = SSHTCADTransportConfig.model_validate_json(
-    Path(sys.argv[1]).read_bytes(), strict=True
-)
-helper = PurePosixPath(config.remote_helper)
-root = helper.parent.parent
+if sys.argv[2] == "--dry-run":
+    print("TCAD runner code-only upgrade validation: pass")
+    raise SystemExit(0)
 destination = SSHRemoteClient(config)._destination()
 values = (
     config.ssh_executable,
@@ -192,32 +176,88 @@ resolve_destination() {
     printf '%s@%s\n' "$user" "$address"
 }
 
+send_archive() {
+    # This is the last step. Let the SSH supervisor receive installer signals.
+    exec "$PYTHON" - "$RUNNER_SOURCE" "$@" <<'PY'
+import io
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+runner, root, config_source, timeout, *command = sys.argv[1:]
+pending_signal = None
+interruptible = False
+
+def interrupted(signum, frame):
+    global pending_signal, interruptible
+    if pending_signal is None:
+        pending_signal = signum
+    if interruptible:
+        interruptible = False
+        raise SystemExit(128 + pending_signal)
+
+def add_member(archive, name, mode, data=None):
+    member = tarfile.TarInfo(name)
+    member.uid = member.gid = member.mtime = 0
+    member.mode = mode
+    if data is None:
+        member.type = tarfile.DIRTYPE
+        archive.addfile(member)
+    else:
+        member.size = len(data)
+        archive.addfile(member, io.BytesIO(data))
+
+# Finish the payload before starting SSH. Only the selected files travel.
+with tempfile.TemporaryFile() as payload:
+    with tarfile.open(fileobj=payload, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+        add_member(archive, "bin", 0o750)
+        add_member(archive, "bin/scidiscovery-tcad-ssh-runner", 0o750, Path(runner).read_bytes())
+        if config_source:
+            config = json.loads(Path(config_source).read_text(encoding="utf-8"))
+            root = root.rstrip("/")
+            config.update({
+                "exchange_root": root + "/exchange",
+                "state_root": root + "/state",
+                "result_root": root + "/state/runs",
+            })
+            data = json.dumps(config, sort_keys=True, separators=(",", ":")) + "\n"
+            add_member(archive, "config", 0o750)
+            add_member(archive, "config/runner.json", 0o640, data.encode("utf-8"))
+    payload.seek(0)
+    # Do not unwind Popen before we own the new process group and can reap it.
+    for signum in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, interrupted)
+    try:
+        process = subprocess.Popen(command, stdin=payload, start_new_session=True)
+    except OSError as error:
+        print(f"Cannot start SSH: {error}", file=sys.stderr)
+        raise SystemExit(127 if isinstance(error, FileNotFoundError) else 126)
+    try:
+        interruptible = True
+        if pending_signal is not None:
+            raise SystemExit(128 + pending_signal)
+        status = process.wait(timeout=int(timeout) if timeout else None)
+    except subprocess.TimeoutExpired:
+        print(f"SSH TCAD runner operation timed out after {timeout}s", file=sys.stderr)
+        raise SystemExit(124)
+    finally:
+        interruptible = False
+        if process.returncode is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+    raise SystemExit(status if status >= 0 else 128 - status)
+PY
+}
+
 install_remote() {
-    local stage remote_command remote_invocation destination
+    local remote_command remote_invocation destination
     local -a ssh_args
     destination="$(resolve_destination)"
-    stage="$(mktemp -d)"
-    trap "rm -rf -- $(printf '%q' "$stage")" EXIT
-    install -d "$stage/bin" "$stage/config"
-    install -m 0750 "$RUNNER_SOURCE" "$stage/bin/scidiscovery-tcad-ssh-runner"
-    "$PYTHON" - "$CONFIG_SOURCE" "$stage/config/runner.json" "$REMOTE_ROOT" <<'PY'
-from pathlib import Path
-import json
-import sys
-
-config = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-root = sys.argv[3].rstrip("/")
-config.update({
-    "exchange_root": root + "/exchange",
-    "state_root": root + "/state",
-    "result_root": root + "/state/runs",
-})
-Path(sys.argv[2]).write_text(
-    json.dumps(config, sort_keys=True, separators=(",", ":")) + "\n",
-    encoding="utf-8",
-)
-PY
-    chmod 0640 "$stage/config/runner.json"
     remote_command="umask 027; mkdir -p '$REMOTE_ROOT/bin' '$REMOTE_ROOT/config' '$REMOTE_ROOT/exchange' '$REMOTE_ROOT/state/runs'; tar --warning=no-timestamp --no-same-owner -xf - -C '$REMOTE_ROOT'; chmod 0750 '$REMOTE_ROOT/bin/scidiscovery-tcad-ssh-runner'; chmod 0640 '$REMOTE_ROOT/config/runner.json'; python3 -m py_compile '$REMOTE_ROOT/bin/scidiscovery-tcad-ssh-runner'; printf 'SSH TCAD user runner installation: pass\\n'"
     ssh_args=(
         -o BatchMode=yes
@@ -228,29 +268,30 @@ PY
     [[ -z "$IDENTITY" ]] || ssh_args+=( -i "$IDENTITY" )
     [[ -z "$HOST_KEY_ALIAS" ]] || ssh_args+=( -o "HostKeyAlias=$HOST_KEY_ALIAS" )
     remote_invocation="bash -lc $(quote_posix_shell "$remote_command")"
-    tar --format=ustar --mtime=@0 --owner=0 --group=0 --numeric-owner \
-        -C "$stage" -cf - bin config | "$SSH_EXE" "${ssh_args[@]}" \
-        "$destination" "$remote_invocation"
-    rm -rf -- "$stage"
-    trap - EXIT
+    send_archive "$REMOTE_ROOT" "$CONFIG_SOURCE" "" \
+        "$SSH_EXE" "${ssh_args[@]}" "$destination" "$remote_invocation"
 }
 
-install_remote_from_transport() {
-    local stage binding_file destination remote_root remote_runner remote_config
-    local ssh_executable identity port host_key_alias known_hosts
+deploy_from_transport() {
+    local action="$1" binding_file value destination remote_root remote_runner remote_config
+    local ssh_executable identity port host_key_alias known_hosts config_source
     local connect_timeout operation_timeout remote_command remote_invocation
     local quoted_root quoted_runner quoted_config quoted_probe probe_request
     local -a binding ssh_args
 
-    stage="$(mktemp -d)"
     binding_file="$(mktemp)"
-    trap 'rm -rf -- "$stage"; rm -f -- "$binding_file"' EXIT
-    load_code_upgrade_binding "$binding_file"
-    mapfile -d '' -t binding <"$binding_file"
+    trap "rm -f -- $(printf '%q' "$binding_file")" EXIT
+    validate_code_upgrade >"$binding_file"
+    while IFS= read -r -d '' value; do
+        binding+=("$value")
+    done <"$binding_file"
+    rm -f -- "$binding_file"
+    trap - EXIT
     [[ "${#binding[@]}" -eq 11 ]] || {
-        printf 'Transport install binding is incomplete.\n' >&2
+        printf 'Transport binding is incomplete.\n' >&2
         return 66
     }
+    printf '%s\n' 'TCAD runner code-only upgrade validation: pass'
     ssh_executable="${binding[0]}"
     identity="${binding[1]}"
     destination="${binding[2]}"
@@ -263,34 +304,19 @@ install_remote_from_transport() {
     connect_timeout="${binding[9]}"
     operation_timeout="${binding[10]}"
 
-    install -d "$stage/bin" "$stage/config"
-    install -m 0750 "$RUNNER_SOURCE" \
-        "$stage/bin/scidiscovery-tcad-ssh-runner"
-    "$PYTHON" - "$CONFIG_SOURCE" "$stage/config/runner.json" \
-        "$remote_root" <<'PY'
-from pathlib import Path
-import json
-import sys
-
-config = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-root = sys.argv[3].rstrip("/")
-config.update({
-    "exchange_root": root + "/exchange",
-    "state_root": root + "/state",
-    "result_root": root + "/state/runs",
-})
-Path(sys.argv[2]).write_text(
-    json.dumps(config, sort_keys=True, separators=(",", ":")) + "\n",
-    encoding="utf-8",
-)
-PY
-    chmod 0640 "$stage/config/runner.json"
-    probe_request='{"schema_version":2,"operation":"rpc","payload":{"request":{"jsonrpc":"2.0","id":"install-probe","method":"tools/call","params":{"name":"tcad_capabilities","arguments":{}}}}}'
+    if [[ "$action" == install-from-transport ]]; then
+        config_source="$CONFIG_SOURCE"
+        probe_request='{"schema_version":2,"operation":"rpc","payload":{"request":{"jsonrpc":"2.0","id":"install-probe","method":"tools/call","params":{"name":"tcad_capabilities","arguments":{}}}}}'
+    else
+        config_source=""
+        probe_request='{"schema_version":2,"operation":"rpc","payload":{"request":{"jsonrpc":"2.0","id":"upgrade-probe","method":"tools/call","params":{"name":"tcad_capabilities","arguments":{}}}}}'
+    fi
     printf -v quoted_root '%q' "$remote_root"
     printf -v quoted_runner '%q' "$remote_runner"
     printf -v quoted_config '%q' "$remote_config"
     printf -v quoted_probe '%q' "$probe_request"
-    read -r -d '' remote_command <<EOF || true
+    if [[ "$action" == install-from-transport ]]; then
+        read -r -d '' remote_command <<EOF || true
 set -Eeuo pipefail
 root=${quoted_root}
 runner=${quoted_runner}
@@ -339,65 +365,8 @@ runner_sha="\$(sha256sum -- "\$runner" | awk '{print \$1}')"
 config_sha="\$(sha256sum -- "\$config" | awk '{print \$1}')"
 printf 'SSH TCAD runner transport install: pass (runner_sha256=%s config_sha256=%s)\n' "\$runner_sha" "\$config_sha"
 EOF
-    remote_invocation="bash -lc $(quote_posix_shell "$remote_command")"
-    ssh_args=(
-        -o BatchMode=yes
-        -o "ConnectTimeout=$connect_timeout"
-        -o StrictHostKeyChecking=yes
-        -p "$port"
-    )
-    [[ -z "$identity" ]] || ssh_args+=( -i "$identity" )
-    [[ -z "$host_key_alias" ]] || \
-        ssh_args+=( -o "HostKeyAlias=$host_key_alias" )
-    [[ -z "$known_hosts" ]] || \
-        ssh_args+=( -o "UserKnownHostsFile=$known_hosts" )
-    tar --format=ustar --mtime=@0 --owner=0 --group=0 --numeric-owner \
-        -C "$stage" -cf - bin config | \
-        timeout --foreground "$operation_timeout" \
-        "$ssh_executable" "${ssh_args[@]}" "$destination" "$remote_invocation"
-    rm -rf -- "$stage"
-    rm -f -- "$binding_file"
-    trap - EXIT
-}
-
-upgrade_remote_code() {
-    local stage binding_file destination remote_root remote_runner remote_config
-    local ssh_executable identity port host_key_alias known_hosts
-    local connect_timeout operation_timeout remote_command remote_invocation
-    local quoted_root quoted_runner quoted_config quoted_probe
-    local probe_request
-    local -a binding ssh_args
-
-    stage="$(mktemp -d)"
-    binding_file="$(mktemp)"
-    trap 'rm -rf -- "$stage"; rm -f -- "$binding_file"' EXIT
-    load_code_upgrade_binding "$binding_file"
-    mapfile -d '' -t binding <"$binding_file"
-    [[ "${#binding[@]}" -eq 11 ]] || {
-        printf 'Transport upgrade binding is incomplete.\n' >&2
-        return 66
-    }
-    ssh_executable="${binding[0]}"
-    identity="${binding[1]}"
-    destination="${binding[2]}"
-    port="${binding[3]}"
-    host_key_alias="${binding[4]}"
-    known_hosts="${binding[5]}"
-    remote_root="${binding[6]}"
-    remote_runner="${binding[7]}"
-    remote_config="${binding[8]}"
-    connect_timeout="${binding[9]}"
-    operation_timeout="${binding[10]}"
-
-    install -d "$stage/bin"
-    install -m 0750 "$RUNNER_SOURCE" \
-        "$stage/bin/scidiscovery-tcad-ssh-runner"
-    probe_request='{"schema_version":2,"operation":"rpc","payload":{"request":{"jsonrpc":"2.0","id":"upgrade-probe","method":"tools/call","params":{"name":"tcad_capabilities","arguments":{}}}}}'
-    printf -v quoted_root '%q' "$remote_root"
-    printf -v quoted_runner '%q' "$remote_runner"
-    printf -v quoted_config '%q' "$remote_config"
-    printf -v quoted_probe '%q' "$probe_request"
-    read -r -d '' remote_command <<EOF || true
+    else
+        read -r -d '' remote_command <<EOF || true
 set -Eeuo pipefail
 root=${quoted_root}
 runner=${quoted_runner}
@@ -423,6 +392,7 @@ test "\$config_before" = "\$(sha256sum -- "\$config" | awk '{print \$1}')"
 runner_sha="\$(sha256sum -- "\$runner" | awk '{print \$1}')"
 printf 'SSH TCAD runner code-only upgrade: pass (runner_sha256=%s config_sha256=%s)\n' "\$runner_sha" "\$config_before"
 EOF
+    fi
     remote_invocation="bash -lc $(quote_posix_shell "$remote_command")"
     ssh_args=(
         -o BatchMode=yes
@@ -435,13 +405,8 @@ EOF
         ssh_args+=( -o "HostKeyAlias=$host_key_alias" )
     [[ -z "$known_hosts" ]] || \
         ssh_args+=( -o "UserKnownHostsFile=$known_hosts" )
-    tar --format=ustar --mtime=@0 --owner=0 --group=0 --numeric-owner \
-        -C "$stage" -cf - bin | \
-        timeout --foreground "$operation_timeout" \
+    send_archive "$remote_root" "$config_source" "$operation_timeout" \
         "$ssh_executable" "${ssh_args[@]}" "$destination" "$remote_invocation"
-    rm -rf -- "$stage"
-    rm -f -- "$binding_file"
-    trap - EXIT
 }
 
 case "${1:---dry-run}" in
@@ -459,28 +424,28 @@ case "${1:---dry-run}" in
     install-from-transport)
         validate_local
         require_private_config_source
-        validate_code_upgrade
         if [[ "${2:-}" == "--dry-run" ]]; then
             [[ "$#" -eq 2 ]] || exit 64
+            validate_code_upgrade --dry-run
             printf '%s\n' \
                 'No VM file, remote config, service, SSH key, or local service was changed.' \
                 "Full runner install transport: ${TRANSPORT_CONFIG}" \
                 "Private runner config: ${CONFIG_SOURCE}"
         else
             [[ "$#" -eq 1 ]] || exit 64
-            install_remote_from_transport
+            deploy_from_transport "$1"
         fi
         ;;
     upgrade-code)
-        validate_code_upgrade
         if [[ "${2:-}" == "--dry-run" ]]; then
             [[ "$#" -eq 2 ]] || exit 64
+            validate_code_upgrade --dry-run
             printf '%s\n' \
                 'No VM file, remote config, service, SSH key, or local service was changed.' \
                 "Code-only upgrade transport: ${TRANSPORT_CONFIG}"
         else
             [[ "$#" -eq 1 ]] || exit 64
-            upgrade_remote_code
+            deploy_from_transport "$1"
         fi
         ;;
     *)
