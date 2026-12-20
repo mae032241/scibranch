@@ -1,4 +1,5 @@
 """Compile an explicit workspace plan for a non-app-server command on macOS."""
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -28,11 +29,11 @@ _NETWORK = """(allow network-outbound (remote tcp) (remote udp) (literal "/priva
 """
 
 
-def command_prefix(*, read, write, protected, output=None, hidden=(), network=False, experiment=False):
+def command_prefix(*, read, write, protected, read_files=(), output=None, hidden=(), network=False, experiment=False):
     """Pass paths as parameters, never as Seatbelt language fragments."""
     writable = set(write)
     files = {output} if output else set()
-    paths = set(read) | writable | set(protected) | files | set(hidden)
+    paths = set(read) | set(read_files) | writable | set(protected) | files | set(hidden)
     if any(not path.is_absolute() or path == Path('/') or '..' in path.parts for path in paths):
         raise UnsupportedExecution('Expected absolute bounded command grants')
     parents = {parent for path in paths for parent in path.parents}
@@ -51,6 +52,7 @@ def command_prefix(*, read, write, protected, output=None, hidden=(), network=Fa
 
     add('allow file-read-metadata', parents, 'literal')
     add('allow file-read*', read)
+    add('allow file-read*', read_files, 'literal')
     add('allow file-read* file-write*', writable)
     add('allow file-read* file-write*', files, 'literal')
     add('deny file-write-unlink', writable, 'literal')
@@ -206,12 +208,20 @@ def local_python(config, accepted, command, cwd):
                 or runtime['run_argv'] != argv):
             raise experiments.IntegrityError('Experiment Python differs from its frozen attempt')
         libraries = python_environment([views._exact(path) for path in runtime['runtime_roots']])
-    if any(p in (Path('/'), Path.home()) or root.is_relative_to(p) or p.is_relative_to(root) for p in libraries):
+    # A launcher may live outside both prefixes. Preserve the venv spelling
+    # for exec and grant only the selected file and its target, never their bin dirs.
+    launcher = Path(argv[0])
+    executable = launcher.resolve(strict=True)
+    programs = {launcher, executable}
+    if any(p in (Path('/'), Path.home()) or root.is_relative_to(p) or p.is_relative_to(root)
+           for p in libraries | programs):
         raise UnsupportedExecution('Python runtime overlaps private controls')
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        raise UnsupportedExecution('Selected Python interpreter is not executable')
     view = Path(tempfile.mkdtemp(prefix='scid-local-')).resolve()
     try:
         scratch = view / 'tmp'
-        scratch.mkdir()
+        scratch.mkdir(mode=0o700)
         project = None
         if version:
             project = contracts.read(contracts.regular(root / 'jobs' / f'{step:03d}.json')).get('project')
@@ -262,12 +272,16 @@ def local_python(config, accepted, command, cwd):
             raise UnsupportedExecution('Experiment artifacts must be separate from the inputs')
         outputs = ({output / 'project' / name for name in project['outputs']} if project else {output})
         prefix = command_prefix(read={view, *read, work / 'inputs', *inputs, *libraries},
-                                write={*outputs, scratch}, protected=(), experiment=True)
+                                read_files=programs, write={*outputs, scratch}, protected=(), experiment=True)
         invocation = [*argv, '-B', '-E', '-s', str(script), *command[len(argv)+1:]]
         argv = ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', f'HOME={scratch}', f'TMPDIR={scratch}',
-                'LANG=en_US.UTF-8', *prefix, *invocation]
-    except BaseException:
-        shutil.rmtree(view)
+                f'XDG_RUNTIME_DIR={scratch}', 'PYTHONDONTWRITEBYTECODE=1', 'LANG=en_US.UTF-8',
+                *prefix, '/bin/sh', '-c', 'umask 077; exec "$@"', 'scid-local', *invocation]
+    except BaseException as error:
+        try:
+            shutil.rmtree(view)
+        except OSError as cleanup_error:
+            raise error from cleanup_error
         raise
 
     def finish(returncode, cleanup, complete):

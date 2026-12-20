@@ -138,6 +138,9 @@ def test_mac_python_bridge_executes_without_inheriting_host_access(local_scene, 
 from pathlib import Path
 assert "SCID_FIXTURE_PRIVATE" not in os.environ
 assert sys.prefix == sys.argv[2], (sys.prefix, sys.argv[2])
+assert os.environ['XDG_RUNTIME_DIR'] == os.environ['TMPDIR'] == os.environ['HOME']
+assert os.environ['PYTHONDONTWRITEBYTECODE'] == '1' and sys.dont_write_bytecode
+assert Path(os.environ['XDG_RUNTIME_DIR']).stat().st_mode & 0o777 == 0o700
 objective = Path("../../inputs/global/objective.md")
 assert "supplied experiment" in objective.read_text()
 try:
@@ -153,6 +156,7 @@ except PermissionError:
 else:
     raise RuntimeError("input writable")
 Path("artifacts/answer").write_text("42")
+assert Path("artifacts/answer").stat().st_mode & 0o777 == 0o600
 Path("artifacts/result.json").write_text(json.dumps(dict(version=1, metrics=[],
     outputs=[dict(path="artifacts/answer",label="answer")], candidates=[])))
 ''')
