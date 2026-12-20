@@ -548,12 +548,15 @@ def _load_native_facts(root, job, *, native=None, input_policy=None):
     seal = origin/'result-identity.json'
     if seal.exists() and c.read(c.regular(seal)).get('execution_ref') != execution._reference(records):
         raise ValueError('Sealed native execution reference changed')
-    return dict(record=records[-1], intent=rows[-1][1], records=records, input_policy=input_policy)
+    return dict(record=records[-1], intent=rows[-1][1], records=records, input_policy=input_policy,
+                prior_intents=dict(rows[:-1]))
 
 
 def _load_wake_facts(root, job, native):
     from . import contracts as c, execution, experiments as e, originals
     mappings, documents, resolved = [], {}, []
+    for record, intent in native.get('prior_intents', {}).items():
+        documents[record / 'native-intent.json'] = intent
     def resolve(reference):
         for declaration, path in resolved:
             if declaration == reference:return path
@@ -819,6 +822,21 @@ def load_source_facts(root, job, work, *, target_work=None, native=None, input_p
             facts['review_code'].append((owner['step'], call_id, compiler['code_version'],
                 target / 'inputs/review/scientific-implementation.json', True))
     return facts
+
+
+def wake_output(work, path):
+    """Recognize only the scientific output subtree, excluding summaries and notes."""
+    if not path.is_relative_to(work) or '..' in path.parts:
+        return False
+    parts = path.relative_to(work).parts
+    return len(parts) >= 5 and parts[:2] == ('work', 'execution-results') and parts[3] == 'outputs'
+
+
+def local_wake_binding(work, entry):
+    if entry.kind != 'wake' or not wake_output(work, entry.destination):
+        return False
+    relative = entry.destination.relative_to(work / 'work/execution-results')
+    return entry.source == work / 'work/retained-experiments' / relative
 
 
 def wake_mappings_from_facts(facts):

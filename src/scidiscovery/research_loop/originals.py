@@ -552,10 +552,22 @@ def resolve_root_ref(root, ref, *, context=None, observed=None):
         # Select through the job even if a registered link was removed or
         # replaced with an ordinary file of the same size.
         parts = PurePosixPath(path).parts
-        if len(parts) >= 5 and parts[3] == 'inputs':
-            from . import mac_input_view
+        if len(parts) >= 5 and parts[3] in {'inputs', 'work'}:
+            from . import mac_input_view, shared_input_views
             work = root.joinpath(*parts[:3])
-            if mac_input_view.registered(root, work):
+            if shared_input_views.wake_output(work, actual):
+                from . import accepted_budget, contracts as c
+                step = int(parts[2])
+                base = c.settings(root)
+                head = accepted_budget.load(root, base=base)
+                job = c.read_accepted_job(root, step, head=head)
+                policy = dict(base=base, head=head, policy=c.settings_for_job(root, job, base=base, head=head))
+                bound = mac_input_view.load_wake_originals(root, job, input_policy=policy).get(actual)
+                if bound is None:
+                    raise ValueError('Unselected wake output')
+                mac_input_view.verify_material(root, work, actual, bound, preparing=True)
+                return _check_identity(bound, ref, context=context, observed=observed)
+            if parts[3] == 'inputs' and mac_input_view.registered(root, work):
                 bound = _logical_input(root, path, context=context)
                 if bound is not None:
                     mac_input_view.verify_material(root, work, actual, bound, preparing=True)

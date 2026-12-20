@@ -192,7 +192,8 @@ def local_python(config, accepted, command, cwd):
             else experiment_client.root_for_configuration(frozen))
     step = config['scope']['step']
     work = views._exact(contracts.workspace(root, step))
-    inputs = mac_input_view.registered_sources(root, work)
+    bindings = mac_input_view.registered_sources(root, work)
+    inputs = set(bindings.values())
     if argv[0] == sys.executable:
         libraries = python_environment()
     else:
@@ -246,6 +247,16 @@ def local_python(config, accepted, command, cwd):
                 (run / 'artifacts').symlink_to(output)
         else:
             run, script, read, output = _retained_script(frozen, accepted, work, command, cwd)
+            # Direct wake inputs have no per-call source.py. Run their checked logical
+            # name without exposing the host record path in argv.
+            if 'entry' not in accepted and 'script' in accepted and accepted['script']['path'] != str(script):
+                logical = Path(accepted['source_script'])
+                original = bindings.get(logical)
+                if (not views.wake_output(work, logical) or original is None
+                        or experiments.proof(original) != accepted['script']):
+                    raise experiments.IntegrityError('Wake script differs from its accepted original')
+                script = logical
+                read = {script}
         views._exact(output)
         if not output.is_dir() or any(p.is_relative_to(output) or output.is_relative_to(p) for p in inputs):
             raise UnsupportedExecution('Experiment artifacts must be separate from the inputs')

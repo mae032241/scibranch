@@ -230,7 +230,7 @@ def resolve(path, value):
 
 def payload_path(config, path):
     """Resolve only an exact host-bound compiled implementation client."""
-    return _observe_payload_path(config,path,facts=load_client_facts(config))
+    return _observe_payload_path(config,path,facts=load_input_facts(config, path))
 
 
 def _observe_payload_path(config, path, *, facts):
@@ -294,6 +294,26 @@ def load_client_facts(config):
         raise IntegrityError('Execution record namespace differs from its frozen scientific task')
     paths=handoff_state.material_paths(root,job,sources=sources)
     return client_bindings_from_facts(root,work,job,material_paths=paths,material_sources=sources)
+
+
+def load_input_facts(config, *paths):
+    """Limit wake history reads to operations selecting a wake output."""
+    from . import shared_input_views
+    facts = load_client_facts(config)
+    if sys.platform == 'darwin' and facts['work'] is not None and any(
+            shared_input_views.wake_output(facts['work'], Path(path).absolute()) for path in paths if path is not None):
+        return with_wake_inputs(facts)
+    return facts
+
+
+def with_wake_inputs(facts):
+    from . import mac_input_view
+    from .experiments import IntegrityError
+    try:
+        wake = mac_input_view.load_client_wake(facts['root'], facts['job'], facts['work'])
+    except (OSError, ValueError) as error:
+        raise IntegrityError('Retained scientific input original is unavailable or changed') from error
+    return dict(facts, wake=wake)
 
 
 def client_bindings_from_facts(root,work,job,*,material_paths,material_sources):
@@ -364,7 +384,7 @@ def code_selection(config, path, *, resolved=None, experiment_directory=None, co
             from .experiments import CallerError
             raise CallerError('--code-dir requires current-W code inside the assigned task workspace.')
         return None
-    facts=load_client_facts(config)
+    facts=load_input_facts(config, path)
     if facts['root'] is None:
         if code_directory is not None:
             from .experiments import CallerError
@@ -387,13 +407,13 @@ def _observe_code_selection(config,path,*,resolved,experiment_directory,facts,co
         if experiment_directory is not None or code_directory is not None:
             raise CallerError('Choose a current-W code entry for --experiment-dir or --code-dir; bound scientific inputs and compiled packages remain direct inputs.')
         return None
-    if path.resolve()!=path:
-        raise IntegrityError('Code selection requires an exact ordinary path')
     if any(path.is_relative_to(work/'work'/name) for name in shared_input_views.DYNAMIC_ROOTS):
         if code_directory is not None:
             raise CallerError('--code-dir requires a current-W entry inside the selected code/ subtree.')
         _observe_input_reference(config,path,facts=facts)
         return None
+    if path.resolve()!=path:
+        raise IntegrityError('Code selection requires an exact ordinary path')
     project=job.get('project')
     if debug_probe and project is not None:
         raise CallerError('--probe requires a standalone code/ entry outside a declared project.')
@@ -462,7 +482,7 @@ def _selected_reference(path, logical='script or payload'):
 
 def input_reference(config, path):
     """Resolve the exact task binding before fingerprinting its actual source."""
-    return _observe_input_reference(config,path,facts=load_client_facts(config))
+    return _observe_input_reference(config,path,facts=load_input_facts(config, path))
 
 
 def _observe_input_reference(config,path,*,facts):
@@ -498,6 +518,9 @@ def _observe_input_reference(config,path,*,facts):
     from . import shared_input_views
     if any(path.is_relative_to(work/'work'/name) for name in shared_input_views.DYNAMIC_ROOTS):
         try:
+            if sys.platform == 'darwin' and shared_input_views.wake_output(work, path):
+                from . import mac_input_view
+                return proof(mac_input_view.observe_wake_output(work, path, facts.get('wake')))
             if path.resolve()!=path:raise IntegrityError('Scientific input requires an exact ordinary path')
             original=shared_input_views.logical_original(root,job,path)
             if original is not None:return proof(original)

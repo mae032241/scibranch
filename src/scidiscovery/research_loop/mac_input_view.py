@@ -79,7 +79,7 @@ def _logical_input(work, path):
     parts = path.relative_to(work).parts
     return ((len(parts) >= 2 and parts[0] == 'inputs') or
             (len(parts) >= 4 and parts[:2] == ('work', 'retained-experiments')) or
-            (len(parts) >= 5 and parts[:2] == ('work', 'execution-results') and parts[3] == 'outputs'))
+            views.wake_output(work, path))
 
 
 def _layout(work, entries):
@@ -92,7 +92,7 @@ def _layout(work, entries):
         path, source = entry.destination, entry.source
         if not _logical_input(work, path) or path in leaves or work.is_relative_to(source):
             raise ValueError('Invalid or overlapping input binding')
-        if source == path:
+        if source == path or views.local_wake_binding(work, entry):
             contracts.regular(views._exact(source))
         elif source.is_relative_to(work):
             base_view = work / 'inputs/project'
@@ -301,6 +301,34 @@ def registered(root, work):
     return os.path.lexists(views._binding(root, work).parent / 'mac-inputs')
 
 
+def load_wake_originals(root, job, *, input_policy):
+    """Acquire accepted selections once for this operation, independent of the links."""
+    work = contracts.workspace(root, job['step'])
+    native = views._load_native_facts(root, job, input_policy=input_policy)
+    selected = {}
+    for source, name in views._load_wake_facts(root, job, native):
+        if selected.setdefault(work / name, source) != source:
+            raise ValueError('Wake output has conflicting accepted originals')
+    return selected
+
+
+def load_client_wake(root, job, work):
+    store = views._exact(views._binding(root, work).parent / 'mac-inputs')
+    record = contracts.read(contracts.regular(views._exact(store / 'bindings.json')))
+    return store, record, load_wake_originals(root, job, input_policy=None)
+
+
+def observe_wake_output(work, path, wake):
+    if wake is None or path not in wake[2]:
+        raise ValueError('Unselected wake output')
+    store, record, selected = wake
+    if os.path.lexists(store / 'retiring'):
+        raise ValueError('Input view is being retired')
+    contracts.regular(views._exact(store / 'ready'))
+    _check_registered_material(record, work, path, selected[path], allow_missing=False)
+    return selected[path]
+
+
 def verify_material(root, work, path, original, *, preparing=False, require_registration=False):
     """Check one logical name against an independently selected original.
 
@@ -317,6 +345,11 @@ def verify_material(root, work, path, original, *, preparing=False, require_regi
             raise ValueError('Input view is being retired')
         contracts.regular(views._exact(store / 'ready'))
     record = contracts.read(contracts.regular(views._exact(store / 'bindings.json')))
+    _check_registered_material(record, work, path, original,
+                               allow_missing=preparing and (retiring or not os.path.lexists(store / 'ready')))
+
+
+def _check_registered_material(record, work, path, original, *, allow_missing):
     if record.get('version') != 2 or record['workspace'] != views._identity(work):
         raise ValueError('Input registration belongs to a different workspace')
     parent = path.parent
@@ -334,7 +367,7 @@ def verify_material(root, work, path, original, *, preparing=False, require_regi
     if path != source:
         # A new owner can reconstruct the declaration before finishing an
         # interrupted link publication. Evidence always requires readiness.
-        if preparing and (retiring or not os.path.lexists(store / 'ready')) and not os.path.lexists(path):
+        if allow_missing and not os.path.lexists(path):
             return
         _check_link(path, record['links'][str(path)], source)
 
@@ -513,7 +546,7 @@ def registered_sources(root, work):
     if (record.get('version') != 2 or record['workspace'] != views._identity(work)
             or os.path.lexists(store / 'retiring')):
         raise ValueError('Inactive experiment input view')
-    targets = set()
+    targets = {}
     for name, (original, identity) in record['sources'].items():
         logical, source = Path(name), Path(original)
         if not _logical_input(work, logical) or _source_id(source) != identity:
@@ -522,5 +555,5 @@ def registered_sources(root, work):
             views._exact(logical.parent)
             _check_link(logical, record['links'][name], source)
         if not logical.is_relative_to(work / 'inputs/project'):
-            targets.add(source)
+            targets[logical] = source
     return targets

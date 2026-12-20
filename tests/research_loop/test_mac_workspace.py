@@ -787,6 +787,95 @@ def test_terminal_report_view(tmp_path):
     mac_input_view.retire(root, work)
 
 
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin registered wake outputs')
+@pytest.mark.parametrize('local,execute', [(True, False), (False, False),
+    pytest.param(True, True, marks=pytest.mark.process_e2e, id='sandbox')])
+def test_wake_output_keeps_accepted_owner_through_bridge_and_recovery(worker, local, execute, monkeypatch):
+    import subprocess
+    from test_mount_fact_consumers import _reads
+    from scidiscovery.research_loop import (accepted_budget, execution, experiment_client, experiments, mac_command,
+                                            originals, worker_execution_bridge as bridge)
+    facts, _ = worker
+    root, work, job = facts['root'], facts['work'], facts['job']
+    record = execution.origin(root, 2)
+    scope = dict(step=2, role='W', job_ref=c.record_ref(root / 'jobs/002.json'))
+    config = dict(scope=scope, worker_view_version=1, run_argv=[sys.executable, '-I'],
+                  execution_interface=dict(executor='local_execution:command'),
+                  record_dir=str(experiment_client.record_directory(root, 2)))
+    call = 'wake-call'
+    base = views.dynamic_root(root, work, 'retained-experiments') if local else root / 'host-runtime'
+    output = base / call / 'outputs/nested/answer'
+    output.parent.mkdir(parents=True)
+    output.write_bytes(b'42')
+    accepted = root / 'host-runtime/wake-fixture/accepted.json'
+    observed = accepted.with_name('observation.json')
+    c.write(record / 'experiment-config.json', config)
+    c.write(accepted, dict(call_id=call, scope=scope, interface=config['execution_interface']))
+    descriptor = dict(name='nested/answer', local_path=str(output), size_bytes=2, media_type='text/plain')
+    reference = experiments.proof(output)
+    c.write(observed, dict(accepted=c.file_ref(accepted), scientific_outputs=[dict(reference, descriptor=descriptor)]))
+    intent = dict(task_ref=scope['job_ref'])
+    c.write(record / 'native-intent.json', intent)
+    accepted_budget.accept_native(root, 2, record, intent)
+    accepted_budget.accept_terminal(root, 2, record, meter=dict(input_tokens=0, cached_input_tokens=0, output_tokens=0),
+        unknown=False, metering=dict(coverage='terminal', reporting_delay_unmeasured=False, inflight_usage_unknown=False))
+    resumed = record / 'continuations/001'
+    first = c.record_ref(record / 'native-intent.json')
+    continuation = dict(attempt=1, task_ref=scope['job_ref'], root_intent_ref=first,
+        previous={'native-intent.json': first}, execution_wake=dict(observations=[c.file_ref(observed)]))
+    c.write(resumed / 'native-intent.json', continuation)
+    accepted_budget.accept_native(root, 2, resumed, continuation)
+    facts = views.load_source_facts(root, job, work)
+    logical = work / 'work/execution-results' / call / 'outputs/nested/answer'
+    alias = dict(path=logical.relative_to(root).as_posix(), size_bytes=2)
+    with mac_input_view.task_view(facts, code_mounts=[], options=dict(workspace='workspace-write')) as (plan, _):
+        assert logical.samefile(output) and work / 'work/retained-experiments' in plan.live_readonly
+        tracked = {record / 'native-intent.json', resumed / 'native-intent.json', accepted, observed,
+                   record / 'experiment-config.json'}
+        with monkeypatch.context() as patch:
+            counts = _reads(patch, tracked)
+            ordinary = work / 'inputs/global/objective.md'
+            assert experiment_client.input_reference(config, ordinary)['size_bytes'] > 0
+            assert not counts
+            client = experiment_client.load_input_facts(config, logical)
+            assert experiment_client._observe_input_reference(config, logical, facts=client) == reference
+            assert experiment_client._observe_payload_path(config, logical, facts=client) == output
+        assert counts == {path: 1 for path in tracked}
+        assert experiment_client.code_selection(config, logical) is None
+        assert originals.resolve_root_ref(root, alias) == output
+        assert bridge._arguments(['run', '--payload', str(logical.relative_to(work))], work, config) == [
+            'run', '--payload', str(logical)]
+        with pytest.raises(experiments.CallerError):
+            bridge._arguments(['run', '--output', str(logical)], work, config)
+        with pytest.raises(experiments.CallerError):
+            bridge._arguments(['describe', '--output', str(logical.with_name('new'))], work, config)
+        directory = experiments.Records(config).root / 'calls/follow-up'
+        directory.mkdir(parents=True)
+        snapshot = directory / 'source.py'
+        command = [*config['run_argv'], str(snapshot)]
+        followup = dict(command=command, script_index=2, source_script=str(logical), script=reference,
+                        call_id='follow-up', interface=config['execution_interface'], cwd=str(work))
+        argv, cwd, finish_call = mac_command.local_python(config, followup, command, str(work))
+        try:
+            assert not snapshot.exists() and argv[-1] == str(logical)
+            if execute:
+                subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, timeout=10, check=True)
+        finally:
+            finish_call(0, True, True)
+    saved = logical.with_name('saved')
+    logical.rename(saved)
+    logical.write_bytes(b'42')
+    with pytest.raises(experiments.IntegrityError):
+        experiment_client.input_reference(config, logical)
+    with pytest.raises(ValueError):
+        originals.resolve_root_ref(root, alias)
+    logical.unlink()
+    saved.rename(logical)
+    mac_input_view.retire(root, work)
+    assert not logical.is_symlink() and output.read_bytes() == b'42'
+    assert originals.resolve_root_ref(root, alias) == output
+
+
 def test_wake_outputs_share_registration_and_retire_without_removing_results(worker):
     from pathlib import Path
     facts, _ = worker

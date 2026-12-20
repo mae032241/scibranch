@@ -1975,7 +1975,8 @@ class Records:
         from . import experiment_client
         return self._accept(descriptor,metadata,interface,expected_calls=expected_calls,mechanism=mechanism,
             recovery_admission=recovery_admission,recovery_binding=recovery_binding,operation_context=operation_context,
-            _local_preparation=_local_preparation,client_facts=experiment_client.load_client_facts(self.config))
+            _local_preparation=_local_preparation,
+            client_facts=experiment_client.load_input_facts(self.config, metadata.get('source_script')))
 
     @_configuration_effect
     def _accept(self, descriptor, metadata, interface, *, client_facts, expected_calls=None, mechanism=None, recovery_admission=None, recovery_binding=None, preflight_binding=None, preflight_review=None, operation_context=None, _local_preparation=False):
@@ -2359,7 +2360,7 @@ def dispatch(config, script, *, parent=None, new=False, change=None, mechanism=N
         raise UnsupportedExecution('Delivery review requires the explicit exp run --probe CLI.')
     with instance_owner.lease_for_configuration(config):
         return _dispatch_script(config,script,parent=parent,new=new,change=change,mechanism=mechanism,
-            command_options=command_options,code_directory=code_directory,client_facts=experiment_client.load_client_facts(config))
+            command_options=command_options,code_directory=code_directory,client_facts=experiment_client.load_input_facts(config, script))
 
 
 def _dispatch_script(config,script,*,client_facts,parent=None,new=False,change=None,mechanism=None,command_options=None,code_directory=None,debug_probe=False,review_probe_candidate=None):
@@ -2925,7 +2926,8 @@ def dispatch_descriptor(config, payload, *, parent=None, new=False, change=None,
     require_scope(config.get('scope') if isinstance(config,dict) else None)
     from . import experiment_client
     return _dispatch_descriptor_operation(config,payload,parent=parent,new=new,change=change,mechanism=mechanism,
-        command_options=command_options,_source_script=_source_script,client_facts=experiment_client.load_client_facts(config))
+        command_options=command_options,_source_script=_source_script,
+        client_facts=experiment_client.load_input_facts(config, _source_script or payload.local_path))
 
 
 def _dispatch_descriptor_operation(config,payload,*,client_facts,parent=None,new=False,change=None,mechanism=None,command_options=None,_source_script=None,code_directory=None,debug_probe=False,review_probe_candidate=None):
@@ -5034,7 +5036,7 @@ def main(argv=None):
             try:accepted_note=Records(config).accepted(args.call_id)
             except (json.JSONDecodeError,UnicodeDecodeError) as error:
                 raise IntegrityError('Accepted execution binding is malformed') from error
-            facts=experiment_client.load_client_facts(config)
+            facts=experiment_client.load_input_facts(config, args.note_file)
             try:
                 reference=experiment_client._observe_input_reference(config,args.note_file,facts=facts)
             except (FileNotFoundError,IsADirectoryError):
@@ -5051,7 +5053,7 @@ def main(argv=None):
             if args.research is not None:
                 if any((args.question is not None,args.criterion is not None,args.exploration,bool(args.predecessors))):
                     raise CallerError('Use either --research or one-line mechanism flags, not both.')
-                facts=experiment_client.load_client_facts(config)
+                facts=experiment_client.load_input_facts(config, args.research)
                 reference=_research_input_reference(config,args.research,facts=facts)
                 raw=read(reference['path'],MAX_BYTES)
                 try:declared=worker_research.request(json.loads(raw),batch=False)
@@ -5159,7 +5161,7 @@ def main(argv=None):
         elif args.command=='compile':
             from . import experiment_client
             if '\0' in os.fspath(args.scientific_files):raise CallerError('Scientific-files path cannot contain NUL bytes.')
-            client_facts=experiment_client.load_client_facts(config)
+            client_facts=experiment_client.load_input_facts(config, args.scientific_files)
             aliases=experiment_client._observe_input_reference(config,args.scientific_files,facts=client_facts)
             try:alias_map=json.loads(read(aliases['path']))
             except json.JSONDecodeError as error:
@@ -5173,7 +5175,7 @@ def main(argv=None):
                 raise CallerError('--candidate is available only for delivery review --probe.')
             if args.code_dir is not None and args.script is None:
                 raise CallerError('--code-dir requires --script selecting an entry inside that code/<branch> subtree.')
-            client_facts=experiment_client.load_client_facts(config)
+            client_facts=experiment_client.load_input_facts(config, args.script or args.payload, args.research)
             review_candidate=(_review_probe_candidate(client_facts,args.candidate)
                 if config.get('review_probe_only') is True else None)
             mechanism=args.mechanism

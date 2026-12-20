@@ -124,6 +124,7 @@ def _control_options(arguments):
 
 
 def _arguments(arguments, work, config=None):
+    from . import shared_input_views
     from .experiments import CallerError,research_file_argument,_research_path_error,_observe_fetch_destination
     if (not isinstance(arguments,list) or not arguments
             or any(not isinstance(arg,str) or '\x00' in arg for arg in arguments)
@@ -156,8 +157,12 @@ def _arguments(arguments, work, config=None):
             path=research_file_argument(value) if option=='--research' else Path(value)
             if not path.is_absolute():path=work/path
             logical = (sys.platform == 'darwin' and config is not None
-                       and path.is_relative_to(work / 'inputs')
+                       and (path.is_relative_to(work / 'inputs') or
+                            option != '--implementation' and shared_input_views.wake_output(work, path))
                        and option in {'--script', '--payload', '--implementation', '--scientific-files', '--research'})
+            if sys.platform == 'darwin' and option in {'--output', '--to'} and any(
+                    path.is_relative_to(work / 'work' / name) for name in shared_input_views.DYNAMIC_ROOTS):
+                raise CallerError('Choose a writable output outside the retained scientific inputs.')
             try:
                 if ('..' in path.parts or not path.is_relative_to(work) or path == work
                         or (not logical and path.resolve() != path)):
@@ -189,6 +194,8 @@ def _arguments(arguments, work, config=None):
                             input_facts = experiment_client.load_client_facts(config)
                             if input_facts['work'] is not None and input_facts['work'] != work:
                                 raise IntegrityError('Input view belongs to a different task workspace')
+                        if logical and shared_input_views.wake_output(work, path) and 'wake' not in input_facts:
+                            input_facts = experiment_client.with_wake_inputs(input_facts)
                         if (logical and input_facts['work'] is not None and option in {'--script', '--payload', '--implementation'}
                                 and config.get('scope', {}).get('role') == 'W'):
                             path = experiment_client._observe_code_path(path, facts=input_facts)
