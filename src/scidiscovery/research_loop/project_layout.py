@@ -15,6 +15,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 
 from .storage_policy import Deadline, StorageQuotaExceeded
 
@@ -44,6 +45,12 @@ def _absolute(value):
 
 
 def _overlap(left, right):
+    if sys.platform == 'darwin' and left.is_absolute() and right.is_absolute():
+        from .mac_paths import collision_key, folded
+        a, b = folded(left), folded(right)
+        if a.is_relative_to(b) or b.is_relative_to(a):
+            return True
+        left, right = collision_key(left), collision_key(right)
     return left.is_relative_to(right) or right.is_relative_to(left)
 
 
@@ -363,6 +370,16 @@ def prepare(value, *, protected, existing=None, context=None):
     else:
         frozen = declaration
     root = Path(frozen['base_root'])
+    if sys.platform == 'darwin':
+        from .mac_paths import collision_key, overlaps_system
+        if overlaps_system(collision_key(root)):
+            raise ValueError('Project base overlaps a protected macOS system path')
+        overlays = []
+        for name in frozen['editable'] + frozen['scratch'] + frozen['outputs']:
+            key = collision_key(name)
+            if any(_overlap(key, previous) for previous in overlays):
+                raise ValueError('Project directories overlap on macOS')
+            overlays.append(key)
     for value in protected:
         path = _absolute(value).resolve()
         if _overlap(root, path):

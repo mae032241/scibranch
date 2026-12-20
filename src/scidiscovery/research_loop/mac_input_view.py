@@ -7,13 +7,13 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
-import unicodedata
 
 from scidiscovery.archive_io import fsync_directory
 
 from . import accepted_prefix, atomic_files, contracts, originals, shared_input_views as views
 from .access_plan import HistoryScope
 from .experiments import UnsupportedExecution
+from .mac_paths import collision_key, overlaps_system
 
 
 def history_nodes(sources, plan, *, context=None):
@@ -108,7 +108,7 @@ def _layout(work, entries, *, attempt=0):
     if dirs.intersection(leaves):
         raise ValueError('Input link cannot contain other bindings')
     for path in [*dirs, *leaves]:
-        key = unicodedata.normalize('NFD', str(path)).casefold()
+        key = collision_key(path)
         if names.setdefault(key, path) != path:
             raise ValueError('Ambiguous input name on macOS')
     # build_job reserves an empty artifacts directory for every parent.
@@ -489,9 +489,12 @@ def additional_writes(plan, sources, targets, options, context, *, codex_home=No
     if job.get('project'):
         protected.add(Path(job['project']['base_root']).resolve())
     extra = tuple(dict.fromkeys(views._exact(path) for path in roots))
+    protected_keys = {collision_key(p) for p in protected}
+    home_key = collision_key(home)
     for path in extra:
-        if (not path.is_dir() or any(p.is_relative_to(path) or path.is_relative_to(p)
-                for p in protected) or home.is_relative_to(path)):
+        key = collision_key(path)
+        if (not path.is_dir() or overlaps_system(key) or home_key.is_relative_to(key)
+                or any(p.is_relative_to(key) or key.is_relative_to(p) for p in protected_keys)):
             raise UnsupportedExecution('Additional writable directory overlaps a protected location')
     _check_writes(replace(plan, write_slots=extra), context)
     return replace(plan, write_slots=(*plan.write_slots, *extra))

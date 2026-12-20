@@ -1218,6 +1218,26 @@ def test_enrolled_anchor_retirement_survives_crashes_and_fences_legacy_owner(ins
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin system mount table')
+@pytest.mark.parametrize('reverse', [False, True])
+def test_delete_detects_data_volume_mount_aliases(monkeypatch, reverse):
+    visible = Path('/Users/user/Café/Project')
+    data = Path('/System/Volumes/Data/Users/user/Cafe\u0301/PROJECT')
+    root, alias = (data, visible) if reverse else (visible, data)
+    monkeypatch.setattr(deletion, '_mount_points', lambda: [Path('/'), alias.parent / 'project-other'])
+    deletion._check_mounts(root)
+    monkeypatch.setattr(deletion, '_mount_points', lambda: [Path('/'), alias / 'mounted'])
+    with pytest.raises(deletion.DeleteError, match='mounted tree'):
+        deletion._check_mounts(root)
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin system mount table')
+def test_delete_preserves_data_mount_under_lexical_parent(monkeypatch):
+    monkeypatch.setattr(deletion, '_mount_points', lambda: [Path('/'), Path('/System/Volumes/Data')])
+    with pytest.raises(deletion.DeleteError, match='mounted tree'):
+        deletion._check_mounts(Path('/System/Volumes'))
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin system mount table')
 def test_delete_rejects_missing_and_nested_mounts(tmp_path, monkeypatch):
     import psutil
     from types import SimpleNamespace

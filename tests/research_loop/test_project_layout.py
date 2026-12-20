@@ -72,6 +72,31 @@ def test_configuration_and_code_mapping_are_pure(tmp_path):
         layout.prepare({**declaration, 'scratch': ['build']}, protected=[], existing=frozen)
 
 
+@pytest.mark.skipif(sys.platform != 'darwin', reason='macOS project paths')
+@pytest.mark.parametrize('base', ['/SYSTEM/Library', '/Library/Tools', '/Applications/Editor.app',
+    '/private/etc/example', '/private/var/db/example', '/System/Volumes/Data/Users/user/Cafe\u0301/native'])
+def test_mac_project_rejects_system_and_protected_aliases_before_git(monkeypatch, base):
+    monkeypatch.setattr(layout, '_control', lambda *_: pytest.fail('opened protected project'))
+    with pytest.raises(ValueError, match='protected'):
+        layout.prepare(dict(base_root=base, editable=['src']), protected=[Path('/Users/user/Café/Native')])
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='macOS project paths')
+def test_mac_project_slot_cannot_shadow_scientific_original_by_alias():
+    target = Path('/Users/user/Café/src')
+    assert layout._overlap(target, Path('/Users/user/Cafe\u0301/SRC/input'))
+    assert layout._overlap(target, Path('/System/Volumes/Data/Users/user/Café/src/input'))
+    assert not layout._overlap(target, target.parent / 'src-two/input')
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='macOS project paths')
+@pytest.mark.parametrize('other', ['SRC/cache', 'Cafe\u0301', 'café/objects'])
+def test_mac_project_rejects_colliding_overlays_before_git(monkeypatch, other):
+    monkeypatch.setattr(layout, '_control', lambda *_: pytest.fail('opened ambiguous project'))
+    with pytest.raises(ValueError, match='overlap'):
+        layout.prepare(dict(base_root='/Users/user/example', editable=['src', 'Café'], outputs=[other]), protected=[])
+
+
 def test_existing_metadata_rejects_protected_alias_inside_base(tmp_path):
     base = tmp_path / 'absent-base'
     declaration = dict(base_root=str(base), editable=['src'])

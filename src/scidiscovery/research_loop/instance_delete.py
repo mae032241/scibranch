@@ -88,7 +88,16 @@ def _quiescence_namespace(parts):
 
 
 def _check_mounts(root):
-    if any(path == root or path.is_relative_to(root) for path in _mount_points()):
+    mounts = _mount_points()
+    if sys.platform == 'darwin':
+        from .mac_paths import collision_key, folded
+        # The Data volume also remains a mount below /System/Volumes.
+        lexical, alias = folded(root), collision_key(root)
+        mounted = any(folded(path).is_relative_to(lexical) or collision_key(path).is_relative_to(alias)
+                      for path in mounts)
+    else:
+        mounted = any(path.is_relative_to(root) for path in mounts)
+    if mounted:
         raise DeleteError('delete_mount_unsafe', 'Delete target contains a mounted tree')
 
 

@@ -1436,6 +1436,21 @@ def test_custom_launcher_pins_output_and_treats_paths_as_data(worker, tmp_path):
     result['release_view'](facts['root'], facts['work'])
 
 
+@pytest.mark.skipif(sys.platform != 'darwin', reason='macOS host path comparison')
+def test_additional_write_rejects_project_name_alias(worker, tmp_path):
+    from scidiscovery.research_loop import experiments
+    facts, plan = worker
+    base = tmp_path / 'Café'
+    base.mkdir()
+    alias = tmp_path / 'CAFE\u0301'
+    if not alias.exists():
+        alias.mkdir()  # A case-sensitive volume still needs portable declarations.
+    facts['job'] = dict(facts['job'], project=dict(base_root=str(base)))
+    options = dict(workspace='workspace-write', sandbox_workspace_write=dict(writable_roots=[str(alias)]))
+    with pytest.raises(experiments.UnsupportedExecution, match='protected'):
+        mac_input_view.additional_writes(plan, facts, (), options, None)
+
+
 @pytest.mark.parametrize('location', ['git', 'editable', 'public', 'home', 'default-codex', 'active-codex'])
 def test_additional_write_protects_canonical_controls(worker, tmp_path, monkeypatch, location):
     from scidiscovery.research_loop import experiments
