@@ -658,15 +658,11 @@ class _Closure:
         source=o.source_for_ref(source,proof)
         raw=Path(proof.get('snapshot',proof.get('source',proof['path'])))
         if raw.is_absolute():
-            if not raw.is_relative_to(source.original_root):
-                origins=(source.snapshot.origins if source.inherited else
-                    (o._manifest(source.storage_root) or {}).get('origins',{}))
-                if not any(raw.is_relative_to(origin['original_root']) for origin in origins.values()):
-                    return  # The exact external locator stays in its typed owner record.
-                source,path=o.material_owner(source,dict(source=str(raw)))
-                raw=Path(path)
-            else:
-                raw=raw.relative_to(source.original_root)
+            bound = o.material_owner(source, dict(source=str(raw)), allow_external=True)
+            if bound is None:
+                return  # The exact external locator stays in its typed owner record.
+            source, path = bound
+            raw = Path(path)
         path=o.relative(raw.as_posix())
         if submission_ledger.is_excluded_path(path):
             raise ValueError('Host-private submission ledger cannot enter a fork closure')

@@ -166,7 +166,15 @@ def verified_inputs(root, job, work, *, context=None, selected=None):
             raise ValueError('Repair original is outside its exact selected source')
         origin = selected['task_origin']
     for path, proof in repair_inputs(job):
-        source = originals.source_for_ref(origin, proof) if origin is not None else None
+        source = origin
+        if origin is not None:
+            if 'origin_identity' in proof:
+                source = originals.source_for_ref(origin, proof)
+            elif Path(proof['path']).is_absolute():
+                # Frozen delivery objects may retain an ancestor's absolute path.
+                bound = originals.material_owner(origin, dict(source=proof['path']), allow_external=True)
+                if bound is not None:
+                    source, _ = bound
         original = delivery._proof(root, proof, source=source, context=context)
         local = c.regular(work / path)
         with atomic_files._regular_stream(original) as source, atomic_files._regular_stream(local) as copy:

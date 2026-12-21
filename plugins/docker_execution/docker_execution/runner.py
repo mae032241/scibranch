@@ -255,16 +255,19 @@ setup_error() {
   publish terminal.json emit failed runner_error null true "$started" "$(date +%s)" setup_failed || exit 2
   exit 0
 }
+is_control_record() {
+  [[ ! -L "$control/$1" && -f "$control/$1" ]]
+}
 report_call() {
-  if [[ -f "$control/terminal.json" ]]; then cat "$control/terminal.json"; return; fi
-  if [[ -f "$control/unresolved.json" ]]; then cat "$control/unresolved.json"; return; fi
+  if is_control_record terminal.json; then cat "$control/terminal.json"; return; fi
+  if is_control_record unresolved.json; then cat "$control/unresolved.json"; return; fi
   # Launch already checked the boot before its claim. A later query or cancel
   # may see a restored scratch directory and a reused PID on a different boot.
   if [[ "$operation" != launch ]] && ! original_boot; then
     emit unknown original_research_clock_unavailable null false; return
   fi
   if [[ "$operation" == cancel ]]; then publish cancel true || return 2; fi
-  if [[ -f "$control/supervisor.pid" && ! -L "$control/supervisor.pid" ]]; then
+  if is_control_record supervisor.pid; then
     local identity current
     if read -r identity < "$control/supervisor.pid" &&
        current=$(supervisor_identity "${identity%% *}" 2>/dev/null) && [[ "$current" == "$identity" ]]; then
@@ -298,7 +301,9 @@ case "$operation" in
       setsid /bin/bash -p "$0" supervise "$root" "${3-}" </dev/null >/dev/null 2>&1 &
     fi
     for ((i=0; i<40; i++)); do
-      [[ -f "$control/supervisor.pid" || -f "$control/terminal.json" || -f "$control/unresolved.json" ]] && break
+      if is_control_record supervisor.pid || is_control_record terminal.json || is_control_record unresolved.json; then
+        break
+      fi
       sleep .05
     done
     report_call ;;

@@ -262,3 +262,41 @@ def test_selected_page_closure_rejects_ambiguous_ancestor_origin(tmp_path, decla
     selected, _ = bound_page_owner(tmp_path, declared_reused_page, ambiguous=True)
     with pytest.raises(ValueError, match='no unique exact original origin'):
         fork_sources._Closure().science_ref(selected, row)
+
+
+def test_fork_repair_uses_bound_ancestor_objects_without_reopening_manifest(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import engineering
+
+    producer, parent, child = (tmp_path / name for name in ('producer', 'parent', 'child'))
+    data = dict(goal_id='producer', settings_ref=dict(path=str(producer / 'settings.json')))
+    task = dict(goal_id='parent', settings_ref=dict(path=str(parent / 'settings.json')))
+    closure = fork_sources._Closure()
+    owner = originals.NodeSource(data, 1, str(producer), producer)
+    producer.mkdir()
+    work = c.workspace(child, 4)
+    copies = work / 'inputs/repair'
+    copies.mkdir(parents=True)
+    objects = {}
+    for name in ('source.py', 'artifact'):
+        raw = producer / name
+        raw.write_bytes(name.encode())
+        (copies / name).write_bytes(raw.read_bytes())
+        objects[name] = dict(path=str(raw), size_bytes=raw.stat().st_size)
+        closure.science_ref(owner, objects[name])
+    closure.origins[originals.identity_key(task)] = dict(identity=task, original_root=str(parent))
+    snapshot = originals._snapshot(dict(entries=list(closure.entries.values()), origins=closure.origins))
+    origin = originals.NodeSource(task, 4, str(parent), child / originals.FORK_DIRECTORY, snapshot=snapshot)
+    repair = dict(objects=objects)
+    job = dict(fork_source=dict(job={}), engineering_repair=repair)
+    selected = dict(task_origin=origin, job=dict(engineering_repair=repair))
+    monkeypatch.setattr(originals, '_manifest', lambda *_: pytest.fail('reopened accepted fork manifest'))
+
+    assert engineering.verified_inputs(child, job, work, selected=selected) == {
+        path.relative_to(work): path for path in (copies / 'source.py', copies / 'artifact')}
+    (copies / 'artifact').write_bytes(b'changed!')
+    with pytest.raises(ValueError, match='Repair input copy changed'):
+        engineering.verified_inputs(child, job, work, selected=selected)
+    (copies / 'artifact').write_bytes(b'artifact')
+    objects['source.py']['origin_identity'] = task
+    with pytest.raises(ValueError, match='declared original membership'):
+        engineering.verified_inputs(child, job, work, selected=selected)

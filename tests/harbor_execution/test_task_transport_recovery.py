@@ -564,6 +564,23 @@ def test_local_runner_first_ready_requires_independent_success(
 
 
 @pytest.mark.process_e2e
+@pytest.mark.parametrize('linked', [False, True])
+def test_shell_publish_rejects_receipt_directory(tmp_path, linked):
+    shell = PLUGIN / 'harbor_execution' / 'shell_command.sh'
+    receipt = tmp_path / 'call.json'
+    if linked:
+        target = tmp_path / 'other'
+        target.mkdir()
+        receipt.symlink_to(target, target_is_directory=True)
+    else:
+        receipt.mkdir()
+    result = subprocess.run(['/bin/bash', '-p', str(shell), 'true', '1', '0',
+        str(receipt), 'a' * 32], capture_output=True, timeout=5)
+    assert result.returncode == 2 and b'receipt' in result.stderr
+    assert not list(receipt.iterdir())
+
+
+@pytest.mark.process_e2e
 def test_local_shell_and_python_deadline_before_launch_have_no_exitcode(transport_module, tmp_path):
     shell = PLUGIN / 'harbor_execution' / 'shell_command.sh'
     receipt = tmp_path / 'shell-call.json'

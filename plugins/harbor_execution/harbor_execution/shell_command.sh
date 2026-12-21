@@ -18,6 +18,10 @@ returncode=null
 publish() {
     local native_rc=$returncode stage
     if [[ "$cleanup" != true ]]; then native_rc=null; fi
+    if [[ -d "$receipt" ]]; then
+        printf 'Cannot publish command receipt to a directory.\n' >&2
+        exit 2
+    fi
     stage=$(mktemp "$receipt.XXXXXXXX") || exit 2
     printf '{"call_id":"%s","reason":"%s","returncode":%s,"cleanup_confirmed":%s}\n' \
         "$call_id" "$reason" "$native_rc" "$cleanup" > "$stage" || exit 2

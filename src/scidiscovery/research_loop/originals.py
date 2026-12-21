@@ -722,27 +722,38 @@ def _material_path(root, saved, *, observed=None):
     return resolve_ref(for_origin(root, origin['identity'],step=owner_step),dict(ref,path=path))
 
 
-def material_owner(source, material):
+def material_owner(source, material, *, allow_external=False):
+    """Return the exact bound owner and relative name, or None for an external locator when allowed."""
     logical = Path(material['source'])
     if not logical.is_absolute():
         return source, relative(material['source'])
     own_root = Path(source.original_root)
     if logical.is_relative_to(own_root):
         return source, logical.relative_to(own_root).as_posix()
-    root = source.storage_root.parents[1] if source.inherited else source.storage_root
-    manifest = _manifest(root)
-    if manifest is None:
-        raise ValueError('Material is outside its original instance')
+    if source.snapshot is not None:
+        origins = source.snapshot.origins
+    else:
+        root = source.storage_root.parents[1] if source.inherited else source.storage_root
+        manifest = _manifest(root)
+        if manifest is None:
+            if allow_external:
+                return None
+            raise ValueError('Material is outside its original instance')
+        origins = manifest['origins']
     matches = []
-    for origin in manifest['origins'].values():
+    for origin in origins.values():
         logical_root = Path(origin['original_root'])
         if logical.is_relative_to(logical_root):
             path = logical.relative_to(logical_root).as_posix()
             matches.append((origin,path))
+    if not matches and allow_external:
+        return None
     if len(matches) != 1:
         raise ValueError('Material has no unique exact original origin')
     origin,path=matches[0]
-    return for_origin(root, origin['identity'], step=source.step), path
+    if source.snapshot is not None:
+        return _snapshot_source(source.storage_root, source.snapshot, origin['identity'], source.step), path
+    return _source(root, manifest, origin['identity'], source.step), path
 
 
 def has_original(source, path):

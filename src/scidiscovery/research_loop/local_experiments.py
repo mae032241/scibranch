@@ -424,6 +424,8 @@ class LocalExecution:
                 raise
         try:
             self._run_command(call_id,accepted,started,spawn)
+        except e.IntegrityError:
+            raise
         except Exception as error:
             if (stage is None or type(self) is not LocalExecution
                     or accepted.get('local_observation_version')!=1):raise

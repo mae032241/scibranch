@@ -653,6 +653,28 @@ def test_local_prelaunch_failure_has_recoverable_terminal_and_allows_cleanup(loc
     assert len(attempts)==int(stage=='spawn')
 
 
+def test_local_prelaunch_missing_snapshot_preserves_integrity_error(local,monkeypatch):
+    root,script,config,_=local
+    execute=LocalExecution._execute
+    def lose_snapshot(self,call_id,accepted):
+        # The submission owner already verified the snapshot before dispatch.
+        (self.records.directory(call_id)/'inputs'/accepted['entry']).unlink()
+        execute(self,call_id,accepted)
+    monkeypatch.setattr(LocalExecution,'_execute',lose_snapshot)
+    monkeypatch.setattr(subprocess,'Popen',lambda *a,**kw:pytest.fail('Invalid snapshot must not launch'))
+    result=e.dispatch(config,script,command_options=dict(experiment_directory=str(root)))
+    assert result['accepted'] is True and result['status']=='integrity_error'
+    assert result['public_error']['code']=='IntegrityError'
+    assert 'Accepted scientific input original' in result['public_error']['diagnostic']
+    call=result['call_id']
+    adapter=e.load(config)
+    directory=adapter.records.directory(call)
+    accepted=adapter.records.accepted(call)
+    assert adapter.lookup_submission(e.LocalFileDescriptor.model_validate(accepted['prepared']))==(call,'unknown')
+    assert not any((directory/name).exists() for name in (
+        'process.json','terminal.json','completed.json','submission.json','execution-observation.json'))
+
+
 def test_missing_process_and_terminal_receipts_return_unconfirmed_startup(local,monkeypatch):
     root,script,config,_=local
     monkeypatch.setattr(LocalExecution,'_execute',lambda *args:None)

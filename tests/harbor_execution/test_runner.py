@@ -375,6 +375,11 @@ def test_shell_vm_reboot_preserves_receipts_and_ignores_reused_pid(tmp_path, ope
         receipt.write_text(json.dumps({"original": filename}))
         assert observe() == {"original": filename}
         assert not cancel.exists()
+        other = tmp_path / filename
+        receipt.rename(other)
+        receipt.symlink_to(other)
+        assert observe()["reason"] == "original_research_clock_unavailable"
+        assert not cancel.exists()
         receipt.unlink()
     boot.write_text("original\n")
     assert observe()["state"] == "unknown"  # PID alone is not a process identity.
@@ -386,6 +391,27 @@ def test_shell_vm_reboot_preserves_receipts_and_ignores_reused_pid(tmp_path, ope
             assert observe()["state"] == "unknown"
     assert observe()["state"] == ("running" if operation == "status" else "cancelling")
     assert cancel.exists() is (operation == "cancel")
+
+
+@pytest.mark.process_e2e
+def test_shell_duplicate_launch_waits_past_linked_records(tmp_path):
+    control = tmp_path / "control"
+    control.mkdir()
+    (control / "launched").mkdir()
+    script = control / "runner.sh"
+    script.write_text(runner.SHELL_RUNNER)
+    other = tmp_path / "other.json"
+    other.write_text('{"call_id":"other"}')
+    for name in ("terminal.json", "unresolved.json", "supervisor.pid"):
+        (control / name).symlink_to(other)
+    # Publish the original supervisor's record at the first poll interval.
+    (control / "ready").write_text('{"call_id":"original"}')
+    (control / "request.sh").write_text(
+        "call_id=original\ncontainer_id=" + "a" * 64 + "\ndeadline_epoch=50\ndeadline_seconds=50\n"
+        'sleep() { mv -f "$control/ready" "$control/unresolved.json"; }\n')
+    result = subprocess.run(["/bin/bash", str(script), "launch", str(tmp_path)],
+        capture_output=True, timeout=5, check=True)
+    assert json.loads(result.stdout) == {"call_id": "original"}
 
 
 @pytest.mark.process_e2e

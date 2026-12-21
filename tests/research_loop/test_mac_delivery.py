@@ -261,6 +261,14 @@ def test_confirm_rejects_changed_entry_spelling(tmp_path, name):
     assert result['status'] == 'unknown'
 
 
+def test_delivery_harness_directory_accepts_declared_files_but_not_overlaps(tmp_path):
+    from scidiscovery.research_loop import delivery
+    (tmp_path / 'inputs/harness').mkdir(parents=True)
+    delivery._reserve_inputs(tmp_path, ['harness/meta.json'])
+    with pytest.raises(ValueError, match='overlap'):
+        delivery._reserve_inputs(tmp_path, ['harness/meta.json'])
+
+
 @pytest.mark.parametrize('label', ['.', 'a\x00b', 'harness'])
 def test_reserved_delivery_inputs(tmp_path, label):
     from scidiscovery.research_loop import delivery
