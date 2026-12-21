@@ -127,8 +127,9 @@ def _check_home(home, *, overrides=None):
         raise UnsupportedExecution('Invalid Codex config.toml') from None
     supported = {'model', 'model_reasoning_effort', 'approval_policy', 'sandbox_mode', 'sandbox_workspace_write', 'notify',
                  'mcp_servers', 'plugins', 'marketplaces', 'projects', 'service_tier', 'tui', 'notice',
-                 'features'}
+                 'features', 'desktop'}
     features = settings.get('features', {})
+    desktop = settings.get('desktop', {})
     # The app-server transport has no exec --ignore-user-config switch.
     if overrides is not None:
         for key in ('model_reasoning_effort', 'service_tier'):
@@ -136,7 +137,10 @@ def _check_home(home, *, overrides=None):
                 raise UnsupportedExecution(f'Codex config.toml would set undeclared {key}')
     if (settings.keys() - supported or not isinstance(features, dict)
             or settings.get('sandbox_mode') not in (None, 'workspace-write', 'read-only')
-            or features.keys() - {'apps', 'plugins', 'multi_agent', 'fast_mode'}):
+            or features.keys() - {'apps', 'plugins', 'multi_agent', 'fast_mode'}
+            or not isinstance(desktop, dict)
+            or any(key != 'conversationDetailMode' or not isinstance(value, str)
+                   for key, value in desktop.items())):
         raise UnsupportedExecution('Unsupported inherited settings in Codex config.toml')
 
 

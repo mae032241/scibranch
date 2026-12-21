@@ -163,6 +163,26 @@ def test_home_accepts_reasoning_preference_but_rejects_unrestricted_sandbox(tmp_
         mac_codex._check_home(home)
 
 
+def test_home_accepts_desktop_conversation_detail_mode(tmp_path):
+    home = tmp_path.resolve()
+    (home / 'config.toml').write_text('[desktop]\nconversationDetailMode="fixture"')
+    mac_codex._check_home(home, overrides={})
+
+
+@pytest.mark.parametrize('config', [
+    'desktop="fixture"',
+    '[desktop]\nconversationDetailMode=true',
+    '[desktop]\nconversationDetailMode="fixture"\nsandbox_mode="danger-full-access"',
+    'sandbox_mode="danger-full-access"\n[desktop]\nconversationDetailMode="fixture"',
+])
+def test_home_rejects_unsupported_settings_with_desktop(tmp_path, config):
+    home = tmp_path.resolve()
+    (home / 'config.toml').write_text(config)
+    with pytest.raises(mac_codex.UnsupportedExecution, match='Unsupported inherited settings') as error:
+        mac_codex._check_home(home, overrides={})
+    assert 'fixture' not in str(error.value)
+
+
 @pytest.mark.parametrize('resume', [False, True])
 def test_codex_unicode_overrides_are_literal_utf8_toml(tmp_path, resume):
     backend = backends.Codex(dict(native_launcher_argv=['codex'],
