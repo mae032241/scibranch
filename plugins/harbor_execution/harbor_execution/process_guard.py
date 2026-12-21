@@ -16,6 +16,7 @@ import selectors
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -28,13 +29,30 @@ _STOP = False
 
 def atomic_json(path, value):
     path = Path(path)
-    temporary = path.with_name(path.name + ".part")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "w") as stream:
-        json.dump(value, stream, allow_nan=False, sort_keys=True)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
+    try:
+        with os.fdopen(descriptor, "w") as stream:
+            json.dump(value, stream, allow_nan=False, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+async def finish_cleanup(operation):
+    """Keep the same cleanup task alive through repeated caller cancellation."""
+    task = asyncio.create_task(operation)
+    cancelled = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as error:
+            cancelled = error
+    result = task.result()
+    if cancelled is not None:
+        raise cancelled
+    return result
 
 
 def process_identity(pid):
@@ -421,17 +439,35 @@ def supervise(args, argv):
             # Popen owns both pipes even if selector registration failed.
             child.stdout.close()
             child.stderr.close()
+        final_errors = []
         for stream in streams.values():
-            stream.flush()
-            os.fsync(stream.fileno())
-            stream.close()
+            try:
+                with stream:
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            except OSError as error:
+                final_errors.append(error)
+                log_truncated = True
         if meter is not None:
-            meter.publish(terminal=True)
+            try:
+                meter.publish(terminal=True)
+            except (OSError, ValueError) as error:
+                final_errors.append(error)
+        if final_errors:
+            original_failure = reason == "supervisor_error"
+            failure["finalization_errors"] = [
+                dict(error_type=type(error).__name__, errno=getattr(error, "errno", None))
+                for error in final_errors]
+            if not original_failure:
+                reason = "supervisor_error"
+                failure.update(failure["finalization_errors"][0])
         atomic_json(args.receipt, dict(reason=reason, returncode=returncode,
             cleanup_confirmed=cleanup, started_at=started, finished_at=time.time(),
             deadline_epoch=args.deadline_epoch, log_bytes=sizes, log_truncated=log_truncated, native_argv=argv,
             token_target=args.token_target, child_started=child is not None, **failure,
             home_preserved=True, codex_home_preserved=True))
+        if final_errors and not original_failure:
+            raise final_errors[0]
     return returncode if reason == "exited" and cleanup and not log_truncated and returncode is not None else 124
 
 

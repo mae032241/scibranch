@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -156,6 +157,42 @@ def test_remote_archive_failure_cleans_partial_package_and_can_retry(tmp_path):
     source.write_bytes(b'good')
     client.get_many_to([(descriptor, destination)], on_complete=lambda *_: None, on_progress=lambda _: None)
     assert destination.read_bytes() == b'good' and not list(tmp_path.glob('*.download'))
+
+
+def test_ssh_download_limits_fragmented_header_and_quotes_remote_paths(tmp_path, monkeypatch):
+    from tcad_artifact import ssh_transport
+    client, _, _, _ = _client(tmp_path)
+    helper = '/opt/tools (solver)/launch helper'
+    config = '/etc/solver (native)/profile.json'
+    client.config = client.config.model_copy(update=dict(remote_helper=helper, remote_config=config,
+        destination='fixture@local', destination_resolver=()))
+    def transfer(command, **kwargs):
+        assert command[-3:-1] == ['--', 'fixture@local']
+        assert shlex.split(command[-1]) == [helper, '--config', config]
+        kwargs['sink'](b' ' * ssh_transport.HEADER_LIMIT)
+        kwargs['sink'](b'x')
+        pytest.fail('oversize header must be rejected before the newline')
+    monkeypatch.setattr(ssh_transport, 'run_bounded', transfer)
+    with pytest.raises(RuntimeError, match='header exceeds'):
+        client._call('get', {}, b'', download_to=tmp_path / 'receive', download_limit=10)
+
+
+def test_tcad_transport_preparation_charges_cancel_and_deadline_before_start(tmp_path, monkeypatch):
+    from tcad_artifact import command_adapter
+    adapter = command_adapter.CommandTCADExecutorAdapter(
+        command_adapter.CommandAdapterConfig(executable=sys.executable), local_result_root=tmp_path)
+    clock = [10.]
+    monkeypatch.setattr(command_adapter.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(command_adapter, 'run_bounded', lambda *args, **kwargs: pytest.fail('late dispatch'))
+    def prepare(config):
+        clock[0] = 12.
+    monkeypatch.setattr(command_adapter, 'bundled_ssh_configuration', prepare)
+    with pytest.raises(TimeoutError, match='before start'):
+        adapter._call('collect', dict(deadline_monotonic=11.))
+    clock[0] = 10.
+    context = CollectionContext.for_seconds(10, stopped=lambda: clock[0] >= 12.)
+    with pytest.raises(InterruptedError):
+        adapter._call('collect', {}, context=context)
 
 
 @pytest.mark.parametrize('damage', ['none', 'truncated', 'overflow'])

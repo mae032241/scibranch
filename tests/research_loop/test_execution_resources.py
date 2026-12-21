@@ -215,7 +215,7 @@ def test_dispatch_checks_eligibility_and_admission_before_provider_or_reservatio
             subject=subject,review=review_ref,payload_alias=alias))
     q._save(root,root/'execution-authority/calls'/arguments['call_id']/'allocation.json',allocation)
     (root/'execution-authority/host-key-source.json').touch()
-    monkeypatch.setattr(authority,'_host_context',lambda config_:(root,job,intent))
+    monkeypatch.setattr(authority,'_dispatch_context',lambda config_:(root,job,intent,q._read(root,intent),{}))
     monkeypatch.setattr(authority,'host_secret',lambda root_:secret)
     monkeypatch.setattr(authority,'_selected_subject',lambda *args:(subject,review_ref,alias))
     monkeypatch.setattr(q,'execution_payload',lambda *args:alias)
@@ -227,14 +227,14 @@ def test_dispatch_checks_eligibility_and_admission_before_provider_or_reservatio
     monkeypatch.setattr(budget,'bind_execution',forbidden)
     if boundary=='eligibility':
         def missing(*args,**kwargs):raise ValueError('Scientific originals unavailable')
-        monkeypatch.setattr(c,'_validate_inputs',missing)
-        monkeypatch.setattr(authority,'_remaining',forbidden)
+        monkeypatch.setattr(c,'load_validated_input_facts',missing)
+        monkeypatch.setattr(authority,'_remaining_for_attempt',forbidden)
         message='Scientific originals unavailable'
     else:
         # Isolate admission after its separately checked eligibility boundary.
-        monkeypatch.setattr(authority,'require_request_eligibility',lambda *args:None)
+        monkeypatch.setattr(authority,'_dispatch_eligibility',lambda *args:None)
         def unavailable(*args,**kwargs):raise ValueError('Current dispatch admission unavailable')
-        monkeypatch.setattr(authority,'_remaining',unavailable)
+        monkeypatch.setattr(authority,'_remaining_for_attempt',unavailable)
         message='Current dispatch admission unavailable'
     with pytest.raises(ValueError,match=message):
         authority._gate(config,forbidden,phase,scope=config['scope'],call_id=arguments['call_id'],
@@ -244,16 +244,16 @@ def test_dispatch_checks_eligibility_and_admission_before_provider_or_reservatio
     assert not list(root.glob('**/accepted.json')) and not list(root.glob('**/submission.json'))
 
 
-@pytest.mark.parametrize('phase',['prepare','submit'])
-def test_gate_rejects_actual_request_for_another_payload_before_decision_or_effect(tmp_path,monkeypatch,phase):
-    """A real hashed request cannot borrow eligibility checked for another payload."""
+@pytest.mark.parametrize('phase',['prepare','submit','exact_prepare'])
+def test_gate_consumes_exact_request_and_rejects_another_payload(tmp_path,monkeypatch,phase):
+    """Exercise the complete gate with isolated review, runtime and reservation fixtures."""
     import hashlib
     from test_execution_authority import declared_request
     from scidiscovery import execution_security as security
     from scidiscovery.artifact_agent.schema.execution import ExecutionAdmission
     from scidiscovery.operations.execution import LocalFileDescriptor
     root,secret,arguments=declared_request(tmp_path)
-    job=q._read(root,q._ref(root,root/'jobs/002.json'))
+    job=c.read_job(root/'jobs/002.json')
     subject=arguments['subject'];review_ref=arguments['review_ref'];intent=arguments['native_intent']
     alias={key:subject['material']['source' if key=='path' else key] for key in ('path','size_bytes')}
     Path(alias['path']).write_text('Gate-order transport fixture; no scientific qualification')
@@ -275,14 +275,54 @@ def test_gate_rejects_actual_request_for_another_payload_before_decision_or_effe
             subject=subject,review=review_ref,payload_alias=alias))
     q._save(root,root/'execution-authority/calls'/arguments['call_id']/'allocation.json',allocation)
     (root/'execution-authority/host-key-source.json').touch()
-    monkeypatch.setattr(authority,'_host_context',lambda config_:(root,job,intent))
+    config['host_execution_authority']=authority.contract(root,job)
     monkeypatch.setattr(authority,'host_secret',lambda root_:secret)
     monkeypatch.setattr(authority,'_selected_subject',lambda *args:(subject,review_ref,alias))
     monkeypatch.setattr(q,'execution_payload',lambda *args:alias)
     checked=[]
-    monkeypatch.setattr(authority,'require_request_eligibility',lambda root_,value:checked.append(value))
+    monkeypatch.setattr(authority,'_dispatch_eligibility',lambda root_,job_,inputs,value:checked.append(value))
     grant=dict(owner=dict(key=owner_key),ref=arguments['grant_revision'])
     monkeypatch.setattr(budget,'execution_grant',lambda *args,**kwargs:grant)
+    if phase=='exact_prepare':
+        from scidiscovery.research_loop import experiment_client, native, protocol
+        job_path, intent_path = root/'jobs/002.json', root/intent['path']
+        accepted_budget.accept_native(root,2,intent_path.parent,c.read(intent_path))
+        config['record_dir']=str(experiment_client.record_directory(root,2))
+        bind=authority._bind_host_context
+        def fixture_binding(config, root, job, settings, head):
+            settings=dict(settings, execution_resource_policy={}, execution_config=dict(
+                executor=config['execution_interface']['executor'],configuration={}))
+            return bind(config,root,job,settings,head)
+        monkeypatch.setattr(authority,'_bind_host_context',fixture_binding)
+        monkeypatch.setattr(protocol,'stage_scope_for_job',lambda *args,**kwargs:config['scope'])
+        samples=[]
+        def sample(root,config,allocation,job,intent,record):
+            samples.append(record)
+            return budget.clock_stamp(),100.
+        monkeypatch.setattr(authority,'_remaining_for_record',sample)
+        monkeypatch.setattr(native,'usage',lambda *args:{})
+        monkeypatch.setattr(budget,'snapshot',lambda *args:{})
+        monkeypatch.setattr(budget,'execution_available',lambda *args:dict(seconds=100.))
+        monkeypatch.setattr(budget,'reserve_execution',lambda *args,**kwargs:dict(fixture=True))
+        allocation.update(expires_at=arguments['expires_at'],
+            job_deadline_boottime=budget.clock_stamp()['at_boottime']+100.)
+        allocation_path=root/'execution-authority/calls'/arguments['call_id']/'allocation.json'
+        allocation_path.chmod(0o600)
+        c.write(allocation_path,allocation)
+        reads=[]
+        original_open=Path.open
+        def observe(path,*args,**kwargs):
+            if path in (job_path,intent_path):reads.append(path)
+            return original_open(path,*args,**kwargs)
+        monkeypatch.setattr(Path,'open',observe)
+        admitted=authority._gate(config,lambda raw:admission,'prepare',scope=config['scope'],
+            call_id=arguments['call_id'],payload=payload,target=arguments['target'])
+        assert admitted['reservation']==dict(fixture=True)
+        assert samples==[intent_path.parent]*3
+        assert reads.count(job_path)==reads.count(intent_path)==1
+        return
+    monkeypatch.setattr(authority,'_dispatch_context',lambda config_:
+        (root,job,intent,q._read(root,intent),dict(policy=c.settings(root))))
     original=dict(request=request_ref,admission=admission.model_dump(mode='json'),grant_revision=grant['ref'])
     monkeypatch.setattr(authority,'_permit',lambda *args:original)
     def forbidden(*args,**kwargs):pytest.fail('Mismatched request reached decision, resource reservation or backend binding')

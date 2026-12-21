@@ -155,8 +155,14 @@ def omit_input(name):
 
 def science_context(root, job, record, *, permit=None, attempt=None):
     """A new author reads independent displays; retained task inputs stay frozen."""
+    terminal = terminal_facts(root, job['step'], with_records=True) if permit is not None else None
+    return _write_science_context(root, job, record, terminal=terminal,
+        context_inputs=_load_context_inputs(root, job))[0]
+
+
+def _write_science_context(root, job, record, *, terminal, context_inputs):
     root=Path(root);work=c.workspace(root,job['step']);record=Path(record)
-    input_policy, inputs = _load_context_inputs(root, job)
+    input_policy, inputs = context_inputs
     references,texts=_context_sources(root,job,
         source_facts=inputs['sources'],base=input_policy['base'],head=input_policy['head'])
     from . import accepted_prefix, candidate_refs, originals
@@ -216,7 +222,7 @@ def science_context(root, job, record, *, permit=None, attempt=None):
             entries.append(dict(kind='source',source=dict(original, source=str(source)),
                 display=dict(path=destination.relative_to(root).as_posix(), size_bytes=original['size_bytes'])))
     paths.update((item['path'],'framework') for item in job['direct_refs'])
-    paths.update((item['path'],'source' if item.get('kind')=='scientific_original' else 'framework')
+    paths.update((item['path'],'source' if item.get('kind') in {'scientific_original','stopped_experiment_original'} else 'framework')
         for item in history_inputs)
     # _validate_inputs verified these copies against the same original source
     # receipts. They remain scientific originals, never JSON display pages.
@@ -259,15 +265,15 @@ def science_context(root, job, record, *, permit=None, attempt=None):
             c.write(target,_context_projection(name,value,references,texts));target.chmod(0o400)
         entries.append(dict(kind=kind,source=original,display=(_ref(root,target) if kind=='framework' else
             dict(path=target.relative_to(root).as_posix(),size_bytes=row['size_bytes']))))
-    if permit is not None:
-        science_facts(root, job['step'], context_entries=entries, context_directory=public)
+    science = (_science_facts(root, job['step'], terminal, context_entries=entries, context_directory=public)
+        if terminal is not None else None)
     manifest=record/'author-science-context.json'
     c.write(manifest,dict(version=1,step=job['step'],directory=public.relative_to(root).as_posix(),
         candidate_references=references,entries=entries,
         omissions=[dict(category='Private control receipts and recovery bindings',
             scope='Original retained task',reason='Retained and verified privately; available scientific inputs are listed by the task.')]))
     manifest.chmod(0o400)
-    return _ref(root,manifest)
+    return _ref(root,manifest), science
 
 
 def _science_context_identity(facts):
@@ -423,10 +429,13 @@ def _optional_original(root, path, source):
 
 
 
-def _calls(root, step):
+def _records(root, step):
     from . import experiments as e
-    from .experiment_client import record_directory
-    records=e.Records(dict(record_dir=str(record_directory(root,step))))
+    return e.Records(dict(record_dir=str(Path(root)/'host-runtime/experiment-control'/f'{step:03d}'/'records')))
+
+
+def _calls(root, step):
+    records=_records(root,step)
     directory=records.root/'calls'
     if not directory.is_dir() or directory.resolve()!=directory:
         raise ValueError('Author closeout requires retained managed experiments')
@@ -447,26 +456,30 @@ def _declared_ref(root, ref, expected=None):
     return path
 
 
-def _validate_original(root, value, *, source=None):
+def _validate_original(root, value, *, source=None, accepted_job=None):
     """Validate permission objects and scope independently of execution results."""
     root=Path(root)
     if value.get('version')!=1 or value.get('context')!='new_context' or value.get('scope')!='author_closeout_only':
         raise ValueError('Explicit finite author closeout authorization required')
     step=value['step'];origin=root/'native-evidence'/f'{step:03d}'
-    job=_read_original(root,root/'jobs'/f'{step:03d}.json',source)
-    if source is None:
+    job_path=root/'jobs'/f'{step:03d}.json'
+    _declared_ref(root,value['job'],job_path)
+    path=_check(root,value['job'],source=source)
+    job=c.read(path) if accepted_job is None else accepted_job
+    if accepted_job is not None:
+        settings_path=root/(job.get('configuration_revision') or {}).get('path','settings.json')
+    elif source is None:
         settings_path=configuration_updates.settings_path(root,job)
     else:
         from . import originals
         originals.source_settings(source)
         settings_path=root/(job.get('configuration_revision') or {}).get('path','settings.json')
-    expected=dict(job=root/'jobs'/f'{step:03d}.json',settings=settings_path,
+    expected=dict(settings=settings_path,
         original_intent=origin/'native-intent.json',original_outcome=origin/'native-outcome.json',
         original_usage=origin/'usage.json',original_experiment_config=origin/'experiment-config.json')
     for key,path in expected.items():
         _declared_ref(root,value[key],path)
         if key not in {'original_outcome','original_usage'}:_check(root,value[key],source=source)
-    job=c.read(_check(root,value['job'],source=source))
     if type(step) is not int or job['step']!=step or job['role']!='W' or value['source_attempt']!=0:
         raise ValueError('Author closeout must retain the original stopped W')
     for ref in value['calls']:_declared_ref(root,ref)
@@ -475,7 +488,7 @@ def _validate_original(root, value, *, source=None):
 
 def _require_original_facts(root, value):
     """Verify the exact stopped original and retained call tree, not a grant."""
-    root=Path(root);_validate_original(root,value)
+    root=Path(root)
     for key in ('original_outcome','original_usage'):_check(root,value[key])
     old=c.read(root/value['original_outcome']['path'])
     if old.get('stop_reason')!='token_limit' or old.get('cleanup')!='observed_group_cleaned' or type(old.get('returncode')) is not int:
@@ -485,39 +498,55 @@ def _require_original_facts(root, value):
     return value
 
 
-def _require_original_science_for_job(root, value, *, job):
+def _require_original_science_for_job(root, value, *, job, input_policy):
     """Verify retained workspace inputs and completed call facts for a hydrated job."""
     if job.get('step')!=value['step']:
         raise ValueError('Author closeout accepted a different scientific task')
-    c._validate_inputs(Path(root),c.workspace(root,value['step']),job,preparing_author=True)
-    terminal_facts(root,value['step'])
-    return value
+    return _load_context_inputs(Path(root),job,input_policy=input_policy), terminal_facts(root,value['step'],with_records=True)
+
+
+def _author_task(root, step, *, job=None):
+    from . import accepted_budget, handoff_state
+    head=accepted_budget.read(root)
+    retained=c.read_accepted_job(root,step,head=head)
+    if job is not None and retained!=c.job_record(job):
+        raise ValueError('Author closeout accepted a different scientific task')
+    policy=dict(base=head.base,head=head,policy=c.settings_for_job(root,retained,base=head.base,head=head))
+    if job is None:
+        sources={}
+        job,binding=handoff_state.material_input_facts(root,retained,sources=sources,base=head.base)
+        policy.update(sources=sources,review_binding=binding)
+    return job,policy
 
 
 def _require_original_eligibility_for_job(root, value, *, job):
-    """Consume already-loaded hydrated job; never reread jobs/."""
-    value=validate(root,value)
+    """Compare the supplied job with one accepted original for this operation."""
+    root=Path(root)
+    job,policy=_author_task(root,value['step'],job=job)
+    _validate_permit(root,value,source=None,accepted_job=job)
     _require_original_facts(root,value)
-    return _require_original_science_for_job(root,value,job=job)
+    _require_original_science_for_job(root,value,job=job,input_policy=policy)
+    return value
 
 
 def require_original_eligibility(root, value):
     """Require known retained science before creating a new author context."""
-    value=validate(root,value)
-    _require_original_facts(root,value)
-    return _require_original_science_for_job(root,value,
-        job=c.read_job(Path(root)/value['job']['path']))
+    return _require_original_eligibility_for_job(root,value,job=None)
 
 
 def validate(root, value, *, source=None):
     """Validate old bytes or their exact explicitly authorized retained upgrade."""
+    return _validate_permit(root,value,source=source,accepted_job=None)
+
+
+def _validate_permit(root,value,*,source,accepted_job):
     root=Path(root)
     successor=successor_path(root,value['step'])
     if _optional_original(root,successor,source):
         # The successor verifier includes the complete original validation.
-        validate_successor(root,_read_original(root,successor,source),original=value,source=source)
+        _validate_successor(root,_read_original(root,successor,source),original=value,source=source,accepted_job=accepted_job)
     else:
-        _validate_original(root,value,source=source)
+        _validate_original(root,value,source=source,accepted_job=accepted_job)
     return value
 
 
@@ -592,6 +621,10 @@ def _validate_verified_intent(root, job, intent, verified):
 
 def verify_intent(root, job, intent):
     """Read and return the verified exact author permission tuple once."""
+    return _verify_intent(root,job,intent,None)
+
+
+def _verify_intent(root,job,intent,accepted_job):
     root=Path(root);proof=intent.get('author_closeout');kind=intent.get('continuation_kind')
     if proof is None or kind not in {'author_closeout','automatic_recovery','reentry','repair'}:
         raise ValueError('Author closeout accepted intent required')
@@ -601,10 +634,9 @@ def verify_intent(root, job, intent):
         raise ValueError('Author closeout accepted intent required')
     value=c.read(_check(root,proof));scope=value.get('scope')
     if scope=='author_closeout_only':
-        value=validate(root,value);original=value
+        original=_validate_permit(root,value,source=None,accepted_job=accepted_job)
     elif scope=='author_closeout_successor_only':
-        value=validate_successor(root,value)
-        original=c.read(_check(root,value['original_permit']))
+        original=_validate_successor(root,value,original=None,source=None,accepted_job=accepted_job)
     else:raise ValueError('Author closeout accepts only the exact first or explicit second author turn')
     verified=(proof,value,original)
     _validate_verified_intent(root,job,intent,verified)
@@ -634,17 +666,12 @@ def load_intent_eligibility(root, job, intent, *, verified=None, input_policy=No
     """Produce the original permit and accepted author view in this operation."""
     root=Path(root)
     if verified is None:
-        _,value,original=verify_intent(root,job,intent)
+        if input_policy is None:
+            job,input_policy=_author_task(root,job['step'],job=job)
+        _,value,original=_verify_intent(root,job,intent,job)
         _require_original_facts(root,original)
         if value['scope']=='author_closeout_successor_only':
             _check_first_author_outcome(root,value)
-        if input_policy is None:
-            from . import accepted_budget
-            base=c.settings(root)
-            head=accepted_budget.load(root,base=base)
-            if c.read_accepted_job(root,job['step'],head=head)!=c.job_record(job):
-                raise ValueError('Author closeout accepted a different scientific task')
-            input_policy=dict(base=base,head=head,policy=c.settings_for_job(root,job,base=base,head=head))
     else:
         _,value,original=verified
         _validate_verified_intent(root,job,intent,verified)
@@ -657,10 +684,11 @@ def load_intent_eligibility(root, job, intent, *, verified=None, input_policy=No
         # The context owner already accepted this task's retained inputs.
         if context_facts is None:
             _load_context_inputs(root, job, input_policy=input_policy)
-        terminal_facts(root,job['step'])
-    original_config=_check(root,original['original_experiment_config'])
+        config_bytes=terminal_facts(root,job['step'],with_records=True)['config_bytes']
+    else:
+        config_bytes=_check(root,original['original_experiment_config']).read_bytes()
     projection=c.regular(root/'native-evidence'/f'{job["step"]:03d}'/'continuations'/f'{attempt:03d}'/'experiment-config.json')
-    if projection.read_bytes()!=original_config.read_bytes():
+    if projection.read_bytes()!=config_bytes:
         raise ValueError('Author closeout retained execution projection changed')
     return value, context_facts
 
@@ -670,14 +698,14 @@ def require_intent_eligibility(root, job, intent, *, verified=None):
     return load_intent_eligibility(root, job, intent, verified=verified)[0]
 
 
-def terminal_facts(root, step):
+def terminal_facts(root, step, *, with_records=False):
     """Verify retained transport facts without loading or querying an adapter."""
     from . import experiments as e
     root=Path(root);work=c.workspace(root,step);rows=[]
-    config=c.read(root/'native-evidence'/f'{step:03d}'/'experiment-config.json')
-    from .experiment_client import record_directory
-    records=e.Records(dict(record_dir=str(record_directory(root,step))))
-    for directory in records.scientific_calls():
+    config_bytes=c.regular(root/'native-evidence'/f'{step:03d}'/'experiment-config.json').read_bytes()
+    config=json.loads(config_bytes)
+    originals={}
+    for directory in _records(root,step).scientific_calls():
         accepted=c.read(c.regular(directory/'accepted.json'))
         if not isinstance(accepted,dict) or 'debug_probe' in accepted:
             raise ValueError('Retained scientific call has a malformed accepted identity')
@@ -692,19 +720,29 @@ def terminal_facts(root, step):
         status=e.verify_observation(observation,lambda proof:Path(proof['path']),interface=accepted['interface'])
         if status not in {'known_success','known_failed'}:
             raise ValueError('Author closeout cannot recover unknown experiments')
+        if with_records:
+            originals[directory.name]=(accepted,completed,observation)
         rows.append(dict(call_id=directory.name,status=status,candidate_id=completed.get('candidate_id'),
             mechanism=accepted.get('mechanism_binding'),
             originals=directory.relative_to(work).as_posix() if directory.is_relative_to(work) else str(directory),
             qualification='Retained execution observations, not public audit qualification'))
     if not rows:raise ValueError('Author closeout has no completed experiments')
-    return dict(version=1,scope='Preserved terminal experiment facts only; no backend query or new experiment',calls=rows)
+    facts=dict(version=1,scope='Preserved terminal experiment facts only; no backend query or new experiment',calls=rows)
+    if with_records:
+        return dict(facts=facts,config=config,config_bytes=config_bytes,originals=originals)
+    return facts
 
 
 def science_facts(root, step, *, context_entries=None, context_directory=None):
     """Scientific projection of freshly verified originals, never their directory index."""
+    return _science_facts(root,step,terminal_facts(root,step,with_records=True),
+        context_entries=context_entries,context_directory=context_directory)
+
+
+def _science_facts(root, step, terminal, *, context_entries, context_directory):
     from . import experiments as e, originals
-    facts=terminal_facts(root,step);work=c.workspace(Path(root),step);calls=[]
-    config=c.read(Path(root)/'native-evidence'/f'{step:03d}'/'experiment-config.json')
+    facts=terminal['facts'];work=c.workspace(Path(root),step);calls=[]
+    config=terminal['config']
     def expose(reference, logical):
         actual=originals.resolve_root_ref(root,reference)
         if context_entries is not None:
@@ -713,11 +751,9 @@ def science_facts(root, step, *, context_entries=None, context_directory=None):
                     size_bytes=reference['size_bytes'])))
         return work/logical
     for row in facts['calls']:
-        directory=work/row['originals'];completed=c.read(directory/'completed.json')
-        observation=c.read(directory/'execution-observation.json')
-        accepted=c.read(directory/'accepted.json')
+        directory=work/row['originals']
+        accepted,completed,observation=terminal['originals'][row['call_id']]
         mechanism=row['mechanism'] or {}
-        result=completed.get('result') or {}
         source=None
         original=observation.get('scientific_source')
         if 'code_version' in accepted:
@@ -797,7 +833,9 @@ def _publish_author_intent(root, step, prior_record, record, intent, *, prior_ou
 
 def start(root, step, *, max_tokens, max_seconds, authorization_note, wait_fn=None):
     from . import budget, execution, native, profiles, runtime
-    root=Path(root);settings=configuration_updates.for_step(root, step);job=c.read_job(root/'jobs'/f'{step:03d}.json')
+    root=Path(root)
+    job,input_policy=_author_task(root,step)
+    settings=input_policy['policy']
     c.require_task_view_version(job)
     origin=execution.origin(root,step)
     if (type(max_tokens) is not int or max_tokens<=0 or type(max_seconds) not in (int,float)
@@ -823,22 +861,24 @@ def start(root, step, *, max_tokens, max_seconds, authorization_note, wait_fn=No
             or limits['seconds_remaining'] is not None and limits['seconds_remaining']<max_seconds+reserve['seconds']
             or budget.effective_max_steps(root)-budget.used_steps(root)<1+reserve['steps']):
         raise ValueError('Finite author closeout and delivery reserve exceed remaining authorization')
-    facts=terminal_facts(root,step)
+    terminal=terminal_facts(root,step,with_records=True)
+    if job['step']!=step or job['role']!='W' or type(old.get('returncode')) is not int:
+        raise ValueError('Author closeout must retain the original stopped W')
+    context_inputs=_load_context_inputs(root,job,input_policy=input_policy)
     permit=dict(version=1,scope='author_closeout_only',context='new_context',step=step,source_attempt=0,
         max_tokens=max_tokens,max_seconds=max_seconds,authorization_note=authorization_note.strip(),
         job=_ref(root,root/'jobs'/f'{step:03d}.json'),settings=_ref(root,configuration_updates.settings_path(root, job)),
         original_intent=_ref(root,origin/'native-intent.json'),original_outcome=_ref(root,origin/'native-outcome.json'),
         original_usage=_ref(root,origin/'usage.json'),
         original_experiment_config=_ref(root,origin/'experiment-config.json'),calls=_calls(root,step))
-    _require_original_eligibility_for_job(root,permit,job=job)
     path=root/'host-recovery/author-closeout'/f'{step:03d}.json'
-    if path.exists():raise ValueError('Original author closeout authorization already exists; no automatic replay')
+    if path.exists() or successor_path(root,step).exists():
+        raise ValueError('Original author closeout authorization already exists; no automatic replay')
     c.write(path,permit);path.chmod(0o400)
     facts_path=origin/'author-closeout-original-facts.json'
     if facts_path.exists():raise ValueError('Original terminal facts already exist; inspect without replay')
-    c.write(facts_path,facts);facts_path.chmod(0o400)
+    c.write(facts_path,terminal['facts']);facts_path.chmod(0o400)
     science_path=c.workspace(root,step)/'work/author-closeout-science.json'
-    c.write(science_path,science_facts(root,step));science_path.chmod(0o400)
     tokens,seconds=budget._attempt_consumption(root,job,[origin])
     budget.transition(root,'advance','explicit_author_closeout')
     limits=budget.snapshot(root)
@@ -847,10 +887,11 @@ def start(root, step, *, max_tokens, max_seconds, authorization_note, wait_fn=No
         previous_tokens=tokens,previous_seconds=seconds)
     context_record=root/'host-recovery/author-context'/f'{step:03d}/001'
     context_record.mkdir(parents=True)
-    context=science_context(root,job,context_record,permit=_ref(root,path),attempt=1)
+    context,science=_write_science_context(root,job,context_record,terminal=terminal,context_inputs=context_inputs)
+    c.write(science_path,science);science_path.chmod(0o400)
     record=origin/'continuations/001';record.mkdir(parents=True)
     projection=record/'experiment-config.json'
-    projection.write_bytes(_check(root,permit['original_experiment_config']).read_bytes())
+    projection.write_bytes(terminal['config_bytes'])
     projection.chmod(0o400)
     intent=dict(step=step,attempt=1,continuation_kind='author_closeout',context_mode='new_context',
         operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION,
@@ -872,6 +913,11 @@ def successor_path(root, step):
 
 def validate_successor(root, value, *, original=None, source=None):
     """Pure exact-original checks, never usage/records/snapshot or a new grant."""
+    _validate_successor(root,value,original=original,source=source,accepted_job=None)
+    return value
+
+
+def _validate_successor(root,value,*,original,source,accepted_job):
     root=Path(root)
     source_attempt=value.get('source_attempt')
     attempt=value.get('attempt')
@@ -890,7 +936,7 @@ def validate_successor(root, value, *, original=None, source=None):
     old=c.read(_check(root,value['original_permit'],source=source))
     if old.get('step')!=step:raise ValueError('Author successor original step changed')
     if original is not None and old!=original:raise ValueError('Author successor original permit changed')
-    _validate_original(root,old,source=source)
+    _validate_original(root,old,source=source,accepted_job=accepted_job)
     prior=root/'native-evidence'/f'{step:03d}'/'continuations'/f'{source_attempt:03d}'
     if set(value.get('source_originals',{}))!={'native-intent.json','native-outcome.json','usage.json','usage-observation.json','native.jsonl','runner-process.json','native-process.json'}:
         raise ValueError('Author successor needs the exact stopped source originals')
@@ -907,13 +953,13 @@ def validate_successor(root, value, *, original=None, source=None):
             or intent.get('author_closeout')!=value['original_permit']
             or intent.get('task_ref')!=_control(root,old['job'])):
         raise ValueError('Author successor source intent identity changed')
-    return value
+    return old
 
 
-def _require_successor_identity_checks(root, value):
+def _require_successor_identity_checks(root, value, *, job):
     """Verify successor permit, original facts, and cleaned first-author receipts."""
-    root=Path(root);value=validate_successor(root,value)
-    old=c.read(_check(root,value['original_permit']))
+    root=Path(root)
+    old=_validate_successor(root,value,original=None,source=None,accepted_job=job)
     _require_original_facts(root,old)
     _check_first_author_outcome(root,value)
     return value, old
@@ -937,24 +983,25 @@ def _check_first_author_outcome(root,value):
 
 def _require_successor_eligibility_for_job(root, value, *, job):
     """Consume already-loaded hydrated job; never reread jobs/."""
-    value,_=_require_successor_identity_checks(root,value)
-    return _require_original_science_for_job(root,value,job=job)
+    job,policy=_author_task(Path(root),value['step'],job=job)
+    value,_=_require_successor_identity_checks(root,value,job=job)
+    return _require_original_science_for_job(root,value,job=job,input_policy=policy)
 
 
 def require_successor_eligibility(root, value):
     """Verify original results and the cleaned first author before a new turn."""
-    value,old=_require_successor_identity_checks(root,value)
-    job=c.read_job(Path(root)/old['job']['path'])
-    return _require_original_science_for_job(root,value,job=job)
+    _require_successor_eligibility_for_job(root,value,job=None)
+    return value
 
 
-def _successor_facts(root, step):
-    facts=terminal_facts(root,step)
+def _successor_facts(root, step, terminal):
+    facts=terminal['facts']
     # Exact call identities and original entry points only. Ranking, metrics,
     # mechanism interpretation and efficacy remain the scientific author's work.
     calls=[];work=c.workspace(root,step)
     for row in facts['calls']:
-        directory=work/row['originals'];accepted=c.read(directory/'accepted.json');completed=c.read(directory/'completed.json')
+        directory=work/row['originals']
+        accepted,completed,_=terminal['originals'][row['call_id']]
         calls.append(dict(call_id=row['call_id'],status=row['status'],candidate_id=row['candidate_id'],
             originals=row['originals'],backend_run_id=c.read(directory/'submission.json').get('external_run_id'),
             source_ref=accepted.get('script'),
@@ -1030,8 +1077,8 @@ def start_successor(root, step, *, max_tokens, max_seconds, authorization_note,
             or limits['seconds_remaining'] is not None and limits['seconds_remaining']<max_seconds+reserve['seconds']
             or budget.effective_max_steps(root)-budget.used_steps(root)<1+reserve['steps']):
         raise ValueError('Finite author successor and delivery reserve exceed remaining authorization')
-    _require_successor_eligibility_for_job(root,permit,job=job)
-    facts=_successor_facts(root,step)
+    context_inputs,terminal=_require_successor_eligibility_for_job(root,permit,job=job)
+    facts=_successor_facts(root,step,terminal)
     tokens,seconds=budget._attempt_consumption(root,job,paths)
     budget.transition(root,'advance','explicit_author_closeout_successor')
     limits=budget.snapshot(root)
@@ -1040,14 +1087,14 @@ def start_successor(root, step, *, max_tokens, max_seconds, authorization_note,
         previous_tokens=tokens,previous_seconds=seconds)
     context_record=root/'host-recovery/author-context'/f'{step:03d}/{attempt:03d}'
     context_record.mkdir(parents=True)
-    context=science_context(root,job,context_record,permit=_ref(root,path),attempt=attempt)
+    context,science=_write_science_context(root,job,context_record,terminal=terminal,context_inputs=context_inputs)
     record=origin/'continuations'/f'{attempt:03d}';record.mkdir()
     projection=record/'experiment-config.json'
-    projection.write_bytes(_check(root,c.read(root/permit['original_permit']['path'])['original_experiment_config']).read_bytes())
+    projection.write_bytes(terminal['config_bytes'])
     projection.chmod(0o400)
     c.write(record/'author-closeout-facts.json',facts);(record/'author-closeout-facts.json').chmod(0o400)
     science_path=record/'author-closeout-science.json'
-    c.write(science_path,science_facts(root,step));science_path.chmod(0o400)
+    c.write(science_path,science);science_path.chmod(0o400)
     intent=dict(step=step,attempt=attempt,continuation_kind='author_closeout',context_mode='new_context',
         operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION,
         task_ref=binding,root_intent_ref=c.record_ref(origin/'native-intent.json'),previous=execution.proof(prior),

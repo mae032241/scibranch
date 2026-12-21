@@ -9,9 +9,6 @@ receipt=$4
 call_id=$5
 [[ "$call_id" =~ ^[0-9a-f]{32}$ ]] || exit 2
 call_root=${receipt%.json}
-mkdir -m 700 -- "$call_root" || exit 73
-: > "$call_root/stdout.raw"
-: > "$call_root/stderr.raw"
 science_pid=
 cancelled=false
 cleanup=true
@@ -19,11 +16,18 @@ reason=exited
 returncode=null
 
 publish() {
-    local native_rc=$returncode
+    local native_rc=$returncode stage
     if [[ "$cleanup" != true ]]; then native_rc=null; fi
+    stage=$(mktemp "$receipt.XXXXXXXX") || exit 2
     printf '{"call_id":"%s","reason":"%s","returncode":%s,"cleanup_confirmed":%s}\n' \
-        "$call_id" "$reason" "$native_rc" "$cleanup" > "$receipt.part"
-    mv -f -- "$receipt.part" "$receipt"
+        "$call_id" "$reason" "$native_rc" "$cleanup" > "$stage" || exit 2
+    mv -f -- "$stage" "$receipt" || exit 2
+}
+
+setup_error() {
+    reason=supervisor_error
+    publish
+    exit 2
 }
 
 cancel() {
@@ -31,20 +35,33 @@ cancel() {
     if [[ -n "$science_pid" ]]; then kill -TERM -- "-$science_pid" 2>/dev/null || true; fi
 }
 trap cancel TERM INT HUP
-remaining=$((deadline_seconds - $(date +%s)))
-if (( remaining <= 0 )); then
-    reason=deadline
-    publish
-    exit 0
+centiseconds() {
+    local value whole fraction ignored
+    read -r value ignored < /proc/uptime || return 1
+    whole=${value%%.*}; fraction=${value#*.}
+    printf '%d\n' "$((10#$whole * 100 + 10#${fraction:0:2}))"
+}
+started=$(centiseconds 2>/dev/null)
+# A repeated invocation must leave the original command's receipt alone.
+if ! mkdir -m 700 -- "$call_root"; then
+    [[ -d "$call_root" ]] && exit 73
+    setup_error
 fi
-cap_floor=${timeout_seconds%%.*}
-if (( remaining < cap_floor + 1 )); then timeout_seconds=$remaining; fi
+if [[ "$cancelled" == true ]]; then reason=cancelled; publish; exit 0; fi
+if (( deadline_seconds <= $(date +%s) )); then reason=deadline; publish; exit 0; fi
+[[ -n "$started" ]] || setup_error
+whole=${timeout_seconds%%.*}
+fraction=00
+if [[ $timeout_seconds == *.* ]]; then fraction=${timeout_seconds#*.}00; fi
+cutoff=$((started + 10#${whole:-0} * 100 + 10#${fraction:0:2}))
+: > "$call_root/stdout.raw" || setup_error
+: > "$call_root/stderr.raw" || setup_error
 
 # Give the supervisor and wrapper separate offsets on one unlinked
 # file. The command cannot replace the exit record with a path or FIFO.
-exec 8> "$call_root/command.exit" 7< "$call_root/command.exit" || exit 2
-rm -- "$call_root/command.exit" || exit 2
-mkfifo -- "$call_root/stdout.pipe" "$call_root/stderr.pipe" || exit 2
+exec 8> "$call_root/command.exit" 7< "$call_root/command.exit" || setup_error
+rm -- "$call_root/command.exit" || setup_error
+mkfifo -- "$call_root/stdout.pipe" "$call_root/stderr.pipe" || setup_error
 drain() {
     exec 9< "$1"
     head -c 131073 <&9 > "$2"
@@ -54,6 +71,21 @@ drain "$call_root/stdout.pipe" "$call_root/stdout.raw" &
 stdout_reader=$!
 drain "$call_root/stderr.pipe" "$call_root/stderr.raw" &
 stderr_reader=$!
+
+remaining=$(( (deadline_seconds - $(date +%s)) * 100 ))
+now=$(centiseconds) || reason=supervisor_error
+if [[ "$cancelled" == true ]]; then reason=cancelled
+elif ((remaining <= 0)); then reason=deadline
+elif ((now >= cutoff)); then reason=timeout
+elif ((cutoff - now < remaining)); then remaining=$((cutoff - now)); fi
+if [[ "$reason" != exited ]]; then
+    kill -KILL "$stdout_reader" "$stderr_reader" 2>/dev/null || true
+    wait "$stdout_reader" "$stderr_reader" 2>/dev/null || true
+    rm -f -- "$call_root/stdout.pipe" "$call_root/stderr.pipe"
+    publish
+    exit 0
+fi
+printf -v timeout_seconds '%d.%02d' "$((remaining / 100))" "$((remaining % 100))"
 
 # Reserve timeout's 124/137, including when Bash startup writes to stderr.
 # Wait through TERM to keep the original kill-after watchdog alive.

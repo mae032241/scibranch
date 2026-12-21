@@ -201,7 +201,8 @@ def test_published_experiment_root_matches_selected_calls_or_mounts_individually
         sources=dict(material_seals={1:rows}),inventory=views._Inventory())
     parent=target/'inputs/parents/001'
     expected={(parent/'artifacts',workspace/'artifacts')}
-    scans=[retained]
+    scans=[retained/call/'outputs'/part for call in ('call-one','call-two') for part in ('','nested')]
+    scans.append(retained)
     if extra is None:
         expected.add((parent/'experiments',retained))
         scans.extend(retained/call for call in ('call-one','call-two'))
@@ -342,12 +343,22 @@ def test_real_process_dynamic_publication_and_native_permissions(layout,monkeypa
     job['global_materials']=[dict(proof(source),path='inputs/original.txt',source=str(source))]
     c.write(root/'jobs/001.json',job)
     selected_alias=work/'artifacts/selected-input-alias.txt';os.link(source,selected_alias)
-    author=root/'host-recovery/author-context/001/001/author-science-context/inputs/input.txt'
+    author=root/'host-recovery/author-context/001/003/author-science-context/inputs/input.txt'
     author.parent.mkdir(parents=True);os.link(source,author)
+    context=root/'native-evidence/000/science-output.json'
+    context.parent.mkdir(parents=True)
+    context.write_text('shared original')
+    context_alias=work/'artifacts/previous-a'
+    os.link(context,context_alias)
+    logical='inputs/context/000/scientific-original.json'
+    job['assessment_handoff']=dict(previous_a=dict(original=logical))
+    job['history']['inputs']=[dict(path=logical,source=str(context),kind='scientific_original',
+        size_bytes=context.stat().st_size)]
     from scidiscovery.research_loop import experiment_client
     records=experiment_client.record_directory(root,1)
     staged=records/'.prepared-live/source.py'
-    monkeypatch.setenv('SCID_TEST_ADDITIONAL_ALIASES',json.dumps([str(selected_alias),str(author),str(staged)]))
+    monkeypatch.setenv('SCID_TEST_ADDITIONAL_ALIASES',json.dumps([str(selected_alias),str(author),str(staged),
+        str(context),str(context_alias),str(work/logical)]))
     argv=[sys.executable,'-I','-c',PROBE,str(work),str(canonical),
         '--network=original','--web=live','--subagents=on']
     command=views.wrap(root,job,work,argv)
@@ -848,7 +859,7 @@ def test_input_plan_preserves_selection_without_mount_or_host_aliases(layout, pa
     root, work, source, alias, canonical = layout
     job = history_job(root)
     logical = 'inputs/parents/001/conclusion.json' if parent else 'inputs/original.txt'
-    if parent and sys.platform == 'darwin':
+    if parent:
         # Model the task owner's accepted display. The plan must use its
         # selected path even when the input row names another hard link.
         base = views.load_source_facts(root, job, work)
@@ -878,16 +889,31 @@ def test_projected_parent_original_is_current_but_history_stays_navigation():
 
 
 @pytest.mark.parametrize('private', [True, False])
-def test_current_parent_original_keeps_private_canonical_protection(layout, private):
+@pytest.mark.parametrize('kind,logical,author', [
+    ('scientific_original', 'inputs/parents/001/scientific-original.json', False),
+    ('scientific_original', 'inputs/parents/001/scientific-original.json', True),
+    ('scientific_original', 'inputs/context/001/scientific-original.json', False),
+    ('stopped_experiment_original', 'inputs/stopped-worker/original/result.json', False),
+])
+def test_current_parent_original_keeps_private_canonical_protection(layout, private, kind, logical, author):
     root, work, source, alias, canonical = layout
     job = history_job(root)
-    logical = 'inputs/parents/001/scientific-original.json'
+    if logical.startswith('inputs/context'):
+        job['assessment_handoff'] = dict(previous_a=dict(original=logical))
     job['history']['inputs'] = [dict(path=logical, source=str(canonical),
-        size_bytes=canonical.stat().st_size, kind='scientific_original')]
+        size_bytes=canonical.stat().st_size, kind=kind)]
     facts = views.load_source_facts(root, job, work)
+    assert facts['material_paths'][logical] == canonical
+    if author:
+        directory = root/'host-recovery/author-context/001/003/author-science-context'
+        directory.mkdir(parents=True)
+        item = dict(kind='source', display=dict(path=str((directory/logical).relative_to(root))))
+        facts['author'] = dict(directory=directory, entries=[dict(item=item, source=canonical)])
     mounted = views.load_mount_facts(root, job, work, source_facts=facts, private=private)
     assert mounted['mappings'][str(work / logical)] == canonical
     assert (str(canonical) in mounted['mappings']) is private
+    if author:
+        assert (str(directory.parents[1]) in mounted['mappings']) is private
     assert mounted['mappings'][str(alias)] == alias
 
 
@@ -906,3 +932,72 @@ def test_review_input_plan_excludes_branch_root(layout):
     job = dict(history_job(root), formal_review={'selected': True})
     facts = views.load_source_facts(root, job, work, include_review=False)
     assert views.input_plan_from_facts(facts, code_mounts=[]) == ()
+
+
+def test_review_masks_project_in_full_host_wrapper(layout, monkeypatch, tmp_path):
+    root, work, *_ = layout
+    project = tmp_path / 'source'
+    project.mkdir()
+    job = dict(history_job(root), role='A', formal_review={'selected': True},
+               project=dict(base_root=str(project)))
+    facts = views.load_source_facts(root, job, work, include_review=False)
+    monkeypatch.setattr(views, 'ensure_capability', lambda **kwargs: '/inert/bwrap')
+    wrapped = views.load_wrap_facts(root, job, work, source_facts=facts, selected_code=[])
+    assert wrapped['project_mounts'] == ['--tmpfs', str(project), '--remount-ro', str(project)]
+    assert wrapped['worker_policy'] is None
+
+
+def test_local_mac_python_rejects_unmapped_native_writes(layout, monkeypatch):
+    from scidiscovery.research_loop import native_execution, execution
+    root, work, *_ = layout
+    monkeypatch.setattr(sys, 'platform', 'darwin')
+    job = dict(step=1, role='W', experiment_mode='local')
+    settings = dict(experiment_mode='local', execution_config=dict(
+        executor='local_execution:command', configuration=dict(run_argv=[sys.executable])),
+        native_options=dict(workspace='workspace-write', network=False,
+                            sandbox_workspace_write=dict(writable_roots=['/additional'])))
+    record = execution.origin(root, 1)
+    task = dict(path=str(root/'jobs/001.json'))
+    intent = dict(task_ref=task)
+    native = dict(record=record, intent=intent, task_ref=task,
+                  intent_proof=dict(path=str(record/'native-intent.json')))
+    facts = dict(root=root, work=work, target=work, job=job, native=native, policy=settings)
+    with pytest.raises(UnsupportedExecution, match='Additional native writable roots'):
+        native_execution.prepare_from_facts(root, 1, record, work, root/'home', ['codex'],
+            resume_position=None, job=job, intent=intent, settings=settings, source_facts=facts,
+            selected_code=[], material_sources={}, projection=None)
+
+
+def test_unsealed_local_outputs_stay_out_of_parent_mount(tmp_path):
+    target = tmp_path/'project/nodes/002'
+    outputs = tmp_path/'project/nodes/001/work/retained-experiments/call/outputs'
+    outputs.mkdir(parents=True)
+    (outputs/'good').touch()
+    (outputs/'C:bad').touch()
+    row = dict(source=str(outputs/'good'), path='inputs/parents/001/experiments/call/outputs/good')
+    inputs = [(target/row['path'], outputs/'good')]
+    assert views._published_input_mappings(inputs, root=tmp_path, target=target,
+        sources=dict(material_seals={1:[row]}), inventory=views._Inventory()) == inputs
+
+
+def test_private_unprojected_parent_protects_alias_without_walking_history(layout, monkeypatch):
+    root, work, *_ = layout
+    job = history_job(root)
+    facts = views.load_source_facts(root, job, work)
+    parent = root / 'raw-parent.json'
+    parent.write_text('{}')
+    alias = work / 'artifacts' / 'parent-link'
+    alias.hardlink_to(parent)
+    facts['parent_original_paths'] = (parent,)
+    history = next(entry.source for entry in views.input_plan_from_facts(facts, code_mounts=[])
+                   if entry.kind == 'history_prefix')
+    walk = views._Inventory.walk
+
+    def checked_walk(self, path):
+        assert path != history
+        return walk(self, path)
+
+    monkeypatch.setattr(views._Inventory, 'walk', checked_walk)
+    mounted = views.load_mount_facts(root, job, work, source_facts=facts, private=True)
+    assert mounted['mappings'][str(parent)] == parent
+    assert mounted['mappings'][str(alias)] == alias

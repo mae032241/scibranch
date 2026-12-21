@@ -54,7 +54,11 @@ def configuration(value=None):
                 or any(not isinstance(item, str) for item in row['items'])):
             raise ValueError('Each Skill set requires an items array')
         items = [_name(item) for item in row['items']]
-        if len(items) != len(set(items)):
+        keys = items
+        if sys.platform == 'darwin':
+            from .mac_paths import folded
+            keys = [folded(item) for item in items]
+        if len(items) != len(set(keys)):
             raise ValueError('Skill set repeats an item')
         result[name] = dict(items=sorted(items))
     return dict(sets=result)

@@ -69,6 +69,8 @@ def _mount_points():
 def _quiescence_namespace(parts):
     # Archive admission enumerates these exact owners. It must not follow their
     # symlinks before the generic unlink-only cleanup can handle other entries.
+    if sys.platform == 'darwin':
+        parts = tuple(part.casefold() for part in parts)
     if parts[0] in {'jobs', 'native-evidence', 'execution-authority', 'host-delivery', 'control-ledger'}:
         return True
     if parts[0] == 'host-runtime':
@@ -192,7 +194,7 @@ def _preflight_tree(root, identity, *, context=None, retained_settings=()):
                 raise DeleteError('delete_mount_unsafe', 'Delete target crosses a filesystem boundary')
             if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
                 raise DeleteError('delete_path_unsafe', 'Delete target contains a special file')
-            originals[name] = info.st_mode
+            originals[name.casefold() if sys.platform == 'darwin' else name] = info.st_mode
         # Identity damage must not turn an independent instance into payload.
         # Only an operation's already accepted copied control pair is payload.
         # Other instance markers stay unsafe even at the same retained path.
@@ -430,7 +432,8 @@ def delete_instance(root, *, instance_id, settings_ref, operation_id):
         raise DeleteError('delete_path_unsafe', 'Delete root may not contain working directory or owner gates')
     parent_identity = _identity(parent)
     directory = parent / '.scid-delete-operations'
-    if root == directory or root.name.startswith('.scid-delete-'):
+    name = root.name.casefold() if sys.platform == 'darwin' else root.name
+    if name.startswith('.scid-delete-'):
         raise DeleteError('delete_path_unsafe', 'Delete root may not name deletion control storage')
     files.check_path(directory)
     directory.mkdir(mode=0o700, exist_ok=True)

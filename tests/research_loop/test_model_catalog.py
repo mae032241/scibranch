@@ -122,3 +122,39 @@ def test_optional_backend_catalog_retries_empty_or_failed_observation(tmp_path, 
     assert model_catalog.load('recovering-catalog', **context) == initial
     assert model_catalog.load('recovering-catalog', **context)['models'][0]['id'] == 'available-model'
     assert len(calls) == 2
+
+
+def test_catalog_does_not_signal_reaped_group(monkeypatch, tmp_path):
+    import io
+    from types import SimpleNamespace
+    process = SimpleNamespace(returncode=None, stdout=io.BytesIO(), pid=100)
+    def wait(timeout=None):
+        process.returncode = 0
+        return 0
+    process.wait = wait
+    monkeypatch.setattr(pi_backend.subprocess, 'Popen', lambda *a, **kw: process)
+    monkeypatch.setattr(pi_backend.selectors, 'DefaultSelector', lambda: SimpleNamespace(
+        register=lambda *a: None, get_map=lambda: {}, close=lambda: None))
+    monkeypatch.setattr(pi_backend.os, 'killpg', lambda *a: pytest.fail('group already reaped'))
+    assert pi_backend._catalog_output(['pi'], base=tmp_path, env={}) == ''
+    assert process.stdout.closed
+
+
+def test_catalog_limit_preserves_error_when_zombie_rejects_signal(monkeypatch, tmp_path):
+    import io
+    from types import SimpleNamespace
+    from scidiscovery.plugin_runtime import collection
+    process = SimpleNamespace(returncode=None, stdout=io.BytesIO(), pid=100)
+    process.wait = lambda: setattr(process, 'returncode', 1)
+    monkeypatch.setattr(pi_backend.subprocess, 'Popen', lambda *a, **kw: process)
+    monkeypatch.setattr(pi_backend.selectors, 'DefaultSelector', lambda: SimpleNamespace(
+        register=lambda *a: None, get_map=lambda: {}, close=lambda: None))
+    monkeypatch.setattr(pi_backend, 'CATALOG_TIMEOUT_SECONDS', -1)
+    monkeypatch.setattr(collection, 'sys', SimpleNamespace(platform='darwin'))
+    monkeypatch.setattr(collection, '_exited', lambda *a: True)
+    def denied(*args):
+        raise PermissionError()
+    monkeypatch.setattr(collection.os, 'killpg', denied)
+    with pytest.raises(ValueError, match='超时'):
+        pi_backend._catalog_output(['pi'], base=tmp_path, env={})
+    assert process.stdout.closed and process.returncode == 1

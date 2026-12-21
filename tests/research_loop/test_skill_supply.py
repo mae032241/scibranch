@@ -404,3 +404,9 @@ def test_real_installation_science_skill_clis_use_original_assets(tmp_path, monk
     assert before == {item: (source / item / 'SKILL.md').read_bytes() for item in items}
     assert not (root / 'host-control/skills').exists()
     assert profiles.validate_intent(settings, job, profiles.binding(settings, job)) == job['native_profile']
+
+
+def test_darwin_skill_set_rejects_aliases_before_projection(monkeypatch):
+    monkeypatch.setattr(sys, 'platform', 'darwin')
+    with pytest.raises(ValueError, match='repeats'):
+        skill_supply.configuration(dict(sets=dict(test=dict(items=['my-skill', 'MY-SKILL']))))

@@ -279,7 +279,7 @@ def test_unreadable_json_diagnostic_omits_host_path(tmp_path):
 @pytest.mark.parametrize('output_kind',['mutable_alias','frozen_alias','exclusive','declaration_limit'])
 def test_code_version_completion_checks_all_mutable_aliases_before_sealing(tmp_path,monkeypatch,output_kind):
     from scidiscovery.research_loop import experiment_client, local_experiments
-    directory=tmp_path/'call';directory.mkdir()
+    directory=tmp_path/'calls/call';directory.mkdir(parents=True)
     artifacts=tmp_path/'artifacts';artifacts.mkdir()
     for name in ('accepted.json','process.json','stdout.raw','stderr.raw'):
         (directory/name).write_text('{}')
@@ -293,7 +293,11 @@ def test_code_version_completion_checks_all_mutable_aliases_before_sealing(tmp_p
     alias=tmp_path/'model-alias'
     if output_kind in {'mutable_alias','frozen_alias'}:os.link(model,alias)
     if output_kind=='frozen_alias':model.chmod(0o400)
-    before={path:path.stat().st_mode for path in artifacts.iterdir()}
+    (artifacts/'execution-logs'/'stderr.txt').mkdir(parents=True)
+    if output_kind=='mutable_alias':
+        (artifacts/'execution-logs-2').mkdir()
+        (artifacts/'execution-logs-2'/'stderr.txt').write_text('author content')
+    before={path:path.stat().st_mode for path in artifacts.iterdir() if path.is_file()}
     backend=LocalExecution.__new__(LocalExecution)
     backend.config=dict(max_seconds=10,storage_policy=dict(version=1,enabled=True,
         max_file_bytes=1,max_total_bytes=1,max_instance_bytes=1))
@@ -307,6 +311,8 @@ def test_code_version_completion_checks_all_mutable_aliases_before_sealing(tmp_p
         parent={},local_observation_version=1,experiment_directory=str(tmp_path))
     completed=backend.completion(directory,accepted,0,True,True)
     assert completed['status']=='known_success' and completed['returncode']==0
+    assert completed['log_name']==('execution-logs-3' if output_kind=='mutable_alias' else 'execution-logs-2')
+    assert (artifacts/'execution-logs'/'stderr.txt').is_dir()
     if output_kind=='mutable_alias':
         assert completed['result']['status']=='unavailable'
         assert completed['result']['diagnostic']=='managed_output_invalid'
@@ -328,6 +334,23 @@ def test_code_version_completion_checks_all_mutable_aliases_before_sealing(tmp_p
         assert Path(retained['path']).samefile(model) and retained['path']==str(model)
         if output_kind=='frozen_alias':assert alias.samefile(model)
     assert first.read_bytes()==b'first' and model.read_bytes()==b'model'
+    config=dict(record_dir=str(tmp_path), execution_interface=dict(
+        executor='local_execution:command',result_protocol=e.LOCAL_RESULT_PROTOCOL))
+    accepted['source_script']=str(script)
+    observation=dict(call_id='call',scope=accepted['scope'],status='known_success',outputs=[])
+    for index,row in enumerate([e.proof(directory/'stdout.raw'),e.proof(directory/'stderr.raw'),*completed['outputs']]):
+        descriptor=e.LocalFileDescriptor(name=f'output-{index}',local_path=row['path'],
+            size_bytes=row['size_bytes'],media_type='application/octet-stream')
+        observation['outputs'].append(dict(path=row['path'],source=row,descriptor=descriptor.model_dump()))
+    for _ in range(2):
+        selected=e.scientific_outputs(config,observation,include_logs=True,accepted=accepted,completed=completed)
+        assert selected[-1].name==completed['log_name']+'/stderr.txt'
+        assert Path(selected[-1].local_path).read_text()=='{}'
+    if output_kind=='mutable_alias':
+        assert (artifacts/'execution-logs-2/stderr.txt').read_text()=='author content'
+    with pytest.raises(e.IntegrityError,match='log directory'):
+        e.scientific_outputs(config,observation,include_logs=True,accepted=accepted,
+            completed=dict(completed,log_name='../logs'))
 
 
 @pytest.mark.process_e2e

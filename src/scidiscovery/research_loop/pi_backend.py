@@ -12,7 +12,6 @@ from pathlib import Path
 import re
 import selectors
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -110,12 +109,12 @@ def _catalog_output(argv, *, base, env):
         return b''.join(chunks).decode('utf-8')
     finally:
         selector.close()
+        from scidiscovery.plugin_runtime.collection import _close_session
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait()
-        process.stdout.close()
+            _close_session(process)
+            process.wait()
+        finally:
+            process.stdout.close()
 
 
 def resource_mode(value='closed'):

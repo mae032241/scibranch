@@ -2854,6 +2854,18 @@ def test_stale_running_receipt_does_not_hide_wait_recovery_or_claim_active(tmp_p
     monkeypatch.setattr(ui, '_control_form', record_action)
     ui._primary(ui._browser(cookie), True, snapshot, status)
     assert actions == ['start']
+    snapshot['controller'].update(host_locked=None, exact_owner=True)
+    ui._primary(ui._browser(cookie), True, snapshot, status)
+    assert actions == ['start', 'pause']
+    from scidiscovery.research_loop import execution_wait_monitor
+    live = dict(owner_alive=True, heartbeat_age=1., stale_after=30.)
+    monkeypatch.setattr(execution_wait_monitor, '_observed_flock', lambda *args: None)
+    snapshot.update(execution_wait_live=live,
+        controller=execution_wait_monitor.controller_observation(root, [], live))
+    ui._primary(ui._browser(cookie), True, snapshot, status)
+    assert actions == ['start', 'pause', 'pause']
+    snapshot.update(execution_wait_live=None)
+    snapshot['controller'].update(host_locked=False, exact_owner=False)
     snapshot['view']['nodes'] = [dict(step=2, role='W', state='prepared')]
     assert ui._presentation(snapshot, receipt)['active'] is False
     ui.translation.close()

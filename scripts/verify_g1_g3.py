@@ -90,7 +90,7 @@ COMPONENT_CASES = (
 SOURCE_IDENTITY_FILES = (
     "scripts/verify_g1_g3.py", CHECK_MODULE,
     *tuple("src/scidiscovery/research_loop/" + name + ".py" for name in (
-        "controller", "contracts", "native", "native_execution", "backends", "experiments",
+        "host_git", "controller", "contracts", "native", "native_execution", "backends", "experiments",
         "local_experiments", "worker_execution_bridge", "shared_input_views", "code_versions",
         "execution", "execution_recovery", "execution_resume", "fork_service", "fork_runtime",
         "instance_archive", "instance_delete")),
@@ -161,8 +161,8 @@ def worker_options(value):
 def source_identity():
     """User-side tracked revision plus exact relevant bytes; never scans a tree."""
     import subprocess
-    import shutil
-    git = shutil.which("git", path=os.defpath)
+    import runpy
+    git = runpy.run_path(str(ROOT / "src/scidiscovery/research_loop/host_git.py"))["executable"]()
     if git is None:
         raise ValueError("host Git unavailable for source identity")
     environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
@@ -310,6 +310,9 @@ def main():
             print(f"{item['id']}: not_run ({item['reason']})")
         return 0
 
+    if sys.platform != "linux" and any(
+            batch["selected"] and batch["case"] in {"sandbox-startup", "worker-managed"} for batch in batches):
+        parser.error("sandbox-startup and worker-managed check Linux bwrap. Use --case source on macOS")
     options = None
     if args.case == "worker-managed":
         try:

@@ -24,7 +24,7 @@ from scidiscovery.research_loop.local_experiments import LocalExecution, RESULT_
 
 from .config import configure, validate
 from .docker_backend import (BackendError, DockerBackend, FileMissing, FileInvalid,
-    ClockSampleFailed, LaunchDeadlineReached)
+    ClockSampleFailed, LaunchDeadlineReached, LaunchTransferFailed)
 from .runner import validate_review_probe_candidate
 
 
@@ -35,7 +35,8 @@ _TERMINAL = frozenset({"succeeded", "failed", "cancelled"})
 _STATES = _TERMINAL | {"submitted", "running", "cancelling", "unknown"}
 _LAUNCH_CUTOFF = "deadline_before_launch"
 _CLOCK_FAILURE = "vm_clock_before_launch"
-_HOST_REFUSALS = (_LAUNCH_CUTOFF, _CLOCK_FAILURE)
+_TRANSFER_FAILURE = "transfer_before_launch"
+_HOST_REFUSALS = (_LAUNCH_CUTOFF, _CLOCK_FAILURE, _TRANSFER_FAILURE)
 _LAUNCH_DIAGNOSTIC = "Host dispatch deadline reached before sending the runner launch command. No experiment process started."
 _VM_TIMING_NOTES = {
     "late": "The host observed this VM response at or after its execution cutoff. Response timing alone cannot establish when execution stopped.",
@@ -104,7 +105,7 @@ class DockerExecution:
                                        "workspace_projection", "container_boot_id"}
                         or key in self.config}
         self.backend = backend if backend is not None else self._make_backend(
-            {key: self.config[key] for key in _BACKEND_FIELDS if key in self.config})
+            {key: self.config[key] for key in (*_BACKEND_FIELDS, "record_dir") if key in self.config})
         self._lease = None
 
     @staticmethod
@@ -235,7 +236,8 @@ class DockerExecution:
         inventory = storage.Inventory(self.config.get("storage_policy"), context=context)
         inventory.entry()
         records = getattr(self, "records", None)
-        with tempfile.TemporaryDirectory(prefix=".scid-fetch-", dir=destination.parent) as temporary:
+        stage_root = records.root if records is not None else destination.parent
+        with tempfile.TemporaryDirectory(prefix=".scid-fetch-", dir=stage_root) as temporary:
             staged = Path(temporary) / "file"
             self.backend.read_container_file(source_path, staged, timeout_seconds=context.remaining_seconds())
             digest = hashlib.sha256()
@@ -345,6 +347,12 @@ class DockerExecution:
             raise e.IntegrityError("Original native container identity changed")
         if value["state"] in _TERMINAL and (value.get("cleanup_confirmed") is not True or not identity):
             raise e.IntegrityError("Native terminal lacks confirmed original writer shutdown")
+        if "science_started" in value and (
+                value["science_started"] is not False or value["state"] != "failed"
+                or value.get("reason") != "runner_error" or value.get("returncode") is not None
+                or "science" in identity or "log_bytes" in value and value["log_bytes"] != dict(stdout=0, stderr=0)
+                or value.get("log_truncated", False) not in (False, dict(stdout=False, stderr=False))):
+            raise e.IntegrityError("Original runner setup refusal contradicts native execution facts")
         if value.get("reason") == "subreaper_unavailable" and (
                 value["state"] != "failed" or value.get("returncode") is not None or "science" in identity
                 or value.get("log_bytes") != dict(stdout=0, stderr=0)
@@ -359,6 +367,9 @@ class DockerExecution:
         if value.get("reason") == _CLOCK_FAILURE and ("container_boot_id" not in self.config
                 or not isinstance(value.get("clock_diagnostic"), str) or not value["clock_diagnostic"]):
             raise e.IntegrityError("Invalid original host clock refusal")
+        if value.get("reason") == _TRANSFER_FAILURE and (
+                not isinstance(value.get("transfer_diagnostic"), str) or not value["transfer_diagnostic"]):
+            raise e.IntegrityError("Invalid original host transfer refusal")
 
     def _retain_native(self, facts, value):
         self._validate_native(value, facts.accepted["call_id"])
@@ -381,12 +392,15 @@ class DockerExecution:
             return value
         return self._publish_terminal(facts, value)
 
-    def _refuse_launch(self, facts, clock_error=None):
+    def _refuse_launch(self, facts, error=None):
         terminal = dict(call_id=facts.accepted["call_id"], state="failed",
             reason=_LAUNCH_CUTOFF, launch_sent=False, returncode=None, cleanup_confirmed=True,
             native_identity=dict(container_id=self.config["container_id"]))
-        if clock_error is not None:
-            terminal.update(reason=_CLOCK_FAILURE, clock_diagnostic=e._diagnostic(clock_error,
+        if isinstance(error, LaunchTransferFailed):
+            terminal.update(reason=_TRANSFER_FAILURE, transfer_diagnostic=e._diagnostic(error,
+                "Docker transfer failed before launch. No experiment process started.", config=self.config))
+        elif error is not None:
+            terminal.update(reason=_CLOCK_FAILURE, clock_diagnostic=e._diagnostic(error,
                 "VM clock check failed before launch. No experiment process started.",
                 config=self.config, detail=True))
         return self._publish_terminal(facts, terminal)
@@ -434,12 +448,21 @@ class DockerExecution:
                 f"Linux errno {native['subreaper_errno']}. "
                 "The entry script did not start. Check support in the original runtime, especially "
                 "for translated images. No retry was attempted.")
+        elif reason == "runner_error" and native.get("science_started") is False:
+            code = reason
+            diagnostic = "The container supervisor failed during setup. The entry script did not start. No runner logs were collected."
+        elif reason == "runner_error" and native.get("log_errors"):
+            code = reason
+            diagnostic = "The container supervisor failed to save the original logs. Available streams may be incomplete."
         elif reason == _LAUNCH_CUTOFF:
             code = "execution_time_limit"
             diagnostic = _LAUNCH_DIAGNOSTIC
         elif reason == _CLOCK_FAILURE:
             code = _CLOCK_FAILURE
             diagnostic = native["clock_diagnostic"]
+        elif reason == _TRANSFER_FAILURE:
+            code = _TRANSFER_FAILURE
+            diagnostic = native["transfer_diagnostic"]
         elif reason == "timeout":
             code = "execution_time_limit"
             diagnostic = "The original experiment reached its execution deadline. Available outputs remain retained; query or collect this same call without relaunching it."
@@ -554,7 +577,7 @@ class DockerExecution:
                 # Only the first dispatch owner can attest that launch was
                 # never sent. A missing response or runner cannot prove this.
                 state = self._refuse_launch(facts)["state"]
-            except ClockSampleFailed as error:
+            except (ClockSampleFailed, LaunchTransferFailed) as error:
                 state = self._refuse_launch(facts, error)["state"]
             else:
                 state = self._retain_native(facts, value)["state"]
@@ -694,7 +717,9 @@ class DockerExecution:
                         and ".." not in path.parts and path.as_posix() == name and len(path.parts) >= 2
                         and path.parts[0] == "artifacts" and len(name.encode("utf-8")) <= 4096
                         and all(len(part.encode("utf-8")) <= 255 for part in path.parts))
-                except UnicodeError:
+                    if safe:
+                        e.validate_relative_file_name(name.removeprefix("artifacts/"))
+                except ValueError:
                     safe = False
                 if not safe:
                     author_diagnostics.append(dict(field=field, code="declared_output_path_invalid"))
@@ -727,6 +752,9 @@ class DockerExecution:
     def _completion(self, accepted, native):
         call_id = accepted["call_id"]
         directory = self.records.directory(call_id)
+        # One owned slot per call, under the collection writer lease. Never
+        # search the author's output directory for temporary-looking names.
+        (directory / ".docker-transfer.pending").unlink(missing_ok=True)
         total_deadline = self._collection_clock()
         clock, deadline = total_deadline
         seconds = e.collection_operation_seconds(self.config)
@@ -738,10 +766,11 @@ class DockerExecution:
         inventory = storage.Inventory(self.config.get("storage_policy"), context=context)
         retained = {}
         refused = native.get("reason") in _HOST_REFUSALS
-        if refused:
-            diagnostic = native["clock_diagnostic"] if native["reason"] == _CLOCK_FAILURE else _LAUNCH_DIAGNOSTIC
-            # The local projection protocol retains both streams. Only the
-            # host dispatcher produced a diagnostic; no runner logs exist.
+        setup_failed = native.get("science_started") is False
+        if refused or setup_failed:
+            diagnostic = self._terminal_feedback(native)["public_error"]["diagnostic"]
+            # Project the diagnostic locally. A setup failure may leave
+            # pre-existing files that never belonged to this attempt.
             logs = []
             for name, data in (("stdout", b""), ("stderr", (diagnostic + "\n").encode())):
                 self._collection_remaining(context, total_deadline)
@@ -764,7 +793,7 @@ class DockerExecution:
         subreaper_failed = native.get("reason") == "subreaper_unavailable"
         if subreaper_failed and any(item["size_bytes"] for item in logs):
             raise e.IntegrityError("Original streams contradict subreaper refusal")
-        if refused or subreaper_failed:
+        if refused or setup_failed or subreaper_failed:
             result = dict(status="not_started", metrics=[], outputs=[])
         elif debug_probe:
             result = dict(status="debug_probe", metrics=[], outputs=[])
@@ -829,7 +858,7 @@ class DockerExecution:
             candidate_id=None, run_id=None, model=None, parent=accepted["parent"], change_intent=None,
             returncode=native.get("returncode"), outputs=outputs, result=result, proofs=proofs,
             note="Observed original task-container execution and declared results; scientific validity remains unqualified.")
-        if refused:
+        if refused or setup_failed:
             completed["note"] = diagnostic + " The retained streams are from the host dispatcher."
         elif subreaper_failed:
             completed["note"] = "The container supervisor stopped before starting the entry script."

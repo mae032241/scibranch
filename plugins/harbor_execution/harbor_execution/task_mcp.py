@@ -27,6 +27,8 @@ MAX_COMMAND = 64 * 1024
 # JSON can expand each accepted command/binding byte into a six-byte escape.
 MAX_ORIGINAL = 6 * (MAX_COMMAND + 16 * 1024) + 4096
 MAX_NATIVE_RESPONSE = 2 * 1024 * 1024
+MAX_RECEIPT = 16 * 1024
+TASK_PYTHON = "/usr/local/bin/python"
 TOOL = dict(name="task_exec", description=(
     "Run a finite shell command in the original task container and its original working directory. "
     "Follow the original task instruction for editable artifacts, file paths, dependencies, data, "
@@ -68,6 +70,44 @@ def registered_calls(root):
     # One nonrecursive enumeration of this transport's exact control namespace.
     return sorted(path.name[10:-5] for path in Path(root).iterdir()
         if re.fullmatch(r"task-call-[0-9a-f]{32}\.json", path.name))
+
+
+_PYTHON_READER = """import os, stat, sys
+directory, name = os.path.split(sys.argv[2])
+try:
+    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    os.close(parent)
+    with os.fdopen(fd, 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            sys.exit(45)
+        sys.stdout.buffer.write(stream.read(int(sys.argv[3])))
+except FileNotFoundError:
+    sys.exit(44)
+except OSError as error:
+    print(error.strerror, file=sys.stderr)
+    sys.exit(45)
+"""
+
+
+def evidence_command(binding, path, limit):
+    # The task can remove its working directory. Read the absolute original
+    # from a stable cwd with the same image tools used by its command mode.
+    argv = ["docker", "exec", "--user", binding["user"], "--workdir", "/", binding["container_id"]]
+    if binding["command_mode"] == "python":
+        return [*argv, TASK_PYTHON, "-I", "-B", "-S", "-c", _PYTHON_READER, "native-read", path, str(limit)]
+    return [*argv, "/bin/bash", "-p", "-c",
+        '[[ ! -L "$1" && ! -L "${1%/*}" ]] || exit 45; [[ -e "$1" ]] || exit 44; '
+        '[[ -f "$1" ]] || exit 45; head -c "$2" -- "$1"', "native-read", path, str(limit)]
+
+
+def accept_receipt(raw, call_id):
+    if len(raw) > MAX_RECEIPT:
+        raise ValueError("original receipt exceeds its bound")
+    terminal = json.loads(raw)
+    if not isinstance(terminal, dict) or terminal.get("call_id") != call_id:
+        raise ValueError("original receipt call_id differs")
+    return terminal
 
 
 def clean_reason(error):
@@ -137,9 +177,7 @@ class TaskTransport:
             self.runner, "[original runner]").replace(str(self.control_root), "[task control]")[:512]
 
     def _read_file(self, path, limit):
-        argv = ["docker", "exec", "--user", self.user, "--workdir", self.workdir, self.container,
-            "/bin/bash", "-p", "-c", 'if [[ ! -e "$1" ]]; then exit 44; fi; head -c "$2" -- "$1"',
-            "native-read", path, str(limit)]
+        argv = evidence_command(self.binding, path, limit)
         result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, timeout=8, check=False)
         if result.returncode == 44:
@@ -160,12 +198,9 @@ class TaskTransport:
                 "submitted_at", "timeout_seconds", "deadline_epoch")},
             receipt_status="missing", logs={})
         try:
-            raw = self._read_file(receipt, 16 * 1024)
+            raw = self._read_file(receipt, MAX_RECEIPT + 1)
             if raw is not None:
-                terminal = json.loads(raw)
-                if not isinstance(terminal, dict) or terminal.get("call_id") != call_id:
-                    raise ValueError("original receipt call_id differs")
-                value.update(receipt_status="available", terminal=terminal)
+                value.update(receipt_status="available", terminal=accept_receipt(raw, call_id))
         except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as error:
             value.update(receipt_status="unavailable", receipt_error=self._reason(error))
         for name in ("stdout", "stderr"):
@@ -220,18 +255,18 @@ class TaskTransport:
             stream.write(raw_original)
             stream.flush()
             os.fsync(stream.fileno())
-        atomic_json(self.control_root / "task-latest-call.json", original)
         argv = ["docker", "exec", "--user", self.user, "--workdir", self.workdir, self.container]
         if self.command_mode == "shell":
             argv += ["/bin/bash", "-p", self.runner, command, format(timeout, ".6f"),
                 str(int(self.deadline)), receipt, call_id]
         else:
-            argv += ["/usr/local/bin/python", "-B", self.runner]
+            argv += [TASK_PYTHON, "-B", self.runner]
             if self.deadline is not None:
                 argv += ["--deadline-epoch", str(self.deadline)]
             argv += ["--timeout-seconds", str(timeout), "--command", command,
                 "--receipt", receipt, "--call-id", call_id]
         try:
+            atomic_json(self.control_root / "task-latest-call.json", original)
             result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, timeout=timeout + 8, check=False)
             if len(result.stdout) > MAX_NATIVE_RESPONSE:
@@ -251,14 +286,21 @@ class TaskTransport:
                 value = self._shell_result(call_id) if self.command_mode == "shell" else json.loads(result.stdout)
             if not isinstance(value, dict):
                 raise ValueError("task transport response must be an object")
+            value = dict(value, call_id=call_id, receipt=receipt)
+            if value.get("cleanup_confirmed") is not True:
+                value["reconciliation" if value.get("error") else "error"] = (
+                    "original command cleanup is unconfirmed; query this call_id; do not resubmit")
+            publish_first_ready(self.control_root, call_id, receipt, value)
+            return value
         except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as error:
-            raise RuntimeError(self._reason(error) + "; original call_id=" + call_id
-                + "; receipt=" + receipt + "; query task_call; do not resubmit this original command") from error
-        value = dict(value, call_id=call_id, receipt=receipt)
-        if value.get("cleanup_confirmed") is not True:
-            value["error"] = "original command cleanup is unconfirmed; query this call_id; do not resubmit"
-        publish_first_ready(self.control_root, call_id, receipt, value)
-        return value
+            # Only the diagnostic is bounded. Keep the original query key and
+            # no-replay guidance intact even for a full-length Docker stderr.
+            raise OriginalCallError("original call_id=" + call_id + "; receipt=" + receipt
+                + "; query task_call; do not resubmit this original command; " + self._reason(error)) from error
+
+
+class OriginalCallError(RuntimeError):
+    """A sanitized diagnostic with the immutable reference already attached."""
 
 
 
@@ -284,7 +326,8 @@ def handle(transport, request):
             return dict(content=[dict(type="text", text=json.dumps(result, ensure_ascii=False))],
                 isError=params["name"] == "task_exec" and not command_succeeded(result))
         except (ValueError, RuntimeError, OSError) as error:
-            return dict(content=[dict(type="text", text=transport._reason(error))], isError=True)
+            text = str(error) if isinstance(error, OriginalCallError) else transport._reason(error)
+            return dict(content=[dict(type="text", text=text)], isError=True)
     if method == "resources/list":
         return dict(resources=[])
     if method == "prompts/list":

@@ -2010,6 +2010,7 @@ def science_view(job, root=None):
     """Independent presentation entrypoint; build passes its existing facts."""
     parents={}
     qualified=[]
+    review_binding=None
     if root is None or job.get('fork_source') is not None:
         policy={}
     else:
@@ -2029,11 +2030,13 @@ def science_view(job, root=None):
                 parents[step]=dict(facts=source,member=members[step],
                     public=_accept_parent_public(root,job,ref,source=source,registration=registration))
         from . import formal_review
+        if job.get('formal_review'):
+            review_binding=formal_review.input_binding(root,job['formal_review'])
         owners=[row['facts']['owner'] for row in parents.values()]
         for reference in job.get('execution_qualifications', [])[:3]:
             _, proof=formal_review._receipt_original(root,reference,base=base,owners=owners)
             qualified.append(proof['subject']['material']['path'])
-    return _science_view(job,root,parent_sources=parents,policy=policy,qualified_materials=qualified,
+    return _science_view(job,root,parent_sources=parents,policy=policy,qualified_materials=qualified,review_binding=review_binding,
         execution_fact_view=job.get('history',{}).get('execution_facts'))
 
 
@@ -2105,8 +2108,25 @@ def _frozen_code_view(root, job, *, producers=None):
     return value
 
 
+def project_view(job):
+    view = dict(base_root=job['project']['base_root'],
+            editable=job['project']['editable'], scratch=job['project']['scratch'], outputs=job['project']['outputs'],
+            base_view='Whole base directory is readonly, including untracked and ignored files; root .git is masked. Declared editable, scratch and output directories receive explicit task mounts.',
+            code='Author only within declared editable directories. Managed runs use one retained code version.',
+            seed={'selected_commit':'Draft initialized from the exact selected original code version.',
+                  'frozen_base':'Draft initialized from frozen base editable files because no unique original code version was selected.',
+                  'existing_draft':'Existing current draft was preserved; it is not asserted to match a parent commit.'}.get(
+                      job.get('project_code_seed',{}).get('source')),
+            writes='Use declared scratch for temporary files and outputs for retained results. Other project paths are readonly; move failed writes into the declared directories.')
+    if job.get('project_view') == 'macos_links_v1':
+        view.update(base_root='inputs/project',
+            base_view='Use paths relative to inputs/project/ for base files. The view uses links and excludes the root .git directory. Follow the declared write limits.',
+            code='Use project/ for the Worker draft within declared editable directories. Managed runs use frozen code in a private project tree. Use paths relative to the working directory instead of resolving links.')
+    return view
+
+
 def _science_view(job, root, *, parent_sources, policy, qualified_materials, execution_fact_view,
-                  material_sources=None):
+                  material_sources=None, review_binding=None):
     from .protocol import require_job_format
     require_job_format(job)
     if job.get('fork_source') is not None:
@@ -2114,7 +2134,7 @@ def _science_view(job, root, *, parent_sources, policy, qualified_materials, exe
         return fork_runtime.selected_science_view(root, job)
     from . import formal_review, user_guidance
     if job.get('formal_review'):
-        view = dict(formal_review.public(root,job), **user_guidance.public(job))
+        view = dict(formal_review.public_from_binding(job,review_binding), **user_guidance.public(job))
         view['review'] = {key: value for key, value in view['review'].items() if key != 'instruction'}
         view['role_contract']=job['role_purpose_instruction'] if 'role_purpose_instruction' in job else guidance.role_contract(job)
         return view
@@ -2201,16 +2221,7 @@ def _science_view(job, root, *, parent_sources, policy, qualified_materials, exe
         **(dict(assessment_handoff=job['assessment_handoff']) if 'assessment_handoff' in job else {}),
         'global': dict(objective='inputs/global/objective.md',
                        updates=[row['path'] for row in job['global_materials'][1:]]),
-        **(dict(project=dict(base_root=job['project']['base_root'],
-            editable=job['project']['editable'], scratch=job['project']['scratch'], outputs=job['project']['outputs'],
-            base_view='Whole base directory is readonly, including untracked and ignored files; root .git is masked. Declared editable, scratch and output directories receive explicit task mounts.',
-            code='Author only within declared editable directories. Managed runs use one retained code version.',
-            seed={'selected_commit':'Draft initialized from the exact selected original code version.',
-                  'frozen_base':'Draft initialized from frozen base editable files because no unique original code version was selected.',
-                  'existing_draft':'Existing current draft was preserved; it is not asserted to match a parent commit.'}.get(
-                      job.get('project_code_seed',{}).get('source')),
-            writes='Use declared scratch for temporary files and outputs for retained results. Other project paths are readonly; move failed writes into the declared directories.'))
-           if job.get('project') is not None else {}),
+        **(dict(project=project_view(job)) if job.get('project') is not None else {}),
         **(dict(configured_delivery=job['configured_delivery']) if 'configured_delivery' in job else {}),
         'parents': parents,
         **(dict(execution_facts=execution_fact_view) if execution_fact_view is not None else {}),
@@ -2235,10 +2246,6 @@ def _science_view(job, root, *, parent_sources, policy, qualified_materials, exe
             if 'managed_execution_wait' in job else {}),
         'outputs': 'artifacts/', 'scratch': 'work/',
     }.items() if value}
-    if job.get('project_view') == 'macos_links_v1':
-        view['project'].update(base_root='inputs/project',
-            base_view='Use paths relative to inputs/project/ for base files. The view uses links and excludes the root .git directory. Follow the declared write limits.',
-            code='Use project/ for the Worker draft within declared editable directories. Managed runs use frozen code in a private project tree. Use paths relative to the working directory instead of resolving links.')
     indexes=(view.get('lineage') or {}).get('indexes',{})
     view['reading_order']=(('Retained research: lineage.indexes.research. ' if indexes.get('research') else '')
         +'Omitted history: lineage.indexes and next_page; aliases name one original, readable without client query support.')
@@ -2340,7 +2347,7 @@ def accept_current_inventory(root: Path, step: int):
     base=settings(root)
     head=accepted_budget.load(root,base=base)
     retained=read_accepted_task(root,step,head=head,members=('job','result_schema'))['job']
-    job=handoff_state.material_inputs(root,retained,sources=material_sources,base=base,source=None)
+    job,review_binding=handoff_state.material_input_facts(root,retained,sources=material_sources,base=base,source=None)
     if (root/'native-evidence'/f'{step:03d}'/'result-identity.json').exists():
         raise ValueError('Sealed scientific facts must be read from their accepted result')
     policy=settings_for_job(root,job,base=base,head=head)
@@ -2485,7 +2492,7 @@ def accept_current_inventory(root: Path, step: int):
         return inventory
     inventory.science_available=True
     input_facts=load_validated_input_facts(root,workspace(root,step),job,base=base,policy=policy,head=head,
-        sources=material_sources)
+        sources=material_sources, review_binding=review_binding)
     inventory.review_binding=input_facts.get('review_binding')
     inventory.inherited_supervision_admission=input_facts.get('inherited_supervision_admission',False)
     authored=None
@@ -2769,6 +2776,22 @@ def _global_materials(root, *, base):
         if source.stat().st_size != row['size_bytes']:
             raise ValueError('Frozen global context changed')
     return rows
+
+
+def delivery_catalogue(work, job, *, publish):
+    """Derive the public catalogue from this branch's bound candidates."""
+    from . import candidate_refs
+    sources = job.get('delivery_sources') or {}
+    if not sources.get('catalogue'):
+        return
+    path = work / 'inputs/delivery-candidates.json'
+    catalogue = candidate_refs.public_fields(dict(items=sources['items'],
+        omitted_count=sources['omitted_count']), candidate_refs.for_job(job))
+    if publish and not os.path.lexists(path):
+        write(path, catalogue)
+        path.chmod(0o400)
+    elif read(regular(path)) != catalogue:
+        raise ValueError('Frozen candidate catalogue changed')
 
 
 def _bind_original(source: Path, destination: Path, *, root, size_bytes,
@@ -3199,7 +3222,7 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
     if policy.get('formal_review_policy') is not None:
         from . import formal_review
         job['formal_review_version']=1
-        formal_review.bind_job(root,job,sources=parent_facts)
+        formal_review.bind_job(root,job,binding=review_binding,settings=policy)
     from . import profiles, skill_supply
     skill_binding = skill_supply.binding(policy, job)
     if skill_binding is not None:
@@ -3376,17 +3399,8 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
             job['delivery_context']=delivery_context
     delivery_review.validate_state_parent(job,sources=parent_facts,
         selected=policy.get('delivery_review_policy'),first_publication=True)
-    if purpose == 'closeout' and delivery_sources.get('catalogue'):
-        catalogue_path = work / 'inputs/delivery-candidates.json'
-        catalogue = dict(items=delivery_sources['items'], omitted_count=delivery_sources['omitted_count'])
-        from . import candidate_refs
-        catalogue=candidate_refs.public_fields(catalogue,candidate_refs.for_job(job))
-        if catalogue_path.exists():
-            if read(regular(catalogue_path)) != catalogue:
-                raise ValueError('Frozen candidate catalogue changed')
-        else:
-            write(catalogue_path, catalogue)
-            catalogue_path.chmod(0o400)
+    if purpose == 'closeout':
+        delivery_catalogue(work, job, publish=True)
     if role == 'A' and purpose != 'worker_consultation' and (job.get('formal_review_version') == 1) and (not job.get('formal_review')):
         from . import formal_review
         job['formal_review_choices']=formal_review.choice_constraints(root,job,
@@ -3434,7 +3448,7 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
                 policy=policy.get('storage_policy'),context=input_inventory.context)
         head=publish_task(root,job,
             science_task=_science_view(job,root,parent_sources=parent_views,policy=policy,material_sources=parent_facts,
-                qualified_materials=authority_facts['qualified_materials'],
+                qualified_materials=authority_facts['qualified_materials'],review_binding=review_binding,
                 execution_fact_view=job['history'].get('execution_facts')),
             result_schema=result_schema(role,protocol,'selection' in job,**response_options(job)),
             facts=acceptance,guidance_current=guidance_current,schema_publisher=publish_schema)
@@ -3938,7 +3952,7 @@ def validate(work: Path):
     return saved
 
 
-def _validate_task_view(root, work, job, *, view):
+def _validate_task_view(root, work, job, *, view, review_binding=None):
     """Check frozen scientific input bindings, not a later prompt generator."""
     if job.get('formal_review'):
         from . import formal_review, user_guidance
@@ -3966,7 +3980,7 @@ def _validate_task_view(root, work, job, *, view):
         if 'inputs/review/scientific-implementation.json' in direct_paths:
             expected_impl='inputs/review/scientific-implementation.json'
         else:
-            compiled=formal_review.selected_compiler(root,job['formal_review'],controls_only=True)
+            compiled=review_binding['compiler']
             if compiled is not None and 'code_version' in compiled[1]:
                 expected_impl='inputs/review/scientific-implementation.json'
         if expected_impl is not None:
@@ -4079,7 +4093,7 @@ def validate_worker_review_consultation(job, policy):
         raise ValueError('Worker review consultation differs from its frozen configuration policy')
 
 
-def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None,preparing_author=False):
+def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None,preparing_author=False,review_binding=None):
     from .protocol import require_job_format, require_settings_format
     require_job_format(job)
     require_settings_format(base)
@@ -4087,14 +4101,17 @@ def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None,pre
     task_view=read_accepted_task(root,job['step'],head=head,
         members=('science_task',))['science_task']
     sources = {} if sources is None else sources
+    if job.get('formal_review') and review_binding is None:
+        from . import formal_review
+        review_binding = formal_review.input_binding(root, job['formal_review'], sources=sources)
     if job.get('fork_source') is not None:
         from . import fork_runtime, fork_sources, formal_review, engineering
         selected=fork_sources.selected_task(root, material_sources=sources)
         facts=fork_runtime._load_selected_job_facts(root,work,job,base=base,policy=policy,head=head,
             selected=selected, preparing_author=preparing_author)
         document=facts['inputs']['document']
-        review_binding=formal_review.validate_job(root, job, sources=facts['sources'])
-        engineering.validate_job(root, job)
+        formal_review.validate_bound_job(root,job,binding=review_binding,settings=policy,base=base)
+        engineering.validate_job(root, job, selected=selected)
         return dict(document=document, sources=facts['sources'], inputs=facts['inputs'],task_view=task_view,
             review_binding=review_binding,
             inherited_supervision_admission=facts.get('inherited_supervision_admission',False))
@@ -4115,7 +4132,7 @@ def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None,pre
     if job.get('normal_resume') != expected_resume:
         raise ValueError('Scientific task changed its exact normal resume boundary')
     from . import formal_review
-    review_binding=formal_review.validate_job(root,job,sources=sources)
+    formal_review.validate_bound_job(root,job,binding=review_binding,settings=policy,base=base)
     from . import qualification
     members={}
     for ref in job['direct_refs']:
@@ -4149,7 +4166,7 @@ def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None,pre
             raise ValueError('Frozen audit projection differs from its task boundary')
     if job.get('role_guidance') and job.get('native_role_instruction') != job['role_guidance']:
         raise ValueError('Native role instruction differs from its frozen scientific guidance')
-    task_view=_validate_task_view(root,work,job,view=task_view)
+    task_view=_validate_task_view(root,work,job,view=task_view,review_binding=review_binding)
     if job['global_materials'] != _global_materials(root,base=base):
         raise ValueError('Bound global context changed')
     if job.get('purpose')=='worker_consultation':
@@ -4198,12 +4215,7 @@ def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None,pre
         for ref in job['direct_refs']:
             accepted_prefix.member(root,accepted_prefix.for_job(job),int(Path(ref['path']).parts[2]))
         delivery.validate_sources(root, job['delivery_sources'], job=job)
-        if job['delivery_sources'].get('catalogue'):
-            from . import candidate_refs
-            catalogue=candidate_refs.public_fields(dict(items=job['delivery_sources']['items'],
-                omitted_count=job['delivery_sources']['omitted_count']),candidate_refs.for_job(job))
-            if read(regular(work/'inputs/delivery-candidates.json'))!=catalogue:
-                raise ValueError('Frozen candidate catalogue changed')
+        delivery_catalogue(work, job, publish=False)
         from . import shortlist
         if job.get('selection') != (shortlist.marker(root,job['step']) if job['role']=='A' and policy.get('selection_policy') is not None else None):
             raise ValueError('Closeout comparison differs from its frozen control screening')
@@ -4214,7 +4226,7 @@ def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None,pre
     from . import semantic
     semantic.validate_job(root, job)
     from . import history
-    history.validate(root, work, job['history'])
+    recovery_inputs = history.validate(root, work, job['history'])
     if 'assessment_handoff' in job:
         _validate_assessment_handoff(root, job, base=base, head=head, sources=sources, members=members)
     expected = []
@@ -4238,6 +4250,8 @@ def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None,pre
     if any(row['material'] not in job['direct_materials'] for row in expected):
         raise ValueError('Selected implementation is absent from bound materials')
     registration = _active_inputs(root, work, preparing_author=preparing_author)
+    for row, original in recovery_inputs:
+        _check_display(registration, work, row, original)
     global_paths={}
     for row in job['global_materials']:
         global_paths[row['path']]=originals.resolve_root_ref(root, dict(row,path=row['source']))
@@ -4435,7 +4449,7 @@ def _seal_result(root,step,*,inventory):
         from . import formal_review
         seal['native_authorship']=formal_review.capture_participants(root,job)
         if job.get('formal_review'):
-            seal['formal_review']=formal_review.seal_review(root,job,value,seal)
+            seal['formal_review']=formal_review.seal_bound_review(root,job,value,seal,binding=inventory.review_binding)
     # These are the remaining publication gates. Captures above already checked
     # the exact current inputs, execution, selection, material and compilation
     # originals; publication must not reopen that same complete acceptance.
@@ -4453,7 +4467,8 @@ def _seal_result(root,step,*,inventory):
         from .execution_resume import verify_pending_set
         verify_pending_set(root,seal)
     from . import formal_review
-    formal_review.validate_seal(root,job,value,seal)
+    if not job.get('formal_review'):
+        formal_review.validate_seal(root,job,value,seal)
     from . import accepted_prefix
     pending_public=accepted_prefix.prepare_node(root,job,value,seal,inventory=inventory)
     write(record / 'result-identity.json', seal)

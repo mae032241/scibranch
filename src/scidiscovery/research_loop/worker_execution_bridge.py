@@ -1945,8 +1945,13 @@ def _handle(server, raw, *, retained=False):
             server.configuration, response['result'], arguments[0], call_id))
     if len(_encoded(response)) > MAX_BYTES:
         from . import managed_wait
+        original = response['result']
         result = dict(status='integrity_error', note='Execution response exceeds its declared bound')
-        result['handoff'] = managed_wait.handoff(None, result, 'run')
+        if isinstance(original.get('call_id'), str):
+            result['call_id'] = original['call_id']
+        if type(original.get('accepted')) is bool:
+            result['accepted'] = original['accepted']
+        result['handoff'] = managed_wait.handoff(None, result, 'run', result.get('call_id'))
         response = dict(code=3, result=result, submission_ref=reference, request=request)
     _publish(server.directory / 'response.json', _encoded(response))
 
@@ -2327,12 +2332,17 @@ def _descendants(owner):
             children=psutil.Process(owner['pid']).children(recursive=True)
         except psutil.NoSuchProcess:
             return []
+        except (psutil.Error, OSError, ValueError):
+            return None
         rows=[]
         for child in children:
             try:
                 identity=runtime.process_identity(child.pid,owner['task_ref'])
                 if child.is_running():rows.append(identity)
-            except ProcessLookupError:pass
+            except (ProcessLookupError, psutil.NoSuchProcess):
+                continue
+            except (psutil.Error, OSError, ValueError):
+                return None
         return rows
     children=[];parents={owner['pid']}
     rows=[]
@@ -2351,6 +2361,7 @@ def _cleanup_bridge_children(identity):
     deadline=time.monotonic()+3  # Existing owned-process cleanup grace.
     while True:
         children=_descendants(identity)
+        if children is None:return 'cleanup_unknown'
         if not children:return 'observed_group_cleaned'
         for child in reversed(children):
             if runtime.process_matches(child,identity['task_ref']):
@@ -2527,20 +2538,58 @@ def serve(directory, config_path, work, *, launch, environment=None, diagnostic_
         raise
     finally:os.close(write_ready)
     receipt=None
+    original=None
     try:
         import select
         if not select.select([read_ready],[],[],5)[0] or os.read(read_ready,1)!=b'1':
             raise ValueError('Original execution bridge did not start')
-        receipt=c.read(c.regular(record/'bridge-process.json'))
-        if receipt.get('pid')!=pid or not runtime.process_matches(receipt,identity):
+        observed=c.read(c.regular(record/'bridge-process.json'))
+        if observed.get('pid')!=pid or not runtime.process_matches(observed,identity):
             raise ValueError('Original execution bridge identity changed')
+        receipt=observed
         yield directory
+    except BaseException as error:
+        original = error
+        raise
     finally:
-        os.close(read_ready)
+        try:
+            _stop_bridge(record, identity, receipt, pid, child, read_ready, cancelled)
+        except BaseException as cleanup:
+            if original is None:
+                raise
+            raise original from cleanup
+
+
+def _signal_bridge(pid, number):
+    try:
+        os.kill(pid, number)
+    except ProcessLookupError:
+        pass
+
+
+def _reap_bridge(pid):
+    # Only the fork owner waits here. WNOHANG establishes that the exact
+    # direct child is still ours even if its readiness receipt was unusable.
+    if os.waitpid(pid, os.WNOHANG)[0]:
+        return
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        time.sleep(.02)
+        if os.waitpid(pid, os.WNOHANG)[0]:
+            return
+    _signal_bridge(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+
+
+def _stop_bridge(record, identity, receipt, pid, child, read_ready, cancelled):
+    from . import contracts as c, runtime
+    os.close(read_ready)
+    try:
         if receipt is None:
             try:receipt=runtime.process_identity(pid,identity)
             except (OSError,ValueError,IndexError):pass
-        if receipt is not None and runtime.process_matches(receipt,identity):os.kill(pid,signal.SIGUSR1)
+        if receipt is not None and runtime.process_matches(receipt,identity):
+            _signal_bridge(pid, signal.SIGUSR1)
         idle_deadline=host_clock.boottime()+5
         while (receipt is not None and runtime.process_matches(receipt,identity)
                 and not (cancelled is not None and cancelled())):
@@ -2557,24 +2606,25 @@ def serve(directory, config_path, work, *, launch, environment=None, diagnostic_
             time.sleep(.05)
         if receipt is not None and runtime.process_matches(receipt,identity):
             descendants=_descendants(receipt)
-            os.kill(pid,signal.SIGTERM)
+            _signal_bridge(pid, signal.SIGTERM)
             cleanup_deadline=time.monotonic()+5
             while runtime.process_matches(receipt,identity) and time.monotonic()<cleanup_deadline:time.sleep(.02)
-            for descendant in reversed(descendants):
+            for descendant in reversed(descendants or ()):
                 if runtime.process_matches(descendant,identity):
                     try:os.kill(descendant['pid'],signal.SIGKILL)
                     except ProcessLookupError:pass
-            if runtime.process_matches(receipt,identity):os.kill(pid,signal.SIGKILL)
+            if runtime.process_matches(receipt,identity):_signal_bridge(pid, signal.SIGKILL)
+    finally:
         if child is None:
-            os.waitpid(pid,0)
+            _reap_bridge(pid)
         else:
             child.stdin.close()
             try:child.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 child.kill();child.wait()
-        # A killed bridge has stopped writing, but has no positive cleanup
-        # receipt. Sealing must defer; accepted external calls stay unknown.
-        stopped(record,identity)
+    # A killed bridge has stopped writing, but has no positive cleanup
+    # receipt. Sealing must defer; accepted external calls stay unknown.
+    stopped(record,identity)
 
 
 def stopped(record, identity):
@@ -2584,6 +2634,12 @@ def stopped(record, identity):
     receipt=c.read(c.regular(process))
     if receipt.get('task_ref')!=identity or runtime.process_matches(receipt,identity):
         raise BlockingIOError('Original execution bridge still owns this attempt')
+    if sys.platform == 'darwin' and receipt.get('start_ticks_source'):
+        # Only after reaping the session leader can absence prove that no
+        # reparented descendant still belongs to its original group.
+        from .darwin_process import group_absent
+        if receipt['pgid'] != receipt['pid'] or not group_absent(receipt['pgid']):
+            raise ValueError('Original execution bridge cleanup is unconfirmed')
     path=record/'bridge-outcome.json'
     if not path.exists():raise ValueError('Original execution bridge cleanup is unconfirmed')
     outcome=c.read(c.regular(path))

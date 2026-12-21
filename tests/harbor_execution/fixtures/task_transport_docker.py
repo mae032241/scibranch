@@ -55,8 +55,9 @@ def native():
 def docker():
     args = sys.argv[1:]
     if args[0] == 'exec':
-        assert args[1:5] == ['--user', '0', '--workdir', '/app']
+        assert args[1:5] == ['--user', '0', '--workdir', '/' if 'native-read' in args else '/app']
         assert args[5] == 'a' * 64
+        assert args[6] == '/usr/local/bin/python'
         if 'native-read' in args:
             index = args.index('native-read')
             target = ROOT / 'evidence' / Path(args[index + 1]).name

@@ -284,20 +284,27 @@ def _implementation_client(material, *, root=None, source=None):
     return value
 
 
-def verify_compilation(root, ref, *, material=None, client_binding=None, source=None, controls_only=False):
+def verify_compilation(root, ref, *, material=None, client_binding=None, source=None, controls_only=False,
+                       producer_job=None):
     if source is not None:
         return verify_original_compilation(source, ref, material=material, client_binding=client_binding,
-            controls_only=controls_only)
+            controls_only=controls_only, producer_job=producer_job)
     """Shared seal/review/run validator; it never recompiles reviewed bytes."""
     if 'origin_identity' in ref:
         from . import originals
         return verify_original_compilation(originals.for_origin(root, ref['origin_identity']), ref,
-            material=material, client_binding=client_binding, controls_only=controls_only)
+            material=material, client_binding=client_binding, controls_only=controls_only, producer_job=producer_job)
     root = Path(root).resolve(); value = q._read(root, ref)
     if value.get('version') != 1 or type(value.get('version')) is not int:
         raise q.IntegrityError('Compiler original version changed')
     from . import originals
-    job = c.read_job(originals.resolve_root_ref(root, value['job'])); step = job['step']
+    if producer_job is None:
+        job = c.read_job(originals.resolve_root_ref(root, value['job']))
+    else:
+        producer, job = producer_job
+        if producer.inherited or Path(producer.original_root) != root or producer.step != job['step']:
+            raise q.IntegrityError('Compiler task belongs to another producer')
+    step = job['step']
     from .protocol import require_job_format
     require_job_format(job)
     from . import experiments as e
@@ -437,7 +444,8 @@ def _original_input(source, original, compiler_job, *, controls_only=False):
     return material
 
 
-def verify_original_compilation(source, ref, *, material=None, client_binding=None, controls_only=False):
+def verify_original_compilation(source, ref, *, material=None, client_binding=None, controls_only=False,
+                                producer_job=None):
     """The same compiler ownership relations interpreted at the original root."""
     from . import originals
     source = originals.source_for_ref(source, ref)
@@ -446,7 +454,13 @@ def verify_original_compilation(source, ref, *, material=None, client_binding=No
         return c.read(originals.resolve_ref(owner, value))
     value = read_ref(ref)
     job_owner = originals.source_for_ref(source, value['job'])
-    job = c.read_job(originals.resolve_ref(job_owner, value['job']), source=job_owner)
+    if producer_job is None:
+        job = c.read_job(originals.resolve_ref(job_owner, value['job']), source=job_owner)
+    else:
+        producer, job = producer_job
+        if (producer.origin_identity != job_owner.origin_identity or producer.step != job['step']
+                or producer.origin_identity != source.origin_identity):
+            raise q.IntegrityError('Compiler task belongs to another producer')
     from .protocol import require_job_format
     require_job_format(job)
     from . import experiments as e

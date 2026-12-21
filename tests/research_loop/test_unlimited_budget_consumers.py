@@ -171,6 +171,7 @@ def test_author_funding_accepts_unlimited_shared_dimensions_but_keeps_finite_res
     c.write(origin/'native-outcome.json',dict(stop_reason='token_limit',cleanup='observed_group_cleaned'))
     monkeypatch.setattr(configuration_updates,'for_step',lambda *args:{})
     monkeypatch.setattr(c,'read_job',lambda *args:job)
+    monkeypatch.setattr(author_closeout,'_author_task',lambda *args:(job,dict(policy={})))
     monkeypatch.setattr(execution,'origin',lambda *args:origin)
     monkeypatch.setattr(execution,'records',lambda *args:[origin,source])
     monkeypatch.setattr(runtime,'process_matches',lambda *args:False)

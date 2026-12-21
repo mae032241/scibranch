@@ -1346,3 +1346,14 @@ def test_delete_rejects_missing_and_nested_mounts(tmp_path, monkeypatch):
     mounts.append(SimpleNamespace(mountpoint=str(tmp_path / 'nested volume')))
     with pytest.raises(deletion.DeleteError, match='mounted tree'):
         deletion._check_mounts(tmp_path)
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin owner aliases')
+def test_delete_rejects_mixed_case_nested_owners(tmp_path):
+    nested = tmp_path / 'nested'
+    nested.mkdir()
+    for name in ('Settings.json', 'SETTINGS-IDENTITY.JSON'):
+        (nested / name).touch()
+    with pytest.raises(deletion.DeleteError, match='independent nested instance'):
+        deletion._preflight_tree(tmp_path, deletion._identity(tmp_path))
+    assert deletion._quiescence_namespace(('HOST-runtime', 'Experiment-control'))

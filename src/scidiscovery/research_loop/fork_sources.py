@@ -866,6 +866,19 @@ class _Closure:
             owner = o.source_for_ref(source, original_ref)
             o.resolve_ref(owner, original_ref)
             self.task(owner)
+        if repair is not None and selected:
+            origin, original = source, job
+            # Every accepted hop above is already in this closure. Relative
+            # control and object proofs belong to the first repair task.
+            while original.get('fork_source') is not None:
+                origin = o.source_for_ref(origin, original['fork_source']['job'])
+                original = self.tasks[o.identity_key(origin.origin_identity), origin.step][0]
+                if original.get('engineering_repair') != repair:
+                    raise ValueError('Fork repair differs from its exact original task')
+            self.control(origin, repair['failure'])
+            for name in ('source.py', 'artifact'):
+                if name in repair['objects']:
+                    self.science_ref(origin, repair['objects'][name])
         for row in job.get('history', {}).get('nodes', []):
             if not 0 < row['step'] < step:
                 raise ValueError('Original task dependency crosses its exact input boundary')
@@ -1375,10 +1388,10 @@ def selected_task(child_root, *, full=False, material_sources=None):
         sources=material_sources, source=source)
     from .protocol import require_job_format
     require_job_format(job)
-    o.history_source_from_task(source, job, event=accepted, frozen_job=frozen['job'])
+    origin = o.history_source_from_task(source, job, event=accepted, frozen_job=frozen['job'])
     fields = ('global_materials', 'direct_refs', 'direct_originals', 'material_refs', 'selected_inputs', 'history')
     canonical = c.job_record(job)
-    return dict(source=source, job=job, material_sources=material_sources,
+    return dict(source=source, job=job, material_sources=material_sources, task_origin=origin,
         science_task=frozen['science_task'], settings=o.source_settings_for_job(source, job=job),
         phase_original_ref=manifest['cut'].get('phase_original_ref'),
         input_binding={field: copy.deepcopy(canonical.get(field, {} if field == 'history' else []))

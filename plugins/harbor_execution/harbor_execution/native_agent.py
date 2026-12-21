@@ -21,8 +21,8 @@ from harbor.agents.base import BaseAgent
 from harbor.environments.docker.docker import DockerEnvironment
 
 from . import supported_host
-from .process_guard import COMMAND_MAX_SECONDS, atomic_json, stop_transport
-from .task_mcp import call_original, registered_calls
+from .process_guard import COMMAND_MAX_SECONDS, atomic_json, finish_cleanup, stop_transport
+from .task_mcp import MAX_RECEIPT, accept_receipt, call_original, evidence_command, registered_calls
 
 
 MODEL = "gpt-6.1-sol"
@@ -213,7 +213,7 @@ class NativeCodexHarborAgent(BaseAgent):
         await command(["docker", "exec", "--user", user, container, "mkdir", "-p", CONTAINER_ROOT], timeout=15)
         if self.command_mode == "shell":
             await command(["docker", "exec", "--user", user, "--workdir", workdir, container,
-                "/bin/bash", "-p", "-c", "for name in bash setsid timeout head mkfifo date cat mv rm sleep; do "
+                "/bin/bash", "-p", "-c", "for name in bash setsid timeout head mkfifo mktemp date cat mv rm sleep; do "
                 "command -v \"$name\" >/dev/null || exit 1; done"], timeout=15)
         sources = ("shell_command.sh",) if self.command_mode == "shell" else ("process_guard.py", "container_command.py")
         for name in sources:
@@ -251,7 +251,10 @@ class NativeCodexHarborAgent(BaseAgent):
 
     async def finish_host(self):
         if self.guard is not None and self.guard.returncode is None:
-            self.guard.terminate()
+            try:
+                self.guard.terminate()
+            except ProcessLookupError:
+                pass  # The asyncio watcher can still be delivering the exit code.
             await asyncio.wait_for(self.guard.wait(), 20)
         if self.guard is not None:
             try:
@@ -261,7 +264,8 @@ class NativeCodexHarborAgent(BaseAgent):
                     f"receipt, guard exit {self.guard.returncode}); see private guard.stderr") from error
             if receipt.get("reason") == "supervisor_error":
                 raise RuntimeError(f"native supervisor_error ({receipt.get('error_type')}, errno {receipt.get('errno')}, "
-                    f"child started {receipt.get('child_started')}, cleanup confirmed {receipt.get('cleanup_confirmed')}); "
+                    f"child started {receipt.get('child_started')}, cleanup confirmed {receipt.get('cleanup_confirmed')}, "
+                    f"exit code {receipt.get('returncode')}); "
                     "see private guard.stderr")
             if receipt.get("cleanup_confirmed") is not True:
                 raise RuntimeError("native host process cleanup was not confirmed")
@@ -295,11 +299,11 @@ class NativeCodexHarborAgent(BaseAgent):
             destination = self.root / ("task-call-" + call_id + "-terminal.json")
             observed = dict(call_id=call_id, receipt=original["receipt"])
             try:
-                await command(["docker", "cp", self.binding["container_id"] + ":" + original["receipt"],
-                    str(destination)], timeout=3)
-                terminal = json.loads(destination.read_text())
-                if not isinstance(terminal, dict) or terminal.get("call_id") != call_id:
-                    raise ValueError("original receipt call_id differs")
+                raw = await command(evidence_command(self.binding, original["receipt"], MAX_RECEIPT + 1),
+                    timeout=3)
+                terminal = accept_receipt(raw, call_id)
+                with destination.open("xb") as output:
+                    output.write(raw)
                 observed.update(receipt_status="available", terminal=terminal)
             except (RuntimeError, OSError, ValueError, asyncio.TimeoutError) as error:
                 observed.update(receipt_status="unavailable", error=type(error).__name__ + ": " + str(error)[:512])
@@ -404,7 +408,6 @@ class NativeCodexHarborAgent(BaseAgent):
         if self.max_tokens is not None:
             guard_argv += ["--token-target", str(self.max_tokens)]
         guard_argv += ["--cwd", str(self.workspace), "--", *argv]
-        succeeded = False
         guard_finished = False
         ready = None
         try:
@@ -452,19 +455,21 @@ class NativeCodexHarborAgent(BaseAgent):
                 task_cleanup_basis=task_reconciliation["cleanup_basis"],
                 declared_instrumentation=("task-scoped stdio MCP execution tool; finite host/container guards"
                     if deadline is not None else "task-scoped stdio MCP execution tool; finite command and cleanup bounds"))
-            succeeded = True
-        finally:
-            if not succeeded:
-                async def cleanup():
+        except BaseException as original:
+            async def cleanup():
+                errors = []
+                for stop in ([self.freeze_container] if guard_finished else [self.finish_host, self.freeze_container]):
                     try:
-                        if not guard_finished:
-                            await self.finish_host()
-                    finally:
-                        await self.freeze_container()
-                        if not guard_finished:
-                            self.usage(context)
-                task = asyncio.create_task(cleanup())
-                try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    await task
+                        await stop()
+                    except Exception as error:
+                        errors.append(error)
+                if not guard_finished:
+                    self.usage(context)
+                if errors:
+                    raise RuntimeError("native cleanup failed: " + ", ".join(
+                        f"{type(error).__name__}: {error}" for error in errors)) from errors[0]
+            try:
+                await finish_cleanup(cleanup())
+            except Exception as cleanup_error:
+                raise original from cleanup_error
+            raise

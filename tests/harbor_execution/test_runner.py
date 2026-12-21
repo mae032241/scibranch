@@ -302,14 +302,16 @@ def test_shell_one_second_per_call_cap_preserves_available_output_and_early_exit
 @pytest.mark.parametrize("transport", ["docker", "harbor"])
 @pytest.mark.parametrize("code,marker", [
     (124, None), (125, None), (137, None),
-    (125, "0"), (125, '0,"reason":"timeout"'), (125, r"124\n"), (125, r"137\0"),
+    (0, "timeout"), (7, "timeout"), (125, "0"), (125, '0,"reason":"timeout"'), (125, r"124\n"), (125, r"137\0"),
     (124, "fifo"), (137, "directory"), (125, "124"),
-], ids=["124", "125", "137", "zero", "json", "newline", "nul", "fifo", "directory", "forged"])
+], ids=["124", "125", "137", "early-success", "early-failure", "zero", "json", "newline", "nul", "fifo", "directory", "forged"])
 def test_shell_early_timeout_like_exit_preserves_status_and_stderr(tmp_path, transport, code, marker):
     control = tmp_path / ("control" if transport == "docker" else "call")
     command = f"printf 'timeout: sending signal TERM' >&2; exit {code}"
     path = shlex.quote(str(control / "command.exit"))
-    if marker in ("fifo", "directory"):
+    if marker == "timeout":
+        command = f"touch {shlex.quote(str(control / 'execute.timeout'))}; " + command
+    elif marker in ("fifo", "directory"):
         create = "mkfifo" if marker == "fifo" else "mkdir"
         command = f"{create} {path} || exit 1; " + command
     elif marker is not None:
@@ -336,7 +338,7 @@ def test_shell_early_timeout_like_exit_preserves_status_and_stderr(tmp_path, tra
     result = json.loads(receipt.read_text())
     assert result["reason"] == "exited" and result["returncode"] == code
     if transport == "docker":
-        assert result["state"] == "failed"
+        assert result["state"] == ("succeeded" if code == 0 else "failed")
     assert result["cleanup_confirmed"] is True
     assert (control / "stderr.raw").read_bytes() == b"startuptimeout: sending signal TERM"
 
@@ -347,7 +349,8 @@ def test_shell_vm_reboot_preserves_receipts_and_ignores_reused_pid(tmp_path, ope
     control = tmp_path / "control"
     control.mkdir()
     script = control / "runner.sh"
-    script.write_text(runner.SHELL_RUNNER.replace("/proc/sys/kernel/random/boot_id", '"$control/boot_id"'))
+    script.write_text(runner.SHELL_RUNNER.replace("/proc/sys/kernel/random/boot_id", '"$control/boot_id"')
+        .replace("/proc/$pid/stat", "$control/$pid.stat"))
     (control / "request.sh").write_text(
         "call_id=vm-call\ncontainer_id=" + "a" * 64 + "\ndeadline_epoch=50\ndeadline_seconds=50\n"
         "execution_boot_id=original\nexecution_deadline_seconds=40\n")
@@ -374,8 +377,144 @@ def test_shell_vm_reboot_preserves_receipts_and_ignores_reused_pid(tmp_path, ope
         assert not cancel.exists()
         receipt.unlink()
     boot.write_text("original\n")
+    assert observe()["state"] == "unknown"  # PID alone is not a process identity.
+    pid = os.getpid()
+    (control / "supervisor.pid").write_text(f"{pid} 42 original\n")
+    for state, ticks in (("Z", 42), ("S", 43), ("S", 42)):
+        (control / f"{pid}.stat").write_text(f"{pid} (bash) {state} " + "0 " * 18 + f"{ticks}\n")
+        if state == "Z" or ticks != 42:
+            assert observe()["state"] == "unknown"
     assert observe()["state"] == ("running" if operation == "status" else "cancelling")
     assert cancel.exists() is (operation == "cancel")
+
+
+@pytest.mark.process_e2e
+def test_shell_read_rejects_truncated_relative_name(tmp_path):
+    control = tmp_path / "control"
+    control.mkdir()
+    (control / "request.sh").write_text("deadline_seconds=1\n")
+    script = control / "runner.sh"
+    script.write_text(runner.SHELL_RUNNER)
+    (tmp_path / "prefix").write_text("different file")
+    result = subprocess.run(["/bin/bash", str(script), "read-file", str(tmp_path), "prefix\nsecond"],
+        capture_output=True, timeout=3)
+    assert result.returncode == 5 and not result.stdout
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux Bash and GNU timeout")
+@pytest.mark.parametrize("transport", ["docker", "harbor"])
+@pytest.mark.parametrize("gate", ["cancelled", "timeout", "setup_error"])
+def test_shell_prelaunch_stop_publishes_without_dispatch(tmp_path, transport, gate):
+    control = tmp_path / "control"
+    marker = tmp_path / "unexpected"
+    command = "touch " + shlex.quote(str(marker))
+    deadline = int(time.time()) + 30
+    if transport == "docker":
+        control.mkdir()
+        (tmp_path / "work").mkdir()
+        script = control / "runner.sh"
+        script.write_text(runner.SHELL_RUNNER)
+        (control / "request.sh").write_text(
+            f"call_id=prelaunch\ncontainer_id={'a' * 64}\ndeadline_epoch={deadline}\n"
+            f"deadline_seconds={deadline}\nscience_argv=(/bin/bash -c {shlex.quote(command)})\n"
+            'date() { if [[ -e "$control/expired" ]]; then echo "$deadline_seconds"; else command date "$@"; fi; }\n')
+        receipt = control / "terminal.json"
+        args = [str(script), "supervise", str(tmp_path)]
+        event = "touch " + shlex.quote(str(control / ("cancel" if gate == "cancelled" else "expired")))
+    else:
+        script = Path(__file__).resolve().parents[2] / "plugins/harbor_execution/harbor_execution/shell_command.sh"
+        receipt = tmp_path / "call.json"
+        args = [str(script), command, ".05" if gate == "timeout" else "10", str(deadline), str(receipt), "a" * 32]
+        event = 'kill -TERM "$PPID"' if gate == "cancelled" else "sleep .1"
+    os.mkfifo(str(receipt) + ".part")
+    wrapper = tmp_path / "mkfifo"
+    if gate == "setup_error":
+        wrapper.write_text("#!/bin/bash\nexit 1\n")
+    else:
+        wrapper.write_text("#!/bin/bash\n" + shlex.quote(shutil.which("mkfifo")) + ' "$@"\n' + event + "\n")
+    wrapper.chmod(0o755)
+    result = subprocess.run(["/bin/bash", "-p", *args], capture_output=True, timeout=5,
+        env=dict(os.environ, PATH=str(tmp_path) + os.pathsep + os.environ["PATH"]))
+    assert result.returncode == (2 if gate == "setup_error" and transport == "harbor" else 0)
+    terminal = json.loads(receipt.read_text())
+    assert terminal["cleanup_confirmed"] is True and not marker.exists()
+    if gate == "setup_error":
+        assert terminal["reason"] == ("runner_error" if transport == "docker" else "supervisor_error")
+    else:
+        assert terminal["reason"] == gate
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux shell supervisor and GNU timeout")
+@pytest.mark.parametrize("streams,code", [(("stdout",), 0), (("stderr",), 0), (("stdout", "stderr"), 7)])
+def test_shell_log_write_failure_preserves_command_status(tmp_path, streams, code):
+    control = tmp_path / "control"
+    control.mkdir()
+    (tmp_path / "work").mkdir()
+    script = control / "runner.sh"
+    script.write_text(runner.SHELL_RUNNER)
+    # A single pipe write fits in PIPE_BUF while exceeding the file limit
+    # imposed on cat. The supervisor's small receipt can still be published.
+    command = "".join(f"printf '%2048s' x >&{fd}; " for fd, name in enumerate(("stdout", "stderr"), 1)
+                      if name in streams) + f"exit {code}"
+    deadline = int(time.time()) + 15
+    (control / "request.sh").write_text(
+        f"call_id=log-failure\ncontainer_id={'a' * 64}\ndeadline_epoch={deadline}\n"
+        f"deadline_seconds={deadline}\nscience_argv=(/bin/bash -c {shlex.quote(command)})\n")
+    subprocess.run(["/bin/bash", "-p", "-c", 'ulimit -f 1 && exec /bin/bash -p "$@"',
+                    "_", str(script), "supervise", str(tmp_path)], check=True, capture_output=True, timeout=8)
+    terminal = runner.read_json(control / "terminal.json")
+    assert terminal["state"] == "failed" and terminal["reason"] == "runner_error"
+    assert terminal["returncode"] == code and terminal["cleanup_confirmed"] is True
+    assert terminal["log_truncated"] is True
+    assert set(terminal["log_errors"]) == set(streams)
+    assert all(status > 0 for status in terminal["log_errors"].values())
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux shell supervisor identity")
+@pytest.mark.parametrize("blocked", ["supervisor.pid", "stdout.raw", "stderr.raw"])
+def test_shell_setup_failure_never_claims_preexisting_logs(tmp_path, blocked):
+    control = tmp_path / "control"
+    control.mkdir()
+    (tmp_path / "work").mkdir()
+    (control / blocked).mkdir()
+    script = control / "runner.sh"
+    script.write_text(runner.SHELL_RUNNER)
+    deadline = int(time.time()) + 10
+    (control / "request.sh").write_text(
+        f"call_id=setup\ncontainer_id={'a' * 64}\ndeadline_epoch={deadline}\n"
+        f"deadline_seconds={deadline}\nscience_argv=(touch unexpected)\n")
+    subprocess.run(["/bin/bash", "-p", str(script), "supervise", str(tmp_path)], check=True, timeout=5)
+    terminal = runner.read_json(control / "terminal.json")
+    assert terminal["reason"] == "runner_error" and terminal["science_started"] is False
+    assert terminal["cleanup_confirmed"] is True and terminal["returncode"] is None
+    assert (control / blocked).is_dir() and not (tmp_path / "work/unexpected").exists()
+
+
+@pytest.mark.parametrize("event", ["cancelled", "timeout"])
+def test_docker_bootstrap_checks_gate_after_projection(tmp_path, monkeypatch, event):
+    root = _call(tmp_path, "raise AssertionError('must not execute')")
+    control = root / "control"
+    request = runner.read_json(control / "request.json")
+    request["workspace_projection"] = {}
+    runner.atomic_json(control / "request.json", request)
+    runner.atomic_json(control / "execute.json", dict(call_id=request["call_id"]))
+    now = [0]
+    def project(*_):
+        if event == "cancelled":
+            (control / "cancel.json").touch()
+        else:
+            now[0] = 1
+    monkeypatch.setattr(runner, "project_workspace", project)
+    monkeypatch.setattr(runner, "_execution_clock", lambda *_: (lambda: now[0], 1))
+    monkeypatch.setattr(os, "execv", lambda *_: pytest.fail("unexpected dispatch"))
+    monkeypatch.chdir(tmp_path)
+    read, write = os.pipe()
+    with os.fdopen(read, "rb") as source, os.fdopen(write, "wb") as destination:
+        assert runner._execute(root, destination.fileno()) == (125 if event == "cancelled" else 124)
+        assert source.read(1) == (b"C" if event == "cancelled" else b"T")
 
 
 @pytest.mark.process_e2e
@@ -432,8 +571,43 @@ def test_subreaper_refusal_retains_empty_streams_before_spawn(tmp_path, monkeypa
         assert (root / "control" / name).read_bytes() == b""
 
 
+@pytest.fixture
+def finished_child(monkeypatch):
+    def closed_pipe():
+        read, write = os.pipe()
+        os.close(write)
+        return os.fdopen(read, "rb")
+
+    child = SimpleNamespace(pid=123, stdout=closed_pipe(), stderr=closed_pipe())
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda *args, **kwargs: child)
+    monkeypatch.setattr(runner, "process_identity", lambda pid: dict(pid=pid))
+    monkeypatch.setattr(runner, "_subreaper", lambda: None)
+    monkeypatch.setattr(runner, "_reap_adopted", lambda: True)
+    monkeypatch.setattr(runner, "_owned_descendants", lambda: [])
+    return child
+
+
+@pytest.mark.parametrize("code", [0, 7])
+def test_supervisor_log_fsync_error_preserves_exit_and_cleanup(tmp_path, monkeypatch, finished_child, code):
+    root = _call(tmp_path, "raise AssertionError('must not execute')\n")
+    finished_child.poll = lambda: code
+    stdout = root / "control/stdout.raw"
+    fsync = os.fsync
+    def fail_log(fd):
+        if stdout.exists() and os.path.samestat(os.fstat(fd), stdout.stat()):
+            raise OSError(errno.EIO, "log sync failed")
+        fsync(fd)
+    monkeypatch.setattr(os, "fsync", fail_log)
+    assert runner.supervise(root) == 0
+    terminal = runner.read_json(root / "control/terminal.json")
+    assert terminal["state"] == "failed" and terminal["reason"] == "runner_error"
+    assert terminal["cleanup_confirmed"] is True and terminal["returncode"] == code
+    assert terminal["log_errors"] == {"stdout": errno.EIO}
+    assert "science_started" not in terminal
+
+
 @pytest.mark.parametrize("probe", ["extract", "review", "ordinary"])
-def test_supervisor_classifies_sigsys_only_for_protected_probes(tmp_path, monkeypatch, probe):
+def test_supervisor_classifies_sigsys_only_for_protected_probes(tmp_path, finished_child, probe):
     root = _call(tmp_path, "raise AssertionError('must not execute')\n")
     path = root / "control/request.json"
     request = runner.read_json(path)
@@ -444,18 +618,7 @@ def test_supervisor_classifies_sigsys_only_for_protected_probes(tmp_path, monkey
             reference="candidate", size_bytes=0, sha256="0" * 64))
     runner.atomic_json(path, request)
 
-    def closed_pipe():
-        read, write = os.pipe()
-        os.close(write)
-        return os.fdopen(read, "rb")
-
-    child = SimpleNamespace(pid=123, stdout=closed_pipe(), stderr=closed_pipe(),
-        poll=lambda: -runner.signal.SIGSYS)
-    monkeypatch.setattr(runner.subprocess, "Popen", lambda *args, **kwargs: child)
-    monkeypatch.setattr(runner, "process_identity", lambda pid: dict(pid=pid))
-    monkeypatch.setattr(runner, "_subreaper", lambda: None)
-    monkeypatch.setattr(runner, "_reap_adopted", lambda: True)
-    monkeypatch.setattr(runner, "_owned_descendants", lambda: [])
+    finished_child.poll = lambda: -runner.signal.SIGSYS
     assert runner.supervise(root) == 0
     terminal = runner.read_json(root / "control/terminal.json")
     assert terminal["state"] == "failed" and terminal["cleanup_confirmed"] is True

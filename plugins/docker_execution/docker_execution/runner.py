@@ -48,6 +48,7 @@ review_probe_candidate_sha256=""
 workspace_projection_source=""
 source "$control/request.sh"
 log_truncated=false
+log_errors=""
 
 validate_probe_request() {
   if [[ ${extract_probe-false} == true && ( -n ${review_probe_candidate_sha256-} || -n ${review_probe_candidate_size-} ) ]]; then
@@ -222,13 +223,37 @@ emit() {
     local delta=$(( $(elapsed_centiseconds) - started_elapsed ))
     printf -v elapsed '%d.%02d' "$((delta / 100))" "$((delta % 100))"
   fi
-  printf '{"call_id":"%s","state":"%s","reason":"%s","returncode":%s,"cleanup_confirmed":%s,"started_at":%s,"finished_at":%s,"elapsed_seconds":%s,"deadline_epoch":%s,"native_identity":{"container_id":"%s"},"log_truncated":%s}\n' \
-    "$call_id" "$state" "$reason" "$code" "$cleaned" "$started" "$finished" "$elapsed" "$deadline_epoch" "$container_id" "$log_truncated"
+  local setup=""
+  if [[ ${7-} == setup_failed ]]; then setup=',"science_started":false'; fi
+  if [[ -n "$log_errors" ]]; then setup+=',"log_errors":{'"$log_errors"'}'; fi
+  printf '{"call_id":"%s","state":"%s","reason":"%s","returncode":%s,"cleanup_confirmed":%s,"started_at":%s,"finished_at":%s,"elapsed_seconds":%s,"deadline_epoch":%s,"native_identity":{"container_id":"%s"},"log_truncated":%s%s}\n' \
+    "$call_id" "$state" "$reason" "$code" "$cleaned" "$started" "$finished" "$elapsed" "$deadline_epoch" "$container_id" "$log_truncated" "$setup"
 }
 original_boot() {
   [[ -n ${execution_boot_id-} ]] || return 0
   local native_boot
   read -r native_boot < /proc/sys/kernel/random/boot_id && [[ "$native_boot" == "$execution_boot_id" ]]
+}
+supervisor_identity() {
+  local pid=$1 line boot fields
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  read -r line < "/proc/$pid/stat" || return 1
+  read -ra fields <<< "${line##*) }"
+  [[ ${fields[0]-} != Z && ${fields[19]-} =~ ^[0-9]+$ ]] || return 1
+  read -r boot < /proc/sys/kernel/random/boot_id || return 1
+  printf '%s %s %s\n' "$pid" "${fields[19]}" "$boot"
+}
+publish() {
+  # mkdir supplies exclusive creation on old images without mktemp.
+  local target=$control/$1 stage=$control/.receipt.$$.$RANDOM.$RANDOM
+  shift
+  mkdir -m 700 -- "$stage" || return 1
+  "$@" > "$stage/value" && [[ ! -d "$target" ]] && mv -f -- "$stage/value" "$target" || return 1
+  rm -d -- "$stage" || true
+}
+setup_error() {
+  publish terminal.json emit failed runner_error null true "$started" "$(date +%s)" setup_failed || exit 2
+  exit 0
 }
 report_call() {
   if [[ -f "$control/terminal.json" ]]; then cat "$control/terminal.json"; return; fi
@@ -238,10 +263,11 @@ report_call() {
   if [[ "$operation" != launch ]] && ! original_boot; then
     emit unknown original_research_clock_unavailable null false; return
   fi
-  if [[ "$operation" == cancel ]]; then : > "$control/cancel"; fi
-  if [[ -f "$control/supervisor.pid" ]]; then
-    local pid; read -r pid < "$control/supervisor.pid"
-    if kill -0 "$pid" 2>/dev/null; then
+  if [[ "$operation" == cancel ]]; then publish cancel true || return 2; fi
+  if [[ -f "$control/supervisor.pid" && ! -L "$control/supervisor.pid" ]]; then
+    local identity current
+    if read -r identity < "$control/supervisor.pid" &&
+       current=$(supervisor_identity "${identity%% *}" 2>/dev/null) && [[ "$current" == "$identity" ]]; then
       if [[ -f "$control/cancel" ]]; then emit cancelling cancelled null false
       else emit running running null false; fi
       return
@@ -257,8 +283,9 @@ case "$operation" in
       project_workspace || { printf '%s\n' 'Workspace projection failed.' >&2; exit 1; }
     fi
     refresh_remaining
-    if (( remaining <= 0 )); then : > "$control/execute.timeout"; exit 124; fi
-    exec "${science_argv[@]}" ;;
+    if [[ -f "$control/cancel" ]]; then printf 'cancelled\n' >&8; exit 125; fi
+    if (( remaining <= 0 )); then printf 'timeout\n' >&8; exit 125; fi
+    exec "${science_argv[@]}" 8>&- ;;
   status|cancel) report_call ;;
   launch)
     validate_probe_request || exit 5
@@ -278,20 +305,20 @@ case "$operation" in
   supervise)
     validate_probe_request || exit 5
     if ! original_boot; then
-      emit unknown original_research_clock_unavailable null false > "$control/unresolved.json.part"
-      mv "$control/unresolved.json.part" "$control/unresolved.json"; exit 0
+      publish unresolved.json emit unknown original_research_clock_unavailable null false || exit 2
+      exit 0
     fi
-    printf '%s\n' "$$" > "$control/supervisor.pid.part"
-    mv "$control/supervisor.pid.part" "$control/supervisor.pid"
     started=$(date +%s)
     started_elapsed=$(elapsed_centiseconds)
+    publish supervisor.pid supervisor_identity "$$" || setup_error
     reason=exited
     code=null
     clean=true
     acquire_execution_slot; slot_result=$?
     refresh_remaining
-    : > "$control/stdout.raw"
-    : > "$control/stderr.raw"
+    for path in "$control/stdout.raw" "$control/stderr.raw"; do
+      [[ ! -e "$path" && ! -L "$path" ]] && : > "$path" || setup_error
+    done
     if ((slot_result == 3)); then
       reason=serialization_unavailable
     elif ((slot_result == 1)) || { ((slot_result == 0)) && [[ -f "$control/cancel" ]]; }; then
@@ -309,34 +336,41 @@ case "$operation" in
       elif ((remaining <= 0)); then reason=timeout; code=124; fi
     fi
     if [[ "$reason" == exited && "$clean" == true ]]; then
-      cd "$root/work" || exit 2
+      cd "$root/work" || setup_error
       # Give the supervisor and wrapper separate offsets on one unlinked
       # file. The command cannot replace the exit record with a path or FIFO.
-      exec 8> "$control/command.exit" 7< "$control/command.exit" || exit 2
-      rm -- "$control/command.exit" || exit 2
-      mkfifo "$control/stdout.pipe" "$control/stderr.pipe" || exit 2
+      [[ ! -e "$control/command.exit" && ! -L "$control/command.exit" ]] || setup_error
+      exec 8> "$control/command.exit" 7< "$control/command.exit" || setup_error
+      rm -- "$control/command.exit" || setup_error
+      mkfifo "$control/stdout.pipe" "$control/stderr.pipe" || setup_error
       # Close the slot before opening a FIFO, which can block before cat execs.
       # Only the finite scientific group may retain it after supervisor loss.
       cat 9>&- < "$control/stdout.pipe" > "$control/stdout.raw" & out_reader=$!
       cat 9>&- < "$control/stderr.pipe" > "$control/stderr.raw" & err_reader=$!
       # GNU timeout retains the finite deadline even if this supervisor dies.
       # setsid gives this original command its own process group.
-      printf -v remaining_seconds '%d.%02d' "$((remaining / 100))" "$((remaining % 100))"
-      command_argv=("${science_argv[@]}")
-      if [[ -n ${workspace_projection_source-} || -n ${3-} ]]; then
-        command_argv=(/bin/bash -p "$control/runner.sh" execute "$root" "$clock_deadline")
+      refresh_remaining
+      if [[ -f "$control/cancel" ]] || (( remaining <= 0 )); then
+        kill -KILL "$out_reader" "$err_reader" 2>/dev/null || true
+        wait "$out_reader" "$err_reader" 2>/dev/null || true
+        rm -f "$control/stdout.pipe" "$control/stderr.pipe"
+        if [[ -f "$control/cancel" ]]; then reason=cancelled
+        else reason=timeout; code=124; fi
       fi
+    fi
+    if [[ "$reason" == exited && "$clean" == true ]]; then
+      printf -v remaining_seconds '%d.%02d' "$((remaining / 100))" "$((remaining % 100))"
       # Reserve 124/137 for GNU timeout. The waiting shell stays in the
       # group through TERM so --kill-after still covers a stubborn command.
       setsid timeout --signal=TERM --kill-after=1s "${remaining_seconds}s" /bin/bash -p -c '
         trap : TERM
-        "$@" 7<&- 8>&-; rc=$?
+        "$@" 7<&-; rc=$?
         if ((rc == 124 || rc == 137)); then
           printf "%s\n" "$rc" >&8
           exit 125
         fi
         exit "$rc"
-      ' _ "${command_argv[@]}" \
+      ' _ /bin/bash -p "$control/runner.sh" execute "$root" "$clock_deadline" \
         > "$control/stdout.pipe" 2> "$control/stderr.pipe" & science=$!
       while kill -0 "$science" 2>/dev/null; do
         if [[ -f "$control/cancel" ]]; then
@@ -360,9 +394,12 @@ case "$operation" in
       if [[ "$clean" == true ]]; then wait "$science"; code=$?; fi
       if [[ "$reason" == exited ]]; then
         if [[ "$code" == 124 || "$code" == 137 ]]; then reason=timeout
-        elif [[ -f "$control/execute.timeout" ]]; then reason=timeout; code=124
         elif [[ "$code" == 125 ]] && IFS= read -r native_code <&7; then
-          case "$native_code" in 124|137) code=$native_code ;; esac
+          case "$native_code" in
+            124|137) code=$native_code ;;
+            timeout) reason=timeout; code=124 ;;
+            cancelled) reason=cancelled; code=null ;;
+          esac
         fi
       fi
       until=$(( $(elapsed_now) + 3 ))
@@ -372,7 +409,16 @@ case "$operation" in
       done
       if kill -0 -- "-$science" 2>/dev/null; then clean=false; fi
       if [[ "$clean" == true ]]; then
-        wait "$out_reader"; wait "$err_reader"
+        # Both writers must finish successfully before the command can count
+        # as a success. Keep their statuses separate from the command's code.
+        wait "$out_reader"; out_status=$?
+        wait "$err_reader"; err_status=$?
+        if (( out_status != 0 )); then log_errors='"stdout":'"$out_status"; fi
+        if (( err_status != 0 )); then log_errors+=${log_errors:+,}'"stderr":'"$err_status"; fi
+        if [[ -n "$log_errors" ]]; then
+          log_truncated=true
+          if [[ "$reason" == exited ]]; then reason=runner_error; fi
+        fi
       else
         kill -KILL "$out_reader" "$err_reader" 2>/dev/null || true
       fi
@@ -385,15 +431,14 @@ case "$operation" in
     if [[ "$clean" != true ]]; then
       state=unknown; reason=cleanup_unconfirmed; code=null; record=unresolved.json
     fi
-    emit "$state" "$reason" "$code" "$clean" "$started" "$(date +%s)" > "$control/$record.part"
-    mv "$control/$record.part" "$control/$record"
+    publish "$record" emit "$state" "$reason" "$code" "$clean" "$started" "$(date +%s)" || exit 2
     # The managed command also inherits this descriptor, retaining the lock
     # if its supervisor disappears before the command has exited.
     exec 9>&-
     ;;
   read-file)
     relative=$3
-    [[ "$relative" != /* && "$relative" != *\\* ]] || exit 5
+    [[ "$relative" != /* && "$relative" != *\\* && "$relative" != *[[:cntrl:]]* ]] || exit 5
     IFS=/ read -ra parts <<< "$relative"
     path=$root
     for part in "${parts[@]}"; do
@@ -937,6 +982,9 @@ def _execute(call_root, timeout_fd, vm_cutoff=None):
     # No authored instruction executes before its exact PID/start identity is
     # durable and the supervisor releases this bounded gate.
     while not (control / "execute.json").exists():
+        if (control / "cancel.json").exists():
+            os.write(timeout_fd, b"C")
+            return 125
         if clock() >= deadline or time.monotonic() >= deadline_monotonic:
             os.write(timeout_fd, b"T")
             return 124
@@ -961,6 +1009,9 @@ def _execute(call_root, timeout_fd, vm_cutoff=None):
         project_workspace(Path(call_root) / "work", request["workspace_projection"])
     if "review_probe_candidate" in request or request.get("extract_probe") is True:
         _restrict_review_probe_writes(Path(call_root) / "work")
+    if (control / "cancel.json").exists():
+        os.write(timeout_fd, b"C")
+        return 125
     if clock() >= deadline or time.monotonic() >= deadline_monotonic:
         os.write(timeout_fd, b"T")
         return 124
@@ -1015,10 +1066,11 @@ def supervise(call_root, vm_cutoff=None):
     sizes = {"stdout": 0, "stderr": 0}
     truncated = {"stdout": False, "stderr": False}
     reason, cleanup_confirmed, returncode = "runner_error", False, None
+    log_errors = {}
     subreaper_errno = None
     cleanup_started = None
     execution_lock = None
-    timeout_reader = None
+    timeout_reader = timeout_writer = None
     try:
         # Even a refused subreaper request needs both streams for collection.
         for name in sizes:
@@ -1028,6 +1080,8 @@ def supervise(call_root, vm_cutoff=None):
         atomic_json(control / "identity.json", identity)
         execution_lock, waiting_reason = _acquire_execution_slot(
             call_root, request, clock, deadline, deadline_monotonic)
+        if waiting_reason is None:
+            timeout_reader, timeout_writer = os.pipe()
         if waiting_reason is not None:
             reason, cleanup_confirmed = waiting_reason, True
         elif (control / "cancel.json").exists():
@@ -1036,7 +1090,6 @@ def supervise(call_root, vm_cutoff=None):
             reason, cleanup_confirmed = "timeout", True
         else:
             arguments = [] if vm_cutoff is None else ["--vm-cutoff", str(deadline)]
-            timeout_reader, timeout_writer = os.pipe()
             try:
                 child = subprocess.Popen([sys.executable, "-B", str(Path(__file__).absolute()),
                                           "_execute", "--call-root", str(call_root),
@@ -1046,14 +1099,20 @@ def supervise(call_root, vm_cutoff=None):
                                          pass_fds=(execution_lock, timeout_writer))
             finally:
                 os.close(timeout_writer)
+                timeout_writer = None
             identity["science"] = process_identity(child.pid)
             atomic_json(control / "identity.json", identity)
-            atomic_json(control / "execute.json", dict(call_id=request["call_id"]))
+            if (control / "cancel.json").exists():
+                reason = "cancelled"
+            elif clock() >= deadline or time.monotonic() >= deadline_monotonic:
+                reason = "timeout"
+            else:
+                atomic_json(control / "execute.json", dict(call_id=request["call_id"]))
+                reason = "exited"
             for name in sizes:
                 stream = getattr(child, name)
                 os.set_blocking(stream.fileno(), False)
                 selector.register(stream, selectors.EVENT_READ, name)
-            reason = "exited"
             while True:
                 returncode = child.poll()
                 if returncode is None and (control / "cancel.json").exists() and reason == "exited":
@@ -1084,8 +1143,12 @@ def supervise(call_root, vm_cutoff=None):
                     sizes[name] += len(raw)
                 if cleanup_confirmed and not selector.get_map():
                     break
-            if reason == "exited" and returncode == 124 and os.read(timeout_reader, 1) == b"T":
-                reason = "timeout"
+            if reason == "exited" and returncode in (124, 125):
+                marker = os.read(timeout_reader, 1)
+                if marker == b"T":
+                    reason = "timeout"
+                elif marker == b"C":
+                    reason = "cancelled"
     except _SubreaperUnavailable as error:
         # No scientific child has been spawned.
         subreaper_errno = error.errno
@@ -1112,14 +1175,24 @@ def supervise(call_root, vm_cutoff=None):
         selector.close()
         if timeout_reader is not None:
             os.close(timeout_reader)
+        if timeout_writer is not None:
+            os.close(timeout_writer)
         for name in ("stdout", "stderr"):
             stream = getattr(child, name, None)
             if stream is not None:
                 stream.close()
-        for stream in logs.values():
-            stream.flush()
-            os.fsync(stream.fileno())
-            stream.close()
+        for name, stream in logs.items():
+            try:
+                stream.flush()
+                os.fsync(stream.fileno())
+            except OSError as error:
+                log_errors[name] = error.errno
+            try:
+                stream.close()
+            except OSError as error:
+                log_errors.setdefault(name, error.errno)
+    if log_errors:
+        reason = "runner_error"
     if (reason == "exited" and returncode == -signal.SIGSYS
             and ("review_probe_candidate" in request or request.get("extract_probe") is True)):
         reason = "probe_sigsys"
@@ -1134,6 +1207,10 @@ def supervise(call_root, vm_cutoff=None):
                     native_identity=identity, log_bytes=sizes, log_truncated=truncated)
     if subreaper_errno is not None:
         terminal["subreaper_errno"] = subreaper_errno
+    if log_errors:
+        terminal["log_errors"] = log_errors
+    if reason == "runner_error" and child is None:
+        terminal["science_started"] = False
     try:
         atomic_json(control / ("terminal.json" if cleanup_confirmed else "unresolved.json"), terminal)
     finally:

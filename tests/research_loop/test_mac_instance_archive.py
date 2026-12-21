@@ -116,3 +116,15 @@ def test_inventory_requires_completed_input_publication(workspace, state):
     with pytest.raises(archive.files.ArchiveError, match='Invalid workspace input registration'):
         list(archive._inventory(root, head=head))
     assert (work / 'inputs/code').is_symlink()
+
+
+def test_private_source_uses_volume_alias_key(tmp_path):
+    import json
+    root = tmp_path.resolve()
+    (root / 'jobs').mkdir()
+    (root / 'jobs/Sample').touch()
+    (root / 'execution-authority').mkdir()
+    (root / 'execution-authority/host-key-source.json').write_text(
+        json.dumps(dict(source=dict(path=str(root / 'jobs/sample')))))
+    record = next(row for row in archive._inventory(root, head=None) if row['path'] == 'jobs/Sample')
+    assert record['reason'] == 'declared_private_credential'

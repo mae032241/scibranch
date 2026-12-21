@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import traceback
+import unicodedata
 
 
 PREFLIGHT_FAILED = 'delivery_local_preflight_failed'
@@ -34,7 +35,17 @@ def directory_target(target, *, root=None, originals=()):
         originals = (*originals, *roots)
     # The isolated leaf runs without package imports. Compare the actual
     # directory identity across APFS case, Unicode and Data volume aliases.
-    overlap = any(path.is_relative_to(directory) for path in originals)
+    overlap = (any(path.is_relative_to(directory) for path in originals)
+               or any(directory.is_relative_to(path) for path in roots))
+    if roots and not overlap and observation['is_directory']:
+        for path in roots:
+            try:
+                control = path.stat()
+            except FileNotFoundError:
+                continue
+            if any(os.path.samestat(control, parent.stat()) for parent in directory.parents):
+                overlap = True
+                break
     if sys.platform == 'darwin' and originals and not overlap and observation['is_directory']:
         target_stat = directory.stat()
         # A firmlink can hide the Data mount itself from the lexical
@@ -127,12 +138,28 @@ def _input(name, paths):
     return paths[name] if paths is not None else Path('/inputs') / name
 
 
+def _check_object_names(names):
+    # Compare prefixes too. An aliased parent would leave an unconfirmable
+    # directory even when its two children have distinct names.
+    components = {}
+    for name in names:
+        path = Path(name)
+        for component in (path, *path.parents):
+            key = unicodedata.normalize('NFD', str(component)).casefold()
+            if components.setdefault(key, component) != component:
+                raise ValueError('Delivery object names overlap on macOS')
+            if component != path and component.as_posix() in names:
+                raise ValueError('Delivery file also names a directory')
+
+
 def _manifest(request, paths=None):
     if (not re.fullmatch('[0-9a-f]{64}', request['operation_id'])
             or request['context'].get('kind') != 'managed_local_result'):
         raise ValueError('Exact managed local delivery required')
     objects = {name: digest for name, digest in request['object_refs'].items()
         if name == 'artifact' or name.startswith(('inputs/', 'outputs/'))}
+    if sys.platform == 'darwin':
+        _check_object_names(objects)
     if objects.get('artifact') != request['artifact_ref']:raise ValueError('Declared artifact identity changed')
     for name, digest in objects.items():
         if (Path(name).is_absolute() or '..' in Path(name).parts or '\\' in name
@@ -186,6 +213,23 @@ def leaf(request, *, paths=None, target=None):
     try:
         original = destination / 'manifest.json'
         if original.resolve()!=original:raise ValueError('Exact bounded delivery manifest required')
+        # Case-insensitive volumes can also be mounted inside Linux guests.
+        with os.scandir(target) as entries:
+            if not any(item.name == request['operation_id'] for item in entries):
+                destination.lstat()
+                raise ValueError('Delivered operation spelling changed')
+        children = {}
+        for name in ('manifest.json', *manifest['objects']):
+            parent = destination
+            for part in Path(name).parts:
+                if parent not in children:
+                    if parent.is_symlink():
+                        raise ValueError('Delivered directory is a symbolic link')
+                    children[parent] = set(os.listdir(parent))
+                if part not in children[parent]:
+                    (parent / part).lstat()  # Preserve the actual failure for missing entries.
+                    raise ValueError('Delivered path spelling differs from the original')
+                parent = parent / part
         actual = json.loads(original.read_text())
         if actual != manifest:
             diagnostic = 'Delivered manifest differs from the exact original operation manifest'

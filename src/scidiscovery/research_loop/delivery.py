@@ -15,6 +15,7 @@ import selectors
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import traceback
@@ -123,8 +124,11 @@ def policy(value, *, root=None):
             raise ValueError('Provider inputs require label and exact original')
         label = item['label']
         _label(label)
-        if label in labels:raise ValueError('Duplicate provider input label')
-        labels.add(label)
+        key = _label_key(label)
+        if key == 'scid-current-protocol':
+            raise ValueError('Reserved current protocol input label')
+        if key in labels:raise ValueError('Duplicate provider input label')
+        labels.add(key)
         invoked = Path(item['path']).absolute()
         path = _file(invoked.resolve())
         proof=dict(label=label,path=str(path),invoked_path=str(invoked))
@@ -148,8 +152,27 @@ def public_configuration(value):
         effect_scope=adapter.get('effect_scope', 'unknown') if adapter is not None else 'No delivery adapter is configured.')
 
 
+def _label_key(label):
+    if sys.platform == 'darwin':
+        from .mac_paths import folded
+        return str(folded(label))
+    return label
+
+
+def _reserve_inputs(stage, labels):
+    for label in labels:
+        _label(label)
+        destination = stage / 'inputs' / label
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.touch(exist_ok=False)
+        except (FileExistsError, NotADirectoryError) as error:
+            raise ValueError('Delivery inputs overlap on this volume') from error
+
+
 def _label(label):
-    if (not isinstance(label,str) or not label
+    if (not isinstance(label,str) or not label or label == '.' or '\x00' in label
+            or _label_key(label) == 'harness'
             or Path(label).is_absolute() or '..' in Path(label).parts
             or '\\' in label or Path(label).as_posix() != label):
         raise ValueError('Canonical bounded provider object label required')
@@ -162,7 +185,7 @@ def _settings(root, job=None):
 def _local_directory(spec, *, root=None):
     """Observe only the built-in directory adapter's explicit local target."""
     from . import generic_delivery
-    if Path(spec['adapter']) == Path(generic_delivery.__file__).resolve():
+    if Path(spec['adapter']).samefile(generic_delivery.__file__):
         return generic_delivery.directory_target(spec['target'], root=root)
     return None
 
@@ -539,11 +562,10 @@ def freeze_sources(root, source_nodes, *, candidate_id=None, job=None):
         for proof in spec['inputs']:
             if proof['label']=='runtime-python':continue
             frozen = freeze(proof['path'], proof=proof)
+            if proof['label'] in resolve_objects:
+                raise ValueError('Provider input collides with candidate original')
             resolve_objects[proof['label']]=frozen
-        for label in resolve_objects:
-            destination=stage/'inputs'/label
-            destination.parent.mkdir(parents=True,exist_ok=True)
-            destination.touch(exist_ok=False)
+        _reserve_inputs(stage, resolve_objects)
         groups={}
         for candidate in candidates:
             owner=candidate_owners[candidate['candidate_id']]
@@ -1256,10 +1278,7 @@ def _staged(root, spec, source, operation_id, stage, *, job=None, context=None):
         name=('inputs/'+code['code_version']['entry'] if source['context'].get('kind')=='managed_local_result' else 'source.py')
         if name in objects:raise ValueError('Selected code collides with another original')
         objects[name]={key:code['source'][key] for key in ('path','size_bytes')}
-    for name in objects:
-        destination=stage/'inputs'/name
-        destination.parent.mkdir(parents=True,exist_ok=True)
-        destination.touch(exist_ok=False)
+    _reserve_inputs(stage, objects)
     candidate=source['candidate_id']
     if 'original_candidate_id' in source:
         from . import candidate_refs

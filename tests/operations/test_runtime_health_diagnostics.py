@@ -210,3 +210,28 @@ else:
     assert command != descendant
     assert_reaped(command)
     assert_stopped(descendant)
+
+
+def test_collection_stop_before_spawn(monkeypatch):
+    from scidiscovery.plugin_runtime import collection
+    monkeypatch.setattr(collection.subprocess, 'Popen', lambda *a, **kw: pytest.fail('unexpected launch'))
+    context = collection.CollectionContext.for_seconds(5, stopped=lambda: True)
+    with pytest.raises(InterruptedError):
+        collection.run_bounded(['unused'], input=b'', timeout=1, context=context)
+    with pytest.raises(collection.subprocess.TimeoutExpired):
+        collection.run_bounded(['unused'], input=b'', timeout=0)
+
+
+@pytest.mark.parametrize('kind', ['symlink', 'fifo'])
+def test_socket_lock_refuses_unowned_entry(tmp_path, kind):
+    import os
+    from scidiscovery.plugin_runtime import transport
+    lock = tmp_path / 'socket.lock'
+    if kind == 'symlink':
+        lock.symlink_to(tmp_path / 'foreign')
+    else:
+        os.mkfifo(lock)
+    with pytest.raises((ValueError, OSError)):
+        with transport._exclusive_socket_lock(tmp_path / 'socket'):
+            pytest.fail('unexpected lock')
+    assert not (tmp_path / 'foreign').exists()

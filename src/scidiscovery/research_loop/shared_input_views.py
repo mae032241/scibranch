@@ -253,6 +253,11 @@ def workspace_arguments(root, work, *, target_work=None, readonly=False):
     return [mode, str(work), str(target), mode, str(work / 'work'), str(target / 'work')]
 
 
+def task_project(job):
+    """A neutral review retains the frozen project policy without a project view."""
+    return None if job.get('formal_review') else job.get('project')
+
+
 def project_targets(project, *, writable):
     """Exact namespace grants; the base itself is never a writable root."""
     if project is None:return []
@@ -305,7 +310,7 @@ def load_execution_original_facts(root,job,work,*,native,base_facts=None):
         if path.exists() or path.is_symlink():paths.append(c.regular(_exact(path)))
     holder,_=_private_git_arguments(root)
     paths.append(holder);holders.append(holder)
-    project=job.get('project')
+    project=task_project(job)
     if project is not None:
         if base_facts['project']!=project:raise _unsupported('project originals belong to another base')
         base=_exact(project['base_root']);repository=_exact(base/'.git')
@@ -487,8 +492,8 @@ def _host_aliases(root, work, inventory, job, record, binding):
     for current in dict.fromkeys((origin,record or origin)):
         for name in ('science-result.schema.json','science-output.json','author-science-context'):
             existing(current/name)
-    for number in ('001','002'):
-        existing(root/'host-recovery/author-context'/f'{step:03d}'/number/'author-science-context')
+    # The whole per-step context belongs to control, including later attempts.
+    existing(root/'host-recovery/author-context'/f'{step:03d}')
     if job.get('role')=='W':
         record_directory=root/'host-runtime/experiment-control'/f'{step:03d}'/'records'
         private=root/'host-runtime/experiment-control'/f'{step:03d}'
@@ -759,7 +764,8 @@ def _input_rows(job):
     # A projected parent's raw original is selected alongside conclusion.json,
     # even though its descriptor is carried in the history list.
     current.update(row['path'] for row in history.values()
-                   if row.get('kind') == 'scientific_original' and row['path'].startswith('inputs/parents/'))
+                   if row.get('kind') == 'stopped_experiment_original' or
+                   row.get('kind') == 'scientific_original' and row['path'].startswith('inputs/parents/'))
     # The previous assessment is stored alongside history navigation, but
     # the handoff selects its exact original, including across a fork.
     previous = job.get('assessment_handoff', {}).get('previous_a')
@@ -771,7 +777,7 @@ def _input_rows(job):
 
 def load_source_facts(root, job, work, *, target_work=None, native=None, input_policy=None,
                       policy=None, include_review=True, include_wake=True,
-                      author_facts=_UNLOADED_AUTHOR, material_sources=None, context=None):
+                      author_facts=_UNLOADED_AUTHOR, material_sources=None, context=None, review_binding=None):
     """One producer owns this operation's native, wake and author originals."""
     root, work = Path(root), Path(work)
     target = Path(target_work) if target_work is not None else work
@@ -787,8 +793,8 @@ def load_source_facts(root, job, work, *, target_work=None, native=None, input_p
     from . import originals
     projections = set()
     parent_originals = {}
-    darwin_parents = sys.platform == 'darwin' and job.get('direct_refs')
-    if darwin_parents:
+    raw_parents = set()
+    if job.get('direct_refs'):
         from . import accepted_budget, contracts as c, mac_input_view
         if input_policy is None:
             base = c.settings(root)
@@ -796,15 +802,16 @@ def load_source_facts(root, job, work, *, target_work=None, native=None, input_p
             input_policy = dict(base=base, head=head,
                 policy=c.settings_for_job(root, job, base=base, head=head) if policy is None else policy)
     native = _load_native_facts(root, job, native=native, input_policy=input_policy)
-    if darwin_parents:
+    if job.get('direct_refs'):
         task = originals.node_from_head(root, job['step'], head=input_policy['head'])
         for row in job['direct_refs']:
             name = originals.relative(row['path'])
             step = int(Path(name).parts[2])
             source, original = originals.load_parent_display(task, job, row, producer=producers.get(step), context=context)
-            if native['intent'].get('author_context_version') != 1:
+            if sys.platform == 'darwin' and native['intent'].get('author_context_version') != 1:
                 mac_input_view.verify_material(root, work, work / name, source, preparing=True)
             material_paths[name] = source
+            raw_parents.add(source if original is None else original[0])
             if original is not None:
                 projections.add(work / name)
                 parent_originals[str(Path(name).with_name('scientific-original.json'))] = original
@@ -841,10 +848,13 @@ def load_source_facts(root, job, work, *, target_work=None, native=None, input_p
         raise _unsupported('author facts have no selected context')
     facts = dict(root=root, job=job, work=work, target=target, native=native, projected_parents=projections,
         author=author, wake=_load_wake_facts(root, job, native) if include_wake else [], review_code=[],
-        material_paths=material_paths, material_identities=material_identities,
+        parent_original_paths=raw_parents, material_paths=material_paths, material_identities=material_identities,
         material_seals={step:row['seal']['materials'] for step,row in producers.items() if 'seal' in row},
         policy=policy if policy is not None else
             (native['input_policy']['policy'] if native['input_policy'] is not None else None))
+    if job.get('engineering_repair'):
+        from . import engineering
+        facts['repair_inputs'] = engineering.verified_inputs(root, job, work, context=context)
     code_producers = {group['list_ref']['step']:producers[group['list_ref']['step']]
         for group in job.get('material_refs', [])}
     bundle = (parent_code_bundle(root, job, producers=code_producers, context=context)
@@ -860,11 +870,13 @@ def load_source_facts(root, job, work, *, target_work=None, native=None, input_p
             head_commit=latest['commit'], entries=[(row['step'], row['call_id'], row['code_version'])
                 for row in bundle['history_commits']])
     if include_review and job.get('formal_review'):
-        from . import formal_review, execution_inputs, qualification as q
-        bound = formal_review.selected_compiler(root, job['formal_review'])
+        from . import formal_review, execution_inputs
+        if review_binding is None:
+            review_binding = formal_review.input_binding(root, job['formal_review'], sources=producers)
+        bound = review_binding.get('compiler')
         if bound is not None and 'code_version' in bound[1]:
             ref, compiler = bound
-            owner = q._read(root, compiler['job'])
+            owner = review_binding['material_sources'][review_binding['request']['subject']['producer_step']]['job']
             call_id = execution_inputs._compiler_call_id(root, owner['step'], ref)
             facts['review_code'].append((owner['step'], call_id, compiler['code_version'],
                 target / 'inputs/review/scientific-implementation.json', True))
@@ -1050,7 +1062,8 @@ def _published_input_mappings(input_mappings, *, root, target, sources, inventor
         if selected_root(parent/'artifacts',authored) and _published_directory(artifacts,inventory):
             replacements[parent/'artifacts']=(artifacts,authored)
         verified={call:members for call,members in calls.items()
-            if selected_root(parent/'experiments'/call/'outputs',members)}
+            if selected_root(parent/'experiments'/call/'outputs',members)
+            and _complete_output_tree(retained/call/'outputs', members.values(), inventory)}
         if not verified:continue
         members={path:src for group in verified.values() for path,src in group.items()}
         if selected_root(parent/'experiments',members) and _published_call_root(retained,verified,inventory):
@@ -1063,6 +1076,37 @@ def _published_input_mappings(input_mappings, *, root, target, sources, inventor
     consumed={path for _, members in replacements.values() for path in members}
     return [(path,src) for path,src in input_mappings if path not in consumed]+[
         (path,src) for path,(src,_) in replacements.items()]
+
+
+def _complete_output_tree(root, files, inventory):
+    # A failed collection can leave extra, unsealed entries. Only enumerate
+    # direct children of directories named by the sealed files.
+    if not _published_directory(root, inventory):
+        return False
+    children = {}
+    for path in files:
+        while path != root:
+            children.setdefault(path.parent, set()).add(path.name)
+            path = path.parent
+    try:
+        for directory in sorted(children, key=lambda path: len(path.parts)):
+            expected = children[directory]
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    inventory.check()
+                    if entry.name not in expected:
+                        return False
+                    if Path(entry.path) in children:
+                        if not entry.is_dir(follow_symlinks=False):
+                            return False
+                    elif not entry.is_file(follow_symlinks=False):
+                        return False
+                    expected.remove(entry.name)
+            if expected:
+                return False
+    except OSError:
+        return False
+    return True
 
 
 def _published_directory(path, inventory):
@@ -1141,6 +1185,9 @@ def input_plan_from_facts(sources, *, code_mounts):
                     raise _unsupported('missing accepted material source')
                 source = item.get('source', work / logical)
             bind(target / logical, source, 'navigation' if historical else 'material')
+    if job.get('engineering_repair'):
+        for path, original in sources['repair_inputs'].items():
+            bind(target / path, original, 'repair')
     if job.get('delivery_sources', {}).get('catalogue'):
         bind(target / 'inputs/delivery-candidates.json',
              c.regular(work / 'inputs/delivery-candidates.json'), 'catalogue')
@@ -1223,11 +1270,16 @@ def _load_mount_facts(root, job, work, *, target_work=None, mounts=(), private=F
     mappings.update(declared)
     protected_sources.extend(entry.source for entry in plan if not entry.historical)
     if private:
-        # A projected parent's original needs both workspace hardlink protection
-        # and the canonical read-only binding it had as a history entry.
-        canonical = {entry.source for entry in plan if entry.historical or (
-            entry.kind == 'material' and entry.destination.name == 'scientific-original.json'
-            and entry.destination.parent.parent == target / 'inputs/parents')}
+        # A current original may also be a history or Author input. Keep
+        # its physical name read-only alongside logical and hardlink aliases.
+        originals = {target / row['path'] for row in job.get('history', {}).get('inputs', ())
+                     if row.get('kind') in {'scientific_original', 'stopped_experiment_original'}}
+        canonical = {entry.source for entry in plan if entry.historical
+                     or entry.destination in originals
+                     or (entry.destination.name == 'scientific-original.json'
+                         and entry.destination.parent.parent in (target/'inputs/parents', target/'inputs/context'))}
+        canonical.update(sources.get('parent_original_paths', ()))
+        protected_sources.extend(sources.get('parent_original_paths', ()))
         for source in sorted(canonical, key=str):
             mappings[str(source)] = source
     # Trusted launchers already verify exact accepted source identities. Their
@@ -1236,7 +1288,7 @@ def _load_mount_facts(root, job, work, *, target_work=None, mounts=(), private=F
         if Path(destination) != target / 'inputs':
             mappings[str(destination)] = Path(source)
             if str(destination) in declared:declared[str(destination)] = Path(source)
-    project_overlap(job.get('project'), [(source, Path(destination)) for destination, source in mappings.items()])
+    project_overlap(task_project(job), [(source, Path(destination)) for destination, source in mappings.items()])
     _dynamic_mountpoints(work, target, declared, context=context)
     inventory = _Inventory(context)
     host_aliases=[]
@@ -1532,7 +1584,12 @@ def load_wrap_facts(root, job, work, *, context=None, selected_code=None,
         if source_facts is None else source_facts)
     project = job.get('project')
     project_mounts, worker_policy = [], None
-    if project is not None:
+    if project is not None and job.get('formal_review'):
+        # The full-host wrapper starts with --bind / /. Omission alone
+        # would leave the physical base writable through its original name.
+        base = _exact(project['base_root'])
+        project_mounts = ['--tmpfs', str(base), '--remount-ro', str(base)]
+    elif project is not None:
         from . import contracts as c, native_execution
         settings = (sources['native']['input_policy']['policy']
             if policy is None and sources['native']['input_policy'] is not None else policy)

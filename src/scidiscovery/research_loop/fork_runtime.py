@@ -200,6 +200,11 @@ def _load_selected_base_facts(root, selected, *, base, policy, head, bind_inputs
     if revision.get('skills') is not None:
         job['skill_binding'] = skill_supply.binding(revision, job)
     job['public_root'] = revision['public_root']
+    if bind_inputs and job.get('project') and not job.get('formal_review'):
+        if sys.platform == 'darwin':
+            job['project_view'] = 'macos_links_v1'
+        else:
+            job.pop('project_view', None)
     if job['goal_text'] != revision['objective']:
         raise ValueError('Fork cannot replace the selected original scientific objective')
     job['fork_source'] = _selected_identity(selected)
@@ -307,6 +312,8 @@ def _selected_science_view(job, *, selected, policy, qualified):
         raise ValueError('Fork task changed its frozen scientific task view version')
     view = copy.deepcopy(selected['science_task'])
     shared_input_views.validate_task_from_facts(original,view)
+    if job.get('project_view') != original.get('project_view'):
+        view['project'] = contracts.project_view(job)
     if ((original.get('formal_review_choices') or {}).get('launcher_supported') is True
             and job['formal_review_choices']['launcher_supported'] is False):
         view.pop('formal_review_capability', None)
@@ -408,6 +415,15 @@ def build_selected_job(root, step):
             continue
         files.copy_original(source,root/relative,dict(entry,kind='file'),context=context)
     job, facts = _load_selected_base_facts(root,selected,base=base,policy=frozen,head=head,bind_inputs=True)
+    c.delivery_catalogue(work, job, publish=True)
+    if job.get('engineering_repair'):
+        from . import engineering, originals
+        for path, proof in engineering.repair_inputs(job):
+            inventory.entry(); inventory.file(proof['size_bytes'])
+            source = originals.resolve_ref(selected['source'], dict(
+                path=f'project/nodes/{step:03d}/{path}', size_bytes=proof['size_bytes']), context=context)
+            c._bind_original(source, work/path, root=root, policy=frozen.get('storage_policy'),
+                             context=context, size_bytes=proof['size_bytes'], source_kind='mutable')
     # Review inputs remain neutral; general advice waits for the next legal task.
     if job.get('formal_review'):
         statements = selected['job'].get('user_guidance', [])
@@ -455,6 +471,12 @@ def _load_selected_job_facts(root, work, job, *, base, policy, head, selected, p
     """Own selected-job reads and validation, then return accepted facts."""
     from . import contracts as c, execution_authority, handoff_state, originals
     expected, facts = _load_selected_base_facts(root,selected,base=base,policy=policy,head=head)
+    # Already accepted child tasks retain their published platform view.
+    if expected.get('project') and not expected.get('formal_review'):
+        if job.get('project_view') == 'macos_links_v1':
+            expected['project_view'] = 'macos_links_v1'
+        elif 'project_view' not in job:
+            expected.pop('project_view', None)
     original_statements = expected.pop('user_guidance', [])
     actual = copy.deepcopy(job)
     statements = actual.pop('user_guidance', [])
@@ -473,27 +495,27 @@ def _load_selected_job_facts(root, work, job, *, base, policy, head, selected, p
                 or c.read(c.regular(user_guidance._path(root, statement['guidance_id']))) != statement):
             raise ValueError('Fork advice differs from its exact applied user original')
     source=selected['source']
+    c.delivery_catalogue(work, job, publish=False)
     registration = c._active_inputs(root, work, preparing_author=preparing_author)
     for ref in job.get('global_materials', []):
         # Relative globals still name the selected ancestor's declared input.
         logical = f'project/nodes/{source.step:03d}/' + ref['path']
         original = originals.resolve_ref(source, dict(path=logical, size_bytes=ref['size_bytes']))
-        if registration is not None:
-            registration(ref, original)
+        c._check_display(registration, work, ref, original)
     for ref in job.get('direct_refs', []):
         original = originals.resolve_ref(source,dict(ref,path=f'project/nodes/{source.step:03d}/'+ref['path']))
-        if registration is not None:
+        if registration is None:
+            c._check_display(None, work, ref, original)
+        else:
             registration(ref, original, parent=True)
     for ref in job.get('history', {}).get('execution_recovery_materials', []):
         # Recovery outputs can belong to an earlier fork origin. Select the
         # same declared material as the input view, even for private omissions.
         original = originals.material_path(root, ref)
-        if registration is not None:
-            registration(ref, original)
+        c._check_display(registration, work, ref, original)
     materials = handoff_state.material_paths(root, job, sources=facts['sources'])
-    if registration is not None:
-        for ref in job['direct_materials']:
-            registration(ref, materials[ref['path']], sources=facts['sources'])
+    for ref in job['direct_materials']:
+        c._check_display(registration, work, ref, materials[ref['path']], sources=facts['sources'])
     for ref in job.get('direct_originals',job.get('direct_refs',[])):
         step=int(Path(ref['path']).parts[2])
         parent=facts['sources'].get(step)

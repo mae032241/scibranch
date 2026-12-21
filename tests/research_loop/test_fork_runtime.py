@@ -227,6 +227,7 @@ def test_nested_fork_selected_task_reads_each_accepted_task_once(tmp_path, monke
     monkeypatch.setattr(originals, 'sealed_task_members', read_members)
     selected = fork_sources.selected_task(child)
     assert selected['job']['step'] == step
+    assert Path(selected['task_origin'].original_root) == parent
     assert acceptances == members == [root, parent]
 
 
@@ -662,3 +663,29 @@ def test_completed_fork_bootstrap_does_not_readmit_historical_selected_job(tmp_p
     monkeypatch.setattr(accepted_budget,'read',lambda *_:dict(prefix=dict(cutoff=202),closeout=None))
     monkeypatch.setattr(fork_sources,'selected_task',lambda *_:pytest.fail('Reopened a sealed ancestor'))
     fork_runtime.ensure_phase(tmp_path,dict(next_step=200))
+
+
+def test_selected_fork_rejects_unregistered_global_alias(tmp_path):
+    root, step, build = _publication_target(tmp_path, 'fork')
+    job = build()
+    work = c.workspace(root, step)
+    alias = work / job['global_materials'][0]['path']
+    alias.parent.mkdir(parents=True, exist_ok=True)
+    alias.symlink_to(tmp_path / 'missing-original')
+    with pytest.raises((ValueError, OSError)):
+        fork_runtime.validate_selected_job(root, work, job)
+
+
+@pytest.mark.parametrize('mac_child', [True, False])
+def test_selected_fork_uses_child_project_layout(mac_child):
+    project = dict(base_root='/project-base', editable=['src'], scratch=[], outputs=[])
+    original = dict(role='W', task_view_version=c.TASK_VIEW_VERSION, project=project,
+        global_materials=[dict(path='objective')], direct_refs=[])
+    job = copy.deepcopy(original)
+    (job if mac_child else original)['project_view'] = 'macos_links_v1'
+    task = {'role': 'W', 'global': dict(objective='inputs/global/objective.md', updates=[]),
+            'parents': [], 'project': c.project_view(original)}
+    view = fork_runtime._selected_science_view(job, selected=dict(job=original, science_task=task),
+                                              policy={}, qualified=[])
+    assert view['project']['base_root'] == ('inputs/project' if mac_child else '/project-base')
+    assert task['project']['base_root'] != view['project']['base_root']

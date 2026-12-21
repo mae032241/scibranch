@@ -236,3 +236,61 @@ def test_delivery_protects_control_and_originals_across_aliases(tmp_path, monkey
     monkeypatch.setattr(adapter, '_restrict_darwin', lambda *_a, **_k: pytest.fail('scope granted'))
     with pytest.raises(ValueError, match='selected original'):
         adapter._darwin_leaf(request)
+
+
+def test_directory_target_excludes_descendants_of_existing_control_root(tmp_path):
+    target = tmp_path / 'instance/results'
+    target.mkdir(parents=True)
+    with pytest.raises(ValueError, match='control root'):
+        adapter.directory_target(dict(directory=str(target)), root=target.parent)
+    if (tmp_path / 'INSTANCE').exists():
+        with pytest.raises(ValueError, match='control root'):
+            adapter.directory_target(dict(directory=str(target)), root=tmp_path / 'INSTANCE')
+
+
+@pytest.mark.parametrize('name', ['manifest.json', 'artifact'])
+def test_confirm_rejects_changed_entry_spelling(tmp_path, name):
+    spec, request = _request(tmp_path)
+    target = Path(spec['target']['directory'])
+    paths = dict(artifact=tmp_path / 'original')
+    assert adapter.leaf(request, paths=paths, target=target)['status'] == 'confirmed'
+    original = target / request['operation_id'] / name
+    original.rename(original.with_name('temporary')).rename(original.with_name(name.upper()))
+    assert name not in os.listdir(original.parent)
+    result = adapter.leaf(dict(request, phase='confirm'), paths=paths, target=target)
+    assert result['status'] == 'unknown'
+
+
+@pytest.mark.parametrize('label', ['.', 'a\x00b', 'harness'])
+def test_reserved_delivery_inputs(tmp_path, label):
+    from scidiscovery.research_loop import delivery
+    with pytest.raises(ValueError, match='label'):
+        delivery._reserve_inputs(tmp_path, [label])
+    with pytest.raises(ValueError, match='overlap'):
+        delivery._reserve_inputs(tmp_path, ['a', 'a/b'])
+
+
+@pytest.mark.parametrize('names', [('A', 'a'), ('Café/data', 'CAFÉ/other'), ('a', 'a/b')])
+def test_delivery_refuses_aliases_before_creating_pending(tmp_path, monkeypatch, names):
+    spec, request = _request(tmp_path)
+    target = Path(spec['target']['directory'])
+    paths = dict(artifact=tmp_path / 'original')
+    for item in names:
+        key = 'outputs/' + item
+        request['object_refs'][key] = request['artifact_ref']
+        paths[key] = paths['artifact']
+    monkeypatch.setattr(adapter.sys, 'platform', 'darwin')
+    with pytest.raises(ValueError, match='overlap|directory'):
+        adapter.leaf(request, paths=paths, target=target)
+    assert not list(target.iterdir())
+
+
+def test_alias_of_directory_adapter_cannot_bypass_control_check(tmp_path):
+    from scidiscovery.research_loop import delivery
+    script = tmp_path / 'alias.py'
+    script.symlink_to(adapter.__file__)
+    target = tmp_path / 'instance/results'
+    target.mkdir(parents=True)
+    with pytest.raises(ValueError, match='control root'):
+        delivery._local_directory(dict(adapter=str(script), target=dict(directory=str(target))),
+                                  root=target.parent)

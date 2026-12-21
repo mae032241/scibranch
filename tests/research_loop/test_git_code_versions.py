@@ -685,3 +685,12 @@ def test_invalid_identifiers_paths_and_version_shape_refuse(tmp_path, helper):
                     {**version, 'tree_path': 'subtree'}, {**version, 'entry': '..'}):
         with pytest.raises(ValueError):
             helper.verify(root, step=7, call_id='call-1', code_version=changed)
+
+
+def test_single_file_capture_requires_exact_volume_spelling(tmp_path):
+    from scidiscovery.research_loop import code_versions
+    (tmp_path / 'Name').touch()
+    if not (tmp_path / 'name').exists() or code_versions.sys.platform != 'darwin':
+        pytest.skip('requires a case-insensitive Darwin volume')
+    with pytest.raises(ValueError, match='spelling'):
+        code_versions._scan(tmp_path, 'name', 'file', None, code_versions.Deadline(5))

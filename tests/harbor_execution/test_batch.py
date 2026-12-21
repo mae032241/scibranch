@@ -1031,8 +1031,8 @@ def test_unconfirmed_cleanup_blocks_only_conflicting_cases_and_isolates_independ
     assert created == ['trial-unclean', 'trial-independent']
     summary = json.loads((run_root / 'summary.json').read_text())
     assert [row['status'] for row in summary['cases']] == ['infra_error', 'infra_error', 'infra_error', 'graded']
-    assert summary['cases'][0]['infra_exception'][0]['exception_message'] == (
-        'exact cleanup unconfirmed; reconcile original call without retry')
+    assert [item['exception_message'] for item in summary['cases'][0]['infra_exception']] == [
+        'single trial boom: trial-unclean', 'exact cleanup unconfirmed; reconcile original call without retry']
     assert summary['cases'][1]['infra_exception'][0]['exception_type'] == 'ResourceConflictError'
     assert 'case_root:' in summary['cases'][1]['infra_exception'][0]['exception_message']
     assert summary['cases'][2]['infra_exception'][0]['exception_type'] == 'ResourceConflictError'
@@ -1164,18 +1164,20 @@ def test_real_cleanup_timeout_retains_cancelled_context_and_continues_independen
     assert len(timeouts) == 1
     assert isinstance(timeout_contexts[0], asyncio.CancelledError)
     assert timeouts[0].__cause__ is timeout_contexts[0]
-    if trial_failed:
-        # Propagating cleanup failure while handling the original trial error
-        # replaces context; the wait_for cancellation remains the explicit cause.
-        assert isinstance(timeouts[0].__context__, RuntimeError)
-        assert str(timeouts[0].__context__) == 'single trial boom: trial-timeout'
-    else:
-        assert timeouts[0].__context__ is timeout_contexts[0]
+    cleanup = json.loads((run_root / 'case-timeout/cleanup.json').read_text())
+    assert not cleanup['cleanup_confirmed']
+    assert cleanup['errors'] == [dict(session=shared_session, phase='project_resources',
+        exception_type='TimeoutError', exception_message='')]
+    assert set(cleanup['remaining']) == set(jobs[0]['roles']) - {shared_session}
     assert not getattr(timeouts[0], 'outer_interrupted', False)
     assert created == ['trial-timeout', 'trial-independent']
     summary = json.loads((run_root / 'summary.json').read_text())['cases']
     assert [row['status'] for row in summary] == ['infra_error', 'infra_error', 'graded']
-    assert summary[0]['infra_exception'][0]['exception_type'] == 'TimeoutError'
+    failures = summary[0]['infra_exception']
+    assert [error['exception_type'] for error in failures] == (
+        ['RuntimeError', 'TimeoutError'] if trial_failed else ['TimeoutError'])
+    if trial_failed:
+        assert failures[0]['exception_message'] == 'single trial boom: trial-timeout'
     assert summary[1]['infra_exception'][0]['exception_type'] == 'ResourceConflictError'
     assert 'session:' + shared_session in summary[1]['infra_exception'][0]['exception_message']
     assert json.loads((run_root / 'case-timeout/launcher-terminal.json').read_text()) == dict(
@@ -1489,6 +1491,8 @@ def test_score_original_and_unknown_failures_never_resubmit(batch, monkeypatch, 
     assert launch.await_count == (1 if failure == 'unknown_dispatch' else 0)
     if failure == 'unknown_dispatch':
         assert receipt['dispatch_state'] == 'unknown_requires_reconciliation'
+    else:
+        assert receipt['dispatch_state'] == 'not_dispatched' and receipt['external_dispatch'] is False
     with pytest.raises(FileExistsError):
         asyncio.run(deferred.score_case(path, job['case'], launch))
     assert launch.await_count == (1 if failure == 'unknown_dispatch' else 0)

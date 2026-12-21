@@ -42,13 +42,11 @@ def test_author_closeout_transport_retains_original_evidence(tmp_path, monkeypat
         # Only capture the real review prompt branch; qualification and author
         # independence are verified by the separate formal-review tests.
         from scidiscovery.research_loop import formal_review
-        monkeypatch.setattr(formal_review,'selected_compiler',lambda *args,**kwargs:None)
-        monkeypatch.setattr(formal_review,'input_binding',lambda *args,**kwargs:dict(materials=[]))
         subject = next(row for row in c.settings(root)['global_materials']
             if row['source'] == str(public / 'review-subject.txt'))
         request = dict(question='Independently assess the retained scientific subject.',
             subject=dict(material=subject))
-        monkeypatch.setattr(formal_review, '_request_original', lambda *args: (None, request))
+        monkeypatch.setattr(formal_review,'input_binding',lambda *args,**kwargs:dict(materials=[],request=request,compiler=None))
         publish_task=c.publish_task
         def publish_review_task(owner,job,**values):
             # Enter the synthetic review packet before the real publication;

@@ -2437,3 +2437,15 @@ def test_readonly_ledger_creates_no_wal_or_shm_and_reads_in_readonly_dir(tmp_pat
         assert not wal.exists() and not shm.exists()
     finally:
         host_runtime.chmod(0o700)
+
+
+def test_oversize_bridge_response_preserves_original_call(tmp_path, monkeypatch):
+    server = _server(tmp_path, monkeypatch)
+    monkeypatch.setattr(bridge, '_response_calls', lambda *a, **kw: [])
+    monkeypatch.setattr(bridge, '_execute', lambda *a, **kw: dict(code=0, result=dict(
+        status='unknown', accepted=True, call_id='original', note='x' * bridge.MAX_BYTES)))
+    bridge._handle(server, bridge._encoded(dict(submission_ref='S001', arguments=['run'])))
+    result = json.loads((server.directory / 'response.json').read_text())['result']
+    assert result.get('accepted') is True, str(result)[:400]
+    assert result['call_id'] == result['handoff']['call_id'] == 'original'
+    assert result['handoff']['action'] == 'reconcile_or_stop'

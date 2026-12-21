@@ -28,6 +28,7 @@ import uuid
 from functools import wraps
 
 from pydantic import ValidationError
+from scidiscovery.artifact_agent.schema.execution import validate_relative_file_name
 
 from . import breadth, configuration_updates
 from . import instance_owner
@@ -1172,9 +1173,8 @@ def _validated_scientific_outputs(selected, *, operation_context=None):
     names=set()
     for descriptor in selected:
         if not isinstance(descriptor,LocalFileDescriptor):raise IntegrityError('Scientific output descriptor is malformed')
-        name=Path(descriptor.name)
-        if (name.is_absolute() or '..' in name.parts or not name.parts or name.as_posix()!=descriptor.name
-                or '\\' in descriptor.name or descriptor.name in names):
+        validate_relative_file_name(descriptor.name)
+        if descriptor.name in names:
             raise IntegrityError('Scientific output requires distinct canonical names')
         names.add(descriptor.name)
         item=proof(descriptor.local_path,context=operation_context)
@@ -1255,6 +1255,7 @@ def scientific_outputs(config, observation, *, adapter=None, include_logs=False,
         if config['execution_interface'].get('terminal_evidence')=='local_process':
             terminal=original(observation['native_terminal'])
             status=local_terminal_status(accepted,completed,terminal)
+            if local_launch_refused(terminal):include_logs=False
         if (any(completed.get(key)!=observation.get(key) for key in ('call_id','scope','mechanism_binding'))
                 or status!=observation.get('status')):
             raise IntegrityError('Scientific outputs differ from their exact completed call')
@@ -1305,11 +1306,22 @@ def scientific_outputs(config, observation, *, adapter=None, include_logs=False,
             if target_directory.resolve()!=target_directory:
                 raise IntegrityError('Scientific log projection changed its host namespace')
             target_directory.mkdir(parents=True,exist_ok=True,mode=0o700)
-            log_name='execution-logs';suffix=1
-            while any(item.name in {log_name+'/stdout.txt',log_name+'/stderr.txt'} for item in selected):
-                suffix+=1;log_name=f'execution-logs-{suffix}'
+            # Reserve the entire first component, including a regular file
+            # or another spelling of the directory on a case-folding volume.
+            occupied={item.name.split('/',1)[0].casefold() for item in selected}
+            if 'log_name' in completed:
+                log_name=completed['log_name']
+                if (not isinstance(log_name,str) or not re.fullmatch(r'execution-logs(?:-[0-9]+)?',log_name)
+                        or log_name in occupied):
+                    raise IntegrityError('Invalid retained execution log directory')
+            else:
+                log_name='execution-logs';suffix=1
+                while log_name in occupied or (direct and os.path.lexists(target_directory/log_name)
+                        and (not (target_directory/log_name).is_dir() or (target_directory/log_name).is_symlink())):
+                    suffix+=1;log_name=f'execution-logs-{suffix}'
             if direct:
                 target_directory=target_directory/log_name
+                if target_directory.is_symlink():raise IntegrityError('Scientific log directory changed')
                 target_directory.mkdir(parents=True,exist_ok=True,mode=0o700)
             for stream in ('stdout','stderr'):
                 matches=[item for item in completed['proofs'] if item['path']==str(directory/(stream+'.raw'))]
@@ -1320,7 +1332,16 @@ def scientific_outputs(config, observation, *, adapter=None, include_logs=False,
                 inventory.entry()
                 target=target_directory/(stream+'.txt')
                 if target.is_symlink():raise IntegrityError('Scientific log projection must be an original file')
-                if not target.exists():
+                if target.exists():
+                    # Only an interrupted projection of these exact bytes may
+                    # be reused, even if author output collection was partial.
+                    from . import atomic_files
+                    with atomic_files._regular_stream(target) as saved:
+                        for block in blocks():
+                            if saved.read(len(block))!=block:
+                                raise IntegrityError('Retained scientific log differs from its original')
+                        if saved.read(1):raise IntegrityError('Retained scientific log grew')
+                else:
                     if direct:
                         from . import atomic_files
                         def projected_blocks():
@@ -2396,10 +2417,21 @@ def _dispatch_script(config,script,*,client_facts,parent=None,new=False,change=N
             debug_probe=debug_probe,review_probe_candidate=review_probe_candidate,client_facts=client_facts)
 
 
+def local_launch_refused(terminal):
+    """Positive dispatch-owner evidence. Missing process records prove nothing."""
+    return (isinstance(terminal,dict) and terminal.get('launch_sent') is False
+        and terminal.get('launch_stage') in ('preparation','spawn')
+        and isinstance(terminal.get('launch_diagnostic'),str) and bool(terminal['launch_diagnostic'])
+        and terminal.get('cleanup_confirmed') is True and terminal.get('transport_complete') is False
+        and 'returncode' in terminal and terminal['returncode'] is None)
+
+
 def local_process_status(terminal):
     """A confirmed nonzero exit is failure even when output transport stopped."""
     if not isinstance(terminal,dict) or terminal.get('cleanup_confirmed') is not True:
         return 'unknown'
+    if 'launch_sent' in terminal:
+        return 'known_failed' if local_launch_refused(terminal) else 'unknown'
     code=terminal.get('returncode')
     if type(code) is not int:return 'unknown'
     if code!=0 or terminal.get('deadline_reached') is True and type(terminal.get('timeout_seconds')) is int:
@@ -2411,7 +2443,10 @@ def local_process_error(terminal):
     """Fixed public diagnostics for observed process facts and missing evidence."""
     if not isinstance(terminal,dict):
         return dict(code='terminal_evidence_missing',diagnostic='Original local process has no terminal receipt; its exit and cleanup are unconfirmed.')
-    if terminal.get('cleanup_confirmed') is not True:
+    if local_launch_refused(terminal):
+        code='execution_time_limit' if terminal.get('deadline_reached') is True else 'local_launch_failed'
+        note=terminal['launch_diagnostic']
+    elif terminal.get('cleanup_confirmed') is not True:
         code,note='execution_cleanup_unknown','Original local process group cleanup is unconfirmed.'
     elif type(terminal.get('returncode')) is not int:
         code,note='execution_returncode_unknown','Original local process exit status is unavailable.'
@@ -2446,6 +2481,9 @@ def local_terminal_status(accepted, completed, terminal, *, historical=False):
     if not isinstance(completed,dict) or not isinstance(terminal,dict):return 'unknown'
     if any(value.get(key)!=accepted.get(key) for value in (completed,terminal)
            for key in ('call_id','scope','mechanism_binding')):return 'unknown'
+    if local_launch_refused(terminal) and (completed.get('launch_sent') is not False
+            or completed.get('outputs')!=[] or completed.get('result',{}).get('status')!='not_started'):
+        return 'unknown'
     if historical and terminal.get('transport_complete') is not True:return 'unknown'
     expected=local_process_status(terminal)
     if completed.get('returncode',terminal.get('returncode'))!=terminal.get('returncode'):return 'unknown'
@@ -3424,8 +3462,12 @@ def _compile_implementation(config,adapter,source,aliases,output,*,client_facts)
     if output.resolve()!=output or not output.is_relative_to(work/'artifacts') or output.exists():
         raise CallerError('Choose a new scientific implementation output under this task artifacts; the selected output already exists or is outside artifacts/.')
     if (root is not None and config.get('scope',{}).get('role')=='W'
-            and c.COMPILE_STAGING_DIRECTORY in output.relative_to(work/'artifacts').parts):
+            and any(part.casefold()==c.COMPILE_STAGING_DIRECTORY for part in output.relative_to(work/'artifacts').parts)):
         raise CallerError('Choose a scientific implementation output outside the reserved compile staging directory.')
+    staging_dir=output.parent/c.COMPILE_STAGING_DIRECTORY
+    if managed_compile and os.path.lexists(staging_dir) and (
+            staging_dir.is_symlink() or not staging_dir.is_dir() or staging_dir.name not in os.listdir(output.parent)):
+        raise CallerError('The reserved compile staging path must be an ordinary directory with its exact name.')
     private=Path(config['record_dir']).parent/'implementations'
     private.mkdir(parents=True,exist_ok=True)
     entries=list(private.iterdir())
@@ -3452,7 +3494,6 @@ def _compile_implementation(config,adapter,source,aliases,output,*,client_facts)
     from . import atomic_files
     import tempfile
     output.parent.mkdir(parents=True,exist_ok=True)
-    staging_dir=output.parent/c.COMPILE_STAGING_DIRECTORY
     staging_dir.mkdir(mode=0o700,exist_ok=True)
     if staging_dir.resolve()!=staging_dir or not staging_dir.is_dir():
         raise IntegrityError('Compiled staging namespace changed')
@@ -3555,7 +3596,7 @@ def _positive_timeout_seconds(value):
     return seconds
 
 
-def _check_artifact_declaration_path(name, *, option='--register'):
+def _check_artifact_declaration_path(name, *, option='--register', retained=False):
     if not isinstance(name,str) or not name:
         raise ValueError(f'{option} requires an artifacts/<path> relative POSIX path.')
     path=PurePosixPath(name)
@@ -3564,7 +3605,8 @@ def _check_artifact_declaration_path(name, *, option='--register'):
             and '..' not in path.parts and path.as_posix()==name and len(path.parts)>=2
             and path.parts[0]=='artifacts' and len(name.encode('utf-8'))<=4096
             and all(len(part.encode('utf-8'))<=255 for part in path.parts))
-    except UnicodeError:
+        if safe and not retained:validate_relative_file_name(name.removeprefix('artifacts/'))
+    except ValueError:
         safe=False
     if not safe or PurePosixPath(*path.parts[1:]).as_posix()=='result.json':
         raise ValueError(f'{option} requires a canonical artifacts/<path> file path (excluding artifacts/result.json).')
@@ -3597,7 +3639,7 @@ def validate_result_declaration(value, *, retained=False):
     for item in value['outputs']:
         if not isinstance(item,dict) or set(item)!={'path'}:
             raise ValueError('CLI result declaration outputs require path objects.')
-        path=_check_artifact_declaration_path(item.get('path'),option='--retain')
+        path=_check_artifact_declaration_path(item.get('path'),option='--retain',retained=retained)
         relative=PurePosixPath(*PurePosixPath(path).parts[1:])
         if path in output_set or any(relative.is_relative_to(other) or other.is_relative_to(relative) for other in output_paths):
             raise ValueError('CLI result declaration outputs must be unique and non-overlapping.')
@@ -3613,7 +3655,7 @@ def validate_result_declaration(value, *, retained=False):
                 raise ValueError('CLI result declaration candidates require artifact paths and optional nonempty labels or metric names.')
             if item.get('metric') in metric_names:
                 raise ValueError('Candidate metric must select an observed result metric, never a static CLI --metric declaration.')
-            artifact=_check_artifact_declaration_path(item['artifact'],option='--register')
+            artifact=_check_artifact_declaration_path(item['artifact'],option='--register',retained=retained)
             if artifact in cand_set or artifact not in output_set:
                 raise ValueError('CLI result declaration candidates must uniquely reference declared outputs.')
             cand_set.add(artifact)
@@ -3896,7 +3938,7 @@ def _recover_compiled_publication(config,row,*,read_only=False):
         marker=Path(reference['path']);identity=row['staged_file_identity'];digest=row['expected_sha256']
         if (not destination.is_absolute() or '..' in destination.parts
                 or not destination.is_relative_to(work/'artifacts') or destination.resolve()!=destination
-                or c.COMPILE_STAGING_DIRECTORY in destination.relative_to(work/'artifacts').parts
+                or any(part.casefold()==c.COMPILE_STAGING_DIRECTORY for part in destination.relative_to(work/'artifacts').parts)
                 or row.get('destination_path')!=str(destination)
                 or package_path.parent.parent!=Path(config['record_dir']).parent/'implementations'
                 or re.fullmatch(r'I[0-9]{3,}',package_path.parent.name) is None

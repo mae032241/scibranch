@@ -11,7 +11,6 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import selectors
-import signal
 import stat
 import subprocess
 import sys
@@ -198,14 +197,13 @@ def _git(root, arguments, *, context, output_limit=4096, worktree=True):
             raise ValueError('Project Git verification failed: ' + arguments[0])
         return bytes(output)
     finally:
-        if process.poll() is None:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        process.wait()
-        process.stdout.close()
-        process.stderr.close()
+        from scidiscovery.plugin_runtime.collection import _close_session
+        try:
+            _close_session(process)
+            process.wait()
+        finally:
+            process.stdout.close()
+            process.stderr.close()
 
 
 def _identity(root, context):
@@ -224,6 +222,7 @@ def _identity(root, context):
 
 def _listing(raw, *, index, object_format, context):
     result = {}
+    spellings = {}
     if raw and not raw.endswith(b'\0'):
         raise ValueError('Project Git listing was truncated')
     for record in raw.split(b'\0')[:-1]:
@@ -243,6 +242,13 @@ def _listing(raw, *, index, object_format, context):
                 or not re.fullmatch(b'[0-9a-f]{' + str(40 if object_format == 'sha1' else 64).encode() + b'}', oid)
                 or name in result):
             raise ValueError('Project tracked symlink/gitlink, unmerged or unsupported entry: ' + name)
+        if sys.platform == 'darwin':
+            from .mac_paths import collision_key
+            relative = PurePosixPath(name)
+            for component in (relative, *relative.parents):
+                key = collision_key(component)
+                if spellings.setdefault(key, component) != component:
+                    raise ValueError('Project tracked paths collide on macOS: ' + name)
         result[name] = (int(mode, 8), oid.decode('ascii'))
     return result
 

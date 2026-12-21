@@ -13,6 +13,97 @@ import pytest
 from harbor_execution import process_guard
 
 
+def test_guard_publication_never_follows_preexisting_part(tmp_path):
+    original = tmp_path / 'original'
+    original.write_bytes(b'preserved')
+    (tmp_path / 'terminal.json.part').symlink_to(original)
+    process_guard.atomic_json(tmp_path / 'terminal.json', dict(call_id='original'))
+    assert original.read_bytes() == b'preserved'
+    assert json.loads((tmp_path / 'terminal.json').read_text()) == dict(call_id='original')
+
+
+@pytest.mark.parametrize('primary', [False, True])
+def test_log_and_meter_failures_keep_terminal_and_original_error(tmp_path, monkeypatch, primary):
+    from types import SimpleNamespace
+    args = SimpleNamespace(cwd=tmp_path, stdin=tmp_path/'in', stdout=tmp_path/'out', stderr=tmp_path/'err',
+        meter=tmp_path/'meter', token_target=None, deadline_epoch=None, receipt=tmp_path/'terminal.json')
+    args.stdin.write_bytes(b'')
+    monkeypatch.setattr(process_guard, 'host_children', lambda: None)
+    monkeypatch.setattr(signal, 'signal', lambda *args: None)
+    monkeypatch.setattr(process_guard, '_STOP', not primary)
+    def spawn(*args, **kwargs):
+        raise PermissionError(13, 'spawn refused')
+    def publish(self, *, terminal=False):
+        if terminal:
+            raise OSError(errno.EIO, 'meter')
+    sync = os.fsync
+    def fail_log(fd):
+        if os.fstat(fd).st_ino == args.stdout.stat().st_ino:
+            raise OSError(errno.ENOSPC, 'log full')
+        sync(fd)
+    monkeypatch.setattr(process_guard.UsageMeter, 'publish', publish)
+    monkeypatch.setattr(os, 'fsync', fail_log)
+    monkeypatch.setattr(subprocess, 'Popen', spawn)
+    with pytest.raises(OSError, match='spawn refused' if primary else 'log full'):
+        process_guard.supervise(args, ['unused'])
+    record = json.loads(args.receipt.read_text())
+    assert record['reason'] == 'supervisor_error'
+    assert record['errno'] == (13 if primary else errno.ENOSPC)
+    assert record['cleanup_confirmed'] and record['log_truncated'] and not record['child_started']
+    assert [item['errno'] for item in record['finalization_errors']] == [errno.ENOSPC, errno.EIO]
+
+
+@pytest.mark.parametrize('reason', ['cancelled', 'timeout', 'deadline'])
+def test_container_does_not_launch_after_setup_exhausts_budget(monkeypatch, reason):
+    from types import SimpleNamespace
+    from harbor_execution import container_command
+    now = [0.]
+    def preparation():
+        if reason == 'cancelled':
+            container_command.request_stop(None, None)
+        else:
+            now[0] = 2.
+    monkeypatch.setattr(container_command, 'time', SimpleNamespace(time=lambda: now[0], monotonic=lambda: now[0]))
+    monkeypatch.setattr(container_command, '_STOP', False)
+    monkeypatch.setattr(container_command, 'subreaper', preparation)
+    monkeypatch.setattr(signal, 'signal', lambda *args: None)
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **kw: pytest.fail('late spawn'))
+    result = container_command.execute('unused', 1., 1. if reason == 'deadline' else None)
+    assert result['cleanup_confirmed'] and result['child_started'] is False
+    assert result['reason'] == reason and result['returncode'] is None
+
+
+def test_container_snapshot_error_after_registration_retains_original(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from harbor_execution import container_command
+    calls = []
+    def snapshot():
+        raise RuntimeError('snapshot refused')
+    monkeypatch.setattr(container_command, 'subreaper', lambda: None)
+    monkeypatch.setattr(container_command, '_STOP', False)
+    monkeypatch.setattr(container_command, 'owned_descendants', snapshot)
+    monkeypatch.setattr(signal, 'signal', lambda *args: None)
+    monkeypatch.setattr(os, 'killpg', lambda *args: calls.append(args))
+    monkeypatch.setattr(container_command.selectors, 'DefaultSelector', lambda: SimpleNamespace(
+        register=lambda *args: None, close=lambda: None))
+    with open(os.devnull, 'rb') as stdout, open(os.devnull, 'rb') as stderr:
+        child = SimpleNamespace(pid=321, stdout=stdout, stderr=stderr,
+            returncode=None, poll=lambda: None, wait=lambda timeout: -9)
+        def spawn(*args, **kwargs):
+            container_command.request_stop(None, None)
+            return child
+        monkeypatch.setattr(subprocess, 'Popen', spawn)
+        receipt = tmp_path / 'receipt'
+        monkeypatch.setattr(sys, 'argv', ['runner', '--timeout-seconds', '5', '--command', 'unused',
+            '--receipt', str(receipt), '--call-id', 'a' * 32])
+        assert container_command.main() == 125
+    record = json.loads(receipt.read_text())
+    assert calls == [(321, signal.SIGKILL)]
+    assert record['child_started'] and not record['cleanup_confirmed'] and record['returncode'] == -9
+    assert record['reason'] == 'supervisor_error' and record['error'] == 'snapshot refused'
+    assert record['cleanup_error'] == record['error_type'] == 'RuntimeError'
+
+
 @pytest.mark.parametrize('reported_errno', [errno.EINVAL, None])
 def test_subreaper_refusal_never_inherits_stale_errno(monkeypatch, reported_errno):
     from types import SimpleNamespace

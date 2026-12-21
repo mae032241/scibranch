@@ -198,6 +198,26 @@ def test_permission_renewal_reuses_declared_payload_without_result_resolution(tm
     assert authority.request_successor(root,first)==renewed
 
 
+def test_status_accepts_request_once_and_refreshes_revocation(tmp_path, monkeypatch):
+    root, secret, arguments = declared_request(tmp_path)
+    ref = authority.create_request(root, **arguments)
+    path = root / ref['path']
+    request_id = path.parent.name
+    reads = []
+    read = q._read
+    def observe(owner, reference, **kwargs):
+        if reference == ref:
+            reads.append(path)
+        return read(owner, reference, **kwargs)
+    monkeypatch.setattr(q, '_read', observe)
+    assert authority.status(root, request_id, secret=secret)['state'] == 'pending'
+    assert reads == [path]
+    authority.revoke(root, request_id, secret=secret, reason='Stop the original authorization')
+    reads.clear()
+    assert authority.status(root, request_id, secret=secret)['state'] == 'revoked'
+    assert reads == [path]
+
+
 @pytest.mark.parametrize('changed',['native_requester','review_reference','payload_alias'])
 def test_permission_rejects_changed_declared_identity_without_science(tmp_path,changed):
     root,secret,arguments=declared_request(tmp_path)

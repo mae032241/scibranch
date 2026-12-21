@@ -522,16 +522,16 @@ Pi 实现公共 `Backend`；普通 H/W/A/E、当前 prompt Schema、Local、工�
 Pi defaults to Local and `resume = {max_attempts=2, protocol="pi_rpc_v1",
 usage_scope="turn", output_repair=true, output_only=true, execution_wake=true}`.
 Leave this policy omitted to use current defaults; do not handwire Codex protocol
-IDs. This supplies finite same-session output repair and original managed-execution
-wake, not Codex's default automatic scientific recovery. The shared cadence remains
+IDs. The defaults include bounded same-session output repair, wake for the original
+managed execution and automatic recovery for eligible failures. The shared cadence remains
 `same_session`, W `max_context_windows=1`, and finite H/W/A/E node targets inherited
 from the original global ceilings when none are declared. Explicit recovery,
 fragment and other policies remain subject to their common owners and actual
 capabilities; they cannot infer permission from a completed transport.
 
 Pi 默认 Local 及上述有限 `pi_rpc_v1`、turn 计量策略；省略策略表即可使用当前默认值，
-不要手工套用 Codex 协议 ID。默认提供同 session 有限输出补填与原受管执行唤醒，不是 Codex
-默认的自动科学续工。公共节奏仍是 same_session、W 一个上下文窗口；未声明节点目标时，
+不要手工套用 Codex 协议 ID。默认提供同 session 有限输出补填、原受管执行唤醒和
+符合条件的失败自动恢复。公共节奏仍是 same_session、W 一个上下文窗口；未声明节点目标时，
 H/W/A/E 使用原有限全局上限作为有限参考目标。显式恢复、fragment 及其他策略继续由公共
 owner 按真实能力判断，输运完成不授予权限。
 
@@ -1325,8 +1325,8 @@ The framework does not force all agents into one directory sandbox.
 | Backend/mode / 后端与模式 | Effective policy / 实际策略 |
 | --- | --- |
 | Standard Codex `workspace-write` | Network follows the frozen `network` declaration through its native sandbox. / 网络按冻结声明由原生 sandbox 实施。 |
-| Standard Codex `read-only` | Effective network is false even when `network = true` was requested. / 即使请求联网，实际仍离线。 |
-| Standard Codex `danger-full-access` | Filesystem and network are unrestricted; effective network is true. `network = false` remains recorded intent and cannot be enforced in this mode. / 文件与网络无 sandbox；离线请求仅保留为意图，不能实施。 |
+| Standard Codex `read-only` | Linux disables network. macOS research rejects network or extra writes. / Linux 实际离线。macOS 研究拒绝联网或额外写入声明。 |
+| Standard Codex `danger-full-access` (Linux only for research / macOS 研究不支持) | Filesystem and network are unrestricted; effective network is true. `network = false` remains recorded intent and cannot be enforced in this mode. / 文件与网络无 sandbox；离线请求仅保留为意图，不能实施。 |
 | Pi `closed` | Explicit read-only/external or workspace-write, network=true, web=disabled, subagents=false; provider/bash network remains unrestricted. Linux mounts protect originals. macOS Pi runs as the host user. / 显式只读 external 或 workspace-write，network=true、web=disabled、subagents=false；provider/bash 仍联网，Linux 挂载保护原件，macOS Pi 使用宿主用户权限。 |
 | Pi `configured` | Same workspace/network declarations, web=live, subagents=false; trusted extensions may add capabilities. Effective subagents is unknown (`null`), enforcement is `extension_dependent`; false requests no Backend delegation, without proving extension-created child calls/processes are forbidden. / 工作区／联网声明同上，web=live、subagents=false；可信扩展可增加能力，实际 subagents 为 unknown（null），实施方式为 extension_dependent；false 不请求 Backend 委派，不证明扩展子调用／进程已禁止。 |
 | `protocol` or a custom launcher / 自定义 launcher | Effective access is unknown; enforcement is `hint_only`, owned by the launcher. / 实际访问未知，权限仅提示，由 launcher 实施。 |

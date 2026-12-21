@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import PureWindowsPath
 from typing import Annotated, Literal, Any
 import unicodedata
-from pydantic import AfterValidator, Field
+from pydantic import AfterValidator, Field, TypeAdapter
 from .artifact import MediaType
 from .common import SchemaModel, Sha256
 
@@ -11,7 +11,7 @@ from .common import SchemaModel, Sha256
 def _relative_file_name(value: str) -> str:
     """Keep an output's exact relative spelling without allowing path aliases."""
     if (value.startswith('/') or PureWindowsPath(value).drive or '\\' in value
-            or any(unicodedata.category(char) == 'Cc' for char in value)
+            or any(unicodedata.category(char) in {'Cc', 'Cs'} for char in value)
             or any(part in {'', '.', '..'} for part in value.split('/'))):
         raise ValueError('Output name must be an exact relative file path')
     return value
@@ -22,6 +22,7 @@ RelativeFileName = Annotated[
     Field(min_length=1, max_length=256),
     AfterValidator(_relative_file_name),
 ]
+validate_relative_file_name = TypeAdapter(RelativeFileName).validate_python
 
 class ExecutionAdmission(SchemaModel):
     """Domain adapter judgment over administrator configuration and exact budget."""

@@ -21,6 +21,7 @@ from scidiscovery.plugin_runtime.collection import CollectionContext
 from scidiscovery.archive_io import SharingUnsupported
 from scidiscovery.research_loop import experiments as e
 from scidiscovery.research_loop import contracts as c
+from scidiscovery.research_loop.storage_policy import StorageQuotaExceeded
 
 from .project_packager import (ExecutionPackage, NativeExecutionPackage, NativeResolvedProjectInput,
     PackagerError, TCADRuntimeManifest, validate_execution_package_json)
@@ -664,7 +665,7 @@ class TCADManagedExecution:
         manifest = TCADRuntimeManifest.model_validate_json(b''.join(chunks), strict=True)
         if context is not None:
             context.remaining_seconds()
-        if manifest.terminal_state != native:
+        if native is not None and manifest.terminal_state != native:
             raise e.IntegrityError('TCAD manifest differs from observed native terminal state')
         if set(names) != {item.name for item in manifest.outputs} | {'tcad_manifest', 'tcad_log'}:
             raise e.IntegrityError('TCAD collection differs from the full native output inventory')
@@ -773,7 +774,7 @@ class TCADManagedExecution:
                 context.remaining_seconds()
             except SharingUnsupported:
                 raise
-            except (e.UnsupportedExecution, OSError, RuntimeError) as error:
+            except (e.UnsupportedExecution, OSError, RuntimeError, StorageQuotaExceeded) as error:
                 return failed(error,'Original TCAD output collection failed')
             native = collected['native_state']
             try:
@@ -803,11 +804,10 @@ class TCADManagedExecution:
         manifests = [item for item in descriptors if item.name == 'tcad_manifest']
         if len(manifests) != 1:
             raise e.IntegrityError('Scientific TCAD outputs require one native manifest')
-        manifest = TCADRuntimeManifest.model_validate_json(
-            Path(manifests[0].local_path).read_bytes(), strict=True)
-        TCADManagedExecution._inventory(descriptors, manifest.terminal_state)
+        manifest = TCADManagedExecution._inventory(descriptors, None)
         records = {item.name: item for item in manifest.outputs}
         result = []
+        reserved = {item.name for item in descriptors} | {'tcad_execution_facts.json'}
         scientific_paths, path_bindings, path_references = [], [], {}
         withheld = 0
         for descriptor in descriptors:
@@ -817,9 +817,26 @@ class TCADManagedExecution:
             if record is not None and record.output_class == 'transport_derived':
                 withheld += 1
                 continue
-            if re.fullmatch(r'generated_[0-9a-f]{64}', descriptor.name):
-                descriptor = descriptor.model_copy(update={
-                    'name': f'tcad_output_{len(result) + 1:03d}' + Path(record.relative_path).suffix})
+            source = Path(descriptor.local_path)
+            if output_directory is not None and source.parent == Path(output_directory):
+                # Wake paths and terminal references use the physical public
+                # slot. The native receipt and private binding keep the label.
+                descriptor = descriptor.model_copy(update={'name': e.validate_relative_file_name(source.name)})
+            elif (re.fullmatch(r'generated_[0-9a-f]{64}', descriptor.name)
+                    or descriptor.name.casefold() == 'tcad_execution_facts.json'):
+                ordinal = len(result) + 1
+                suffix = Path(record.relative_path).suffix
+                while True:
+                    stem = f'tcad_output_{ordinal:03d}'
+                    try:
+                        name = e.validate_relative_file_name(stem + suffix)
+                    except ValueError:
+                        name = stem
+                    if name not in reserved:
+                        break
+                    ordinal += 1
+                reserved.add(name)
+                descriptor = descriptor.model_copy(update={'name': name})
             if record is not None:
                 relative = Path(record.relative_path)
                 if (relative.is_absolute() or relative.as_posix() != record.relative_path
@@ -935,7 +952,7 @@ class TCADManagedExecution:
 
     @staticmethod
     def public_result(result):
-        return {key: result[key] for key in ('call_id', 'status', 'native_state', 'note',
+        return {key: result[key] for key in ('call_id', 'status', 'native_state', 'returncode', 'public_error', 'note',
             'authorization_request', 'review_url', 'resource_accounting') if key in result}
 
 

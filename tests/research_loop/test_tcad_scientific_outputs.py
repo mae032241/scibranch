@@ -144,6 +144,22 @@ def test_registered_historical_projection_never_builds_backend_and_separates_man
     assert json.loads(Path(second_facts.local_path).read_bytes())['terminal_state'] == 'cancelled'
 
 
+@pytest.mark.parametrize('suffix', ['.bad\next', '.' + 'x' * 242])
+def test_generated_name_uses_valid_descriptor_without_losing_original_path(tcad_outputs, suffix):
+    wrapper, originals, observation = tcad_outputs
+    manifest = Path(originals[-1].local_path)
+    body = json.loads(manifest.read_bytes())
+    body['outputs'][0]['relative_path'] = 'curve' + suffix
+    manifest.write_bytes(e.encoded(body))
+    observation['outputs'][-1]['descriptor']['size_bytes'] = manifest.stat().st_size
+    observation['outputs'][-1]['size_bytes'] = manifest.stat().st_size
+    selected = e.scientific_outputs(wrapper.config, observation, adapter=wrapper)
+    assert selected[0].name == 'tcad_output_001'
+    assert LocalFileDescriptor.model_validate(selected[0].model_dump()) == selected[0]
+    facts = json.loads(Path(selected[-1].local_path).read_bytes())
+    assert facts['outputs'][0]['scientific_path'] == 'curve' + suffix
+
+
 @pytest.mark.parametrize('identity_component', ['', 'b' * 64 + '/'])
 def test_scientific_paths_distinguish_cases_with_same_output_filename(tcad_outputs, identity_component):
     from pathlib import Path

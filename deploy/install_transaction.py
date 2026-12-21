@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Sequence
 
@@ -44,6 +45,14 @@ def begin_transaction(
             continue
         if kind == "sqlite":
             _backup_sqlite(path, databases_root / f"{name}.sqlite3")
+        elif sys.platform == "darwin" and os.geteuid() and (path.is_symlink() or path.is_file()):
+            # Darwin inherits the destination directory's group. A CLI can
+            # belong to a group the installer cannot assign in a private backup.
+            metadata = path.lstat()
+            if metadata.st_uid != os.geteuid():
+                raise PermissionError("Cannot restore another user's command")
+            entries[-1]["original_gid"] = metadata.st_gid
+            shutil.copy2(path, files_root / name, follow_symlinks=False)
         else:
             _copy_path(path, files_root / name)
     (transaction / "manifest.json").write_bytes(_canonical({
@@ -70,6 +79,11 @@ def rollback_transaction(root: Path | str) -> None:
             _copy_file(
                 transaction / "databases" / f"{entry['name']}.sqlite3", path
             )
+        elif "original_gid" in entry:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(transaction / "files" / entry["name"], path, follow_symlinks=False)
+            if path.lstat().st_gid != entry["original_gid"]:
+                os.chown(path, -1, entry["original_gid"], follow_symlinks=False)
         else:
             _copy_path(transaction / "files" / entry["name"], path)
     manifest["state"] = "rolled_back"
@@ -191,6 +205,9 @@ def _copy_file(source: Path, destination: Path) -> None:
 
 def _copy_owner(source: Path, destination: Path) -> None:
     metadata = source.lstat()
+    current = destination.lstat()
+    if (current.st_uid, current.st_gid) == (metadata.st_uid, metadata.st_gid):
+        return
     os.chown(
         destination,
         metadata.st_uid,

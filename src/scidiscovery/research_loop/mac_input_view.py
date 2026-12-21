@@ -14,7 +14,7 @@ from scidiscovery.archive_io import fsync_directory
 from . import accepted_prefix, atomic_files, contracts, originals, shared_input_views as views
 from .access_plan import HistoryScope, retained_script, retained_sources
 from .experiments import UnsupportedExecution
-from .mac_paths import collision_key, overlaps_system
+from .mac_paths import collision_key, overlaps_system, shared_temporary
 
 
 def history_nodes(sources, plan, *, context=None):
@@ -190,7 +190,7 @@ def _staged_directories(store, created, identities):
             yield directory, staged
 
 
-def prepare_links(root, work, entries, *, attempt=0, project_owner=None):
+def prepare_links(root, work, entries, *, attempt=0, project_owner=None, compiler_entries=()):
     """Publish under the node lease, before launching any untrusted process.
 
     Stage both directory and link identities before moving them. Resume the
@@ -204,13 +204,19 @@ def prepare_links(root, work, entries, *, attempt=0, project_owner=None):
     manifest = store / 'bindings.json'
     ready = store / 'ready'
     sources = {str(path): [str(source), _source_id(source)] for path, source in leaves.items()}
+    compiled = {}
+    for item in compiler_entries:
+        path = work / item['material']['path']
+        if path not in leaves:
+            raise ValueError('Author compiler has no selected display')
+        compiled[str(path)] = dict(compiler=item['compiler'], source=str(leaves[path]))
     record = None
     if store.exists():
         record = contracts.read(contracts.regular(views._exact(manifest)))
         retiring = os.path.lexists(store / 'retiring')
-        if retiring or record['sources'] != sources:
+        if retiring or record['sources'] != sources or record.get('compiled', {}) != compiled:
             if not retiring and os.path.lexists(ready):
-                if project_owner is None:
+                if project_owner is None or record.get('attempt', 0) >= attempt:
                     raise ValueError('Input registration differs from the accepted view')
                 from . import mac_project
                 mac_project.check_previous_readers(project_owner, record['sources'])
@@ -242,12 +248,12 @@ def prepare_links(root, work, entries, *, attempt=0, project_owner=None):
                     staged.symlink_to(leaves[path])
                     links[str(path)] = _link_id(staged, leaves[path])
             record = dict(version=2, links=links, workspace=views._identity(work), directories=directories,
-                          created=sorted(map(str, created)), sources=sources)
+                          created=sorted(map(str, created)), sources=sources, compiled=compiled, attempt=attempt)
             atomic_files.publish_bytes(stage / manifest.name, json.dumps(record, sort_keys=True).encode())
             stage.rename(store)
             fsync_directory(store.parent)
     links = record.get('links', {})
-    if (set(record) - {'version', 'links', 'workspace', 'directories', 'created', 'sources'}
+    if (set(record) - {'version', 'links', 'workspace', 'directories', 'created', 'sources', 'compiled', 'attempt'}
             or set(links) != {str(p) for p, source in leaves.items() if p != source}
             or record.get('version') != 2 or record['workspace'] != views._identity(work)
             or record['sources'] != sources or set(map(Path, record['directories'])) != dirs):
@@ -481,7 +487,9 @@ def prepare(sources, plan, *, context=None):
             # name. Never unlink it or substitute a raw original for it.
             if (entry.destination in sources['projected_parents']
                     and sources['material_paths'][str(entry.destination.relative_to(work))] == entry.destination):
-                entry = views.InputBinding(entry.destination, entry.destination, entry.kind)
+                entries.append(views.InputBinding(entry.destination, entry.destination, entry.kind))
+                entry = views.InputBinding(work / 'inputs/author-parents' / relative.parts[1] / relative.name,
+                                           entry.source, entry.kind)
         elif len(relative.parts) == 3 and (raw or conclusion and relative.parts[1] in originals_by_step):
             if entry.destination in sources['projected_parents']:
                 entries.append(entry)
@@ -494,13 +502,15 @@ def prepare(sources, plan, *, context=None):
                 raise ValueError('Public conclusion differs from its accepted original')
             entry = views.InputBinding(entry.destination, public, entry.kind)
         entries.append(entry)
-    if job.get('project') is not None:
+    if views.task_project(job) is not None:
         from . import mac_project
         entries.extend(mac_project.agent_entries(sources, writable=job['role'] == 'W' and bool(plan.write_slots),
                                                  context=context))
     attempt = sources['native']['intent'].get('attempt', 0)
-    prepare_links(root, work, entries, attempt=attempt,
-                  project_owner=sources if attempt and job.get('project') and job['project']['scratch'] else None)
+    compiled = [row['item'] for row in (sources['author'] or {}).get('entries', ())
+                if row['item']['kind'] == 'compiler_author']
+    prepare_links(root, work, entries, attempt=attempt, compiler_entries=compiled,
+                  project_owner=sources if attempt else None)
     return tuple(entries)
 
 
@@ -710,7 +720,8 @@ def additional_writes(plan, sources, targets, options, context, *, codex_home=No
     if options['workspace'] != 'workspace-write' or job.get('formal_review') or sources.get('author'):
         raise UnsupportedExecution('Additional writable roots conflict with restricted task scope')
     home = Path.home().resolve()
-    protected = {sources['root'].resolve(), Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(),
+    from . import instance_owner
+    protected = {instance_owner._gate_directory().resolve(), sources['root'].resolve(), Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(),
                  (home / '.codex').resolve(), *targets}
     for path in (os.environ.get('CODEX_HOME'), codex_home):
         if path:
@@ -727,6 +738,7 @@ def additional_writes(plan, sources, targets, options, context, *, codex_home=No
     for path in extra:
         key = collision_key(path)
         if (not path.is_dir() or overlaps_system(key) or home_key.is_relative_to(key)
+                or shared_temporary(key) and path.stat().st_uid != os.geteuid()
                 or any(p.is_relative_to(key) or key.is_relative_to(p) for p in protected_keys)):
             raise UnsupportedExecution('Additional writable directory overlaps a protected location')
     plan = replace(plan, write_slots=(*plan.write_slots, *extra))
@@ -800,7 +812,7 @@ def task_view(sources, *, code_mounts, options, context=None, runtime_targets=()
     metadata = tuple(budget_notice.metadata_path(work, number) for number in range(attempt + 1))
     protected = (*plan.protected, work / 'work/.turn-input', *metadata,
                  *(budget_notice.metadata_lock_path(path) for path in metadata))
-    if job.get('project'):
+    if views.task_project(job) is not None:
         from . import mac_project
         scratch = mac_project.scratch_root(work, attempt)
         if worker and plan.write_slots and job['project']['scratch']:
@@ -815,7 +827,7 @@ def task_view(sources, *, code_mounts, options, context=None, runtime_targets=()
     plan = replace(plan, protected=protected)
     binding = views._load_dynamic_binding(sources['root'], work)
     for slot in plan.write_slots:
-        if job.get('project') and slot == scratch:
+        if views.task_project(job) is not None and slot == scratch:
             continue  # mac_project owns creation and pins only fresh scratch directories.
         views._exact(slot).mkdir(mode=0o700, exist_ok=True)
     entries = prepare(sources, plan, context=context)
@@ -896,12 +908,22 @@ def input_display_check(root, work, *, preparing_author):
                 return
             # The Author context owner independently checks framework bytes
             # and compiler proofs. Only their registered displays belong here.
-            if framework or (parent and original != path):
+            if parent and original == path:
+                alternate = work / 'inputs/author-parents' / path.parent.name / path.name
+                check(alternate, directory / row['path'])
+            elif framework or parent:
                 original = directory / row['path']
             elif sources and Path(row['path']).parts[:2] == ('inputs', 'parents'):
-                producer = sources[int(Path(row['path']).parts[2])]
-                if any(item['material'] == row for item in producer['seal'].get('compiled_implementations', ())):
-                    original = Path(record['sources'][str(path)][0])
+                producer = sources.get(int(Path(row['path']).parts[2]), {})
+                compiled = producer.get('seal', {}).get('compiled_implementations', ())
+                selected = [item for item in compiled if item['material'] == row]
+                if selected:
+                    # The context owner pins the export with its compiler proof
+                    # before publication. The seal independently names it here.
+                    proof = record.get('compiled', {}).get(str(path))
+                    if len(selected) != 1 or proof is None or selected[0].get('compiler') != proof['compiler']:
+                        raise ValueError('Author display differs from its sealed compiler')
+                    original = Path(proof['source'])
         check(path, original)
     return verify
 

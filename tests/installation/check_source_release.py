@@ -54,11 +54,11 @@ def test_git_release_builder_emits_clean_manifested_source(tmp_path: Path) -> No
     assert (output / "plugins/tcad_artifact/README.zh-CN.md").is_file()
     assert not (output / "plugins/table_observation").exists()
     for relative in ("plugins/cov_execution",
-                     "scripts/acceptance/rootless_cov_launcher.py",
-                     "scripts/acceptance/rootless_public_selection_replay.py",
-                     "scripts/acceptance/prelive_gate.py",
-                     "scripts/acceptance/cov_receipt_smoke.py",
-                     "scripts/acceptance/selection_replay.py"):
+             "scripts/acceptance/rootless_cov_launcher.py",
+             "scripts/acceptance/rootless_public_selection_replay.py",
+             "scripts/acceptance/prelive_gate.py",
+             "scripts/acceptance/cov_receipt_smoke.py",
+             "scripts/acceptance/selection_replay.py"):
         assert not (output / relative).exists()
     assert {path.name for path in (output / "plugins").iterdir() if path.is_dir()} == {
         "tcad_artifact", "harbor_execution", "docker_execution",
@@ -146,7 +146,9 @@ def test_git_release_builder_emits_clean_manifested_source(tmp_path: Path) -> No
         "docs/ROOTLESS_CLI.zh-CN.md",
         "scripts/acceptance/fixtures/rootless_selection/selection.json",
         "scripts/acceptance/fixtures/rootless_selection/actions.json",
-                "scripts/acceptance/behavior_card.py",
+        "scripts/acceptance/behavior_card.py",
+        "scripts/acceptance/holdout_pool.py",
+        "scripts/acceptance/run_holdout_pool.py",
         "tests/fixtures/ledger_fixture/observer.py",
         "plugins/docker_execution/pyproject.toml",
         "plugins/docker_execution/docker_execution/experiments.py",

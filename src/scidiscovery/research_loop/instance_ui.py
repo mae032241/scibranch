@@ -1845,7 +1845,11 @@ class InstanceUI:
         if state == 'external_wait':
             if not manager:
                 return ui.Safe('<span class="readonly-note">只读查看</span>')
-            if self._monitoring(snapshot) is True or (snapshot.get('controller') or {}).get('host_locked') is True:
+            controller = snapshot.get('controller') or {}
+            live = snapshot.get('execution_wait_live') or {}
+            owner = controller.get('exact_owner') is True or live.get('owner_alive') is True
+            if (self._monitoring(snapshot) is True or controller.get('host_locked') is True
+                    or controller.get('host_locked') is None and owner):
                 return ui.Safe(self._control_form(token, 'pause'))
             ready = ((current or {}).get('execution_wait') or {}).get('all_ready')
             label = '唤醒 W 继续研究' if ready else '恢复监视（出结果后自动唤醒 W）'

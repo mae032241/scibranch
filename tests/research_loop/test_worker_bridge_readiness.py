@@ -1973,7 +1973,7 @@ def test_blocking_collection_preserves_initiating_command_exit_code(monkeypatch,
 
 
 @pytest.mark.parametrize('platform', ['darwin', 'linux'])
-@pytest.mark.parametrize('mode', ['normal', 'cancel', 'timeout'])
+@pytest.mark.parametrize('mode', ['normal', 'cancel', 'timeout', 'body_error'])
 def test_serve_reaps_bridge_before_checking_cleanup(tmp_path, monkeypatch, platform, mode):
     from contextlib import nullcontext
     from scidiscovery.research_loop import runtime
@@ -2001,7 +2001,7 @@ def test_serve_reaps_bridge_before_checking_cleanup(tmp_path, monkeypatch, platf
     ready = os.pipe()
     monkeypatch.setattr(bridge, 'os', SimpleNamespace(pipe=lambda: ready, close=os.close, read=os.read,
         getpid=os.getpid, fork=lambda: start(ready[1]), kill=kill,
-        waitpid=lambda pid, flags: events.append(('waitpid', pid))))
+        WNOHANG=os.WNOHANG, waitpid=lambda pid, flags: events.append(('waitpid', pid)) or (pid, 0)))
     process = SimpleNamespace(stdin=SimpleNamespace(close=lambda: events.append('close')),
                               wait=lambda timeout: events.append(('wait', timeout)))
     def popen(argv, **kwargs):
@@ -2024,9 +2024,14 @@ def test_serve_reaps_bridge_before_checking_cleanup(tmp_path, monkeypatch, platf
 
     monkeypatch.setattr(bridge, 'stopped', check_cleanup)
     expected = nullcontext() if mode == 'normal' else pytest.raises(ValueError, match='cleanup is unconfirmed')
-    with expected:
+    if mode == 'body_error':
+        expected = pytest.raises(RuntimeError, match='original failure')
+    with expected as caught:
         with bridge.serve(tmp_path, None, tmp_path, launch=bridge.remote_only, cancelled=lambda: mode == 'cancel'):
-            pass
+            if mode == 'body_error':
+                raise RuntimeError('original failure')
+    if mode == 'body_error':
+        assert isinstance(caught.value.__cause__, ValueError)
     signals = [(100, signal.SIGUSR1)]
     if mode != 'normal':
         signals.append((100, signal.SIGTERM))
@@ -2034,3 +2039,34 @@ def test_serve_reaps_bridge_before_checking_cleanup(tmp_path, monkeypatch, platf
         signals.append((100, signal.SIGKILL))
     reap = ['close', ('wait', 5)] if platform == 'darwin' else [('waitpid', 100)]
     assert events == signals + reap + [('stopped', tmp_path, 'attempt')]
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin session cleanup')
+def test_bridge_denied_snapshot_and_surviving_group_are_unconfirmed(tmp_path, monkeypatch):
+    import psutil
+    from scidiscovery.research_loop import runtime, darwin_process
+    receipt = dict(pid=100, task_ref='attempt', boot_id='boot', start_ticks=5,
+                   start_ticks_source='darwin', pgid=100, sid=100)
+    def denied(pid):
+        raise psutil.AccessDenied(pid)
+    monkeypatch.setattr(psutil, 'Process', denied)
+    assert bridge._cleanup_bridge_children(receipt) == 'cleanup_unknown'
+    c.write(tmp_path/'bridge-process.json', receipt)
+    c.write(tmp_path/'bridge-outcome.json', dict(process=receipt, cleanup='observed_group_cleaned'))
+    monkeypatch.setattr(runtime, 'process_matches', lambda *args: False)
+    monkeypatch.setattr(darwin_process, 'group_absent', lambda pgid: False)
+    with pytest.raises(ValueError, match='cleanup is unconfirmed'):
+        bridge.stopped(tmp_path, 'attempt')
+
+
+def test_fork_owner_reaps_even_when_bridge_receipt_is_unavailable(monkeypatch):
+    events = []
+    def wait(pid, flags):
+        events.append(('wait', pid, flags))
+        return (0 if flags else pid, 0)
+    monkeypatch.setattr(bridge, 'os', SimpleNamespace(WNOHANG=os.WNOHANG, waitpid=wait,
+        kill=lambda pid, sig: events.append(('kill', pid, sig))))
+    ticks = iter([0, 6])
+    monkeypatch.setattr(bridge, 'time', SimpleNamespace(monotonic=lambda: next(ticks)))
+    bridge._reap_bridge(100)
+    assert events == [('wait', 100, os.WNOHANG), ('kill', 100, signal.SIGKILL), ('wait', 100, 0)]

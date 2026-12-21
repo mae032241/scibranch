@@ -330,8 +330,8 @@ def test_automatic_start_hands_new_context_to_explicit_reentry_owner(tmp_path, m
     root, record = session_lost(tmp_path, monkeypatch)
     decision = continuation.automatic_decision(root, 1)
     from scidiscovery.research_loop import fork_runtime, handoff_state
-    monkeypatch.setattr(continuation, 'validate_launcher', lambda *_:pytest.fail('session launcher is not required'))
-    monkeypatch.setattr(continuation, 'validate_task', lambda root, step, **_:c.read(root / 'jobs/001.json'))
+    monkeypatch.setattr(continuation, '_launcher_limits', lambda *_:pytest.fail('session launcher is not required'))
+    monkeypatch.setattr(continuation, '_task_view', lambda root, step, inventory, retained:retained)
     monkeypatch.setattr(handoff_state, 'material_inputs', lambda root, job, **_:job)
     monkeypatch.setattr(fork_runtime, 'local_steps', lambda *_args, **_kwargs:[])
     monkeypatch.setattr(budget, 'accept_continuation', lambda *_args, **_kwargs:pytest.fail('same-session admission'))
@@ -1995,7 +1995,7 @@ def test_live_work_recovery_validation_probes_unavailable_current_session(tmp_pa
     with pytest.raises(ValueError,match='Automatic recovery differs from its original bounded failure'):
         continuation.validate_automatic(tmp_path,1,intent,prior_record=record,prior_intents=[original],
             settings=settings,job=dict(step=1,role='W'),final_boundary=(False,False))
-    assert len(probes)==1 and probes[0][2]==record
+    assert probes == [(tmp_path, 1, original, dict(terminal_observed=True), settings)]
     # Historical acceptance retains the availability granted at admission.
     monkeypatch.setattr(continuation,'_accepted_automatic_session',lambda *args,**kwargs:session)
     monkeypatch.setattr(backends,'selected',lambda *args,**kwargs:None)

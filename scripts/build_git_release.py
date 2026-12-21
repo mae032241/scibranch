@@ -66,6 +66,8 @@ TOOLS = (
     "scripts/installed_candidates.py",
     "scripts/probe_native_code_mode.py",
     "scripts/acceptance/behavior_card.py",
+    "scripts/acceptance/holdout_pool.py",
+    "scripts/acceptance/run_holdout_pool.py",
     "scripts/acceptance/mac_codex_handoff.py",
     "scripts/acceptance/mac_colima.py",
     "scripts/acceptance/mac_harbor.py",

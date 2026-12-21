@@ -82,7 +82,7 @@ def _prepare_execution_projection(value,args,*,root,record,work,home,job,setting
     options=validate_configuration(settings['native_options'])
     if options['workspace']!='workspace-write':
         raise _unsupported('managed Local cannot add write grants to a read-only native policy')
-    if job.get('project') is not None:project_policy(settings)
+    if views.task_project(job) is not None:project_policy(settings)
     auth=_ordinary(agent_directory(),directory=True)
     if any(overlaps(auth,path) for path in (root,work,home)):
         raise _unsupported('Local authentication overlaps instance/session storage')
@@ -137,7 +137,7 @@ def _load_execution_mounts(root,job,work,*,context,source_facts,selected_code,mo
         (protected if path.is_relative_to(work) else private_metadata).append(path)
         # Preserve protected metadata under independent runtime/output aliases.
         if cwd.is_relative_to(work):mounts=[*mounts,(path,cwd/name)]
-    project=job.get('project');base_facts=None
+    project=views.task_project(job);base_facts=None
     if project is not None:
         project_boundary(project,root=root,work=work,protected=[*value['private_roots'],
             Path(job['public_root']),*[Path(p) for p in value['runtime_roots']]])
@@ -181,7 +181,7 @@ def load_facts(root, job, work, *, policy, native_home, native_argv, context,
             or policy.get('experiment_mode') not in {'local','external'}
             or job.get('project')!=policy.get('project')):
         raise _unsupported('role, experiment mode or frozen project changed')
-    project=job.get('project')
+    project=views.task_project(job)
     if project is not None:project_policy(policy)
     root, work = _ordinary(root, directory=True), _ordinary(work, directory=True)
     home = _ordinary(native_home, directory=True)

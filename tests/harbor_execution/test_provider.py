@@ -549,6 +549,34 @@ def test_unavailable_host_boot_preserves_terminal_until_same_call_collection(
     assert len(backend.launches) == 1 and not backend.cancels
 
 
+@pytest.mark.parametrize("preexisting", [False, True])
+def test_runner_setup_failure_collects_without_claiming_native_logs(tmp_path, registered, preexisting):
+    config, adapter, backend, prepared, accepted = case(tmp_path, registered)
+    dispatch(adapter, prepared, accepted)
+    call = prepared.name
+    backend.terminal(call, "failed")
+    backend.native[call].update(reason="runner_error", science_started=False, returncode=None)
+    if preexisting:
+        backend.files["control/stdout.raw"] = b"earlier unrelated bytes"
+    result = adapter.result(call)
+    assert result["result"]["status"] == "not_started"
+    assert result["public_error"]["code"] == "runner_error"
+    assert (adapter.records.directory(call) / "stdout.raw").read_bytes() == b""
+    observed = e.record_observation(config, adapter, call)
+    assert observed["status"] == "known_failed"
+    assert e.reconcile_saved_observation(config, adapter, call) == observed
+    assert not backend.reads and len(backend.launches) == 1
+
+
+def test_runner_setup_failure_cannot_discard_executed_call(tmp_path, registered):
+    _, adapter, backend, prepared, accepted = case(tmp_path, registered)
+    dispatch(adapter, prepared, accepted)
+    backend.terminal(prepared.name, "failed")
+    backend.native[prepared.name].update(reason="runner_error", science_started=False, returncode=7)
+    with pytest.raises(e.IntegrityError, match="setup refusal"):
+        adapter.status_details(prepared.name)
+
+
 def subreaper_refusal(tmp_path, registered):
     config, adapter, backend, prepared, accepted = case(tmp_path, registered)
     dispatch(adapter, prepared, accepted)
@@ -954,9 +982,10 @@ def test_invalid_optional_result_keeps_known_native_completion(tmp_path, registe
     assert e.record_observation(config, adapter, prepared.name)["status"] == "known_success"
 
 
-@pytest.mark.parametrize("path", ["../../control/identity.json", "artifacts/good.py/child"])
+@pytest.mark.parametrize("path", ["../../control/identity.json", "artifacts/good.py/child",
+    "artifacts/good.py\nother", "artifacts/C:other", "artifacts/bad\x85", "artifacts/a/" + "x" * 255])
 def test_unsafe_or_conflicting_output_paths_complete_with_diagnostics(tmp_path, registered, path):
-    _, adapter, backend, prepared, accepted = case(tmp_path, registered)
+    config, adapter, backend, prepared, accepted = case(tmp_path, registered)
     dispatch(adapter, prepared, accepted)
     scientific_files(backend)
     value = dict(version=1, metrics=[dict(name="loss", value=1)],
@@ -970,6 +999,7 @@ def test_unsafe_or_conflicting_output_paths_complete_with_diagnostics(tmp_path, 
     assert completed["result"]["candidates"] == [dict(artifact="artifacts/good.py")]
     assert any(row["code"].startswith("declared_output_path_") for row in completed["result"]["diagnostics"])
     assert (prepared.name, "work/" + path) not in backend.reads
+    assert e.record_observation(config, adapter, prepared.name)["status"] == "known_success"
 
 
 @pytest.mark.parametrize("executor", ["docker_execution:experiment", "harbor_execution:experiment"])
@@ -1242,6 +1272,88 @@ def test_boot_total_collection_ignores_epoch_slew_and_stops_publication_at_origi
         assert len(adapter.collect_original(prepared.name)) == 4
         assert (directory / 'completed.json').read_bytes() == original
     assert len(backend.reads) == 4 and len(backend.launches) == 1
+
+
+@pytest.mark.parametrize("executor", ["docker_execution:experiment", "harbor_execution:experiment"])
+@pytest.mark.parametrize("failure", ["upload", "candidate_changed", "candidate_missing", "shell_stage"])
+def test_upload_failure_seals_only_the_claimed_call_without_launch(tmp_path, registered, monkeypatch, executor, failure):
+    from functools import partial
+    import hashlib
+    config, adapter, _, prepared, accepted = case(tmp_path, registered, executor=executor)
+    adapter.backend = adapter._make_backend(adapter.config)
+    if failure == "shell_stage":
+        from docker_execution import docker_backend
+        def failed_stage(*args, **kwargs):
+            raise OSError(28, "private-original")
+        monkeypatch.setattr(docker_backend.tempfile, "NamedTemporaryFile", failed_stage)
+        adapter.backend.runner_mode = "shell"
+    elif failure != "upload":
+        candidate = tmp_path / "private-original"
+        binding = dict(reference="artifact/selected.txt", path=str(candidate),
+            size_bytes=5, sha256=hashlib.sha256(b"prior").hexdigest())
+        if failure == "candidate_changed":
+            candidate.write_bytes(b"other")
+        # Inject only the reviewed-file binding at the transport boundary.
+        monkeypatch.setattr(adapter.backend, "launch", partial(adapter.backend.launch,
+            scoped_selection=True, review_probe_candidate=binding))
+    commands = []
+    def transport(command, **kwargs):
+        commands.append(command)
+        if "inspect" in command:
+            data = e.encoded(dict(Id=CONTAINER, State=dict(Running=True)))
+        elif "cp" in command:
+            if failure == "upload":
+                return SimpleNamespace(returncode=17, stdout=b"", stderr=b"private " + CONTAINER.encode())
+            data = b""
+        else:
+            assert any(part.startswith('{"call_id":') for part in command)
+            data = e.encoded(dict(created=True))
+        return SimpleNamespace(returncode=0, stdout=data, stderr=b"")
+    monkeypatch.setattr(adapter.backend, "_transport", transport)
+    call = prepared.name
+    assert dispatch(adapter, prepared, accepted) == (call, "failed")
+    assert adapter.submit(prepared) == (call, "failed")
+    terminal = json.loads((adapter.records.directory(call) / "terminal.json").read_bytes())
+    assert terminal["launch_sent"] is False and terminal["returncode"] is None
+    assert terminal["reason"] == "transfer_before_launch"
+    observed = e.record_observation(config, adapter, call)
+    assert observed["status"] == "known_failed"
+    diagnostic = observed["public_result"]["public_error"]["diagnostic"]
+    assert CONTAINER not in diagnostic and "private-original" not in diagnostic
+    assert {"upload": "17", "shell_stage": "errno=28", "candidate_missing": "FileNotFoundError",
+        "candidate_changed": "candidate bytes changed"}[failure] in diagnostic
+    assert len(commands) == (3 if failure in {"upload", "shell_stage"} else 4)
+
+
+def test_download_slot_is_private_and_recovered_by_its_original_writer(tmp_path, registered, monkeypatch):
+    _, adapter, backend, prepared, accepted = case(tmp_path, registered)
+    dispatch(adapter, prepared, accepted)
+    call = prepared.name
+    backend.terminal(call)
+    adapter.status(call)
+    directory = adapter.records.directory(call)
+    partial = directory / ".docker-transfer.pending"
+    partial.write_bytes(b"interrupted transfer")
+    public = directory / "outputs"
+    public.mkdir()
+    neighbor = public / ".scid-fetch-user.partial"
+    neighbor.write_bytes(b"author")
+    scientific_files(backend)
+    adapter.backend = type(adapter)(adapter.config, frozen_interface=adapter.frozen_interface).backend
+    def transport(command, **kwargs):
+        if "inspect" in command:
+            data = e.encoded(dict(Id=CONTAINER, State=dict(Running=True)))
+        else:
+            data = b""
+            assert partial.is_file() and partial.stat().st_size == 0
+            assert not any(path.name.startswith(".scid-fetch-") and path != neighbor for path in public.iterdir())
+            payload = backend.files[command[-1]]
+            kwargs["sink"](str(len(payload)).encode() + b"\n" + payload)
+        return SimpleNamespace(returncode=0, stdout=data, stderr=b"")
+    monkeypatch.setattr(adapter.backend, "_transport", transport)
+    assert adapter.result(call)["status"] == "known_success"
+    assert not partial.exists() and neighbor.read_bytes() == b"author"
+    assert len(backend.launches) == 1
 
 
 def test_recovery_adopts_atomic_final_after_interrupted_collection(tmp_path, registered):

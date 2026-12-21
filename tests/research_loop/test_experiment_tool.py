@@ -54,6 +54,7 @@ def test_large_transport_guard_uses_bounded_poll_intervals_without_losing_receip
 
 
 def test_codex_active_repair_and_resume_keep_the_same_bound_tool_registration(monkeypatch):
+    monkeypatch.setattr(backends.sys, 'platform', 'linux')
     monkeypatch.setattr(shared_input_views, 'experiment_python_command',
         lambda module: ['python', '-m', module])
     monkeypatch.setattr(shared_input_views, 'experiment_python_environment', lambda: {})
@@ -88,6 +89,7 @@ def test_codex_active_repair_and_resume_keep_the_same_bound_tool_registration(mo
     dict(workspace='danger-full-access', network=False),
 ])
 def test_direct_workspace_shell_requires_declared_supported_native_permissions(monkeypatch, options):
+    monkeypatch.setattr(backends.sys, 'platform', 'linux')
     monkeypatch.setattr(shared_input_views, 'experiment_python_command',
         lambda module: ['python', '-m', module])
     monkeypatch.setattr(shared_input_views, 'experiment_python_environment', lambda: {})
@@ -103,6 +105,7 @@ def test_direct_workspace_shell_requires_declared_supported_native_permissions(m
 
 
 def test_output_repair_can_retain_legacy_exp_only_inventory(monkeypatch):
+    monkeypatch.setattr(backends.sys, 'platform', 'linux')
     monkeypatch.setattr(shared_input_views, 'experiment_python_command',
         lambda module: ['python', '-m', module])
     monkeypatch.setattr(shared_input_views, 'experiment_python_environment', lambda: {})
@@ -147,6 +150,7 @@ def test_output_repair_lists_identical_tool_and_refuses_calls_without_client(mon
     ('review', experiment_tool.REVIEW_PROBE_TOOL), ('extract', experiment_tool.EXTRACT_PROBE_TOOL),
 ])
 def test_codex_probe_repair_lists_original_definition_and_refuses_all_calls(monkeypatch, mode, definition):
+    monkeypatch.setattr(backends.sys, 'platform', 'linux')
     monkeypatch.setattr(shared_input_views, 'experiment_python_command', lambda module: ['python', '-m', module])
     monkeypatch.setattr(shared_input_views, 'experiment_python_environment', lambda: {})
     monkeypatch.setattr(experiment_tool.subprocess, 'Popen',
@@ -310,3 +314,16 @@ def test_experiment_tool_distinguishes_failed_launch_from_unknown_receipt(tmp_pa
         assert 'private diagnostic' not in result['content'][0]['text']
     else:
         assert body['status']=='unknown' and body['reason']=='client_timeout'
+
+
+def test_darwin_codex_keeps_task_shell_path_on_resume(monkeypatch):
+    monkeypatch.setattr(backends.sys, 'platform', 'darwin')
+    backend = backends.Codex(dict(native_launcher_argv=['codex'],
+        native_options=dict(workspace='workspace-write', network=False)))
+    assert backend.experiment_tool() is None
+    active = backend.experiment_tool_path(['codex', 'exec', '-'], '/managed-path')
+    resumed, _ = backend.resume(active, dict(model='test'), Path('/task'), Path('/pending'),
+        Path('/schema'), dict(thread_id='original-thread'))
+    for argv in (active, resumed):
+        assert 'shell_environment_policy.set.PATH="/managed-path"' in argv
+        assert not any(arg.startswith('mcp_servers.scid_experiment=') for arg in argv)

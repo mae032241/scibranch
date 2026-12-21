@@ -574,10 +574,14 @@ def arbiter_instance(tmp_path, monkeypatch, *, role='W', output_only=True, real_
     c.write(record / 'native-outcome.json', value)
     monkeypatch.setattr(configuration_updates, 'for_step', lambda *_:dict(resume_policy=dict(
         output_only=output_only, automatic_recovery=recovery.policy({}))))
+    monkeypatch.setattr(continuation, '_step_job_policy', lambda root, step: (
+        c.read(root / 'jobs' / f'{step:03d}.json'), configuration_updates.for_step(root, step), SimpleNamespace(base={})))
+    monkeypatch.setattr(execution, 'accepted_intents_from_facts', lambda root, step, **kwargs:
+        ((path, c.read(path / 'native-intent.json')) for path in execution.records(root, step)))
+    monkeypatch.setattr(execution, 'identity_from_chain', lambda *_:binding)
     monkeypatch.setattr(execution, 'records', lambda *_:[record])
     monkeypatch.setattr(execution, 'origin', lambda *_:record)
     monkeypatch.setattr(execution, 'identity', lambda *_:binding)
-    monkeypatch.setattr(runtime, 'node_state', lambda *_:'terminal')
     monkeypatch.setattr(runtime, 'process_matches', lambda *_:False)
     monkeypatch.setattr(budget, 'final_a_barrier', lambda *_:None)
     monkeypatch.setattr(budget, 'closeout_state', lambda *_:dict(begin=None))
@@ -585,11 +589,25 @@ def arbiter_instance(tmp_path, monkeypatch, *, role='W', output_only=True, real_
     backend = backends.Codex(dict(native_launcher_argv=['codex']))
     monkeypatch.setattr(backends, 'selected', lambda *_:backend)
     monkeypatch.setattr(continuation, 'automatic_source', lambda root, step, record:c.read(record / 'native-outcome.json'))
+    monkeypatch.setattr(continuation, '_automatic_source_from_facts', lambda record, **facts:dict(facts['outcome']))
     if not real_session:
         monkeypatch.setattr(continuation, '_automatic_session', lambda *_:dict(thread_id='original'))
     monkeypatch.setattr(execution_recovery, 'pending', lambda *_:False)
     monkeypatch.setattr(history, 'managed_calls', lambda *_:[])
     return root, record
+
+
+def test_automatic_decision_reads_job_and_intent_once(tmp_path, monkeypatch):
+    root, record = arbiter_instance(tmp_path, monkeypatch)
+    read = c.read
+    seen = []
+    def observe(path, *args, **kwargs):
+        seen.append(path)
+        return read(path, *args, **kwargs)
+    monkeypatch.setattr(c, 'read', observe)
+    assert continuation.automatic_decision(root, 1)['action'] == 'retry'
+    assert seen.count(root / 'jobs/001.json') == 1
+    assert seen.count(record / 'native-intent.json') == 1
 
 
 def test_repeated_automatic_failure_uses_each_stopped_writers_session(tmp_path, monkeypatch):
@@ -687,19 +705,19 @@ def test_retained_session_availability_does_not_block_new_context_recovery(
     c.write(record / 'native-intent.json', original)
     if format_fallback:
         (record / 'native.jsonl').write_text('retained structured format rejection\n')
-        monkeypatch.setattr(continuation, 'format_source', lambda *_:
-            dict(c.read(record / 'native-outcome.json'), format_rejected=True))
+        monkeypatch.setattr(continuation, '_format_source_from_facts', lambda _, **facts:
+            dict(facts['outcome'], format_rejected=True))
     before = {name: (record / name).read_bytes() for name in
         ('native-intent.json', 'native-outcome.json')}
     if session_state != 'valid':
         with pytest.raises(continuation.ResumeUnavailable) as unavailable:
-            continuation._automatic_session(root, 1, record,
-                c.read(record / 'native-outcome.json'))
+            continuation._automatic_session(root, 1, original,
+                c.read(record / 'native-outcome.json'), configuration_updates.for_step(root, 1))
         assert str(unavailable.value) == 'worker_resume_metadata_unavailable'
         assert str(home) not in str(unavailable.value)
     else:
-        assert continuation._automatic_session(root, 1, record,
-            c.read(record / 'native-outcome.json')) == retained
+        assert continuation._automatic_session(root, 1, original,
+            c.read(record / 'native-outcome.json'), configuration_updates.for_step(root, 1)) == retained
     selected = continuation.automatic_decision(root, 1)
     assert selected['action'] == 'retry'
     if session_state == 'valid':
@@ -898,7 +916,8 @@ def test_protected_final_missing_report_uses_existing_output_repair_without_tran
     c.write(record / 'native-outcome.json', value)
     original = (record / 'native-outcome.json').read_bytes()
     with monkeypatch.context() as patch:
-        patch.setattr(continuation, 'automatic_source', lambda *_:pytest.fail('Entered transport recovery'))
+        patch.setattr(continuation, '_automatic_source_from_facts',
+            lambda *a, **kw:pytest.fail('Entered transport recovery'))
         selected = continuation.automatic_decision(root, 1)
     assert selected['action'] == 'none' and selected['delay_seconds'] == 0.
     transport = decide(value)
@@ -948,7 +967,7 @@ def test_confirmed_missing_report_keeps_owner_interruption_and_explicit_reentry_
     assert continuation.interruption(root, job, record) == saved
     assert continuation._native_failure_scope(job, original, value)
     reentries = []
-    monkeypatch.setattr(protocol, 'require_current', lambda *_:None)
+    monkeypatch.setattr(continuation, '_resume_task', lambda *_:job)
     monkeypatch.setattr(budget, '_operator_writer', lambda *_:nullcontext())
     monkeypatch.setattr(continuation, 'reenter', lambda *args, **kwargs:reentries.append(kwargs))
     monkeypatch.setattr(continuation.native, 'wait_native', lambda *args, **kwargs:dict(collected=True))

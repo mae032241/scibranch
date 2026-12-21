@@ -35,7 +35,8 @@ from . import supported_host
 from .cached_image import (CACHED_COMPOSE, CACHED_COMPOSE_TEXT, cached_constructor_identity,
     bounded_score_resources, confirm_kernel_probe_cleanup, effective_constructor_config, start_cached_environment)
 from .native_agent import command, native_workspace
-from .batch_summary import initial_row, publish_summary, read_json, summarize, write_json
+from .batch_summary import infrastructure_errors, initial_row, publish_summary, read_json, summarize, write_json
+from .process_guard import finish_cleanup
 from .deferred_verification import sha256_hexdigest
 from .launch_contract import validate_launch_contract, validate_runtime_contract
 
@@ -509,20 +510,26 @@ async def launch_case(job):
                 try:
                     await stop(environment, True)
                 except Exception as error:
-                    errors.append(dict(session=environment.session_id, exception_type=type(error).__name__))
-            remaining = {session: await project_resources(session) for session in roles}
+                    errors.append(dict(session=environment.session_id, phase='stop',
+                        exception_type=type(error).__name__, exception_message=str(error)))
+            remaining = {}
+            observation_error = None
+            for session in roles:
+                try:
+                    remaining[session] = await project_resources(session)
+                except Exception as error:
+                    observation_error = observation_error or error
+                    errors.append(dict(session=session, phase='project_resources',
+                        exception_type=type(error).__name__, exception_message=str(error)))
             clean = not errors and not any(any(value.values()) for value in remaining.values())
             clean = confirm_kernel_probe_cleanup(probes) and clean
             write_json(root / 'cleanup.json', dict(cleanup_confirmed=clean,
                 remaining=remaining, errors=errors, owned_projects=[env.session_id for env in owned.values()]))
+            if observation_error is not None:
+                raise observation_error
             return clean
         try:
-            cleaning = asyncio.create_task(cleanup())
-            try:
-                clean = await asyncio.shield(cleaning)
-            except asyncio.CancelledError:
-                clean = await cleaning
-                raise
+            clean = await finish_cleanup(cleanup())
             if not clean:
                 err = RuntimeError('exact cleanup unconfirmed; reconcile original call without retry')
                 err.cleanup_confirmed = False
@@ -530,6 +537,10 @@ async def launch_case(job):
         except BaseException as error:
             if isinstance(caught, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
                 error.outer_interrupted = True
+            elif isinstance(caught, Exception) and isinstance(error, Exception):
+                caught.cleanup_confirmed = False
+                caught.cleanup_error = error
+                raise caught from error
             raise
         finally:
             DockerEnvironment.start, DockerEnvironment.stop = original_start, original_stop
@@ -636,8 +647,7 @@ async def main(argv=None):
                     or getattr(error, 'outer_interrupted', False))
                 terminal = dict(returncode=None, outer_interrupted=outer)
                 row = initial_row(job)
-                row.update(status='infra_error', infra_exception=[dict(
-                    exception_type=type(error).__name__, exception_message=str(error))])
+                row.update(status='infra_error', infra_exception=infrastructure_errors(error))
                 case_root.mkdir(mode=0o700, exist_ok=True)
                 terminal_path = case_root / 'launcher-terminal.json'
                 if outer or not terminal_path.exists():

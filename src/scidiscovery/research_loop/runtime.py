@@ -538,12 +538,24 @@ def _watch(root, step, attempt=0):
             # never send KILL to its now unverifiable/reusable numeric PGID.
             members = _observed_group_members(child)
             if process_matches(child, binding):
-                os.killpg(child['pgid'], signal.SIGTERM)
+                denied = False
+                try:
+                    os.killpg(child['pgid'], signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    denied = True
                 time.sleep(.5)
                 for member in members:
                     if process_matches(member, binding):
-                        os.kill(member['pid'], signal.SIGKILL)
-                cleanup = 'observed_group_signalled'
+                        try:
+                            os.kill(member['pid'], signal.SIGKILL)
+                        except ProcessLookupError:
+                            continue
+                        except PermissionError:
+                            denied = True
+                if not denied:
+                    cleanup = 'observed_group_signalled'
     except (OSError, ValueError, KeyError, TypeError):
         pass
     managed=None

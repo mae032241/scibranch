@@ -1039,10 +1039,13 @@ def _load_published_native_task(root, step, *, material_sources):
     head = accepted_budget.load(root, base=base)
     frozen = _contracts.read_accepted_task(root, step, head=head)
     retained = require_job_format(frozen['job'])
-    job = handoff_state.material_inputs(root, retained, sources=material_sources, base=base)
+    job, review = handoff_state.material_input_facts(root, retained, sources=material_sources, base=base)
     policy = configuration_updates.policy_for_job(root, job, base=base, head=head)
     _contracts.require_task_view_version(job)
-    return job, require_settings_format(policy), frozen['science_task'], dict(base=base, head=head, policy=policy)
+    inputs = dict(base=base, head=head, policy=policy)
+    if review is not None:
+        inputs['review_binding'] = review
+    return job, require_settings_format(policy), frozen['science_task'], inputs
 
 
 def execute_native(root: Path, step: int, *, final_report=None):
@@ -1402,6 +1405,7 @@ def run_native(root: Path, step: int, attempt=0):
     job_path = root / 'jobs' / f'{step:03d}.json'
     producer_sources={}
     job, settings, task, task_policy = _load_published_native_task(root, step, material_sources=producer_sources)
+    review_binding = task_policy.pop('review_binding', None)
     record = execution.record(root, step, attempt)
     record.mkdir(parents=True, exist_ok=True)
     native_facts=native_execution.load_native_facts(record,task_ref=record_ref(job_path))
@@ -1597,7 +1601,7 @@ def run_native(root: Path, step: int, attempt=0):
     shared_input_views.validate_task_from_facts(job,task)
     if job.get('formal_review'):
         from . import formal_review
-        task=dict(task,review_instruction=formal_review.public(root,job)['review']['instruction'])
+        task=dict(task,review_instruction=formal_review._contract()['instruction'])
     status=dict(shared_seconds_remaining=None if limits['seconds_remaining'] is None else max(0,int(limits['seconds_remaining'])),
         shared_observed_tokens_remaining=budget_limits.remaining(limits['max_tokens'],budget.get('accounted_tokens',budget['observed_tokens'])))
     from . import budget_notice
@@ -1739,13 +1743,16 @@ def run_native(root: Path, step: int, attempt=0):
             and (requester_outcome.get('technical_diagnostic') or {}).get('original_call_state')!='not_submitted'
             and (requester_outcome.get('native_activity_observed') is True
                 or requester_outcome.get('terminal_observed') is True)))
-    if sys.platform == 'darwin' and job.get('project') is not None and 'project_view' not in job:
+    if (sys.platform == 'darwin' and job.get('project') is not None
+            and not job.get('formal_review') and 'project_view' not in job):
         # Older tasks still describe the physical base and need a path correction.
         prompt = ('Use inputs/project/ as the project base on macOS. Use project/ for the Worker editable '
                   'draft. Managed experiments run in a private project tree. Use relative paths.\n' + prompt)
     if sys.platform == 'darwin' and author_context_facts is not None:
         from .access_plan import AUTHOR_TASK
-        prompt = f'Use {AUTHOR_TASK} for all references to science-task.json in this author turn.\n' + prompt
+        prompt = (f'Use {AUTHOR_TASK} for all references to science-task.json in this author turn. '
+                  'When inputs/author-parents/NNN/conclusion.json exists, read that Author display for '
+                  'inputs/parents/NNN/conclusion.json.\n' + prompt)
     home = execution.home(root, step, attempt)
     home.mkdir(parents=True, exist_ok=True)
     backend.bind_attempt(home,work,resume_session)
@@ -1946,7 +1953,7 @@ def run_native(root: Path, step: int, attempt=0):
             view_sources=shared_input_views.load_source_facts(root,job,work,
                 native=native_facts,policy=role_settings,context=view_context,
                 include_wake=namespace_launcher is None,author_facts=author_context_facts,
-                material_sources=producer_sources,
+                material_sources=producer_sources,review_binding=review_binding,
                 input_policy=author_context_facts['input_policy'] if author_context_facts is not None else task_policy)
             selected_code=shared_input_views.materialize_selected_code(root,
                 shared_input_views.selected_code_from_facts(view_sources),context=view_context,exports=code_exports)

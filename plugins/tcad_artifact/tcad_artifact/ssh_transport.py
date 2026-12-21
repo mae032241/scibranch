@@ -8,6 +8,7 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -229,8 +230,9 @@ class SSHRemoteClient:
             )
         command.extend(
             (
+                "--",
                 self._destination(),
-                f"{self.config.remote_helper} --config {self.config.remote_config}",
+                shlex.join([self.config.remote_helper, "--config", self.config.remote_config]),
             )
         )
         if download_to is not None:
@@ -243,6 +245,8 @@ class SSHRemoteClient:
                     nonlocal received, parsed, last_report
                     if parsed is None:
                         prefix, separator, body = raw.partition(b"\n")
+                        if len(header) + len(prefix) > HEADER_LIMIT:
+                            raise RuntimeError("VM download header exceeds inspection bound")
                         header.extend(prefix)
                         if not separator:
                             return
@@ -260,8 +264,10 @@ class SSHRemoteClient:
                 timeout_kind = "collection_total" if self.context else "operation_total"
                 if self.context and operation != "get_archive":
                     file_remaining = self.context.file_timeout_seconds - (time.monotonic() - started)
+                    if file_remaining <= 0:
+                        raise TimeoutError("TCAD file download deadline exhausted before start")
                     if file_remaining <= timeout:
-                        timeout, timeout_kind = max(.001, file_remaining), "file_total"
+                        timeout, timeout_kind = file_remaining, "file_total"
                 try:
                     completed = run_bounded(command, input=request, env=_transport_environment(self.config.ssh_executable),
                         timeout=timeout, idle_seconds=self.context.idle_timeout_seconds if self.context else None,
@@ -533,10 +539,6 @@ class SSHTCADTransport:
         descriptors=[FileDescriptor.model_validate(item,strict=True) for item in value['outputs']]
         if len({item.name for item in descriptors})!=len(descriptors):
             raise RuntimeError('remote result names are not unique')
-        local_names = tuple(item.name if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", item.name)
-            else "output_" + str(index) for index, item in enumerate(descriptors, 1))
-        if len(set(local_names)) != len(local_names):
-            raise RuntimeError("remote result names map to the same cache file")
         manifest=None
         manifest_path=None
         if science_directory is not None:
@@ -551,7 +553,6 @@ class SSHTCADTransport:
             manifest_path=private_directory/'tcad_manifest'
             if manifest_path.is_symlink():
                 raise ValueError('native manifest cache must not be a symlink')
-            _cleanup_downloads(private_directory, ('tcad_manifest',), protected=local_names, context=context)
             fd, temporary = tempfile.mkstemp(prefix='.tcad_manifest.', suffix='.download', dir=private_directory)
             os.close(fd)
             temporary = Path(temporary)
@@ -628,8 +629,21 @@ class SSHTCADTransport:
                 return False
             return True
 
+        # The run and staging directory names are host-owned lower-case ASCII.
+        # Observe their volumes independently; staging may be on another mount.
+        def name_key(directory):
+            alias = directory.with_name(directory.name.upper())
+            return str.casefold if alias.exists() and alias.samefile(directory) else str
+
+        keys = {private_directory: name_key(private_directory)}
+        reserved = {private_directory: {"tcad_manifest", "tcad_log", "publication.json", "collection-binding.json"}}
+        if science_directory is not None:
+            # macOS wake bindings fold case even on a case-sensitive volume.
+            keys[science_directory] = str.casefold if sys.platform == 'darwin' else name_key(staging_directory)
+            reserved[science_directory] = {"tcad_execution_facts.json", "tcad_log"}
         paths = []
-        for remote_descriptor, name in zip(descriptors, local_names):
+        public_index = 0
+        for index, remote_descriptor in enumerate(descriptors, 1):
             if context is not None:
                 context.remaining_seconds()
             parent=private_directory
@@ -640,10 +654,34 @@ class SSHTCADTransport:
                     raise RuntimeError('remote result differs from native manifest')
                 if remote_descriptor.name!='tcad_manifest' and (record is None or record.output_class!='transport_derived'):
                     parent=science_directory
+            # Preserve exact native labels in both descriptors and publication
+            # receipts. Only the physical cache slot may need disambiguation.
+            name = remote_descriptor.name
+            if parent == science_directory:
+                public_index += 1
+                if re.fullmatch(r'generated_[0-9a-f]{64}', name):
+                    # Existing interrupted runs may already own a staged or
+                    # published slot under the historic generated label.
+                    if not (parent / name).exists() and not (staging_directory / name).exists():
+                        suffix = Path(record.relative_path).suffix
+                        name = f'tcad_output_{public_index:03d}'
+                        if len(name + suffix) <= 230 and re.fullmatch(r'\.[A-Za-z0-9_-]+', suffix):
+                            name += suffix
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,229}", name):
+                name = "output_" + str(index)
+            key = keys[parent]
+            if remote_descriptor.name not in {'tcad_manifest','tcad_log'} and key(name) in reserved[parent]:
+                name = "output_" + str(index)
+                attempt = 1
+                while key(name) in reserved[parent]:
+                    attempt += 1
+                    name = f"output_{index}_{attempt}"
+            reserved[parent].add(key(name))
             path = parent / name
             if path.is_symlink() or parent.resolve()!=parent:
                 raise ValueError("collection cache must not contain symlinks")
             paths.append((remote_descriptor, path))
+        local_names = {path.name for _, path in paths}
         _cleanup_downloads(private_directory,
             (path.name for _, path in paths if path.parent == private_directory),
             protected=local_names, context=context)
@@ -734,10 +772,11 @@ class SSHTCADTransport:
 
 def _cleanup_downloads(directory, names, *, protected, context=None):
     """Remove only known producers' temps in this run's owned directory."""
+    exact_names = set(os.listdir(directory))
     for name in names:
         fixed = directory / (name + '.download')
         candidates = list(directory.glob('.' + name + '.*.download'))
-        if fixed.name not in protected:
+        if fixed.name in exact_names and fixed.name not in protected:
             candidates.append(fixed)
         for temporary in candidates:
             if context:

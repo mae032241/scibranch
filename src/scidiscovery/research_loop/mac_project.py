@@ -143,13 +143,20 @@ def check_previous_readers(sources, registered):
 
     root, work, job = sources['root'], sources['work'], sources['job']
     records = sources['native']['records']
-    slots = job['project']['scratch']
-    targets = {name: registered[str(work / 'inputs/project' / name)][0] for name in slots}
-    previous = next((number for number in range(len(records) - 1)
-                     if all(path == str(scratch_root(work, number) / name)
-                            for name, path in targets.items())), None)
-    if previous is None or not registered_scratch(root, work, scratch_root(work, previous)):
-        raise ValueError('Input registration differs from the accepted project attempts')
+    slots = (views.task_project(job) or {}).get('scratch', ())
+    if len(records) < 2:
+        raise ValueError('Input registration has no previous attempt')
+    if slots:
+        targets = {name: registered.get(str(work / 'inputs/project' / name), [None])[0] for name in slots}
+        previous = next((number for number in range(len(records) - 1)
+                         if all(path == str(scratch_root(work, number) / name)
+                                for name, path in targets.items())), None)
+        if previous is None or not registered_scratch(root, work, scratch_root(work, previous)):
+            raise ValueError('Input registration differs from the accepted project attempts')
+    else:
+        # A view without per-attempt slots may have been reused across
+        # continuations. Its most recent reader owns the retirement gate.
+        previous = len(records) - 2
     binding = execution.identity_from_chain(root, job['step'], records, previous)
     probe = runtime.probe_interruption(records[previous], binding, current_boot=host_clock.boot_id())
     if probe['status'] != 'stopped':

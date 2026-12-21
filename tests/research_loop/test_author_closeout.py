@@ -195,6 +195,17 @@ def test_author_closeout_turn1_and_turn2_recover_with_wait_fn_and_typed_incomple
 
     if sys.platform == 'darwin':
         mac_input_view.retire(root, work)
+    terminal = author_closeout.terminal_facts(root, 1, with_records=True)
+    read = c.read
+    with monkeypatch.context() as projection:
+        def read_without_reopening(path):
+            assert path.name not in {'accepted.json', 'completed.json', 'execution-observation.json',
+                'experiment-config.json'}
+            return read(path)
+        projection.setattr(c, 'read', read_without_reopening)
+        scientific = author_closeout._science_facts(root, 1, terminal,
+            context_entries=None, context_directory=None)
+        assert scientific['calls'][0]['call_id'] == terminal['facts']['calls'][0]['call_id']
     boot_id = budget.clock_stamp()['boot_id']
     receipt0 = dict(pid=999999999, start_ticks=1, pgid=999999999, sid=999999999, ppid=1,
         boot_id=boot_id, task_ref=c.record_ref(root / 'jobs/001.json'))
@@ -216,6 +227,8 @@ def test_author_closeout_turn1_and_turn2_recover_with_wait_fn_and_typed_incomple
     monkeypatch.setattr(configuration_updates, 'for_step', lambda r, s: dict(settings,
         resume_policy=dict(max_attempts=1, output_repair=True, protocol='codex_exec_v1',
             usage_scope='turn', automatic_recovery=native_recovery.policy({}), launcher_files=[])))
+    monkeypatch.setattr(continuation, '_step_job_policy', lambda root, step:
+        (c.read(root / 'jobs' / f'{step:03d}.json'), configuration_updates.for_step(root, step), accepted_budget.read(root)))
     cap = backends.Codex.recovery_capability
     monkeypatch.setattr(backends.Codex, 'recovery_capability', lambda self, kind:
         dict(status='supported', mechanism='synthetic_recovery_peer')
@@ -299,6 +312,22 @@ def test_author_closeout_turn1_and_turn2_recover_with_wait_fn_and_typed_incomple
     # 2. Recover turn 1 once (attempt=2) and hit author_closeout_wall_limit cleanly.
     p1 = record / 'continuations/001'
     i1 = c.read(p1 / 'native-intent.json')
+    permit = c.read(root / i1['author_closeout']['path'])
+    job_path, config_path = root / 'jobs/001.json', record / 'experiment-config.json'
+    opened = []
+    path_type = type(root)
+    original_open = path_type.open
+    def counted_open(path, *args, **kwargs):
+        if path in (job_path, config_path):
+            opened.append(path)
+        return original_open(path, *args, **kwargs)
+    with monkeypatch.context() as counts:
+        counts.setattr(path_type, 'open', counted_open)
+        assert author_closeout.require_original_eligibility(root, permit) == permit
+        assert opened.count(job_path) == opened.count(config_path) == 1
+        opened.clear()
+        assert author_closeout.load_intent_eligibility(root, job, i1)[0] == permit
+        assert opened.count(job_path) == opened.count(config_path) == 1
     m1 = c.read(p1 / 'usage.json')
     accepted_budget.accept_terminal(root, 1, p1, meter=m1, unknown=False)
     t2, s2 = budget._attempt_consumption(root, job, [record, p1])
@@ -489,6 +518,7 @@ def test_author_launch_version_gate_precedes_permit_and_accounting(tmp_path, mon
     permit=dict(step=1,attempt=2,max_tokens=10,max_seconds=10,
         authorization_note='Explicit author',authorization_statement='Original authorization')
     monkeypatch.setattr(c,'read_job',lambda *_args,**_kw:job)
+    monkeypatch.setattr(author_closeout,'_author_task',lambda *_:(job,dict(policy={})))
     monkeypatch.setattr(configuration_updates,'for_step',lambda *_: {})
     monkeypatch.setattr(execution,'origin',lambda *_:origin)
     monkeypatch.setattr(execution,'records',lambda *_:attempts)

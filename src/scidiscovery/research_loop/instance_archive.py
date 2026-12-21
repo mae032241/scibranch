@@ -111,6 +111,9 @@ def _private_originals(root):
     path = Path(source['path'])
     if not path.is_absolute() or path.resolve() != path:
         raise files.ArchiveError('Private credential locator is not canonical')
+    if sys.platform == 'darwin':
+        from .mac_paths import collision_key
+        path, root = collision_key(path), collision_key(root)
     return frozenset({path.relative_to(root).as_posix()}) if path.is_relative_to(root) else frozenset()
 
 
@@ -125,7 +128,11 @@ def _inventory(root, *, head, context=None, inventory=None):
             inventory.entry()
         name = '/'.join(parts)
         _path(name)
-        reason = 'declared_private_credential' if name in private else _excluded(root, parts, head=head)
+        key = name
+        if private and sys.platform == 'darwin':
+            from .mac_paths import folded
+            key = str(folded(name))
+        reason = 'declared_private_credential' if key in private else _excluded(root, parts, head=head)
         if reason:
             yield dict(path=name, kind='excluded', reason=reason)
             return

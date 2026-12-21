@@ -241,6 +241,68 @@ def test_managed_result_resumes_terminal_receipt_before_collected(tmp_path, inte
     assert backend.events.count('submit') == 1
 
 
+def test_managed_quota_failure_preserves_native_terminal_and_original_call(tmp_path, monkeypatch):
+    from scidiscovery.research_loop.storage_policy import StorageQuotaExceeded
+    wrapper, backend, call, trace = _managed_receipt_case(tmp_path)
+    def exceeded(*args, **kwargs):
+        raise StorageQuotaExceeded('Managed storage limit exceeded: max_files')
+    monkeypatch.setattr(wrapper, '_retain', exceeded)
+    result = wrapper.public_result(wrapper.result(call))
+    assert result['call_id'] == call and result['native_state'] == 'succeeded'
+    assert result['status'] == 'unknown' and result['public_error']['code'] == 'StorageQuotaExceeded'
+    assert 'max_files' in result['public_error']['diagnostic']
+    assert trace.read_bytes() == b'query\ncollect\n' and backend.events.count('submit') == 1
+
+
+def test_scientific_cache_keeps_native_labels_disjoint_from_controls_and_retries(tmp_path):
+    from scidiscovery.operations.execution import LocalFileDescriptor
+    from tcad_artifact.managed_execution import TCADManagedExecution
+    from tcad_artifact.ssh_transport import _cleanup_downloads
+    private = tmp_path / 'private'
+    node = tmp_path / 'call-1' / 'outputs'
+    projection = tmp_path / 'scientific-output-views' / 'calls' / 'call-1'
+    projection.mkdir(parents=True)
+    run = 'run_' + 'a' * 32
+    metadata = ['collection-binding.json', 'publication.json', 'TCAD_MANIFEST']
+    data = ['A', 'a', 'tcad_execution_facts.json', 'TCAD_LOG', 'foo', 'FOO.download', 'output_2', 'generated_' + 'b'*64]
+    raw = {name: ('original ' + name).encode() for name in [*metadata, *data]}
+    manifest = dict(started_at=None, completed_at='2026-10-28T00:00:01Z',
+        terminal_state='succeeded', exit_code=0, error='', outputs=[dict(name=name,
+        relative_path='case/' + str(index), media_type='application/octet-stream', size_bytes=len(value),
+        output_class='transport_derived' if name in metadata else 'solver_native')
+        for index,(name,value) in enumerate(raw.items())])
+    raw.update(tcad_manifest=json.dumps(manifest).encode(), tcad_log=b'original log')
+    class Remote:
+        def rpc(self, request):
+            assert request['params']['name'] == 'tcad_collect'
+            return dict(id=request['id'], result=dict(structuredContent=dict(outputs=[
+                dict(name=name, local_path='/remote/' + name, size_bytes=len(value),
+                    media_type='application/octet-stream') for name,value in raw.items()])))
+        def get_to(self, path, destination, limit):
+            destination.write_bytes(raw[Path(path).name])
+    transport = SSHTCADTransport(Remote(), local_result_root=private)
+    original = transport._collect(run, output_directory=node)
+    outputs = [LocalFileDescriptor.model_validate(row) for row in original['outputs']]
+    assert [item.name for item in outputs] == list(raw)
+    selected = TCADManagedExecution.scientific_outputs(outputs, projection_directory=projection,
+        output_directory=node)
+    assert len({item.name for item in selected}) == len(data) + 2
+    assert all(node/item.name == Path(item.local_path) for item in selected)
+    assert (node/'tcad_log').read_bytes() == b'original log'
+    if sys.platform == 'darwin':
+        assert len({item.name.casefold() for item in selected}) == len(selected)
+    bindings = projection.parent.parent / 'tcad/v3/call-1/private-scientific-path-bindings.json'
+    names = {item['name']:item['original_name'] for item in json.loads(bindings.read_bytes())['outputs']}
+    assert set(names.values()) == set(data)
+    assert all((node/name).read_bytes() == raw[original] for name,original in names.items())
+    assert json.loads((node/'tcad_execution_facts.json').read_bytes())['exit_code'] == 0
+    assert transport._collect(run, output_directory=node) == original
+    _cleanup_downloads(node, ['foo'], protected=data)
+    for item in outputs:
+        assert Path(item.local_path).read_bytes() == raw[item.name]
+    assert len({Path(item.local_path).stat().st_ino for item in outputs}) == len(raw)
+
+
 def test_managed_query_failure_preserves_real_cause_without_collect_or_resubmit(tmp_path, monkeypatch):
     wrapper, backend, call, trace = _managed_receipt_case(tmp_path)
     secret='token=synthetic-hidden-value'

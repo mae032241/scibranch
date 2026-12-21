@@ -881,3 +881,30 @@ def test_managed_directory_removal_uses_owner_marker_after_contents_change(tmp_p
     rollback_transaction(transaction)
     assert (target/"data.csv").read_bytes()==b"original"
     _verify_managed_directory(target,name="selected-skills")
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_darwin_cli_transaction_preserves_original_group(tmp_path, monkeypatch, symlink):
+    from deploy import install_transaction as transaction
+    from types import SimpleNamespace
+    target = tmp_path / "bin/scid"
+    target.parent.mkdir()
+    if symlink:
+        target.symlink_to("original")
+    else:
+        target.write_text("original")
+    backup = tmp_path / "private/backup"
+    real_stat = Path.lstat
+    def metadata(path):
+        if path == target:
+            return SimpleNamespace(st_uid=501, st_gid=0, st_mode=real_stat(path).st_mode)
+        return real_stat(path)
+    monkeypatch.setattr(transaction, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(Path, "lstat", metadata)
+    monkeypatch.setattr(transaction.os, "geteuid", lambda: 501)
+    monkeypatch.setattr(transaction.os, "chown", lambda *a, **kw: pytest.fail("group is inherited"))
+    begin_transaction(backup, targets=[("scid", target)])
+    target.unlink()
+    target.write_text("new")
+    rollback_transaction(backup)
+    assert (os.readlink(target) if symlink else target.read_text()) == "original"

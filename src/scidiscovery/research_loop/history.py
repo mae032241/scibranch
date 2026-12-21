@@ -1713,8 +1713,8 @@ def validate(root, work, binding):
     from . import accepted_prefix
     for value in recoveries:accepted_prefix.member(root,binding['prefix'],value['source_step'])
     from . import originals
-    for material in binding.get('execution_recovery_materials', []):
-        originals.material_path(root, material)
+    return [(material, originals.material_path(root, material))
+            for material in binding.get('execution_recovery_materials', [])]
 
 
 def validate_recommendation(job, payload, *, root=None):

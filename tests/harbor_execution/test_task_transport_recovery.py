@@ -63,6 +63,66 @@ def _originals(module, transport):
         for call_id in module.registered_calls(transport.control_root)]
 
 
+def _local_reader(argv, path):
+    assert argv[:6] == ['docker', 'exec', '--user', '0', '--workdir', '/']
+    reader = argv[7:-2]
+    if reader[0] == '/usr/local/bin/python':
+        reader[0] = sys.executable
+    return [*reader, str(path), argv[-1]]
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('mode', ['python', 'shell'])
+@pytest.mark.parametrize('kind', ['symlink', 'parent-link', 'fifo', 'oversized', 'missing', 'regular'])
+def test_task_receipt_checks_type_and_size_before_acceptance(transport_module, tmp_path, mode, kind):
+    module = transport_module
+    binding = json.loads(_binding(tmp_path, mode=mode).read_text())
+    binding['workdir'] = str(tmp_path / 'removed-workspace')
+    path = tmp_path / 'receipt.json'
+    original = tmp_path / 'different.json'
+    original.write_text(json.dumps(dict(call_id='a' * 32)))
+    if kind == 'fifo':
+        os.mkfifo(path)
+    elif kind == 'symlink':
+        path.symlink_to(original)
+    elif kind == 'parent-link':
+        link = tmp_path / 'link'
+        link.symlink_to(tmp_path, target_is_directory=True)
+        path = link / original.name
+    elif kind == 'oversized':
+        path.write_bytes(original.read_bytes() + b' ' * module.MAX_RECEIPT)
+    elif kind == 'regular':
+        path = original
+    argv = module.evidence_command(binding, str(path), module.MAX_RECEIPT + 1)
+    assert argv[7] == ('/usr/local/bin/python' if mode == 'python' else '/bin/bash')
+    env = dict(os.environ, PATH='') if mode == 'python' else None
+    result = subprocess.run(_local_reader(argv, path), cwd=argv[5], env=env, capture_output=True, timeout=3)
+    if kind == 'oversized':
+        assert result.returncode == 0 and len(result.stdout) == module.MAX_RECEIPT + 1
+        with pytest.raises(ValueError, match='bound'):
+            module.accept_receipt(result.stdout, 'a' * 32)
+    elif kind == 'missing':
+        assert result.returncode == 44 and not result.stdout
+    elif kind == 'regular':
+        assert result.returncode == 0 and result.stdout == original.read_bytes()
+    else:
+        assert result.returncode == 45 and not result.stdout
+
+
+def test_finish_host_reads_terminal_after_terminate_races_exit(native_module, tmp_path):
+    agent = native_module.NativeCodexHarborAgent(logs_dir=tmp_path / 'trial' / 'agent',
+        max_seconds=30, max_tokens=None)
+    def terminate():
+        raise ProcessLookupError
+    async def wait():
+        agent.guard.returncode = 0
+    agent.guard = types.SimpleNamespace(returncode=None, terminate=terminate, wait=wait)
+    terminal = dict(cleanup_confirmed=True, reason='exited', returncode=0)
+    native_module.atomic_json(agent.root / 'host-terminal.json', terminal)
+    assert asyncio.run(agent.finish_host()) == terminal
+    assert agent.guard.returncode == 0
+
+
 def test_mcp_timeout_then_independent_request_and_exact_readonly_query(transport_module, monkeypatch, tmp_path):
     module = transport_module
     binding = _binding(tmp_path, deadline=time.time() + 60)
@@ -103,7 +163,7 @@ def test_mcp_timeout_then_independent_request_and_exact_readonly_query(transport
     assert set(query['original']).isdisjoint({'container_id', 'user', 'workdir', 'container_runner', 'command_mode'})
 
 
-@pytest.mark.parametrize('failure', ['malformed', 'read-refusal', 'permission-refusal'])
+@pytest.mark.parametrize('failure', ['malformed', 'read-refusal', 'permission-refusal', 'long-error'])
 def test_concrete_failure_keeps_original_and_does_not_block_new_call(transport_module, monkeypatch, tmp_path, failure):
     module = transport_module
     transport = module.TaskTransport(_binding(tmp_path))
@@ -114,7 +174,8 @@ def test_concrete_failure_keeps_original_and_does_not_block_new_call(transport_m
         dispatched.append(argv)
         if len(dispatched) == 1:
             return types.SimpleNamespace(returncode=126 if failure != 'malformed' else 0,
-                stdout=b'{malformed', stderr=b'Permission denied' if failure == 'permission-refusal' else b'receipt read refused')
+                stdout=b'{malformed', stderr=b'denied ' * 100 if failure == 'long-error' else
+                    b'Permission denied' if failure == 'permission-refusal' else b'receipt read refused')
         return types.SimpleNamespace(returncode=0,
             stdout=b'{"returncode":0,"reason":"exited","cleanup_confirmed":true}', stderr=b'')
     monkeypatch.setattr(module.subprocess, 'run', executor)
@@ -123,6 +184,7 @@ def test_concrete_failure_keeps_original_and_does_not_block_new_call(transport_m
     text = first['content'][0]['text']
     original = _originals(module, transport)[0]
     assert original['call_id'] in text and original['receipt'] in text
+    assert 'query task_call' in text and 'do not resubmit' in text
     assert ('JSONDecodeError' if failure == 'malformed' else 'exit 126') in text
     if failure == 'permission-refusal':
         assert 'Permission denied' in text
@@ -323,9 +385,10 @@ def test_reconciliation_compares_bound_container_pids_and_keeps_terminal_receipt
         if argv[:2] == ['docker', 'top']:
             assert argv == ['docker', 'top', agent.binding['container_id'], '-eo', 'pid,lstart']
             return observations.pop(0)
-        assert argv[:3] == ['docker', 'cp', agent.binding['container_id'] + ':' + receipt]
-        Path(argv[3]).write_text(json.dumps(terminal))
-        return b''
+        assert argv[:8] == ['docker', 'exec', '--user', '0', '--workdir', '/',
+                            agent.binding['container_id'], '/usr/local/bin/python']
+        assert argv[-3:] == ['native-read', receipt, str(module.MAX_RECEIPT + 1)]
+        return json.dumps(terminal).encode()
     monkeypatch.setattr(module, 'command', command)
     async def run():
         agent.task_process_baseline = await agent.task_processes()
@@ -482,7 +545,7 @@ def test_local_runner_first_ready_requires_independent_success(
     def local(argv, **kwargs):
         if 'native-read' in argv:
             path = tmp_path / Path(argv[-2]).relative_to(native_module.CONTAINER_ROOT)
-            return run([*argv[argv.index('/bin/bash'):-2], str(path), argv[-1]], cwd=tmp_path, **kwargs)
+            return run(_local_reader(argv, path), cwd=argv[5], **kwargs)
         args = argv[argv.index(transport.runner) + 1:]
         receipt = -2 if mode == 'shell' else args.index('--receipt') + 1
         args[receipt] = str(tmp_path / Path(args[receipt]).name)

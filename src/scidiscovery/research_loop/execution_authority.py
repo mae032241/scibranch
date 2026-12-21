@@ -271,12 +271,15 @@ def _validate_binding(root, value):
     """Replay the declared permission identity, without result or admission checks."""
     from . import originals
     job=c.read_job(originals.resolve_root_ref(root,value['job']))
-    return _check_binding(root,value,job=job)
+    settings = configuration_updates.for_job(root, job)
+    _check_binding(root, value, job=job, intent=q._read(root,value['native_intent']),
+        authority=_policy_contract(root, settings.get('execution_authority_policy')))
+    return settings
 
 
-def _check_binding(root,value,*,job):
+def _check_binding(root,value,*,job,authority,intent):
     """Check the request using its owner's already expanded task original."""
-    if (value['contract'] != contract(root, job) or value['instance'] != c.settings(root)['goal_id']
+    if (value['contract'] != authority or value['instance'] != c.settings(root)['goal_id']
             or value.get('version') != 1 or value.get('kind') != 'execution_authorization'
             or value.get('options') != list(OPTIONS) or value.get('scope') != SCOPE):
         raise q.IntegrityError('Execution request contract or instance changed')
@@ -292,7 +295,7 @@ def _check_binding(root,value,*,job):
             and continuation.name.isdigit() and int(continuation.name) > 0
             and continuation.name == f'{int(continuation.name):03d}')):
         raise q.IntegrityError('Execution native intent names another requester')
-    if q._read(root,value['native_intent']).get('task_ref') != q.control_reference(root, value['job']):
+    if intent.get('task_ref') != q.control_reference(root, value['job']):
         raise q.IntegrityError('Execution native intent does not bind the exact requester')
     if value['review'] not in job.get('execution_qualifications', []):
         raise ValueError('Execution request has no directly bound formal qualification')
@@ -350,6 +353,18 @@ def create_request(root, *, step, native_intent, call_id, subject, review_ref,
     """
     root = Path(root).resolve()
     _secret(root, secret)
+    job=c.read_job(root / 'jobs' / f'{step:03d}.json')
+    _,ref=_issue_request(root,step=step,job=job,authority=contract(root,job),
+        intent=q._read(root,native_intent),native_intent=native_intent,call_id=call_id,
+        subject=subject,review_ref=review_ref,target=target,policy=policy,resources=resources,
+        grant_revision=grant_revision,expires_at=expires_at,secret=secret,payload_alias=payload_alias,
+        supersedes=supersedes,operation_context=operation_context,payload_binding=payload_binding)
+    return ref
+
+
+def _issue_request(root, *, step, job, authority, intent, native_intent, call_id, subject, review_ref,
+        target, policy, resources, grant_revision, expires_at, secret, payload_alias,
+        supersedes=None, operation_context=None, payload_binding=None):
     if (not isinstance(call_id, str) or not re.fullmatch(r'[0-9]{4}-[0-9a-f]{32}', call_id)
             or not isinstance(resources, dict) or set(resources) != {'wall_time_seconds', 'max_storage_bytes'}
             or any(type(item) is not int or item <= 0 for item in resources.values())
@@ -359,13 +374,12 @@ def create_request(root, *, step, native_intent, call_id, subject, review_ref,
     if not isinstance(policy, dict) or policy.get('outcome') not in {'policy', 'require_human_approval', 'deny'}:
         raise ValueError('Trusted policy admission required')
     job_path = root / 'jobs' / f'{step:03d}.json'
-    job=c.read_job(job_path)
     previous = q._read(root,supersedes) if supersedes is not None else None
     if payload_binding is None:
         payload_binding = (previous['payload'] if previous is not None else
             {key:subject['material']['source' if key == 'path' else key] for key in ('path','size_bytes')})
     value = dict(version=1, kind='execution_authorization', instance=c.settings(root)['goal_id'],
-        contract=contract(root, job), job=q._ref(root, job_path), native_intent=native_intent,
+        contract=authority, job=q._ref(root, job_path), native_intent=native_intent,
         call_id=call_id, subject=subject, review=review_ref,
         payload=payload_binding, target=target, policy=policy,
         resources=resources, grant_revision=grant_revision, expires_at=expires_at,
@@ -377,25 +391,37 @@ def create_request(root, *, step, native_intent, call_id, subject, review_ref,
         for key in ('job','native_intent','call_id','subject','review','payload','payload_alias','target','resources'):
             if old.get(key)!=value.get(key):raise q.IntegrityError('Renewal changed the original execution subject')
         value['supersedes']=supersedes
-    _check_binding(root,value,job=job)
+    _check_binding(root,value,job=job,authority=authority,intent=intent)
     request_id = security.request_digest(value)
     value['nonce_hash'] = security.secret_hash(security.token(secret, 'request-nonce', request_id))
     with writer(root,context=operation_context):
         from . import accepted_budget
-        return accepted_budget.accept_authority(root, step=step, call_id=call_id,
+        ref=accepted_budget.accept_authority(root, step=step, call_id=call_id,
             path=_directory(root, request_id)/'request.json', value=value, supersedes=supersedes,
             operation_context=operation_context)
+    return value,ref
 
 
-def request(root, request_id):
+def _read_request(root, request_id):
     root = Path(root).resolve()
     path = _directory(root, request_id) / 'request.json'
-    value = q._read(root, q._ref(root, path))
+    ref = q._ref(root, path)
+    value = q._read(root, ref)
     body = {key: item for key, item in value.items() if key != 'nonce_hash'}
     if security.request_digest(body) != request_id:
         raise q.IntegrityError('Execution request identity changed')
-    _validate_binding(root, value)
-    return value, q._ref(root, path)
+    return value,ref
+
+
+def _request_facts(root,request_id):
+    value,ref=_read_request(root,request_id)
+    settings = _validate_binding(root, value)
+    return value, ref, settings
+
+
+def request(root, request_id):
+    value, ref, _ = _request_facts(root, request_id)
+    return value, ref
 
 
 def request_successor(root,ref):
@@ -437,7 +463,7 @@ def record_decision(root, request_id, *, secret, boot, browser_token, nonce, csr
         semantic = dict(request=ref, selected_option=selected_option, rationale=rationale,
                         actor=actor, nonce_hash=value['nonce_hash'])
         if path.exists():
-            prior = decision(root, request_id, secret=secret)
+            prior = _decision(root, request_id, secret=secret, value=value, ref=ref)
             if any(prior[key] != item for key, item in semantic.items()):
                 raise ValueError('Decision nonce was already used with different content')
             return q._ref(root, path)
@@ -458,15 +484,19 @@ def record_decision(root, request_id, *, secret, boot, browser_token, nonce, csr
 def record_policy_decision(root, request_id, *, secret, operation_context=None):
     """Trusted provider consumer seam; no public operation accepts policy JSON."""
     _secret(root, secret)
+    value, ref = request(root, request_id)
+    return _record_policy_decision(root, request_id, value, ref, secret, operation_context)
+
+
+def _record_policy_decision(root, request_id, value, ref, secret, operation_context):
     with writer(root,context=operation_context):
-        value, ref = request(root, request_id)
         if value['policy']['outcome'] != 'policy' or time.time() >= value['expires_at']:
             raise ValueError('Exact request is not eligible for current policy authorization')
         if (_directory(root, request_id) / 'revocation.json').exists():
             raise ValueError('Execution request has been revoked')
         path = _directory(root, request_id) / 'decision.json'
         if path.exists():
-            prior = decision(root, request_id, secret=secret)
+            prior = _decision(root, request_id, secret=secret, value=value, ref=ref)
             if prior['kind'] != 'policy':
                 raise ValueError('Exact execution request already has another decision')
             return q._ref(root, path)
@@ -480,6 +510,10 @@ def record_policy_decision(root, request_id, *, secret, operation_context=None):
 def decision(root, request_id, *, secret):
     _secret(root, secret)
     value, ref = request(root, request_id)
+    return _decision(root, request_id, secret=secret, value=value, ref=ref)
+
+
+def _decision(root, request_id, *, secret, value, ref):
     path = _directory(root, request_id) / 'decision.json'
     if not path.exists():
         return None
@@ -494,13 +528,12 @@ def decision(root, request_id, *, secret):
     return document
 
 
-def _revoked(root, request_id, secret):
+def _revoked(root, request_id, secret, ref):
     path = _directory(root, request_id) / 'revocation.json'
     if not path.exists():
         return False
     document = c.read(c.regular(path))
     body = {key: item for key, item in document.items() if key != 'receipt_hmac'}
-    _, ref = request(root, request_id)
     if (body.get('request') != ref or body.get('kind') != 'revocation'
             or not hmac.compare_digest(document.get('receipt_hmac', ''),
                     security.receipt_hmac(secret, security.canonical(body)))):
@@ -509,13 +542,18 @@ def _revoked(root, request_id, secret):
 
 
 def status(root, request_id, *, secret):
-    value, ref = request(root, request_id)
-    decided = decision(root, request_id, secret=secret)
-    revoked = _revoked(root, request_id, secret)
+    _secret(root, secret)
+    value, ref, settings = _request_facts(root, request_id)
+    return _status(root, request_id, secret, value, ref, settings)
+
+
+def _status(root, request_id, secret, value, ref, settings):
+    decided = _decision(root, request_id, secret=secret, value=value, ref=ref)
+    revoked = _revoked(root, request_id, secret, ref)
     return dict(request=ref, state='revoked' if revoked else 'expired' if time.time() >= value['expires_at']
         else 'decided' if decided is not None else 'pending',
         selected_option=decided['selected_option'] if decided else None,
-        production='trusted_resource_gate_required' if configuration_updates.for_job(root, q._read(root, value['job'])).get('execution_resource_policy') else 'blocked_pending_resource_gate', scope=SCOPE)
+        production='trusted_resource_gate_required' if settings.get('execution_resource_policy') else 'blocked_pending_resource_gate', scope=SCOPE)
 
 
 def revoke(root, request_id, *, secret, reason):
@@ -541,21 +579,50 @@ def _host_context(config):
     facts=experiment_client.load_client_facts(config)
     root,job=facts['root'],facts['job']
     if root is None:experiment_client.root_for_configuration(config)
+    from . import accepted_budget
+    head=accepted_budget.read(root)
+    settings=configuration_updates.policy_for_job(root,job,base=head.base,head=head)
+    ref,_ = _bind_host_context(config,root,job,settings,head)
+    return root,job,ref
+
+
+def _dispatch_context(config):
+    """Own immutable originals once, leaving all live admission checks to the gate."""
+    from . import accepted_budget, handoff_state
+    root=experiment_client._configuration_root(config,allow_standalone=False)
+    step=config['scope']['step']
+    head=accepted_budget.read(root)
+    retained=c.read_accepted_job(root,step,head=head)
+    if Path(config['record_dir']) != experiment_client._record_directory_from_facts(root,step,retained):
+        raise q.IntegrityError('Execution record namespace differs from its frozen scientific task')
+    sources={}
+    job,binding=handoff_state.material_input_facts(root,retained,sources=sources,base=head.base)
+    settings=configuration_updates.policy_for_job(root,job,base=head.base,head=head)
+    ref,intent=_bind_host_context(config,root,job,settings,head)
+    inputs=dict(base=head.base,head=head,policy=settings,sources=sources,review_binding=binding)
+    return root,job,ref,intent,inputs
+
+
+def _bind_host_context(config,root,job,settings,head):
+    from .protocol import stage_scope_for_job
     step = config['scope']['step']
-    from .protocol import stage_scope
-    if (job['role'] != 'W' or config['scope'] != stage_scope(root, job)
-            or config.get('host_execution_authority') != contract(root, job)
-            or configuration_updates.for_job(root, job).get('execution_resource_policy') is None):
+    path = root / 'jobs' / f'{step:03d}.json'
+    if (job['role'] != 'W' or type(job.get('step')) is not int or job['step'] != step
+            or path.resolve() != path or config['scope'] != stage_scope_for_job(root, job, task_ref=c.record_ref(path))
+            or config.get('host_execution_authority') != _policy_contract(root, settings.get('execution_authority_policy'))
+            or settings.get('execution_resource_policy') is None):
         raise q.IntegrityError('Trusted execution services have no exact host task')
-    selected = configuration_updates.for_job(root, job)['execution_config']
+    selected = settings['execution_config']
     if (config.get('registered_implementation') != selected.get('implementation')
             or config['execution_interface']['executor'] != selected['executor']
             or any(config.get(key) != value for key, value in selected['configuration'].items())):
         raise q.IntegrityError('Trusted execution services differ from operator configuration')
     attempt = config['native_attempt']['number']
-    record = execution.record(root, step, attempt)
+    attempts=list(execution.accepted_intents_from_facts(root,step,job=job,
+        base=head.base,policy=settings,head=head,task_ref=config['scope']['job_ref']))
+    record,native_intent=execution.record_from_chain(attempts,attempt)
     intent = q._ref(root, record / 'native-intent.json')
-    if q._read(root, intent).get('task_ref') != config['scope']['job_ref']:
+    if native_intent.get('task_ref') != config['scope']['job_ref']:
         raise q.IntegrityError('Trusted execution services lost their native intent')
     original = root / 'host-runtime/experiment-control' / f'{config["scope"]["step"]:03d}' / 'interfaces' / f'{attempt:03d}.json'
     if original.exists():
@@ -565,7 +632,7 @@ def _host_context(config):
             raise q.IntegrityError('Trusted execution services differ from their original projection')
     elif config['execution_interface'].get('version') is not None:
         raise q.IntegrityError('Original trusted execution projection is missing')
-    return root, job, intent
+    return intent,native_intent
 
 
 def _selected_subject(root, job, payload):
@@ -590,22 +657,38 @@ def _selected_subject(root, job, payload):
 
 
 def _remaining(root, config, allocation=None):
+    step=config['scope']['step']
+    record=execution.record(root,step,config['native_attempt']['number'])
+    if execution.record(root,step)!=record:
+        raise ValueError('Original native attempt has ended; sealed/old-attempt dispatch requires the separate recovery contract')
+    job=c.read(c.regular(root / 'jobs' / f'{step:03d}.json'))
+    intent=c.read(c.regular(record / 'native-intent.json'))
+    return _remaining_for_record(root,config,allocation,job,intent,record)
+
+
+def _remaining_for_attempt(root,config,allocation,job,intent,intent_ref):
+    from . import accepted_budget
+    current=accepted_budget.read(root)['current_native']
+    record=(root/intent_ref['path']).parent
+    if (current is None or current['step']!=job['step'] or current['intent']!=intent
+            or current['record']!=record.relative_to(root).as_posix()):
+        raise ValueError('Original native attempt has ended; sealed/old-attempt dispatch requires the separate recovery contract')
+    return _remaining_for_record(root,config,allocation,job,intent,record)
+
+
+def _remaining_for_record(root, config, allocation, job, intent, record):
     """The one new-dispatch check; original maintenance never enters here."""
     from . import budget, experiments as e, runtime, native, search
     step = config['scope']['step']; attempt = config['native_attempt']['number']
-    record = execution.record(root, step, attempt)
-    if (execution.record(root, step) != record
-            or (c.host_record(c.workspace(root, step)) / 'result-identity.json').exists()
+    if ((c.host_record(c.workspace(root, step)) / 'result-identity.json').exists()
             or (record / 'native-outcome.json').exists() or (record / 'stage-end.json').exists()):
         raise ValueError('Original native attempt has ended; sealed/old-attempt dispatch requires the separate recovery contract')
-    process_binding = execution.identity(root, step, attempt)
+    process_binding = c.record_ref(record/'native-intent.json' if attempt else root/'jobs'/f'{step:03d}.json')
     if not all(runtime.process_matches(c.read(c.regular(record / name)), process_binding)
                for name in ('runner-process.json', 'native-process.json')):
         raise ValueError('Original native attempt is not verifiably active')
     stamp = budget.clock_stamp()
     limits = budget.snapshot(root, sample_stamp=stamp)
-    job = c.read(c.regular(root / 'jobs' / f'{step:03d}.json'))
-    intent = c.read(c.regular(record / 'native-intent.json'))
     usage = native.usage(root)
     available = budget.execution_available(root, job, limits, usage)
     if available['tokens'] <= 0:
@@ -828,11 +911,20 @@ def validate_accepted_input_subject(root, job, accepted, published, *, source=No
         raise q.IntegrityError('Sealed managed source authority binding changed')
 
 
+def _dispatch_eligibility(root,job,inputs,eligibility):
+    """The subject, its review and restriction state were accepted by _selected_subject."""
+    c.load_validated_input_facts(root,c.workspace(root,job['step']),job,**inputs)
+    for item in eligibility['target'].get('configuration_files',[]):q._check(item)
+
+
 def _gate(config, provider, phase, *, scope, call_id, payload, target, prepared=None, prior_receipt=None, recovery=None):
     from . import budget
     from scidiscovery.artifact_agent.schema.execution import ExecutionAdmission
     from scidiscovery.plugin_runtime.collection import CollectionContext
-    root, job, intent = _host_context(config)
+    if phase in {'prepare','submit'}:
+        root,job,intent,native_intent,inputs=_dispatch_context(config)
+    else:
+        root,job,intent=_host_context(config)
     if not (root / 'execution-authority/host-key-source.json').exists():
         raise ValueError('Trusted execution host key is not configured; explicitly start this instance serve-ui first')
     secret = host_secret(root)
@@ -840,7 +932,6 @@ def _gate(config, provider, phase, *, scope, call_id, payload, target, prepared=
         raise q.IntegrityError('Execution gate escaped its accepted scope')
     allocation_path = root / 'execution-authority/calls' / call_id / 'allocation.json'
     allocation = q._read(root, q._ref(root, allocation_path))
-    remaining = (lambda: _remaining(root,config,allocation)) if recovery is None else recovery.check
     if (allocation['call_id'] != call_id or allocation['binding']['scope'] != scope
             or allocation['binding']['native_attempt'] != config['native_attempt']
             or allocation['binding']['interface'] != config['execution_interface']
@@ -890,7 +981,8 @@ def _gate(config, provider, phase, *, scope, call_id, payload, target, prepared=
     eligibility = dict(job=q._ref(root,root/'jobs'/f'{job["step"]:03d}.json'),native_intent=intent,
         subject=subject,review=review_ref,payload=q.execution_payload(root,subject['material']),
         payload_alias=alias,target=target)
-    require_request_eligibility(root,eligibility)
+    _dispatch_eligibility(root,job,inputs,eligibility)
+    remaining = (lambda: _remaining_for_attempt(root,config,allocation,job,native_intent,intent)) if recovery is None else recovery.check
     remaining()
     # Only now may the installed trusted factory provider query active capability/policy.
     admission = provider(c.regular(Path(payload.local_path)).read_bytes())
@@ -908,18 +1000,28 @@ def _gate(config, provider, phase, *, scope, call_id, payload, target, prepared=
         raise ValueError('Policy identity or requested job runtime exceeds the original shared authorization')
     if admission.outcome == 'deny':
         raise ValueError('Current administrator execution policy denies the exact request')
+    settings=inputs['policy']
     if phase == 'submit':
         if original['admission'] != admission.model_dump(mode='json') or original['grant_revision'] != grant['ref']:
             raise ValueError('Current policy or resource grant revision differs from the prepared authorization')
         request_ref = original['request']
+    elif recovery is not None:
+        request_ref = recovery.request(admission,target)
     else:
-        request_ref = recovery.request(admission,target) if recovery is not None else create_request(root, step=job['step'], native_intent=intent, call_id=call_id,
+        requested,request_ref = _issue_request(root, step=job['step'], native_intent=intent, call_id=call_id,
+            job=job,authority=config['host_execution_authority'],intent=native_intent,
             subject=subject, review_ref=review_ref, payload_alias=alias, target=target,
             policy=admission.model_dump(mode='json'), resources=dict(admission.budget),
             grant_revision=grant['ref'], expires_at=allocation['expires_at'], secret=secret,
             payload_binding=eligibility['payload'])
     request_id = Path(request_ref['path']).parent.name
-    requested,actual_ref = request(root,request_id)
+    if phase=='submit' or recovery is not None:
+        requested,actual_ref=_read_request(root,request_id)
+        if requested['native_intent'] != intent:
+            raise q.IntegrityError('Execution request differs from the eligible dispatch scope')
+        _check_binding(root,requested,job=job,authority=config['host_execution_authority'],intent=native_intent)
+    else:
+        actual_ref=request_ref
     if (actual_ref != request_ref or requested['call_id'] != call_id
             or any(requested[key] != eligibility[key] for key in ('job','native_intent','subject','review','payload','target'))
             or requested.get('payload_alias',requested['payload']) != eligibility['payload_alias']
@@ -927,15 +1029,16 @@ def _gate(config, provider, phase, *, scope, call_id, payload, target, prepared=
             or requested['resources'] != dict(admission.budget) or requested['grant_revision'] != grant['ref']):
         raise q.IntegrityError('Execution request differs from the eligible dispatch scope')
     if admission.outcome == 'policy':
-        record_policy_decision(root, request_id, secret=secret,operation_context=recovery.context if recovery is not None else None)
-    current = status(root, request_id, secret=secret)
+        _record_policy_decision(root, request_id, requested, actual_ref, secret,
+            recovery.context if recovery is not None else None)
+    current = _status(root, request_id, secret, requested, actual_ref, settings)
     if current['state'] != 'decided' or not security.decision_authorizes('execution_authorization',
             current['selected_option'], OPTIONS):
         raise AuthorityRequired(dict(status='authorization_required', call_id=call_id,
             authorization_request=request_ref, review_url=review_url(root, request_id, secret),
             note='Exact execution decision required; preserve this payload and retry only within the original task authorization. This check did not prepare or reserve resources.'))
     with writer(root,context=recovery.context if recovery is not None else None):
-        if _revoked(root, request_id, secret) or time.time() >= q._read(root,request_ref)['expires_at']:
+        if _revoked(root, request_id, secret, actual_ref) or time.time() >= requested['expires_at']:
             raise ValueError('Original execution decision has expired or been revoked')
         authorization = dict(version=1, scope=config['scope'], native_attempt=config['native_attempt'],
             interface=config['execution_interface'], call_id=call_id, request=request_ref,

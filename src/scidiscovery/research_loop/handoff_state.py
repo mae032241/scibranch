@@ -149,7 +149,12 @@ def load_material_sources(root, refs, *, sources, base=None, source=None):
 
 
 def material_inputs(root, job, *, sources, base=None, source=None):
-    """Produce this current job's rows; historical job reads stay metadata only."""
+    return material_input_facts(root, job, sources=sources, base=base, source=source)[0]
+
+
+def material_input_facts(root, job, *, sources, base=None, source=None):
+    """Expand material rows and retain the corresponding exact review binding."""
+    binding = None
     from . import material_references
     refs = job['material_refs']
     load_material_sources(root, refs, sources=sources, base=base, source=source)
@@ -168,7 +173,7 @@ def material_inputs(root, job, *, sources, base=None, source=None):
         if refs != expected:
             raise ValueError('Formal review material references changed their exact subject')
         loaded['direct_materials'] = binding['materials']
-    return loaded
+    return loaded, binding
 
 
 def material_paths(root, job, *, sources, observed=None):

@@ -429,10 +429,16 @@ class CommandTCADExecutorAdapter:
             environment["_SCID_TCAD_COMMAND_PARENT"] = str(os.getpid())
         try:
             active_context=context
+            if context is not None:
+                timeout=min(timeout,context.remaining_seconds())
             if operation_context is not None:
-                timeout=min(timeout,operation_context.remaining_seconds(),deadline-time.monotonic())
+                timeout=min(timeout,operation_context.remaining_seconds())
                 if active_context is None or operation_context.deadline_monotonic<active_context.deadline_monotonic:
                     active_context=operation_context
+            if deadline is not None:
+                timeout=min(timeout,deadline-time.monotonic())
+                if timeout <= 0:
+                    raise TimeoutError("TCAD transport request deadline exhausted before start")
             completed = run_bounded([self.config.executable, *self.config.arguments],
                 input=request, env=environment, timeout=timeout, context=active_context)
         except subprocess.TimeoutExpired as error:

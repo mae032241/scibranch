@@ -14,7 +14,8 @@ from harbor.trial.artifact_handler import artifact_host_path
 from harbor.trial.trial import Trial
 
 from . import supported_host
-from .batch_summary import initial_row, publish_summary, read_json, retain_original_work, summarize, write_json
+from .batch_summary import (infrastructure_errors, initial_row, publish_summary, read_json,
+    retain_original_work, summarize, write_json)
 
 
 class OriginalMissingError(ValueError):
@@ -331,8 +332,7 @@ async def score_case(config_path, case_id, launch, *, bounded_score=False):
             'original_changed' if isinstance(error, OriginalChangedError) else 'unscorable',
             exception_type=type(error).__name__, exception_message=str(error))
         row = initial_row(job) if job else dict(case=case_id, status=receipt['status'])
-        row.update(status=receipt['status'], infra_exception=[dict(
-            exception_type=type(error).__name__, exception_message=str(error))])
+        row.update(status=receipt['status'], infra_exception=infrastructure_errors(error))
         if work is not None:
             retain_original_work(row, work)
         receipt.update(infra_exception=row['infra_exception'], verifier_status=row.get('verifier_status'),
@@ -343,7 +343,9 @@ async def score_case(config_path, case_id, launch, *, bounded_score=False):
     finally:
         # A dispatch receipt marks the exact call boundary, even if the response
         # or final cleanup is absent. Such calls must never be submitted again.
-        if job:
+        if not job:
+            receipt['dispatch_state'] = 'not_dispatched'
+        else:
             sessions_dispatched = [session for session in job['roles']
                 if (root / ('dispatch-' + session + '.json')).exists()]
             probes = read_json(root / 'kernel-probe.json') if (root / 'kernel-probe.json').is_file() else []

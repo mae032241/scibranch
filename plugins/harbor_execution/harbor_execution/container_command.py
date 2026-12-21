@@ -32,23 +32,24 @@ def execute(command, seconds, deadline):
     truncated = dict(stdout=False, stderr=False)
     reason, cleanup, stopping = "exited", False, None
     returncode = None
-    registered = False
+    started = time.monotonic()
+    cutoff = started + (min(seconds, deadline - time.time()) if deadline is not None else seconds)
     try:
-        subreaper()
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(number, request_stop)
-        remaining = min(seconds, deadline - time.time()) if deadline is not None else seconds
-        cutoff = time.monotonic() + max(0.0, remaining)
+        subreaper()
         selector = selectors.DefaultSelector()
-        if deadline is not None and time.time() >= deadline:
-            return dict(returncode=None, reason="deadline", cleanup_confirmed=True, stdout="", stderr="")
+        expired = deadline is not None and time.time() >= deadline
+        if _STOP or expired or time.monotonic() >= cutoff:
+            reason = "cancelled" if _STOP else "deadline" if expired else "timeout"
+            return dict(returncode=None, reason=reason, cleanup_confirmed=True, child_started=False,
+                stdout="", stderr="")
         child = subprocess.Popen(["/bin/sh", "-lc", command], stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         for name in output:
             stream = getattr(child, name)
             os.set_blocking(stream.fileno(), False)
             selector.register(stream, selectors.EVENT_READ, name)
-        registered = True
         while True:
             returncode = child.poll()
             # Draining a late pipe cannot turn an observed exit into a timeout
@@ -80,23 +81,32 @@ def execute(command, seconds, deadline):
                 kept = raw[:max(0, MAX_OUTPUT - len(output[name]))]
                 output[name].extend(kept)
                 truncated[name] |= len(kept) != len(raw)
-    except BaseException as error:
-        if child is not None:
-            until = time.monotonic() + 3
-            while time.monotonic() < until:
-                members = owned_descendants()
-                signal_owned(members, signal.SIGKILL)
-                returncode = child.poll()
-                if returncode is not None and reap_adopted() and not members:
-                    break
-                time.sleep(.04)
-        if registered or not isinstance(error, (OSError, ValueError, subprocess.SubprocessError)):
-            raise
-        # A registration fault leaves pipe EOF unobserved even after reaping.
-        return dict(returncode=returncode, reason="supervisor_error",
+    except Exception as error:
+        failure = dict(returncode=returncode, reason="supervisor_error",
             cleanup_confirmed=child is None, child_started=child is not None,
             error_type=type(error).__name__, errno=getattr(error, "errno", None),
             error=error.strerror if isinstance(error, OSError) else str(error), stdout="", stderr="")
+        if child is not None:
+            # Snapshot failure must not prevent signalling the still-owned
+            # group. Unobserved pipe EOF leaves cleanup unconfirmed.
+            try:
+                until = time.monotonic() + 3
+                while time.monotonic() < until:
+                    members = owned_descendants()
+                    signal_owned(members, signal.SIGKILL)
+                    failure["returncode"] = child.poll()
+                    if failure["returncode"] is not None and reap_adopted() and not members:
+                        break
+                    time.sleep(.04)
+            except Exception as cleanup_error:
+                failure["cleanup_error"] = type(cleanup_error).__name__
+                if child.returncode is None:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                        failure["returncode"] = child.wait(timeout=3)
+                    except (OSError, subprocess.TimeoutExpired) as stop_error:
+                        failure["stop_error"] = type(stop_error).__name__
+        return failure
     finally:
         if selector is not None:
             selector.close()
@@ -123,7 +133,7 @@ def main():
         parser.error("a finite positive command timeout and finite deadline when supplied are required")
     result = execute(args.command, args.timeout_seconds, args.deadline_epoch)
     terminal = {key: result[key] for key in ("cleanup_confirmed", "returncode", "reason",
-        "child_started", "error_type", "errno", "error") if key in result}
+        "child_started", "error_type", "errno", "error", "cleanup_error", "stop_error") if key in result}
     atomic_json(args.receipt, dict(call_id=args.call_id, finished_at=time.time(), **terminal))
     if result["reason"] == "supervisor_error" and not result["cleanup_confirmed"]:
         print(f"{result['error_type']} (errno {result['errno']}): {result['error']}", file=sys.stderr)

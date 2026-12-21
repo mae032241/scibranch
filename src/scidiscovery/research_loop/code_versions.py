@@ -14,9 +14,9 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import selectors
-import signal
 import stat
 import subprocess
+import sys
 import tempfile
 
 from . import host_git
@@ -251,14 +251,27 @@ def _git(private, arguments, *, context, data=b'', index=None, input_limit=10485
             raise _GitError('Private code Git command failed: ' + arguments[0])
         return bytes(output)
     finally:
-        if process.poll() is None:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        process.wait()
-        for stream in (process.stdin, process.stdout, process.stderr):
-            stream.close()
+        from scidiscovery.plugin_runtime.collection import _close_session
+        try:
+            _close_session(process)
+            process.wait()
+        finally:
+            for stream in (process.stdin, process.stdout, process.stderr):
+                stream.close()
+
+
+def _entry_stat(parent, name, context):
+    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if sys.platform == 'darwin':
+        # File selection must use the same exact names as directory capture.
+        with os.scandir(parent) as entries:
+            for item in entries:
+                context.remaining_seconds()
+                if item.name == name:
+                    break
+            else:
+                raise ValueError('Selected code entry spelling differs from the captured tree')
+    return info
 
 
 def _scan(code_root, entry, selection, policy, context, *, inventory=None):
@@ -272,13 +285,13 @@ def _scan(code_root, entry, selection, policy, context, *, inventory=None):
             parent_fd, components = root_fd, entry.split('/')
             for number, component in enumerate(components[:-1], 1):
                 inventory.entry()
-                info = os.stat(component, dir_fd=parent_fd, follow_symlinks=False)
+                info = _entry_stat(parent_fd, component, context)
                 child = _open_directory(component, dir_fd=parent_fd, expected=(info.st_dev, info.st_ino))
                 opened.append(child)
                 directories['/'.join(components[:number])] = _signature(os.fstat(child))
                 parent_fd = child
             inventory.entry()
-            info = os.stat(components[-1], dir_fd=parent_fd, follow_symlinks=False)
+            info = _entry_stat(parent_fd, components[-1], context)
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError('Selected code entry must be a regular file')
             inventory.file(info.st_size)

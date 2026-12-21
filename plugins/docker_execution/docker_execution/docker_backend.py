@@ -34,6 +34,10 @@ class ClockSampleFailed(BackendError):
     """The dispatch owner could not bind the VM clock before launch."""
 
 
+class LaunchTransferFailed(BackendError):
+    """The original transfer owner stopped before sending any runner launch."""
+
+
 class FileMissing(BackendError):
     pass
 
@@ -161,7 +165,7 @@ _READ_FILE_SHELL = r'''
 set -eu
 root=$1
 relative=$2
-[[ "$relative" != /* && "$relative" != *\\* ]] || exit 5
+[[ "$relative" != /* && "$relative" != *\\* && "$relative" != *[[:cntrl:]]* ]] || exit 5
 IFS=/ read -ra parts <<< "$relative"
 path=$root
 for part in "${parts[@]}"; do
@@ -344,6 +348,16 @@ class DockerBackend:
             raise LaunchDeadlineReached("Original execution cutoff reached during container clock sampling")
         return dict(boot_id=boot, at_boottime=uptime + remaining)
 
+    def _upload(self, source, destination):
+        try:
+            result = self._run(self.docker_argv + ["cp", source, self.container_id + ":" + destination])
+        except BackendError as error:
+            kind = error.facts.get("error_type", type(error).__name__)
+            raise LaunchTransferFailed(f"Docker upload transport failed ({kind})") from error
+        if result.returncode:
+            raise LaunchTransferFailed(f"Docker upload exited with status {result.returncode}",
+                returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)
+
     def launch(self, call_id, code_root, entry, arguments, *, deadline_epoch, execution_deadline=None,
                scoped_selection=False, review_probe_candidate=None, extract_probe=False):
         root = self._root(call_id)
@@ -457,40 +471,38 @@ class DockerBackend:
         if self.runner_mode == "python":
             transfers.append((str(Path(__file__).with_name("runner.py")), root + "/control/runner.py"))
         for source, destination in transfers:
-            result = self._run(self.docker_argv + ["cp", source, self.container_id + ":" + destination])
-            if result.returncode:
-                raise BackendError("Docker upload failed after the original transfer claim",
-                                   returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)
+            self._upload(source, destination)
         if review_probe_candidate is not None:
             # Stage only the exact selected ordinary file. Hash the opened host
             # original while staging; the native runner independently checks
             # the uploaded copy before any authored instruction executes.
-            with tempfile.TemporaryDirectory(prefix="scid-review-candidate-") as temporary:
-                staged = Path(temporary) / "candidate"
-                with staged.open("xb") as destination:
-                    remaining = cutoff - host_clock.boottime() if research is not None else deadline - time.time()
-                    try:
+            try:
+                with tempfile.TemporaryDirectory(prefix="scid-review-candidate-") as temporary:
+                    staged = Path(temporary) / "candidate"
+                    with staged.open("xb") as destination:
+                        remaining = cutoff - host_clock.boottime() if research is not None else deadline - time.time()
                         verify_review_probe_candidate("/", review_probe_candidate["path"][1:],
                             review_probe_candidate, destination=destination,
                             deadline_monotonic=time.monotonic() + min(TRANSPORT_SECONDS, max(0., remaining)))
-                    except TimeoutError as error:
-                        if "container_boot_id" in self.config and host_clock.boottime() >= cutoff:
-                            raise LaunchDeadlineReached("Original host execution cutoff reached during candidate transfer") from error
-                        raise
-                result = self._run(self.docker_argv + ["cp", str(staged),
-                    self.container_id + ":" + root + "/candidate"])
-                if result.returncode:
-                    raise BackendError("Docker candidate upload failed after the original transfer claim",
-                        returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)
+                    self._upload(str(staged), root + "/candidate")
+            except TimeoutError as error:
+                if (host_clock.boottime() >= cutoff if research is not None else time.time() >= deadline):
+                    raise LaunchDeadlineReached("Original host execution cutoff reached during candidate transfer") from error
+                raise LaunchTransferFailed("Docker candidate transfer timed out (TimeoutError)") from error
+            except (OSError, ValueError) as error:
+                detail = (os.strerror(error.errno) if isinstance(error, OSError) and error.errno
+                          else "file operation failed" if isinstance(error, OSError) else str(error))
+                raise LaunchTransferFailed(
+                    f"Docker candidate staging failed ({type(error).__name__}: {detail})") from error
         if self.runner_mode == "shell":
-            with tempfile.NamedTemporaryFile(mode="w", prefix=self._temporary_prefix, suffix=".sh") as script:
-                script.write(SHELL_RUNNER)
-                script.flush()
-                result = self._run(self.docker_argv + ["cp", script.name,
-                    self.container_id + ":" + root + "/control/runner.sh"])
-                if result.returncode:
-                    raise BackendError("Docker shell-runner upload failed after the original transfer claim",
-                                       returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", prefix=self._temporary_prefix, suffix=".sh") as script:
+                    script.write(SHELL_RUNNER)
+                    script.flush()
+                    self._upload(script.name, root + "/control/runner.sh")
+            except OSError as error:
+                raise LaunchTransferFailed(
+                    f"Docker shell staging failed ({type(error).__name__}, errno={error.errno})") from error
         launch = self._runner(call_id, "launch")
         if "container_boot_id" in self.config:
             # A VM pause during transfer can leave a positive, but smaller,
@@ -503,8 +515,8 @@ class DockerBackend:
                 launch.append(str(math.floor(limit * 100)))
             else:
                 launch.extend(["--vm-cutoff", str(limit)])
-            if host_clock.boottime() >= cutoff:
-                raise LaunchDeadlineReached("Original host execution cutoff reached before launch; launch not sent")
+        if research is not None and host_clock.boottime() >= cutoff:
+            raise LaunchDeadlineReached("Original host execution cutoff reached before launch; launch not sent")
         return self._validate_state(call_id, self._json(launch))
 
     def _validate_state(self, call_id, value):
@@ -564,10 +576,15 @@ class DockerBackend:
         return value
 
     def read_file(self, call_id, relative_path, destination, *, max_bytes=None, timeout_seconds):
-        return self._read_file(self._root(call_id), relative_path, destination, timeout_seconds=timeout_seconds)
+        root = self._root(call_id)
+        stage = (Path(self.config["record_dir"]) / "calls" / call_id / ".docker-transfer.pending"
+                 if "record_dir" in self.config else None)
+        return self._read_file(root, relative_path, destination, timeout_seconds=timeout_seconds, stage=stage)
 
-    def _read_file(self, root, relative_path, destination, *, timeout_seconds, mode=0o400):
+    def _read_file(self, root, relative_path, destination, *, timeout_seconds, mode=0o400, stage=None):
         self._relative(relative_path)
+        if re.search(r"[\\\x00-\x1f\x7f-\x9f]", relative_path):
+            raise ValueError("output must name one explicit relative file")
         # max_bytes is a legacy compatibility keyword; originals have no byte quota.
         if type(timeout_seconds) not in (float, int) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("file timeout must be finite and positive")
@@ -580,10 +597,14 @@ class DockerBackend:
             raise FileExistsError(str(destination))
         if not self._inspect(context=context):
             raise BackendError("bound original container is not running")
-        # Every adjacent name (including a former transfer suffix) can be
-        # another sealed output. Only remove the file we created exclusively.
-        fd, temporary_name = tempfile.mkstemp(prefix=".scid-fetch-", suffix=".partial", dir=destination.parent)
-        temporary = Path(temporary_name)
+        # A managed transfer has one private slot under the call writer lease.
+        # A killed writer must never expose its partial bytes in the output view.
+        if stage is not None:
+            temporary = stage
+            fd = os.open(stage, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        else:
+            fd, name = tempfile.mkstemp(prefix=".scid-fetch-", suffix=".partial", dir=destination.parent)
+            temporary = Path(name)
         count, declared, header = 0, None, bytearray()
         try:
             with os.fdopen(fd, "wb") as target:

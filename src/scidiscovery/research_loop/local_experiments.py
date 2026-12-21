@@ -244,10 +244,14 @@ class LocalExecution:
             with os.scandir(directory) as entries:
                 for entry in entries:
                     inventory.entry()
-                    if exclude_artifacts and directory==root and entry.name=='artifacts':
-                        if not entry.is_dir(follow_symlinks=False):
-                            raise ValueError('Managed artifacts output must be an original directory')
-                        continue
+                    if exclude_artifacts and directory==root and entry.name.casefold()=='artifacts':
+                        if entry.name!='artifacts':
+                            if (root/'artifacts').exists() and (root/'artifacts').samefile(entry.path):
+                                raise ValueError('Managed artifacts output requires the exact spelling artifacts')
+                        else:
+                            if not entry.is_dir(follow_symlinks=False):
+                                raise ValueError('Managed artifacts output must be an original directory')
+                            continue
                     path=Path(entry.path);name=path.relative_to(root).as_posix()
                     if entry.is_symlink():raise ValueError('Managed directories cannot contain links')
                     if entry.is_dir(follow_symlinks=False):
@@ -284,7 +288,8 @@ class LocalExecution:
         if found is None:raise e.IntegrityError('Dispatch has no durable acceptance original')
         directory=self.records.directory(submission.name)
         with self._execution_writer_lease(submission.name):
-            if (directory/'process.json').exists() or (directory/'terminal.json').exists():return found
+            if any(os.path.lexists(directory/name) for name in (
+                    'process.json','terminal.json','stdout.raw','stderr.raw')):return found
             accepted=json.loads(e.read(directory/'accepted.json'))
             self._execute(submission.name,accepted)
         return submission.name,self._state(submission.name)
@@ -322,7 +327,10 @@ class LocalExecution:
         recover = (type(self) is LocalExecution and terminal is not None
                    and (pending or not completed_exists))
         identity = None
-        if recover or (status and process_path.exists()):
+        if e.local_launch_refused(terminal):
+            if pending or os.path.lexists(process_path):
+                raise e.IntegrityError('Local launch refusal contradicts original process evidence')
+        elif recover or (status and process_path.exists()):
             identity=json.loads(e.read(process_path))
             key=dict(path=str(directory/'accepted.json'))
             if (not isinstance(identity,dict) or identity.get('task_ref')!=key
@@ -390,7 +398,7 @@ class LocalExecution:
             except BlockingIOError:return  # The original host may still publish outputs.
             completed_exists = (directory/'completed.json').exists()
             if completed_exists and not pending:return
-            if runtime.process_matches(identity, identity['task_ref']):return
+            if identity is not None and runtime.process_matches(identity, identity['task_ref']):return
             if pending and terminal.get('cleanup_confirmed') is True:
                 _retire_stopped_shm(directory, identity)
             if completed_exists or e.local_process_status(terminal)=='unknown':return
@@ -403,13 +411,42 @@ class LocalExecution:
         return None
 
     def _execute(self,call_id,accepted):
+        started=time.monotonic()
+        stage='preparation'
+        def spawn(*args,**kwargs):
+            nonlocal stage
+            # Only a synchronous spawn rejection proves that no command
+            # started. An interrupted Popen or a failed receipt is uncertain.
+            stage=None
+            try:return subprocess.Popen(*args,**kwargs)
+            except (OSError,ValueError):
+                stage='spawn'
+                raise
+        try:
+            self._run_command(call_id,accepted,started,spawn)
+        except Exception as error:
+            if (stage is None or type(self) is not LocalExecution
+                    or accepted.get('local_observation_version')!=1):raise
+            diagnostic=e._diagnostic(error,'Local command did not start during '+stage,config=self.config)
+            terminal=dict(launch_sent=False,launch_stage=stage,launch_diagnostic=diagnostic,
+                returncode=None,cleanup_confirmed=True,transport_complete=False,
+                wall_seconds=time.monotonic()-started)
+            if 'timeout_seconds' in accepted:terminal['timeout_seconds']=accepted['timeout_seconds']
+            if isinstance(error,TimeoutError):terminal['deadline_reached']=True
+            directory=self.records.directory(call_id)
+            self.records._write_accepted_receipt(directory,accepted,'terminal.json',terminal)
+            # The usual terminal recovery path publishes this completion even
+            # if the host stops between these two immutable writes.
+            completed=self._completion_from_terminal(directory,accepted,terminal,context=None,recovering=False)
+            self.records._write_accepted_receipt(directory,accepted,'completed.json',completed)
+
+    def _run_command(self,call_id,accepted,started,spawn):
         from . import runtime
         config=(dict(self.config,execution_interface=self.frozen_interface)
             if self.frozen_interface is not None else self.config)
         e.verify_scientific_inputs(accepted,config=config)
         directory=self.records.directory(call_id)
         runtime.prepare_group_owner()
-        started=time.monotonic()
         transport_complete=True;cleanup=False;returncode=None
         cwd=accepted.get('cwd')
         if 'entry' in accepted:
@@ -464,7 +501,7 @@ class LocalExecution:
                             stdin = subprocess.PIPE
                         if expired():
                             raise TimeoutError('Original reserved experiment deadline reached before launch')
-                        process=subprocess.Popen(launch_command,cwd=cwd,stdin=stdin,stdout=subprocess.PIPE,
+                        process=spawn(launch_command,cwd=cwd,stdin=stdin,stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,start_new_session=True,pass_fds=pass_fds)
                     with process.stdin if waiting_for_receipt else nullcontext():
                         identity=runtime.process_identity(process.pid,dict(path=str(directory/'accepted.json')), session_child=True)
@@ -589,15 +626,22 @@ class LocalExecution:
             # directory code selection without consuming current base bytes.
             project_run=accepted.get('base_identity') is not None
             if e._code_export_entry(root,accepted) is not None:script=[]
+        refused=e.local_launch_refused(process_terminal)
+        controls=(('accepted.json','terminal.json') if refused else
+            ('accepted.json','process.json','stdout.raw','stderr.raw','terminal.json'))
         original=dict(call_id=accepted['call_id'],status=status,
             candidate_id=None,run_id=None,model=None,parent=accepted['parent'],change_intent=None,scope=accepted['scope'],
-            proofs=[e.proof(directory/name) for name in ('accepted.json','process.json','stdout.raw','stderr.raw','terminal.json')]+script,
+            proofs=[e.proof(directory/name) for name in controls]+script,
             note='Original local command outcome; no domain metric or candidate qualification')
         error=e.local_process_error(process_terminal)
         if error is not None:original['public_error']=error
         if 'timeout_seconds' in accepted:
             original.update(timeout_seconds=accepted['timeout_seconds'],elapsed_seconds=process_terminal['wall_seconds'],
                 terminal_reason=error['code'] if error is not None else 'execution_completed')
+        if refused:
+            return dict(original,launch_sent=False,returncode=None,wall_seconds=process_terminal['wall_seconds'],
+                outputs=[],result=dict(status='not_started',metrics=[],outputs=[]),
+                note='The original local command did not start. No process outputs exist.')
         if accepted.get('local_observation_version')!=1:return original
         outputs=[];result=dict(status='not_requested',metrics=[],outputs=[])
         if ('entry' in accepted or 'code_version' in accepted
@@ -611,6 +655,15 @@ class LocalExecution:
                     context=context or storage.Deadline(self.config['max_seconds'])
                     artifacts=(artifact_directory(self.config,accepted['call_id']) if 'code_version' in accepted
                         else directory/'inputs/artifacts')
+                    if 'code_version' in accepted:
+                        # The command wrote into the public output directory.
+                        # Freeze a vacant log slot even if inventory later fails
+                        # or only an empty author directory occupies the name.
+                        occupied={name.casefold() for name in os.listdir(artifacts)}
+                        log_name='execution-logs';suffix=1
+                        while log_name in occupied or os.path.lexists(artifacts/log_name):
+                            suffix+=1;log_name=f'execution-logs-{suffix}'
+                        original['log_name']=log_name
                     files=self.files(artifacts,policy=self.config.get('storage_policy'),context=context)
                     if 'code_version' in accepted:
                         # Validate the complete mutable inventory before any
@@ -619,7 +672,12 @@ class LocalExecution:
                             info=Path(item['path']).stat()
                             if info.st_mode & 0o777 != 0o400 and info.st_nlink != 1:
                                 raise ValueError('Mutable Local output must not have hard-link aliases')
-                    for item in files:
+                    diagnostics=[]
+                    for index,item in enumerate(files):
+                        try:e.validate_relative_file_name(item['name'])
+                        except ValueError:
+                            diagnostics.append(dict(field=f'artifacts[{index}]',code='managed_output_path_invalid'))
+                            continue
                         source=Path(item['path'])
                         if 'code_version' in accepted:
                             # The original backend wrote this already-bound
@@ -660,6 +718,7 @@ class LocalExecution:
                         outputs.append(dict(frozen,name=item['name']))
                     result=self.read_result(artifacts if 'code_version' in accepted else directory/'outputs',outputs,
                         cli_declaration=accepted.get('result_declaration'))
+                    if diagnostics:result.setdefault('diagnostics',[]).extend(diagnostics)
                 except storage.StorageQuotaExceeded:
                     result=dict(status='unavailable',metrics=[],outputs=[],diagnostic='managed_output_storage_limit')
                 except (OSError,ValueError) as error:
@@ -735,7 +794,7 @@ class LocalExecution:
     @staticmethod
     def read_result(directory,outputs,*,cli_declaration=None):
         path=directory/'result.json'
-        if not path.exists():
+        if not path.exists() or path.name not in os.listdir(directory):
             if cli_declaration is not None:
                 merged, diagnostics = LocalExecution.merge_result_declarations(
                     dict(version=1, metrics=[], outputs=[]), cli_declaration)
@@ -894,6 +953,7 @@ class LocalExecution:
         if self.status(external_run_id) not in {'succeeded','failed'}:
             raise e.UnsupportedExecution('Original command is not confirmed terminal')
         result=self.result(external_run_id)
+        if result.get('launch_sent') is False:return ()
         directory=self.records.directory(external_run_id)
         paths=[directory/name for name in ('stdout.raw','stderr.raw')]+[Path(item['path']) for item in result.get('outputs',[])]
         return tuple(LocalFileDescriptor(name=f'output-{index}',local_path=str(path),
@@ -1003,6 +1063,10 @@ def cleanup(root,job,*,watchdog=False):
                 value=json.loads(e.read(terminal))
                 if not isinstance(value, dict) or value.get('call_id')!=directory.name or value.get('scope')!=config['scope']:
                     raise e.IntegrityError('Local terminal owner differs')
+                if 'launch_sent' in value and (not e.local_launch_refused(value)
+                        or value.get('mechanism_binding')!=accepted.get('mechanism_binding')
+                        or pending or os.path.lexists(directory/'process.json')):
+                    raise e.IntegrityError('Local launch refusal contradicts original process evidence')
                 stopped = value.get('cleanup_confirmed') is True
                 if stopped and not pending:continue
             process=directory/'process.json'
@@ -1019,7 +1083,8 @@ def cleanup(root,job,*,watchdog=False):
                     or identity.get('pgid') != identity.get('pid') or identity.get('sid') != identity.get('pid')):
                 raise e.IntegrityError('Local cleanup process binding differs')
             if not stopped:
-                status=runtime.signal_observed_group(identity) if watchdog else runtime.cleanup_owned_group(identity)
+                status=runtime.signal_observed_group(identity)
+                if not watchdog:status=runtime.cleanup_owned_group(identity)
                 stopped = status == 'observed_group_cleaned'
             if pending and (stopped or watchdog):
                 retire.append((directory, identity, stopped))

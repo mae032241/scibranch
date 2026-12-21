@@ -146,7 +146,10 @@ def chain(tmp_path, monkeypatch, request):
     # Only the native scheduling/identity boundary is synthetic. Source binding,
     # compiler proofs, formal qualification rules, gate and resource ledger run
     # through their actual production functions if this test is later authorized.
-    monkeypatch.setattr(authority, '_remaining', lambda *args, **kwargs: (budget.clock_stamp(), 100.))
+    def remaining(*args, **kwargs):
+        return budget.clock_stamp(), 100.
+    monkeypatch.setattr(authority, '_remaining', remaining)
+    monkeypatch.setattr(authority, '_remaining_for_attempt', remaining)
     original_seal = c.seal_result
     from scidiscovery.research_loop import budget_notice, execution_resume, native_usage, profiles
     original_write = c.write

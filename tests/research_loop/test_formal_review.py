@@ -353,7 +353,17 @@ def test_review_default_packet_keeps_exact_source_without_requester_arguments(tm
         missing.setattr(review,'input_binding',lambda *args,**kwargs:pytest.fail('Missing explicit binding must not lazily reload review inputs'))
         with pytest.raises(q.IntegrityError,match='explicit review binding'):
             q.input_facts(root,job,base=base,head=head,sources={})
-    work=c.workspace(root,4);c._validate_inputs(root,work,job)
+    work = c.workspace(root, 4)
+    from test_mount_fact_consumers import _reads
+    request_path = root / job['formal_review']['path']
+    with monkeypatch.context() as observed:
+        counts = _reads(observed, {request_path})
+        c._validate_inputs(root, work, job)
+    assert counts == {request_path: 1}
+    with monkeypatch.context() as observed:
+        counts = _reads(observed, {request_path})
+        assert review.public(root, job)['review']['subject'] == job['direct_materials'][0]['path']
+    assert counts == {request_path: 1}
     assert job['direct_refs']==[] and len(job['direct_materials'])==1
     assert set(job['history'])=={'prefix','breadth_snapshot','inputs','view'}
     assert job['history']==binding['history']

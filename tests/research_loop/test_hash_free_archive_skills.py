@@ -135,3 +135,13 @@ def test_fork_preview_binds_display_and_exact_closure_metadata(tmp_path, monkeyp
     else:
         plan['directory_inventory'].append(dict(origin_identity=identity, entries=[dict(path='new',kind='directory',mode=0o700)]))
     assert fork_service._inspect(request)[1]['preview_id'] != before
+
+
+def test_same_inode_cannot_claim_different_volume_spelling(tmp_path):
+    source = frozen(tmp_path / 'source')
+    entry = dict(kind='file', size_bytes=source.stat().st_size, mode=0o400)
+    files.link_original(source, tmp_path / 'Name', entry)
+    if not (tmp_path / 'name').exists() or files.sys.platform != 'darwin':
+        pytest.skip('requires a case-insensitive Darwin volume')
+    with pytest.raises(files.ArchiveError, match='spelling'):
+        files.link_original(source, tmp_path / 'name', entry)

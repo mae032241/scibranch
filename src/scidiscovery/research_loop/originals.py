@@ -434,11 +434,14 @@ def load_parent_display(task, job, ref, *, producer, context):
     if producer is None:
         owner = (node_from_head(task.storage_root, step, head=task.accepted_head)
                  if task.accepted_head is not None else dependency(task, step))
-        seal = _json(source_record(owner, 'result-identity.json'))
-        raw = resolve_ref(owner, seal['raw_ref'], context=context)
-    else:
-        seal, raw = producer['seal'], producer['raw_path']
-    if producer is not None and 'payload' in producer and producer.get('raw_binding_sha256') == seal.get('raw_sha256'):
+        producer = dict(owner=owner)
+    seal = producer.get('seal')
+    if seal is None:
+        seal = _json(source_record(producer['owner'], 'result-identity.json'))
+    raw = producer.get('raw_path')
+    if raw is None:
+        raw = resolve_ref(producer['owner'], seal['raw_ref'], context=context)
+    if 'payload' in producer and producer.get('raw_binding_sha256') == seal.get('raw_sha256'):
         original = producer['payload']
     else:
         evidence = {}
@@ -508,7 +511,7 @@ def _logical_input(root, path, *, source=None, context=None, verify_display=None
             original = resolve_root_ref(root,rows[0],context=context)
             if verify_display is not None:
                 history = job.get('history', {})
-                framework = (rows[0] in history.get('inputs', []) and rows[0].get('kind') != 'scientific_original'
+                framework = (rows[0] in history.get('inputs', []) and rows[0].get('kind') not in {'scientific_original', 'stopped_experiment_original'}
                              and rows[0] not in history.get('execution_recovery_materials', []))
                 verify_display(rows[0], original, framework=framework)
             return original
@@ -585,10 +588,12 @@ def resolve_root_ref(root, ref, *, context=None, observed=None):
     else:
         path = relative(str(reference_path))
     actual = root / path
-    if sys.platform == 'darwin' and path.startswith('project/nodes/'):
+    parts = PurePosixPath(path).parts
+    parent_display = (len(parts) == 7 and parts[3:5] == ('inputs', 'parents')
+                      and parts[5].isdecimal() and parts[6] == 'conclusion.json')
+    if parts[:2] == ('project', 'nodes') and (sys.platform == 'darwin' or parent_display):
         # Select through the job even if a registered link was removed or
         # replaced with an ordinary file of the same size.
-        parts = PurePosixPath(path).parts
         if (len(parts) >= 5 and parts[2].isdecimal() and parts[2] == f'{int(parts[2]):03d}'
                 and parts[3] in {'inputs', 'work'}):
             from . import mac_input_view, shared_input_views
@@ -608,12 +613,11 @@ def resolve_root_ref(root, ref, *, context=None, observed=None):
                     raise ValueError('Unselected wake output')
                 mac_input_view.verify_material(root, work, actual, bound, preparing=True)
                 return _check_identity(bound, ref, context=context, observed=observed)
-            parent_display = (len(parts) == 7 and parts[3:5] == ('inputs', 'parents')
-                              and parts[5].isdecimal() and parts[6] == 'conclusion.json')
             if parts[3] == 'inputs' and (parent_display or mac_input_view.registered(root, work)):
                 # The display can be projected, compiled or omitted. Check its
                 # registration with the same producer facts as the original.
-                verify = mac_input_view.input_display_check(root, work, preparing_author=True)
+                verify = (mac_input_view.input_display_check(root, work, preparing_author=True)
+                          if sys.platform == 'darwin' else None)
                 bound = _logical_input(root, path, context=context, verify_display=verify)
                 if bound is not None:
                     if verify is None:
@@ -624,7 +628,6 @@ def resolve_root_ref(root, ref, *, context=None, observed=None):
         if bound is not None:return _check_identity(bound,ref,context=context,observed=observed)
     if actual.exists() or _manifest(root) is None:
         return _check_identity(actual, ref, context=context, observed=observed)
-    parts = PurePosixPath(path).parts
     step = None
     if len(parts) >= 2 and parts[0] in {'native-evidence', 'jobs'}:
         candidate = parts[1].split('.')[0]
@@ -1183,6 +1186,8 @@ def history_source_from_task(source, job, *, event, frozen_job):
         seen.add(key)
         parent_event, _, _ = task_acceptance(parent)
         parent_job = sealed_task_members(parent, parent_event)['job']
+        if parent_job.get('engineering_repair') != owner.get('engineering_repair'):
+            raise ValueError('Fork repair differs from its exact original task')
         manifest = json.loads(_task_control_bytes(source, MANIFEST)[0])
         if (not isinstance(manifest, dict) or manifest.get('version') != 2
                 or manifest.get('kind') != 'scientific_fork'

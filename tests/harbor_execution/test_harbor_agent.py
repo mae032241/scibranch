@@ -631,6 +631,28 @@ def _fake_agent(entry, monkeypatch, tmp_path, *, deadline=False, cancel=False, e
     return agent, Environment(), events
 
 
+def test_supervisor_error_and_cleanup_are_reported_together(entry, monkeypatch, tmp_path):
+    agent, environment, events = _fake_agent(entry, monkeypatch, tmp_path)
+    monkeypatch.setattr(entry, '_command', AsyncMock(return_value=''))
+    receipt = agent.private_root / 'host-terminal.json'
+    async def launch(*args, **kwargs):
+        receipt.write_text(json.dumps(dict(reason='supervisor_error', child_started=True,
+            cleanup_confirmed=False, error_type='PermissionError', errno=13, returncode=-9)))
+        return types.SimpleNamespace(returncode=1, wait=AsyncMock(return_value=1))
+    monkeypatch.setattr(entry.asyncio, 'create_subprocess_exec', launch)
+    reads = []
+    read_text = Path.read_text
+    def observe(path, *args, **kwargs):
+        if path == receipt:
+            reads.append(path)
+        return read_text(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'read_text', observe)
+    with pytest.raises(RuntimeError, match='supervisor_error.*PermissionError.*exit code -9.*cleanup confirmed False') as error:
+        asyncio.run(agent.run('original task', environment, types.SimpleNamespace()))
+    assert 'cleanup_unknown' in str(error.value.__cause__)
+    assert events == ['container-stopped'] and reads == [receipt]
+
+
 @pytest.mark.process_e2e
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux subreaper contract")
 def test_foreground_fake_framework_usage_and_exact_export(entry, monkeypatch, tmp_path):

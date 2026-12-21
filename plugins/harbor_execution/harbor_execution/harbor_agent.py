@@ -33,7 +33,7 @@ from scidiscovery.research_loop.host_clock import boot_id, boottime
 from scidiscovery.research_loop.storage_policy import Deadline
 
 from . import supported_host
-from .process_guard import stop_transport
+from .process_guard import finish_cleanup, stop_transport
 from .tbs_holdout_profiles import HOLDOUT12_PROFILES
 
 
@@ -861,6 +861,7 @@ class SciDiscoveryHarborAgent(BaseAgent):
         self.private_root.mkdir(mode=0o700, parents=True, exist_ok=False)
         self.binding = None
         self._runner = None
+        self._host_terminal = None
 
     @staticmethod
     def name():
@@ -1006,7 +1007,9 @@ class SciDiscoveryHarborAgent(BaseAgent):
                 pass
             await asyncio.wait_for(self._runner.wait(), 12)
         if self._runner is not None:
-            receipt = json.loads((self.private_root / "host-terminal.json").read_text())
+            receipt = self._host_terminal
+            if receipt is None:
+                receipt = json.loads((self.private_root / "host-terminal.json").read_text())
             if receipt.get("cleanup_confirmed") is not True:
                 raise RuntimeError("host descendant cleanup is unconfirmed")
 
@@ -1176,6 +1179,13 @@ class SciDiscoveryHarborAgent(BaseAgent):
                     except asyncio.TimeoutError:
                         pass
             terminal = json.loads(receipt.read_text())
+            self._host_terminal = terminal
+            if isinstance(terminal, dict) and terminal.get("reason") == "supervisor_error":
+                raise RuntimeError(
+                    f"foreground host supervisor_error ({terminal.get('error_type')}, errno {terminal.get('errno')}, "
+                    f"child started {terminal.get('child_started')}, exit code {terminal.get('returncode')}, "
+                    f"cleanup confirmed {terminal.get('cleanup_confirmed')}); "
+                    f"see private host log {run_log} and terminal receipt {receipt}")
             if not isinstance(terminal, dict) or terminal.get("cleanup_confirmed") is not True:
                 raise RuntimeError("foreground host work did not finish with confirmed cleanup")
             final_status_deadline = time.monotonic() + transport_timeout(15)
@@ -1251,17 +1261,17 @@ class SciDiscoveryHarborAgent(BaseAgent):
                 await active()
             else:
                 await _await_boottime(active(), self._transport_cutoff)
-        finally:
+        except BaseException as original:
             if not completed:
                 # Shield cleanup from the outer Harbor cancellation. Container
                 # removal and subsequent verifier lifecycle remain Harbor-owned.
-                cleanup = asyncio.create_task(self._cleanup(root, context))
-                while not cleanup.done():
-                    try:
-                        await asyncio.shield(cleanup)
-                    except asyncio.CancelledError:
-                        continue
-                cleanup.result()
+                try:
+                    await finish_cleanup(self._cleanup(root, context))
+                except Exception as cleanup_error:
+                    if isinstance(original, Exception):
+                        raise original from cleanup_error
+                    raise
+            raise
 
     async def _cleanup(self, root, context):
         # MONOTONIC grace survives a suspend past the active BOOTTIME cutoff.

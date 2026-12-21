@@ -5,6 +5,8 @@ may produce a new candidate; A must judge and authorize those new bytes.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 from . import configuration_updates
 from . import contracts as c, execution, history, originals
 
@@ -41,16 +43,17 @@ def _failure(root, decision_step):
     return row['outcome']['result'], path, row['intent']['binding']
 
 
-def request(root, decision_step):
+def request(root, decision_step, *, selected=None):
     if not (root / 'jobs' / f'{decision_step:03d}.json').exists():
         from . import fork_runtime, fork_sources, originals
         if not fork_runtime.is_fork(root):
             return None
-        selected = fork_sources.selected_task(root)
+        if selected is None:
+            selected = fork_sources.selected_task(root)
         repair = selected['job'].get('engineering_repair')
         if repair is None or repair['decision_step'] != decision_step:
             return None
-        context = originals.source_for_ref(selected['source'], repair['failure'])
+        context = originals.source_for_ref(selected['task_origin'], repair['failure'])
         c.read(originals.resolve_ref(context, repair['failure']))
         return repair
     failure = _failure(root, decision_step)
@@ -108,8 +111,8 @@ def _lineage_key(root, repair):
             seal_ref=previous['source']['seal_ref'])
 
 
-def admit(root, repair, before_step):
-    expected=request(root,repair['decision_step'])
+def admit(root, repair, before_step, *, selected=None):
+    expected=request(root,repair['decision_step'],selected=selected)
     if repair != expected:
         raise ValueError('Engineering repair differs from the exact audit diagnosis')
     blocked=_blocked_path(root,repair)
@@ -128,25 +131,56 @@ def admit(root, repair, before_step):
             raise RepairUnavailable('engineering_repair_exhausted')
 
 
-def validate_job(root, job):
+def validate_job(root, job, *, selected=None):
     repair=job.get('engineering_repair')
     if repair is None:return
     if (job['role']!='W' or repair['decision_step']>=job['step']
             or repair['source']['step']>=job['step']):raise ValueError('Invalid exact repair owner')
-    admit(root,repair,job['step'])
+    admit(root,repair,job['step'],selected=selected)
     if job.get('search') is not None:raise ValueError('Engineering task cannot acquire a new scientific search scope')
     required={repair['decision_step'],repair['source']['step']}
     if not required <= {int(row['path'].split('/')[2]) for row in job['direct_refs']}:
         raise ValueError('Repair task omitted its scientific owner or failure author')
-    from . import delivery
-    for name in ('source.py','artifact'):
-        proof=repair['objects'].get(name)
-        if proof is None:
-            if repair['reason']!='implementation_source_missing':raise ValueError('Repair task has no bound original')
-            continue
-        original=_repair_original(root, repair, proof)
-        local=c.workspace(root,job['step'])/'inputs/repair'/name
-        if c.regular(local).stat().st_size!=c.regular(original).stat().st_size:raise ValueError('Repair input copy changed')
+    if repair['reason'] != 'implementation_source_missing' and any(
+            repair['objects'].get(name) is None for name in ('source.py', 'artifact')):
+        raise ValueError('Repair task has no bound original')
+    verified_inputs(root, job, c.workspace(root, job['step']), selected=selected)
+
+
+def repair_inputs(job):
+    objects = (job.get('engineering_repair') or {}).get('objects', {})
+    return [(Path('inputs/repair') / name, objects[name])
+            for name in ('source.py', 'artifact') if name in objects]
+
+
+def verified_inputs(root, job, work, *, context=None, selected=None):
+    from . import atomic_files, storage_policy
+    from . import delivery, originals
+    inputs = {}
+    origin = None
+    if job.get('fork_source'):
+        from . import fork_sources
+        if selected is None:
+            selected = fork_sources.selected_task(root)
+        if job['engineering_repair'] != selected['job'].get('engineering_repair'):
+            raise ValueError('Repair original is outside its exact selected source')
+        origin = selected['task_origin']
+    for path, proof in repair_inputs(job):
+        source = originals.source_for_ref(origin, proof) if origin is not None else None
+        original = delivery._proof(root, proof, source=source, context=context)
+        local = c.regular(work / path)
+        with atomic_files._regular_stream(original) as source, atomic_files._regular_stream(local) as copy:
+            remaining = proof['size_bytes']
+            while remaining:
+                storage_policy.check(context)
+                block = source.read(min(remaining, 1024 * 1024))
+                if not block or copy.read(len(block)) != block:
+                    raise ValueError('Repair input copy changed')
+                remaining -= len(block)
+            if source.read(1) or copy.read(1):
+                raise ValueError('Repair input copy changed')
+        inputs[path] = local
+    return inputs
 
 
 def bind_inputs(root, job):
@@ -156,30 +190,17 @@ def bind_inputs(root, job):
     context=storage.Deadline(policy['max_seconds'])
     inventory=storage.Inventory(policy.get('storage_policy'),context=context)
     repair=job['engineering_repair']
-    proofs=[repair['objects'][name] for name in ('source.py','artifact') if name in repair['objects']]
+    proofs=[proof for _, proof in repair_inputs(job)]
     if c.output_quota_exceeded(policy,(proof['size_bytes'] for proof in [*proofs,*job['direct_materials']])):
         from .candidate_audit import _save
         path=_blocked_path(root,repair)
         if not path.exists():_save(path,dict(repair_ref=path.stem,reason='engineering_repair_input_capacity'))
         raise RepairUnavailable('engineering_repair_input_capacity')
-    for name in ('source.py','artifact'):
-        proof=job['engineering_repair']['objects'].get(name)
-        if proof is None:continue
-        inventory.entry();inventory.file(proof['size_bytes'])
-        c._bind_original(_repair_original(root,job['engineering_repair'],proof), c.workspace(root,job['step'])/'inputs/repair'/name, root=root, policy=policy.get('storage_policy'), context=context, size_bytes=proof['size_bytes'], source_kind='mutable')
-
-
-def _repair_original(root, repair, proof):
-    from . import delivery, fork_runtime, fork_sources, originals
-    if (root / proof['path']).exists():
-        return delivery._proof(root, proof)
-    if not fork_runtime.is_fork(root):
-        return delivery._proof(root, proof)
-    selected = fork_sources.selected_task(root)
-    if repair != selected['job'].get('engineering_repair'):
-        raise ValueError('Repair original is outside its exact selected source')
-    source = originals.source_for_ref(selected['source'], proof)
-    return originals.resolve_ref(source, proof)
+    for path, proof in repair_inputs(job):
+        inventory.entry(); inventory.file(proof['size_bytes'])
+        c._bind_original(delivery._proof(root,proof), c.workspace(root,job['step'])/path,
+            root=root, policy=policy.get('storage_policy'), context=context,
+            size_bytes=proof['size_bytes'], source_kind='mutable')
 
 
 def public(repair):

@@ -572,6 +572,87 @@ def test_legacy_unknown_failure_receipt_reconciles_same_call_without_replay(loca
     assert marker.read_text()=='executed once' and len(e.Records(config).calls())==1
 
 
+@pytest.mark.process_e2e
+def test_local_outputs_separate_author_names_from_logs_and_declaration(local):
+    root,script,config,_=local
+    script.write_text('''from pathlib import Path
+import sys
+root=Path("artifacts")
+(root/"Execution-Logs").mkdir()
+(root/"Execution-Logs/STDERR.TXT").write_text("author")
+(root/"execution-logs-2").write_text("ordinary")
+(root/"RESULT.JSON").write_text("ordinary file")
+for name in ("C:bad", "bad\\nname", "bad\\x85", "a/"+"b"*255):
+    (root/name).parent.mkdir(exist_ok=True)
+    (root/name).write_text("invalid path")
+print("original",file=sys.stderr)
+''')
+    declaration=dict(version=1,metrics=[],outputs=[dict(path='artifacts/RESULT.JSON')])
+    result=e.dispatch(config,script,command_options=dict(experiment_directory=str(root),
+        arguments=[],result_declaration=declaration))
+    assert result['status']=='known_success'
+    assert result['result']['outputs']==declaration['outputs']
+    assert [item['code'] for item in result['result']['diagnostics']]==['managed_output_path_invalid']*4
+    directory=e.Records(config).directory(result['call_id'])
+    observation=c.read(directory/'execution-observation.json')
+    for _ in range(2):
+        files={item.name:Path(item.local_path).read_text()
+               for item in e.scientific_outputs(config,observation,include_logs=True)}
+        assert files['Execution-Logs/STDERR.TXT']=='author'
+        assert files['execution-logs-2']=='ordinary'
+        assert files['execution-logs-3/stderr.txt']=='original\n'
+
+
+def test_local_runtime_directory_alias_checked_before_snapshot(tmp_path):
+    experiment = tmp_path / 'experiment'
+    experiment.mkdir()
+    (experiment/'Artifacts').mkdir()
+    (experiment/'Artifacts/input').touch()
+    if (experiment/'artifacts').exists():
+        with pytest.raises(ValueError,match='exact spelling'):
+            LocalExecution.files(experiment,exclude_artifacts=True)
+    else:
+        assert [row['name'] for row in LocalExecution.files(experiment,exclude_artifacts=True)]==['Artifacts/input']
+
+
+@pytest.mark.parametrize('stage',['preparation','spawn'])
+def test_local_prelaunch_failure_has_recoverable_terminal_and_allows_cleanup(local,monkeypatch,stage):
+    from scidiscovery.research_loop import configuration_updates,execution,local_experiments,protocol
+    root,script,config,path=local
+    attempts=[]
+    def reject(*args,**kwargs):
+        attempts.append(args)
+        raise FileNotFoundError(2,'missing executable')
+    monkeypatch.setattr(subprocess,'Popen',reject)
+    if stage=='preparation':
+        monkeypatch.setattr(LocalExecution,'_execution_deadline',lambda *args:0.)
+    result=e.dispatch(config,script,command_options=dict(experiment_directory=str(root),arguments=[]))
+    call=result['call_id']
+    directory=e.Records(config).directory(call)
+    assert result['status']=='known_failed' and result['result']['status']=='not_started'
+    assert result['returncode'] is None and not (directory/'process.json').exists()
+    terminal=c.read(directory/'terminal.json')
+    assert terminal['launch_stage']==stage and terminal['launch_sent'] is False
+    assert terminal['call_id']==call and terminal['cleanup_confirmed'] is True
+    assert ('TimeoutError' if stage=='preparation' else 'FileNotFoundError') in result['public_error']['diagnostic']
+    observation=c.read(directory/'execution-observation.json')
+    assert e.verify_observation(observation,lambda item:Path(item['path']))=='known_failed'
+    assert observation['scientific_outputs']==[]
+    # Simulate a stop after terminal publication but before completion.
+    (directory/'execution-observation.json').unlink()
+    (directory/'completed.json').unlink()
+    adapter=e.load(config)
+    assert adapter.status(call)=='failed'
+    assert e.record_observation(config,adapter,call)['status']=='known_failed'
+    monkeypatch.setattr(execution,'record',lambda *_:path.parent)
+    monkeypatch.setattr(protocol,'stage_scope',lambda *_:config['scope'])
+    monkeypatch.setattr(configuration_updates,'for_job',lambda *_:{})
+    (path.parent/'experiment-config.json').write_bytes(path.read_bytes())
+    job=dict(step=2,role='W',experiment_mode='local')
+    assert local_experiments.cleanup(path.parent,job)=='observed_group_cleaned'
+    assert len(attempts)==int(stage=='spawn')
+
+
 def test_missing_process_and_terminal_receipts_return_unconfirmed_startup(local,monkeypatch):
     root,script,config,_=local
     monkeypatch.setattr(LocalExecution,'_execute',lambda *args:None)

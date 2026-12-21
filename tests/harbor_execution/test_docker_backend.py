@@ -86,6 +86,25 @@ def test_launch_uses_only_bound_id_preserves_exec_projection_and_exact_code_expo
     assert all(kwargs["max_output_bytes"] == module.MAX_RESPONSE_BYTES for _, kwargs in transport.commands)
 
 
+@pytest.mark.parametrize("mode", ["shell", "python"])
+def test_launch_preserves_newline_in_exact_entry_argv(tmp_path, monkeypatch, mode):
+    from docker_execution import runner
+    transport = FakeTransport([{"Id": CONTAINER, "State": {"Running": True}}, {"created": True},
+                               (0, b"", b""), (0, b"", b""), _state()])
+    monkeypatch.setattr(module, "run_bounded", transport)
+    backend = module.DockerBackend(_config(runner_mode=mode))
+    entry = "prefix\nsuffix.py"
+    (tmp_path / entry).write_text("pass")
+    assert backend.launch("call-1", tmp_path, entry, [], deadline_epoch=time.time() + 10) == _state()
+    command = transport.commands[1][0]
+    request = json.loads(command[-2] if mode == "shell" else command[-1])
+    runner.validate_request(request)
+    assert request["entry"] == entry
+    if mode == "shell":
+        argv = shlex.split(command[-1].partition("science_argv=(")[2].strip()[:-1])
+        assert argv[-1] == "/tmp/original/calls/call-1/code/" + entry
+
+
 def test_launch_scoped_code_selection_propagates_json_and_shell_exclusive_flags(tmp_path, monkeypatch):
     transport = FakeTransport([{"Id": CONTAINER, "State": {"Running": True}}, {"created": True},
                                (0, b"", b""), (0, b"", b""), _state()])
@@ -220,6 +239,27 @@ def test_vm_boot_and_clock_must_match_before_transfer(tmp_path, monkeypatch, sam
     assert len(transport.commands) == 2
 
 
+def test_same_kernel_candidate_stage_timeout_refuses_launch(tmp_path, monkeypatch):
+    from docker_execution import docker_backend
+    clock = [100.]
+    monkeypatch.setattr(host_clock, "boot_id", lambda: "host")
+    monkeypatch.setattr(host_clock, "boottime", lambda: clock[0])
+    def expired(*args, **kwargs):
+        clock[0] = 102.
+        raise TimeoutError("candidate verification")
+    monkeypatch.setattr(docker_backend, "verify_review_probe_candidate", expired)
+    transport = FakeTransport([{"Id": CONTAINER, "State": {"Running": True}}, {"created": True},
+        (0, b"", b""), (0, b"", b"")])
+    monkeypatch.setattr(module, "run_bounded", transport)
+    candidate = tmp_path / "selected"
+    candidate.write_bytes(b"selected")
+    backend = module.DockerBackend(_config(research_deadline=dict(boot_id="host", at_boottime=102.)))
+    with pytest.raises(docker_backend.LaunchDeadlineReached, match="candidate transfer"):
+        backend.launch("call-1", tmp_path, "entry.py", [], deadline_epoch=time.time() + 5,
+            scoped_selection=True, review_probe_candidate=_review_candidate(candidate))
+    assert len(transport.commands) == 4
+
+
 def test_duplicate_transfer_claim_never_copies_or_launches_again(tmp_path, monkeypatch):
     transport = FakeTransport([{"Id": CONTAINER, "State": {"Running": True}}, {"created": False},
                                {"Id": CONTAINER, "State": {"Running": True}}, {"runner_present": True}, _state()])
@@ -249,6 +289,17 @@ def test_cancel_uses_original_call_and_not_host_client_pid(monkeypatch):
     monkeypatch.setattr(module, "run_bounded", transport)
     assert module.DockerBackend(_config()).cancel("call-1")["state"] == "cancelling"
     assert transport.commands[-1][0][-3:] == ["cancel", "--call-root", "/tmp/original/calls/call-1"]
+
+
+def test_shell_reader_never_reads_a_prefix_of_a_newline_name(tmp_path):
+    from docker_execution.docker_backend import _READ_FILE_SHELL
+    (tmp_path / "prefix").write_text("wrong file")
+    name = "prefix\nrest"
+    with pytest.raises(ValueError, match="explicit relative file"):
+        module.DockerBackend(_config()).read_file("call-1", name, tmp_path / "copy", timeout_seconds=1.)
+    result = subprocess.run(["/bin/bash", "-p", "-c", _READ_FILE_SHELL, "reader", str(tmp_path), name],
+        capture_output=True, timeout=5)
+    assert result.returncode == 5 and result.stdout == b""
 
 
 def test_named_read_streams_once_to_exclusive_file_with_no_partial_on_failure(tmp_path, monkeypatch):
@@ -1509,7 +1560,8 @@ print('review observation', file=sys.stderr)
     backend = module.DockerBackend(_config(container_root=str(tmp_path / "calls"),
         python_argv=[sys.executable, "-B", "-u"]))
     if outcome == "host_changed":
-        with pytest.raises(ValueError, match="candidate bytes changed"):
+        from docker_execution.docker_backend import LaunchTransferFailed
+        with pytest.raises(LaunchTransferFailed, match="candidate bytes changed"):
             backend.launch("call-1", code, "entry.py", [str(protected)],
                 deadline_epoch=time.time() + 8, scoped_selection=True, review_probe_candidate=binding)
         assert not (call_root / "control/launch.json").exists()

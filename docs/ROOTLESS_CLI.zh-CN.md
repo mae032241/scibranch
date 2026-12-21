@@ -620,7 +620,7 @@ commit、seal、启动调用或继承科学资格与许可。科学可见范围�
 同 UI host/browser session 中可“核对原操作结果”；跨 host 重启的通用 Web 恢复尚未建立，必要时
 用保存的完整 CLI 请求核对持久回执。分支共享使用当前版本的协作 lease 与只读原件，属于同用户
 软边界；不得与升级前仍活动的旧 writer 混用，新 guard 不会追溯锁住旧版本进程。
-全部合作宿主进程须共享稳定的 `/tmp/scidiscovery-owner-gates-<euid>` 目录、锁 inode 和实例
+全部合作宿主进程须共享稳定的 gate 目录（Linux 为 `/tmp/scidiscovery-owner-gates-<euid>`，macOS 为 `/private/tmp/scidiscovery-owner-gates-<euid>`）、锁 inode 和实例
 挂载，进程存活期间不得清理 gate。PrivateTmp 或容器私有 `/tmp` 必须由部署提供共同挂载；
 互不可见的私有 gate 不受当前协作锁合同支持。
 
@@ -1136,13 +1136,13 @@ Harbor 清理后的最后一次查询遇到该错误时，在原时限内最多�
 若原回执确认模型未启动、没有 native 子进程或活动且原执行已结束，宿主准备故障退出后停止推进计时；原意图、已消费额度和未知账单保留，不自动重提。仍在运行、效果未知或清理未知的原调用继续按原规则计时。
 `status.budget` 分别报告 `advance_seconds / waiting_seconds / paused_seconds / elapsed_seconds`，并显示有效上限、
 `consumed_seconds / seconds_remaining`、`waiting_consumes_budget` 和计时口径。`status` 只读，不追加计时事件；启动时钟倒退时拒绝推进和修订。
-新计时事实绑定系统启动标识与 `CLOCK_BOOTTIME`，同次启动的开放区间按该单调时钟计量；
+新计时事实绑定系统启动标识与包含睡眠时间的单调时钟（Linux 用 `CLOCK_BOOTTIME`，macOS 用 `CLOCK_MONOTONIC`），同次启动的开放区间按该单调时钟计量；
 新 active 实例的 UTC 仅是展示时间，调速或回拨不停止计量，也不返还已按启动时钟消费的额度；账本按序号及同启动的单调时间排序。
 CLI `status` 对已记录暂停终点的 active 实例只汇总已闭合消费，不采样当前时钟；尚未闭合的
 暂停尾段及完整经过时间报告为未知，不影响已确定的推进与等待消费。开放运行区间和旧 elapsed
 实例仍按原计时口径查询。已闭合消费可读，不替代新执行和实际预算写入对当前启动锚的校验。
 active 实例跨系统重启时，保留已确认消费，开放区间依据旧启动最后已记录的事实和新启动的
-`CLOCK_BOOTTIME` 续计，不用跨启动的 UTC 差计入系统停机时间。旧启动的已记录事实包括
+当前平台的单调时钟续计，不用跨启动的 UTC 差计入系统停机时间。旧启动的已记录事实包括
 原 native intent 保存的 `advance_seconds` 累计下界；不会因它高于最后一条 clock 记录而丢失
 已确认消费。旧启动最后记录至关机前的尾段没有准确关机时刻，无法精确恢复且未计入；
 新启动至续接前的空闲仍计入。预算快照显式报告这一限制，不能把余额理解为精确扣除了
@@ -1195,7 +1195,7 @@ scid-research worker-closeout --root /精确原实例 --step N \
 工作台用量卡同时列出累计输入、缓存输入、非缓存输入、输出及缓存命中率；命中率为全部已记录缓存输入之和 / 全部已记录输入之和，输入为零时不可用。缓存输入已包含在输入中，总用量仍为输入 + 输出，不重复收费。数值沿用后端已记录的计量；历史或未提供缓存字段的终态报告可能已归一为零，无法据此区分真实零命中与未报告缓存。
 “上下文”使用当前准确阶段／attempt 的后端归一化 `context.total_tokens / context.model_context_window`（Codex 原生字段为 `tokenUsage.last.totalTokens / tokenUsage.modelContextWindow`），不把累计消费除以上下文窗口；压缩后占比可以下降。同一阶段／attempt 内保留最后有效观测及其“更新时间”，暂时缺字段或观测异常不清空；进入新阶段或 attempt 时清空，不继承父线程或上一范围。尚无有效观测时显示不可用。历史观测明确标示为历史，不表示实时占用；运行中请求及平台报告延迟仍可能未计入。该显示不改写 `usage.json` 的精确计量格式，普通 W 的窗口计数和准入仍按冻结策略处理。
 标准 Codex 通过自有 app-server 的准确 thread／turn 通知获取最新占用标量，使用原生上报的有效容量，不从模型名称或累计消费推算。控制采集不定位或扫描私有 session／rollout；逐请求计费与完成压缩计数由已核对的小型 hooks 提供。当前 W 的实验收据由 owner 发布紧凑实时视图，GET／SSE 按既有 TTL 更新，覆盖、省略及最近观察时间显式标注；它不 query／collect 实验，也不改变封存科学统计。
-runner 收养主进程退出后的普通子进程，并按真实归属和启动身份清理；清理无法确认时停止封存。
+Linux runner 使用 subreaper 收养主进程退出后的普通子进程。macOS 无此收养机制，只处理可核对归属和启动身份的进程。清理无法确认时停止封存。
 runner 意外退出时，本地 watchdog 仅清理能精确核对的标准进程组成员；无法核对时保留 `cleanup_unknown`。
 启动器应自行保证脱离进程组的后代清理；现有隔离启动器的原权限和配置协议保持原样。
 
@@ -1399,7 +1399,7 @@ scid-research closeout --root /绝对路径/实例 --export-only
 来源限制沿用封存的输入、输出事实，不沿祖先重查运行结果；缺失保持未知，受限来源不会因继承而变为无约束。
 普通任务在系统重启时仍运行且没有终态，`run` / `continue` 会沿原任务、session、home
 和工作目录重新接入，保留原生权限、已消费额度及原调用 ID。active 实例跨 boot 按启动标识
-与 `CLOCK_BOOTTIME` 续计，不用跨 boot UTC 差计入停机时间；旧 elapsed 实例沿用总经过
+与当前平台的单调时钟续计，不用跨 boot UTC 差计入停机时间；旧 elapsed 实例沿用总经过
 时间口径。active 口径下，旧启动最后记录至关机前的未测量尾段未计入，新启动至续接前
 的空闲仍计入。
 不因 boot 变化拒绝；重入不消耗新科学节点或错误补正次数。
@@ -1512,9 +1512,9 @@ owner 报告的错误，会在回执 `diagnostic` 中给出唯一 `reference`、
 也不改变原错误分类、accepted/unknown、原调用身份或核对要求。直接 CLI 没有桥接诊断 owner
 时不声称存在可读诊断；未实际捕获的异常也不会由返回字符串重造堆栈。诊断只供排错，不作为
 实验、作者科学证据或资格判断；客户端保留宿主 `handoff`。
-当前任务绑定的 `exp` 默认在一次工具调用内等待可查询的原实验结束。使用框架冻结原生权限的标准 Codex 将
+当前任务绑定的 `exp` 默认在一次工具调用内等待可查询的原实验结束。macOS 上的标准 Codex 通过任务 Shell 的 PATH 调用绑定的 `exp`，不注册实验 MCP 工具。Linux 上使用框架冻结原生权限的标准 Codex 将
 `scid_experiment.exp` 注册为模型直接调用的阻塞 MCP 工具，包括开启 Code Mode 时。
-标准 Codex 的 app-server 使用可写工作区且禁网时，W 可直接调用 `scid_experiment.shell`，把包含 `exp run` 的整段命令放进 `command`。工具按当前 W 的原生沙盒权限启动非登录 Bash，等待整段命令退出后一次返回退出码和输出。例如，
+Linux 标准 Codex 的 app-server 使用可写工作区且禁网时，W 可直接调用 `scid_experiment.shell`，把包含 `exp run` 的整段命令放进 `command`。工具按当前 W 的原生沙盒权限启动非登录 Bash，等待整段命令退出后一次返回退出码和输出。例如，
 `python work/edit.py && work/.task-bin/exp run --script code/check.py --mechanism w001.m1`
 复用已登记的机制，编辑成功后才提交。`code/check.py` 可直接比较实测值和目标并输出两者；也可以在同一次 Shell 调用内处理该次终态回执。W 据此取得调用 ID、实际观测及是否满足判据。显式请求提前回执时，W 按回执核对同一调用。单独运行已准备好的实验时可直调已绑定的 MCP。Pi 通过原生阻塞 Shell 运行同一实验入口。
 Local、Docker 和 Harbor 的单次执行可传 `exp run --script code/check.py --timeout-seconds 120`。

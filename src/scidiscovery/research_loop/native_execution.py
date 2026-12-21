@@ -242,7 +242,7 @@ def prepare_from_facts(root, step, record, work, home, args, *, resume_position,
     The runner owns immutable inputs once. Only the mount producer observes
     changing filesystem state at each accepted Local effect boundary.
     """
-    from . import execution, experiments as e
+    from . import execution, experiments as e, shared_input_views
     validate_source_facts(root,step,record,work,job,intent,settings,source_facts)
     snapshot=record/'native-execution-permissions.json'
     attempt=intent.get('attempt',0)
@@ -265,7 +265,7 @@ def prepare_from_facts(root, step, record, work, home, args, *, resume_position,
             else task_ref),
         intent=intent_proof,
         native_argv=list(args),home=str(home),workspace=str(work))
-    project=job.get('project')
+    project=shared_input_views.task_project(job)
     if project is not None:
         if settings.get('project')!=project:
             raise e.IntegrityError('Project native policy differs from its frozen job')
@@ -280,6 +280,8 @@ def prepare_from_facts(root, step, record, work, home, args, *, resume_position,
             from scidiscovery.plugin_configuration import PluginConfigurationError
             from . import python_environment
             options = settings.get('native_options') or {}
+            if options.get('sandbox_workspace_write', {}).get('writable_roots'):
+                raise e.UnsupportedExecution('Additional native writable roots have no declared scientific namespace mapping')
             value['experiment_network'] = (options.get('workspace') == 'workspace-write'
                                            and options.get('network') is True)
             argv = settings['execution_config']['configuration']['run_argv']
@@ -355,7 +357,7 @@ def codex_projection(standard,native_options):
     """Codex keeps its actual native sandbox, never a name-selected framework branch."""
     def prepare_projection(value,native_args,*,root,record,work,home,job,settings,resume_position):
         from . import experiments as e, shared_input_views
-        project=job.get('project')
+        project=shared_input_views.task_project(job)
         if project is not None:project_policy(settings)
         if not standard:
             raise e.UnsupportedExecution('This custom native launcher has no declared scientific subprocess sandbox; managed local launch is unsupported')
@@ -465,7 +467,7 @@ def _launch_from_facts(value,config,accepted,command,cwd,*,public,root,source_fa
             or Path(config['record_dir'])!=experiment_client._record_directory_from_facts(root,job['step'],job)
             or list(command)!=accepted['command'] or cwd!=accepted.get('cwd')):
         raise e.IntegrityError('Scientific launch differs from its owner-loaded bindings')
-    project=job.get('project')
+    project=shared_input_views.task_project(job)
     if value.get('project')!=project:
         raise e.IntegrityError('Scientific project differs from its frozen native attempt')
     if config['execution_interface']['executor']!='local_execution:command':

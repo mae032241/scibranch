@@ -471,3 +471,14 @@ def test_missing_promisor_object_cannot_invoke_remote_helper(tmp_path, monkeypat
     with pytest.raises(ValueError, match='Project Git verification failed: ls-tree'):
         layout.files(frozen)
     assert not sentinel.exists()
+
+
+@pytest.mark.parametrize('other', ['src/A', 'SRC/b', 'src/A/nested'])
+def test_darwin_tree_rejects_aliased_files_and_directories(monkeypatch, other):
+    from types import SimpleNamespace
+    monkeypatch.setattr(sys, 'platform', 'darwin')
+    raw = b''.join(b'100644 blob ' + b'1'*40 + b'\t' + name.encode() + b'\0'
+                   for name in ('src/a', other))
+    with pytest.raises(ValueError, match='collide'):
+        layout._listing(raw, index=False, object_format='sha1',
+                        context=SimpleNamespace(remaining_seconds=lambda: 1))

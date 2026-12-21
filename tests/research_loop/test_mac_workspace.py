@@ -250,8 +250,7 @@ def test_long_author_parent_keeps_the_previous_public_display(tmp_path):
         c.json_bytes(candidate_refs.public_science_fields(dict(original, value=float('inf')), refs))
 
 
-@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin parent input registration')
-@pytest.mark.parametrize('fork,projected', [(False, True), (True, False), (True, True)])
+@pytest.mark.parametrize('fork,projected', [(False, False), (False, True), (True, False), (True, True)])
 def test_parent_conclusion_keeps_selected_projection_and_owner(scene, tmp_path, monkeypatch, fork, projected):
     import json
     import os
@@ -301,7 +300,27 @@ def test_parent_conclusion_keeps_selected_projection_and_owner(scene, tmp_path, 
         facts = views.load_source_facts(root, job, work, policy=policy, input_policy=inputs, material_sources=producers)
     assert counts == {raw: 1}
     assert facts['material_paths'][name].read_bytes() == before
+    assert raw in facts['parent_original_paths']
     alias = path.with_name('scientific-original.json')
+    if sys.platform != 'darwin':
+        assert originals.resolve_root_ref(root, dict(path=str(path))) == expected
+        if projected:
+            altered = before.replace(b'Bounded comparison', b'Changed comparison')
+            assert altered != before and len(altered) == len(before)
+            expected.chmod(0o600)
+            expected.write_bytes(altered)
+            with pytest.raises(ValueError, match='projection changed'):
+                views.load_source_facts(root, job, work)
+            expected.write_bytes(before)
+        info = raw.stat()
+        raw.chmod(0o600)
+        changed = raw.read_bytes().replace(b'Bounded comparison', b'Changed comparison')
+        assert changed != raw.read_bytes()
+        raw.write_bytes(changed)
+        os.utime(raw, ns=(info.st_atime_ns, info.st_mtime_ns))
+        with pytest.raises(ValueError, match='digest changed'):
+            views.load_source_facts(root, job, work)
+        return
     if projected:
         logical = alias.relative_to(work).as_posix()
         assert facts['material_paths'][logical] == raw
@@ -346,6 +365,8 @@ def test_parent_conclusion_keeps_selected_projection_and_owner(scene, tmp_path, 
         facts['author'] = author_closeout.load_science_context_facts(root, job, proof)
         with mac_input_view.task_view(facts, code_mounts=[], options=dict(workspace='workspace-write')) as (_, targets):
             assert path.read_bytes() == before and path.is_symlink() is fork
+            display = path if fork else work / 'inputs/author-parents/003/conclusion.json'
+            assert display.samefile(facts['author']['directory'] / name)
             assert alias.samefile(raw) and alias.resolve().is_relative_to(public)
             assert raw not in targets
             assert originals.resolve_root_ref(root, dict(path=str(path))) == expected
@@ -1463,6 +1484,27 @@ def test_closeout_assessment_uses_frozen_catalogue(tmp_path, final_only):
         assert not any(scene.is_relative_to(path) for path in targets)
     mac_input_view.retire(scene, work)
     c._validate_inputs(scene, work, job)
+    from scidiscovery.research_loop import fork_runtime, fork_service
+    with controller._writer(scene):
+        pass
+    child = tmp_path / 'child'
+    limits = dict(max_tokens=1000, max_seconds=60, max_steps=4)
+    preview = fork_service.preview(scene, 2, child, budget=limits)
+    fork_service.create(scene, 2, child, budget=limits, expected_preview_id=preview['preview_id'],
+                        operation_id='closeout-catalogue')
+    fork_runtime.ensure_phase(child, fork_runtime.bootstrap(child))
+    fork_job = fork_runtime.build_selected_job(child, 2)
+    fork_work = c.workspace(child, 2)
+    published = fork_work / 'inputs/delivery-candidates.json'
+    assert published.read_bytes() == original
+    fork_facts = views.load_source_facts(child, fork_job, fork_work)
+    assert any(entry.source == published and entry.kind == 'catalogue'
+               for entry in views.input_plan_from_facts(fork_facts, code_mounts=[]))
+    assert fork_runtime.build_selected_job(child, 2) == fork_job
+    published.chmod(0o600)
+    c.write(published, {})
+    with pytest.raises(ValueError, match='catalogue changed'):
+        fork_runtime.validate_selected_job(child, fork_work, fork_job)
 
 
 @pytest.mark.parametrize('role,intent', [('H','revise_h'), ('A','review'), ('E','extract')])
@@ -1639,7 +1681,13 @@ def test_author_permit_keeps_retained_originals_read_only(worker, monkeypatch, i
         c.write(earlier / 'execution-observation.json', dict(scientific_outputs=[
             dict(experiments.proof(source), name=descriptor['name'], descriptor=descriptor)]))
         calls.append(dict(row, call_id='earlier', originals=str(earlier)))
-    monkeypatch.setattr(author_closeout, 'terminal_facts', lambda root, step: dict(scope='fixture', calls=calls))
+    def terminal(root, step, *, with_records):
+        assert with_records
+        originals = {row['call_id']: tuple(c.read(Path(row['originals']) / name) for name in
+            ('accepted.json', 'completed.json', 'execution-observation.json')) for row in calls}
+        return dict(facts=dict(scope='fixture', calls=calls), originals=originals,
+            config=c.read(record / 'experiment-config.json'))
+    monkeypatch.setattr(author_closeout, 'terminal_facts', terminal)
     proof = author_closeout.science_context(root, job, record, permit=dict(step=2))
     facts['author'] = author_closeout.load_science_context_facts(root, job, proof)
     flags = mac_codex.prepare(facts, code_mounts=[], executable=Path(sys.executable).resolve(),
@@ -1731,9 +1779,13 @@ def test_author_entry_reads_one_registration_and_checks_terminal_facts(worker, m
     permit = dict(scope='author_closeout_only', original_experiment_config=author_closeout._ref(root, config))
     intent = dict(attempt=1, author_context_version=1, author_closeout_science_context=proof)
     observed = []
-    monkeypatch.setattr(author_closeout, 'verify_intent', lambda *args: (None, permit, permit))
+    monkeypatch.setattr(author_closeout, '_verify_intent', lambda *args: (None, permit, permit))
     monkeypatch.setattr(author_closeout, '_require_original_facts', lambda *args: observed.append('original'))
-    monkeypatch.setattr(author_closeout, 'terminal_facts', lambda *args: observed.append('terminal'))
+    def terminal(*args, with_records):
+        assert with_records
+        observed.append('terminal')
+        return dict(config_bytes=config.read_bytes())
+    monkeypatch.setattr(author_closeout, 'terminal_facts', terminal)
     manifest = views._binding(root, work).parent / 'mac-inputs/bindings.json'
     counts = _reads(monkeypatch, {manifest})
     accepted, context = author_closeout.load_intent_eligibility(root, job, intent)
@@ -1805,7 +1857,7 @@ def test_active_author_original_uses_the_loaded_compiler_seal(review_inputs, mon
     path = work / material['path']
     mac_input_view.prepare_links(root, work, [
         views.InputBinding(work / access_plan.AUTHOR_TASK, display, 'author_task'),
-        views.InputBinding(path, export, 'code')])
+        views.InputBinding(path, export, 'code')], compiler_entries=[dict(material=material, compiler=dict(path='compiler.json'))])
     ref = dict(path=str(path), size_bytes=material['size_bytes'])
     with pytest.raises(ValueError, match='accepted original'):
         originals.resolve_root_ref(root, ref)
@@ -1815,7 +1867,7 @@ def test_active_author_original_uses_the_loaded_compiler_seal(review_inputs, mon
         producers = load(*args, **kwargs)
         producer = producers[int(Path(material['path']).parts[2])]
         calls.append(producer)
-        producer['seal'] = dict(producer['seal'], compiled_implementations=[dict(material=material)])
+        producer['seal'] = dict(producer['seal'], compiled_implementations=[dict(material=material, compiler=dict(path='compiler.json'))])
         return producers
     monkeypatch.setattr(handoff_state, 'load_material_sources', compiled)
     assert originals.resolve_root_ref(root, ref) == original
@@ -1867,12 +1919,17 @@ def test_author_display_accepts_only_sealed_compiler_slots(tmp_path):
     path = work / material['path']
     mac_input_view.prepare_links(tmp_path, work, [
         views.InputBinding(work / access_plan.AUTHOR_TASK, task, 'author_task'),
-        views.InputBinding(path, export, 'code')])
+        views.InputBinding(path, export, 'code')], compiler_entries=[dict(material=material, compiler=dict(path='compiler.json'))])
     verify = mac_input_view.input_display_check(tmp_path, work, preparing_author=True)
     with pytest.raises(ValueError, match='accepted original'):
         verify(material, original, sources={1: dict(seal={})})
-    sources = {1: dict(seal=dict(compiled_implementations=[dict(material=material)]))}
+    sources = {1: dict(seal=dict(compiled_implementations=[dict(material=material, compiler=dict(path='compiler.json'))]))}
     verify(material, original, sources=sources)
+    with pytest.raises(ValueError, match='sealed compiler'):
+        verify(material, original, sources={1: dict(seal=dict(compiled_implementations=[
+            dict(material=material, compiler=dict(path='other.json'))]))})
+    with pytest.raises(ValueError, match='accepted original'):
+        verify(material, original, sources={1: dict(owner=None)})
     path.unlink()
     path.symlink_to(export)
     with pytest.raises(ValueError, match='link changed'):
@@ -2029,7 +2086,7 @@ def test_additional_write_rejects_project_name_alias(worker, tmp_path):
         mac_input_view.additional_writes(plan, facts, (), options, None)
 
 
-@pytest.mark.parametrize('location', ['git', 'editable', 'public', 'home', 'default-codex', 'active-codex'])
+@pytest.mark.parametrize('location', ['git', 'editable', 'public', 'home', 'default-codex', 'active-codex', 'gate'])
 def test_additional_write_protects_canonical_controls(worker, tmp_path, monkeypatch, location):
     from scidiscovery.research_loop import experiments
     facts, plan = worker
@@ -2044,7 +2101,11 @@ def test_additional_write_protects_canonical_controls(worker, tmp_path, monkeypa
     monkeypatch.setenv('HOME', str(tmp_path / 'home-link'))
     monkeypatch.setenv('CODEX_HOME', '')
     facts['job'] = dict(facts['job'], project=dict(base_root=str(base)), public_root=str(tmp_path / 'public-link'))
-    root = {'git': base / '.git', 'editable': base / 'src', 'public': public,
+    from scidiscovery.research_loop import instance_owner
+    gate = tmp_path / 'gates'
+    gate.mkdir()
+    monkeypatch.setattr(instance_owner, '_gate_directory', lambda: gate)
+    root = {'gate': gate, 'git': base / '.git', 'editable': base / 'src', 'public': public,
             'home': home, 'default-codex': home / '.codex', 'active-codex': actual}[location]
     options = dict(workspace='workspace-write', sandbox_workspace_write=dict(writable_roots=[str(root)]))
     with pytest.raises(experiments.UnsupportedExecution, match='protected'):
@@ -2131,7 +2192,12 @@ def test_project_overlay_permissions_and_scratch_follow_attempt(request, tmp_pat
                 executable=Path(sys.executable).resolve(), network=False)
             config = native_app_server.tomllib.loads('\n'.join(flags[1::2]))
             rules = config['permissions'][config['default_permissions']]['filesystem']
-            for slot in ('build', 'out'):
+            if role == 'review':
+                assert not logical.exists()
+                assert not mac_project.scratch_root(work, attempt).exists()
+                assert not any(base.is_relative_to(path) or path.is_relative_to(base) for path in targets)
+                assert str(base) not in rules
+            for slot in (() if role == 'review' else ('build', 'out')):
                 source = (logical / slot).resolve(strict=True)
                 grant = max((Path(p) for p in rules if source.is_relative_to(p)), key=lambda p: len(p.parts))
                 assert rules[str(grant)] == ('write' if role == 'W' else 'read')
@@ -2154,6 +2220,13 @@ except PermissionError:
     pass
 else:
     raise AssertionError('another attempt was writable')
+if sys.argv[1] == 'review':
+    assert not Path('inputs/project').exists()
+    try:
+        list(Path(sys.argv[3]).iterdir())
+    except PermissionError:
+        raise SystemExit(0)
+    raise AssertionError('neutral review could read the project base')
 for name in ('inputs/project/build', 'inputs/project/out'):
     directory = Path(name)
     assert directory.is_dir()
@@ -2167,14 +2240,15 @@ for name in ('inputs/project/build', 'inputs/project/out'):
             continue
         raise AssertionError(path)
 """
-                subprocess.run([*prefix, sys.executable, '-I', '-c', probe, role, str(other)],
+                subprocess.run([*prefix, sys.executable, '-I', '-c', probe, role, str(other), str(base)],
                                cwd=work, check=True, timeout=10)
                 assert (work / 'work/ordinary').read_text() == 'allowed'
-            if attempt == 0:
+            if attempt == 0 and role != 'review':
                 (logical / 'build/old').write_bytes(b'previous attempt')
                 prior = (logical / 'build/old').resolve()
         mac_input_view.retire(facts['root'], work)
-    assert prior.read_bytes() == b'previous attempt'
+    if role != 'review':
+        assert prior.read_bytes() == b'previous attempt'
 
 
 def test_explicit_additional_write_is_scoped(worker, tmp_path):
@@ -2281,3 +2355,81 @@ def test_protocol_uses_task_view_and_stdio_without_private_output(scene, tmp_pat
     finally:
         launch['release_view'](scene, work)
     assert not mac_input_view.registered(scene, work)
+
+
+@pytest.mark.parametrize('project', [False, True])
+def test_changed_ready_view_without_scratch_waits_for_reader(worker, monkeypatch, tmp_path, project):
+    from scidiscovery.research_loop import project_layout, runtime
+    facts, _ = worker
+    root, work = facts['root'], facts['work']
+    if project:
+        base = tmp_path / 'base'
+        base.mkdir()
+        layout = dict(base_root=str(base), editable=['src'], scratch=[], outputs=[],
+                      base_identity=dict(object_format='sha1', commit='a' * 40))
+        monkeypatch.setattr(project_layout, 'verify_base', lambda *a, **kw: None)
+        facts['job'] = dict(facts['job'], project=layout)
+        facts['policy'] = dict(project=layout)
+        (work / 'project/src').mkdir(parents=True)
+    options = dict(workspace='workspace-write')
+    with mac_input_view.task_view(facts, code_mounts=[], options=options):
+        pass
+    original = root / 'host-runtime/original.txt'
+    original.write_text('selected wake output')
+    name = Path('work/execution-results/original/outputs/result.txt')
+    first = facts['native']['record']
+    current = first / 'continuations/001'
+    facts['native'].update(record=current, records=(first, current), intent=dict(attempt=1))
+    facts['wake'] = [(original, name)]
+    state = dict(status='running', reason='original_owner_running')
+    def probe(record, binding, **kwargs):
+        assert record == first and binding == c.record_ref(root/'jobs/002.json')
+        return state
+    monkeypatch.setattr(runtime, 'probe_interruption', probe)
+    with pytest.raises(ValueError, match='original_owner_running'):
+        with mac_input_view.task_view(facts, code_mounts=[], options=options):
+            pytest.fail('live reader lost its view')
+    assert not (work / name).exists()
+    state['status'] = 'stopped'
+    with mac_input_view.task_view(facts, code_mounts=[], options=options):
+        assert (work / name).samefile(original)
+    mac_input_view.retire(root, work)
+
+
+@pytest.mark.parametrize('names', [('source.py',), ('source.py', 'artifact')])
+def test_repair_objects_are_selected_in_both_views(worker, names):
+    facts, _ = worker
+    work = facts['work']
+    objects = {}
+    for name in names:
+        path = work / 'inputs/repair' / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('frozen ' + name)
+        original = facts['root'] / name
+        original.write_bytes(path.read_bytes())
+        objects[name] = dict(path=str(original), size_bytes=path.stat().st_size)
+    facts['job'] = dict(facts['job'], engineering_repair=dict(objects=objects))
+    from scidiscovery.research_loop import engineering
+    facts['repair_inputs'] = engineering.verified_inputs(facts['root'], facts['job'], work)
+    path.write_bytes(b'x' * path.stat().st_size)
+    with pytest.raises(ValueError, match='Repair input copy changed'):
+        engineering.verified_inputs(facts['root'], facts['job'], work)
+    path.write_bytes(original.read_bytes())
+    mounted = views.load_mount_facts(facts['root'], facts['job'], work, source_facts=facts)
+    with mac_input_view.task_view(facts, code_mounts=[], options=dict(workspace='workspace-write')):
+        for name in names:
+            path = work / 'inputs/repair' / name
+            assert (path, path) in mounted['input_mappings']
+            assert path.read_text() == 'frozen ' + name
+    mac_input_view.retire(facts['root'], work)
+    (work / 'inputs/repair/source.py').write_text('changed')
+    with pytest.raises(ValueError, match='Repair input copy changed'):
+        engineering.verified_inputs(facts['root'], facts['job'], work)
+
+
+@pytest.mark.parametrize('path', ['/private/tmp', '/private/var/tmp', '/usr/bin', '/sbin',
+                                  '/bin', '/dev', '/System/Volumes/Data/PRIVATE/tmp'])
+def test_shared_root_and_system_directories_are_protected(path):
+    from scidiscovery.research_loop import mac_paths
+    assert mac_paths.overlaps_system(mac_paths.collision_key(path))
+    assert not mac_paths.overlaps_system(mac_paths.collision_key('/private/tmp/user-owned'))

@@ -153,8 +153,10 @@ def _error(request_id: Any, code: int, message: str) -> dict[str, Any]:
 @contextmanager
 def _exclusive_socket_lock(socket_path: Path) -> Iterator[None]:
     lock_path = socket_path.with_name(f"{socket_path.name}.lock")
-    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError("daemon lock must be a regular file")
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:

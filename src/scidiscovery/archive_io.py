@@ -89,7 +89,8 @@ def link_original(source, destination, entry, *, context=None):
             os.link(source, destination, follow_symlinks=False)
             created = True
         except FileExistsError:
-            pass
+            if sys.platform == 'darwin' and destination.name not in os.listdir(destination.parent):
+                raise ArchiveError('Shared destination spelling differs from its exact name')
         except OSError as error:
             if error.errno in {errno.EXDEV, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM, errno.EMLINK}:
                 raise SharingUnsupported('Managed originals require supported same-filesystem hardlinks') from error

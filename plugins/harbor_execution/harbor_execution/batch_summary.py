@@ -58,6 +58,13 @@ def usage_fields(context, source):
     return values
 
 
+def infrastructure_errors(error):
+    errors = [error]
+    if getattr(error, 'cleanup_error', None) is not None:
+        errors.append(error.cleanup_error)
+    return [dict(exception_type=type(item).__name__, exception_message=str(item)) for item in errors]
+
+
 def initial_row(job):
     row = {key: None for key in CSV_FIELDS}
     row.update({key: job[key] for key in ('group', 'case', 'trial_name', 'result_path',

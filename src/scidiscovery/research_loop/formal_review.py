@@ -693,13 +693,15 @@ def input_binding(root, reference, *, sources=None, owner=None):
 
 def _input_binding(root, context, request, *, sources):
     from . import originals, material_references
-    originals.source_job(context)
     subject = request['subject']
     producer, seal = _seal_original(root, subject['producer_step'], subject['producer_seal'], context,
         facts=sources.get(subject['producer_step']))
-    if producer.step not in sources:
-        sources[producer.step] = dict(owner=producer, seal=seal, job=originals.source_job(producer))
-    expected_contract = originals.source_settings(context).get('formal_review_policy', {}).get('contract')
+    facts = sources.setdefault(producer.step, dict(owner=producer, seal=seal))
+    if 'job' not in facts:
+        facts['job'] = originals.source_job(producer)
+    requester = facts['job'] if producer == context else originals.source_job(context)
+    settings = originals.source_settings_for_job(context, job=requester)
+    expected_contract = settings.get('formal_review_policy', {}).get('contract')
     if request['contract'] != expected_contract or request['question'] != QUESTION:
         raise q.IntegrityError('Formal review inputs differ from the exact requested subject')
     from . import execution_inputs
@@ -711,21 +713,24 @@ def _input_binding(root, context, request, *, sources):
     compiled=[row for row in seal.get('compiled_implementations',[]) if row['material']==subject['material']]
     if compiled:
         if len(compiled)!=1:raise q.IntegrityError('Reviewed compiler subject is ambiguous')
+        from . import handoff_state
+        owner = handoff_state.material_inputs(originals.context_root(producer), facts['job'],
+            sources=sources, source=source)
         compiler=execution_inputs.verify_compilation(root,compiled[0]['compiler'],material=subject['material'],
-            client_binding=compiled[0].get('client_binding'),source=source)
+            client_binding=compiled[0].get('client_binding'),source=source,producer_job=(producer, owner))
         if 'code_version' not in compiler and compiled[0].get('client_binding') is not None:
             author=compiler['author']
             originals.resolve_ref(originals.source_for_ref(producer,author),author)
             scientific=[dict(source=str(Path(producer.original_root)/author['path']),path='inputs/review/scientific-implementation.json',size_bytes=author['size_bytes'])]
             materials.extend(scientific)
-        owner=c.read_job(q._source_path(source,compiler['job']) if source is not None else
-            originals.resolve_root_ref(root,compiler['job']), sources=sources, source=source)
         for item in compiler['inputs']:
             material=execution_inputs.resolve_native_original(root,item['original'],compiler_job=owner,source=source)
             if material not in materials:materials.append(material)
             steps.append(item['original']['producer_step'])
     selected = material_references.bind_selected([selected], sources=sources)
     return dict(materials=materials, selected=selected, material_sources=sources,
+        request=request, context=context,
+        compiler=(compiled[0]['compiler'], compiler) if compiled else None,
         **(dict(compiler_scientific_materials=scientific,scientific_source_steps=sorted(set(steps))) if compiled else {}),
         history=dict(prefix=request['prefix'],breadth_snapshot=request['breadth_snapshot'],inputs=[],view={}))
 
@@ -833,37 +838,39 @@ def public_choices(root, job):
         enforcement='Control rejects unchanged unavailable requests before sealing, using same-session output repair. A different exact singleton may be selected in the same response; ordinary scientific actions retain their own checks.')
 
 
-def bind_job(root, job, *, sources=None):
+def bind_job(root, job, *, binding, settings):
     back = job.get('evidence_return') or {}
     if back.get('kind') != 'formal_review':
         return
-    if job['role'] != 'A' or contract(root, job) is None:
+    if job['role'] != 'A' or _contract_for_settings(root, settings) is None:
         raise q.IntegrityError('Formal review requires its explicit frozen operator contract')
-    from . import originals
-    context, request = _request_original(root, back['request'])
-    requester = originals.source_job(context)
-    expected_contract = originals.source_settings(context).get('formal_review_policy', {}).get('contract')
-    if request['contract'] != expected_contract or request['requester']['step'] >= job['step']:
+    request, context = binding['request'], binding['context']
+    requester = request['requester']
+    if requester['step'] != context.step or requester['step'] >= job['step']:
         raise q.IntegrityError('Formal review request contract or requester changed')
-    known = {} if sources is None else sources
-    _seal_original(root, request['requester']['step'], request['requester']['seal'], context,
-        facts=known.get(request['requester']['step']))
-    _seal_original(root, request['subject']['producer_step'], request['subject']['producer_seal'], context,
-        facts=known.get(request['subject']['producer_step']))
+    _seal_original(root, requester['step'], requester['seal'], context,
+        facts=binding['material_sources'].get(requester['step']))
     job.update(purpose='formal_review', formal_review=back['request'])
 
 
 def validate_job(root, job, *, sources=None):
-    binding=None
+    if not (job.get('formal_review') or (job.get('evidence_return') or {}).get('kind') == 'formal_review'
+            or 'formal_review_choices' in job or job.get('formal_review_version') == 1):
+        return None
+    settings = configuration_updates.for_job(root, job)
+    binding = input_binding(root, job['formal_review'], sources=sources) if job.get('formal_review') else None
+    return validate_bound_job(root, job, binding=binding, settings=settings, base=settings)
+
+
+def validate_bound_job(root, job, *, binding, settings, base):
     back = job.get('evidence_return') or {}
-    if job.get('formal_review') or back.get('kind')=='formal_review':
-        expected=dict(job)
-        bind_job(root,expected,sources=sources)
-        if (expected.get('formal_review')!=job.get('formal_review') or job.get('purpose')!='formal_review'):
+    if job.get('formal_review') or back.get('kind') == 'formal_review':
+        if (binding is None or back.get('kind') != 'formal_review'
+                or back['request'] != job.get('formal_review') or job.get('purpose') != 'formal_review'):
             raise q.IntegrityError('Formal review task differs from its frozen request')
-        binding=input_binding(root,job['formal_review'],sources=sources)
-        if (job['instruction']!=QUESTION or job['goal_text']!=configuration_updates.for_job(root, job)['objective']
-                or job['global_materials']!=c.global_materials(root) or job['direct_refs']
+        bind_job(root, dict(job), binding=binding, settings=settings)
+        if (job['instruction']!=QUESTION or job['goal_text']!=settings['objective']
+                or job['global_materials']!=c._global_materials(root,base=base) or job['direct_refs']
                 or job['direct_materials']!=binding['materials'] or job.get('selected_inputs')!=binding['selected']
                 or job['direct_entry_points'] or job['history']!=binding['history']
                 or job.get('implementation_options')!=[] or job.get('implementation_options_omitted_count')!=0):
@@ -872,8 +879,6 @@ def validate_job(root, job, *, sources=None):
         if ((work/'inputs/history').exists() or (work/'inputs/history').is_symlink()
                 or any((work/'inputs/parents').glob('*/conclusion.json'))):
             raise q.IntegrityError('Formal review retained default historical or requester conclusions')
-    if 'formal_review_choices' in job or job.get('formal_review_version') == 1:
-        settings = configuration_updates.for_job(root, job)
     if 'formal_review_choices' in job:
         from . import backends
         backend = backends.selected(settings, job=job).for_job(job)
@@ -885,7 +890,7 @@ def validate_job(root, job, *, sources=None):
             expected['launcher_supported'] = True
         if type(saved.get('launcher_supported')) is not bool or saved != expected:
             raise q.IntegrityError('Frozen formal review choice constraints changed')
-    if job.get('formal_review_version') == 1 and _contract_for_settings(root, settings) is None:
+    if job.get('formal_review_version') == 1 and binding is None and _contract_for_settings(root, settings) is None:
         raise q.IntegrityError('Formal review task lost its operator contract')
     return binding
 
@@ -908,15 +913,17 @@ def feedback(root, job):
 
 
 def public(root, job):
-    _, request = _request_original(root, job['formal_review'])
+    return public_from_binding(job, input_binding(root, job['formal_review']))
+
+
+def public_from_binding(job, binding):
+    request = binding['request']
     material = request['subject']['material']
-    binding=input_binding(root,job['formal_review'])
-    scientific=binding.get('compiler_scientific_materials',[])
+    scientific = binding.get('compiler_scientific_materials', [])
     implementation = scientific[0]['path'] if scientific else None
-    if implementation is None:
-        selected = selected_compiler(root, job['formal_review'], controls_only=True)
-        if selected is not None and 'code_version' in selected[1]:
-            implementation = 'inputs/review/scientific-implementation.json'
+    selected = binding.get('compiler')
+    if selected is not None and 'code_version' in selected[1]:
+        implementation = 'inputs/review/scientific-implementation.json'
     return dict(role='A', question=request['question'],
         review=dict(subject=material['path'], instruction=_contract()['instruction'],
                     **(dict(scientific_implementation=implementation,
@@ -932,9 +939,13 @@ def public(root, job):
 
 def _qualification(root, job, payload, seal, *, legacy=False):
     context, request = _request_original(root, job['formal_review'])
-    subject = request['subject']
     sources = {}
     _input_binding(root, context, request, sources=sources)
+    return _qualification_from_facts(root, job, payload, seal, request=request, sources=sources, legacy=legacy)
+
+
+def _qualification_from_facts(root, job, payload, seal, *, request, sources, legacy):
+    subject = request['subject']
     original = sources[subject['producer_step']]
     producer = original['owner']
     if job.get('fork_source'):
@@ -963,14 +974,26 @@ def _review_proof(job, payload, seal, request, subject, recorded, reviewer, *, s
 
 
 def seal_review(root, job, payload, seal):
+    context, request = _request_original(root, job['formal_review'])
+    sources = {}
+    _input_binding(root, context, request, sources=sources)
+    return seal_bound_review(root, job, payload, seal, binding=dict(request=request, material_sources=sources))
+
+
+def seal_bound_review(root, job, payload, seal, *, binding):
+    """New and interrupted publications use the same accepted subject once."""
     path = c.host_record(c.workspace(root, job['step'])) / 'formal-review.json'
-    if path.exists():
-        # Publication may have stopped after this receipt. Its historical
-        # status is evidence only. Admission always rechecks the Pi scope.
-        ref = q._ref(root, path)
-        _validate_review(root, job, payload, seal, ref)
-        return ref
-    return q._save(root, path, _qualification(root, job, payload, seal))
+    ref = q._ref(root, path) if path.exists() else None
+    existing = q._read(root, ref) if ref is not None else None
+    if ref is not None and not isinstance(existing, dict):
+        raise q.IntegrityError('Formal review qualification differs from its sealed originals')
+    proof = _qualification_from_facts(root, job, payload, seal, request=binding['request'],
+        sources=binding['material_sources'], legacy=ref is not None and 'ineligibility' not in existing)
+    if ref is None:
+        return q._save(root, path, proof)
+    if existing != proof:
+        raise q.IntegrityError('Formal review qualification differs from its sealed originals')
+    return ref
 
 
 def _validate_review(root, job, payload, seal, ref):

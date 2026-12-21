@@ -64,6 +64,20 @@ def run_bounded(command, *, input: bytes, timeout: float, env=None, sink=None,
         env[_OWNED_GROUP_ENV] = os.environ[_OWNED_GROUP_ENV]
     start = last_progress = time.monotonic()
     stdout, stderr = bytearray(), bytearray()
+    def check_deadline():
+        if context is not None:
+            context.remaining_seconds()
+        now = time.monotonic()
+        kind = timeout_kind if now - start >= timeout else "transfer_no_progress" if idle_seconds and now - last_progress >= idle_seconds else None
+        if kind:
+            error = subprocess.TimeoutExpired(command, idle_seconds if kind == "transfer_no_progress" else timeout,
+                output=bytes(stdout), stderr=bytes(stderr))
+            error.timeout_kind = kind
+            error.elapsed_seconds = now - start
+            raise error
+        return now
+
+    check_deadline()
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, env=env, start_new_session=process_group, pass_fds=pass_fds)
     try:
@@ -77,16 +91,7 @@ def run_bounded(command, *, input: bytes, timeout: float, env=None, sink=None,
                 os.set_blocking(stream.fileno(), False)
                 selector.register(stream, selectors.EVENT_READ, name)
             while selector.get_map() or not _exited(process, process_group):
-                if context is not None:
-                    context.remaining_seconds()
-                now = time.monotonic()
-                kind = timeout_kind if now - start >= timeout else "transfer_no_progress" if idle_seconds and now - last_progress >= idle_seconds else None
-                if kind:
-                    error = subprocess.TimeoutExpired(command, idle_seconds if kind == "transfer_no_progress" else timeout,
-                        output=bytes(stdout), stderr=bytes(stderr))
-                    error.timeout_kind = kind
-                    error.elapsed_seconds = now - start
-                    raise error
+                now = check_deadline()
                 for key, _ in selector.select(min(.05, max(.001, timeout - (now - start)))):
                     if key.data == "stdin":
                         if not pending and input_stream is not None:
