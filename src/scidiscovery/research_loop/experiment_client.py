@@ -11,6 +11,7 @@ import stat
 import sys
 
 VERSION = 1
+HOMEBREW_PREFIX = Path('/opt/homebrew')
 FROZEN_CODE_DIRECTORY_KEY = 'frozen_code_directory'
 FROZEN_CODE_DIRECTORY_SCHEMA = 'scidiscovery.frozen-code-directory.v1'
 SAME_TURN_WAIT_KEY = 'same_turn_wait'
@@ -46,8 +47,10 @@ def execution_timeout_capability(max_seconds, *, default_timeout_seconds=None):
 
 def child_path(launcher):
     """Expose the task alias and known runtimes without copying host PATH."""
-    paths = [str(launcher.parent), str(Path(sys.executable).parent), '/usr/local/bin',
-        *os.defpath.split(os.pathsep)]
+    paths = [] if launcher is None else [str(launcher.parent), str(Path(sys.executable).parent)]
+    if sys.platform == 'darwin':
+        paths.append(str(HOMEBREW_PREFIX / 'bin'))
+    paths.extend(['/usr/local/bin', *os.defpath.split(os.pathsep)])
     return os.pathsep.join(dict.fromkeys(paths))
 
 

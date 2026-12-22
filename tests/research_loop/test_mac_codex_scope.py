@@ -11,6 +11,29 @@ from scidiscovery.research_loop import backends, budget_notice, mac_codex, nativ
 SELECTED = dict(name='alpha', path='/library/alpha/SKILL.md')
 
 
+@pytest.mark.parametrize('managed', [False, True])
+def test_mac_profile_binds_homebrew_without_adding_experiment_access(tmp_path, monkeypatch, managed):
+    from scidiscovery.research_loop import experiment_client
+    monkeypatch.setattr(backends.sys, 'platform', 'darwin')
+    monkeypatch.setenv('PATH', '/private/ambient')
+    backend = backends.Codex(dict(native_launcher_argv=['codex'],
+        native_options=backends._native_options({})), schema_transport='prompt')
+    args = backend.launch(dict(model='fixture'), tmp_path, tmp_path/'pending', None, 'test')
+    launcher = tmp_path/'.task-bin/exp'
+    if managed:
+        args = backend.experiment_tool_path(args, experiment_client.child_path(launcher))
+    executable = tmp_path/'codex'
+    executable.touch(mode=0o700)
+    flags = mac_codex.permission_flags(tmp_path, (), SimpleNamespace(write_slots=(), protected=(),
+        live_readonly=(), inputs=()), executable=executable, network=False)
+    scoped, _ = mac_codex.profile_command(args, flags, executable)
+    config = native_app_server.invocation(scoped)['config']
+    path = config['shell_environment_policy']['set']['PATH'].split(os.pathsep)
+    assert '/opt/homebrew/bin' in path and '/private/ambient' not in path
+    assert (str(launcher.parent) in path) == managed
+    assert 'scid_experiment' not in config.get('mcp_servers', {})
+
+
 @pytest.mark.parametrize('config', [None, dict(executor='ledger_fixture:command'),
                                   dict(executor='tcad_execution:tcad', configuration={'transport': 'socket'})])
 def test_mac_codex_never_injects_an_unbound_experiment_server(config, monkeypatch):

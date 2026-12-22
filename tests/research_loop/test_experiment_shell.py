@@ -120,6 +120,7 @@ def test_workspace_shell_passes_original_state_and_sanitizes_both_environments(t
 def test_workspace_shell_payload_shares_native_runtime_path_without_ambient_path(tmp_path, monkeypatch,
         native_program):
     launcher = tmp_path/'work/.task-bin/exp'
+    monkeypatch.setattr(experiment_client.sys, 'platform', 'linux')
     monkeypatch.setattr(experiment_client.sys, 'executable', '/opt/scid-python/bin/python')
     monkeypatch.setattr(experiment_client.os, 'defpath', '/usr/bin:/bin:/usr/local/bin')
     monkeypatch.setenv('PATH', '/private/ambient/bin')

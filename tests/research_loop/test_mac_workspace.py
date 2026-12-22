@@ -23,11 +23,14 @@ def task_inputs(scene, role):
 
 
 @pytest.mark.parametrize('role', ['H', 'A', 'E'])
-def test_ordinary_role_workspace(scene, role):
+def test_ordinary_role_workspace(scene, role, tmp_path, monkeypatch):
     from pathlib import Path
-    from scidiscovery.research_loop import mac_codex, native_app_server
+    from scidiscovery.research_loop import experiment_client, mac_codex, native_app_server
     from scidiscovery.research_loop.experiments import UnsupportedExecution
 
+    prefix = tmp_path/'homebrew'
+    (prefix/'bin').mkdir(parents=True)
+    monkeypatch.setattr(experiment_client, 'HOMEBREW_PREFIX', prefix)
     facts, plan = task_inputs(scene, role)
     work = facts['work']
     options = dict(workspace='workspace-write', network=False, web='disabled')
@@ -41,6 +44,8 @@ def test_ordinary_role_workspace(scene, role):
         assert not mac_input_view.registered(scene, work)
     config = native_app_server.tomllib.loads('\n'.join(prepare(facts)[1::2]))
     rules = config['permissions'][config['default_permissions']]['filesystem']
+    assert rules[str(prefix/'bin')] == 'read'
+    assert str(work/views.EXPERIMENT_BIN) not in rules
     assert {path for path, mode in rules.items() if mode == 'write'} == {
         str(work/name) for name in ('work', 'artifacts', 'experiments')}
     assert (work/'inputs/global/objective.md').is_file()
@@ -1060,22 +1065,41 @@ def test_managed_worker_requires_bound_executor_and_exact_launcher(worker, execu
     mac_input_view.retire(facts['root'], work)
 
 
-def test_codex_exp_reads_import_root_without_repo_or_instance(worker):
-    from pathlib import Path
-    from scidiscovery.research_loop import mac_codex, native_app_server
+@pytest.fixture
+def codex_exp_inputs(worker):
     facts, _ = worker
     work = facts['work']
     launcher = views.prepare_experiment_launcher(work, [sys.executable, '-m',
         'scidiscovery.research_loop.worker_execution_bridge', '--submission-directory',
         str(work/'work/experiment'), '--same-turn-wait', '--'])
-    managed = dict(facts, job=dict(facts['job'], experiment_mode='local'),
+    return dict(facts, job=dict(facts['job'], experiment_mode='local'),
         policy=dict(experiment_mode='local', execution_config=dict(executor='docker_execution:experiment')),
         native=dict(facts['native'], experiment_launcher=launcher))
-    flags = mac_codex.prepare(managed, code_mounts=[], executable=Path(sys.executable).resolve(),
+
+
+@pytest.mark.parametrize('brew', ['installed', 'missing', 'redirected'])
+def test_codex_exp_reads_import_root_without_repo_or_instance(codex_exp_inputs, tmp_path, monkeypatch, brew):
+    from scidiscovery.research_loop import experiment_client, mac_codex, native_app_server
+    facts = codex_exp_inputs
+    work = facts['work']
+    launcher = facts['native']['experiment_launcher']
+    prefix = tmp_path / 'homebrew'
+    monkeypatch.setattr(experiment_client, 'HOMEBREW_PREFIX', prefix)
+    if brew == 'installed':
+        for name in ('bin', 'opt', 'Cellar', 'etc', 'var'):
+            (prefix / name).mkdir(parents=True)
+    elif brew == 'redirected':
+        prefix.mkdir()
+        (prefix / 'Cellar').symlink_to(facts['root'], target_is_directory=True)
+    flags = mac_codex.prepare(facts, code_mounts=[], executable=Path(sys.executable).resolve(),
         options=dict(workspace='workspace-write', network=False, web='disabled'))
     try:
         config = native_app_server.tomllib.loads('\n'.join(flags[1::2]))
         rules = config['permissions'][config['default_permissions']]['filesystem']
+        grants = {path: mode for path, mode in rules.items() if path.startswith(str(prefix))}
+        expected = {str(prefix / name): 'read' for name in ('bin', 'opt', 'Cellar')}
+        assert grants == (expected if brew == 'installed' else {})
+        assert config['permissions'][config['default_permissions']]['network'] == {'enabled': False}
         source = Path(views.__file__).resolve().parents[2]
         assert rules[str(source)] == rules[str(launcher.parent)] == 'read'
         assert str(facts['root']) not in rules and str(source.parent) not in rules
@@ -1087,6 +1111,65 @@ def test_codex_exp_reads_import_root_without_repo_or_instance(worker):
             assert all(rules[str(root)] == 'read' for root in views.experiment_import_roots())
             if sys.prefix != sys.base_prefix:
                 assert str(Path(sys.prefix).resolve()) not in rules
+    finally:
+        mac_input_view.retire(facts['root'], work)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Requires native macOS Seatbelt')
+def test_installed_codex_homebrew_tools(codex_exp_inputs, tmp_path):
+    """Run the actual programs in the task profile, without a model or credentials."""
+    import shutil
+    import subprocess
+    from scidiscovery.research_loop import experiment_client, mac_codex
+
+    program = shutil.which('codex')
+    if not program or not (experiment_client.HOMEBREW_PREFIX/'bin/pdftotext').is_file():
+        pytest.skip('Requires installed Codex and Homebrew Poppler')
+    facts = codex_exp_inputs
+    work = facts['work']
+    home = tmp_path/'home'
+    home.mkdir()
+    env = _installed_codex_env(home)
+    path = experiment_client.child_path(facts['native']['experiment_launcher'])
+    # A one-page document with a standard PDF font, independent of research inputs.
+    text = b'BT /F1 14 Tf 12 40 Td (Sample) Tj ET'
+    document = bytearray(b'%PDF-1.4\n')
+    offsets = []
+    for body in (
+        b'<< /Type /Catalog /Pages 2 0 R >>',
+        b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 140 80] /Contents 4 0 R '
+        b'/Resources << /Font << /F1 5 0 R >> >> >>',
+        b'<< /Length %d >>\nstream\n%s\nendstream' % (len(text), text),
+        b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    ):
+        offsets.append(len(document))
+        document.extend(b'%d 0 obj\n%s\nendobj\n' % (len(offsets), body))
+    xref = len(document)
+    document.extend(b'xref\n0 6\n0000000000 65535 f \n')
+    for offset in offsets:
+        document.extend(b'%010d 00000 n \n' % offset)
+    document.extend(b'trailer << /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' % xref)
+    (work/'work/sample.pdf').write_bytes(document)
+    flags = mac_codex.prepare(facts, code_mounts=[], executable=Path(program).resolve(strict=True),
+                              options=dict(workspace='workspace-write', network=False, web='disabled'))
+    try:
+        script = """
+set -eu
+for tool in pdftotext pdftoppm pdfinfo; do
+    test "$(command -v "$tool")" = "/opt/homebrew/bin/$tool"
+done
+pdfinfo work/sample.pdf
+pdftotext -layout work/sample.pdf work/sample.txt
+pdftoppm -png -singlefile work/sample.pdf work/page
+"""
+        result = subprocess.run([program, *flags, 'sandbox', '-P', mac_codex.PROFILE, '-C', work,
+                                 '--', '/usr/bin/env', 'PATH='+path, '/bin/sh', '-c', script], cwd=work, env=env,
+                                capture_output=True, text=True, timeout=20)
+        assert result.returncode == 0, result.stderr[-1500:]
+        assert (work/'work/sample.txt').read_text().strip() == 'Sample'
+        assert (work/'work/page.png').read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
     finally:
         mac_input_view.retire(facts['root'], work)
 

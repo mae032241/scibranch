@@ -9,8 +9,9 @@ import struct
 import subprocess
 import sys
 
-from . import mac_input_view, shared_input_views as views
+from . import experiment_client, mac_input_view, shared_input_views as views
 from .experiments import UnsupportedExecution
+from .mac_paths import collision_key
 from .native_app_server import NATIVE_PROFILE as PROFILE
 
 
@@ -69,13 +70,20 @@ def prepare(sources, *, code_mounts, options, executable, context=None, skills=(
         raise UnsupportedExecution('Codex skills differ from the assigned task')
     if options['workspace'] == 'read-only' and options['network']:
         raise UnsupportedExecution('Unsupported read-only Codex network policy')
+    # Homebrew links commands through bin and libraries through opt into
+    # Cellar. Never grant the prefix, its mutable state or host sockets.
     runtime = set()
+    for name in ('bin', 'opt', 'Cellar'):
+        path = experiment_client.HOMEBREW_PREFIX / name
+        if path.is_dir() and path.resolve() == path:
+            runtime.add(path)
     if sources['native'].get('experiment_launcher') is not None:
-        # The Docker CLI and its socket remain with the host bridge.
-        runtime = {Path(sys.base_prefix).resolve(), *views.experiment_import_roots()}
-        if any(p in (Path('/'), Path.home()) or sources['root'].is_relative_to(p)
-               or p.is_relative_to(sources['root']) for p in runtime):
-            raise UnsupportedExecution('The exp runtime overlaps the private instance')
+        runtime.update((Path(sys.base_prefix).resolve(), *views.experiment_import_roots()))
+    root = collision_key(sources['root'])
+    for path in runtime:
+        key = collision_key(path)
+        if path in (Path('/'), Path.home()) or root.is_relative_to(key) or key.is_relative_to(root):
+            raise UnsupportedExecution('The Codex runtime overlaps the private instance')
     for path in npm_runtime:
         if (path in (Path('/'), Path.home()) or sources['root'].is_relative_to(path)
                 or path.is_relative_to(sources['root'])):
@@ -98,6 +106,9 @@ def profile_command(args, flags, executable):
     if 'scid_experiment' in original['config'].get('mcp_servers', {}):
         raise UnsupportedExecution('Managed experiment tools require a separate execution boundary')
     result = [str(executable), 'exec', *flags, '-c', 'notify=[]']
+    # Roles without an experiment launcher can still read local documents.
+    if 'shell_environment_policy' not in original['config']:
+        result.extend(['-c', 'shell_environment_policy.set.PATH='+json.dumps(experiment_client.child_path(None))])
     index = 2
     while index < len(args):
         flag = args[index]

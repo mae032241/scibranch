@@ -393,7 +393,9 @@ def test_output_repair_ignores_new_execution_bindings(accepted):
     assert intent['output_repair']['diagnostic'] in prompt
 
 
-def test_codex_child_path_contains_only_task_alias_and_known_runtime_paths(tmp_path,monkeypatch):
+@pytest.mark.parametrize('platform,extra_bins',[('linux',[]),('darwin',['/opt/homebrew/bin'])])
+def test_codex_child_path_contains_only_task_alias_and_known_runtime_paths(tmp_path,monkeypatch,
+        platform,extra_bins):
     import os
     try:
         import tomllib
@@ -405,11 +407,12 @@ def test_codex_child_path_contains_only_task_alias_and_known_runtime_paths(tmp_p
     runtime=tmp_path/'venv/bin/python3'
     runtime.parent.mkdir(parents=True)
     runtime.symlink_to(Path(native.sys.executable).resolve())
+    monkeypatch.setattr(native.sys,'platform',platform)
     monkeypatch.setattr(native.sys,'executable',str(runtime))
     launcher=tmp_path/'work/.task-bin/exp'
     child_path=native._experiment_child_path(launcher)
     assert child_path.split(os.pathsep)==list(dict.fromkeys([
-        str(launcher.parent),str(runtime.parent),'/usr/local/bin',*os.defpath.split(os.pathsep)]))
+        str(launcher.parent),str(runtime.parent),*extra_bins,'/usr/local/bin',*os.defpath.split(os.pathsep)]))
     assert str(runtime.parent)!=str(runtime.resolve().parent)
     backend=backends.Codex(dict(native_launcher_argv=['codex'],native_options=None))
     args=backend.launch(dict(model='fixture'),tmp_path,tmp_path/'pending',tmp_path/'schema','instruction')
@@ -421,23 +424,32 @@ def test_codex_child_path_contains_only_task_alias_and_known_runtime_paths(tmp_p
     assert os.environ['PATH']=='/private/operator-tools:/private/other-tools'
 
 
-def test_codex_tool_path_is_retained_in_actual_launch_and_resume_argv(tmp_path):
+@pytest.mark.parametrize('platform', ['linux', 'darwin'])
+def test_codex_tool_path_is_retained_in_actual_launch_and_resume_argv(tmp_path, monkeypatch, platform):
+    from scidiscovery.research_loop import experiment_client
     try:
         import tomllib
     except ModuleNotFoundError:
         import tomli as tomllib
+    monkeypatch.setattr(backends.sys, 'platform', platform)
     backend=backends.Codex(dict(native_launcher_argv=['codex'],native_options=None))
     profile=dict(model='fixture',reasoning_effort='high',service_tier='default')
-    path='/task/work/.task-bin:/usr/bin:/bin'
     argv=backend.launch(profile,tmp_path,tmp_path/'pending',tmp_path/'schema','instruction')
     launcher=tmp_path/'work/.task-bin/exp'
+    path=experiment_client.child_path(launcher)
     assert not any(item.startswith('mcp_servers.scid_experiment=') for item in backend.experiment_tool_path(argv,path))
-    bound=backend.experiment_tool_path(argv,path,launcher=launcher)
+    tool=backend.experiment_tool()
+    assert tool == (None if platform == 'darwin' else dict(server='scid_experiment',tool='exp'))
+    bound=backend.experiment_tool_path(argv,path,launcher=launcher if tool else None)
     resumed,_=backend.resume(bound,profile,tmp_path,tmp_path/'pending',tmp_path/'schema',dict(thread_id='original'))
     for command in (bound,resumed):
         config='shell_environment_policy.set.PATH="'+path+'"'
         assert command[command.index(config)-1]=='-c'
         assert command[command.index('--sandbox')+1]=='workspace-write'
+        if platform == 'darwin':
+            assert '/opt/homebrew/bin' in path.split(':')
+            assert not any(item.startswith('mcp_servers.scid_experiment=') for item in command)
+            continue
         definition=next(item for item in command if item.startswith('mcp_servers.scid_experiment='))
         server=tomllib.loads(definition)['mcp_servers']['scid_experiment']
         from scidiscovery.research_loop import experiment_tool, shared_input_views
@@ -448,7 +460,6 @@ def test_codex_tool_path_is_retained_in_actual_launch_and_resume_argv(tmp_path):
         assert server['env']==shared_input_views.experiment_python_environment()
         assert server['startup_timeout_sec']==10
         assert server['tool_timeout_sec']==client_timeout+experiment_tool.TOOL_TIMEOUT_MARGIN_SECONDS
-    assert backend.experiment_tool()==dict(server='scid_experiment',tool='exp')
     assert backends.Protocol(dict(native_launcher_argv=['fixture'])).experiment_tool_path(argv,path)==argv
 
 
