@@ -164,22 +164,13 @@ def cleanup_owned_group(child):
 
 
 def _cleanup_current_group(child):
-    deadline = time.monotonic() + 3
     if sys.platform == 'darwin':
-        # Without orphan adoption, only observe after the leader is reaped.
-        from .darwin_process import group_absent
-        while time.monotonic() < deadline:
-            try:
-                if group_absent(child['pgid']):
-                    return 'observed_group_cleaned'
-            except PermissionError:
-                # A dying orphan may be unobservable until reaped. Only
-                # subsequent ESRCH can establish absence, never EPERM.
-                pass
-            except (OSError, ValueError):
-                return 'cleanup_unknown'
-            time.sleep(.02)
-        return 'cleanup_unknown'
+        from .darwin_process import wait_group_absent
+        try:
+            return 'observed_group_cleaned' if wait_group_absent(child['pgid']) else 'cleanup_unknown'
+        except (OSError, ValueError):
+            return 'cleanup_unknown'
+    deadline = time.monotonic() + 3
     while True:
         members = _observed_group_members(child)
         if not members:

@@ -191,6 +191,7 @@ def _git(private, arguments, *, context, data=b'', index=None, input_limit=10485
     deadline = Deadline(10, upstream=context)
     output, error = bytearray(), bytearray()
     output_count = 0
+    from scidiscovery.plugin_runtime.collection import _close_session, _wait_session_exit
     process = subprocess.Popen(command, cwd=private.holder, env=env, stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                start_new_session=True)
@@ -245,19 +246,17 @@ def _git(private, arguments, *, context, data=b'', index=None, input_limit=10485
                                 buffer.extend(chunk[:max(0, limit - len(buffer))])
                             if stdout and limit is not None and output_count > limit:
                                 raise StorageQuotaExceeded('Code Git output limit exceeded')
-            result = process.wait(timeout=deadline.remaining_seconds())
-        _unchanged(private.anchors)
-        if result not in allowed:
-            raise _GitError('Private code Git command failed: ' + arguments[0])
-        return bytes(output)
+            _wait_session_exit(process, deadline.remaining_seconds())
     finally:
-        from scidiscovery.plugin_runtime.collection import _close_session
         try:
-            _close_session(process)
-            process.wait()
+            result = _close_session(process)
         finally:
             for stream in (process.stdin, process.stdout, process.stderr):
                 stream.close()
+    _unchanged(private.anchors)
+    if result not in allowed:
+        raise _GitError('Private code Git command failed: ' + arguments[0])
+    return bytes(output)
 
 
 def _entry_stat(parent, name, context):

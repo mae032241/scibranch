@@ -14,7 +14,6 @@ from pathlib import Path
 import re
 import selectors
 import shlex
-import signal
 import stat
 import subprocess
 import sys
@@ -968,42 +967,12 @@ def read_config(argv, work, env, *, timeout):
     return result['config']
 
 
-def _stop_metadata_session(process):
-    from scidiscovery.plugin_runtime.collection import _close_session, _exited
-
-    # Preserve the waitable leader through TERM and the final group signal,
-    # even when it exited on stdin EOF with helpers still running.
-    if process.returncode is not None:
-        return
-    try:
-        exited = _exited(process, True)
-    except ChildProcessError:
-        return
-    if not exited:
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            if sys.platform != 'darwin' or not _exited(process, True):
-                raise
-        else:
-            deadline = time.monotonic() + 1
-            while time.monotonic() < deadline and not _exited(process, True):
-                time.sleep(.01)
-            _close_session(process)
-    else:
-        _close_session(process)
-    process.wait(timeout=1)
-
-
 def _metadata_request(argv, work, env, *, method, params, timeout, pass_fds=(), decode=json.loads, request_id=2):
     """Bounded metadata-only app-server session; never create a thread or turn."""
     from .native_app_server import MAX_INVENTORY
     process = subprocess.Popen(argv, cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, start_new_session=True, pass_fds=pass_fds)
     pending = b''
-    stderr_tail = b''
     total = 0
     initialized = False
     deadline = time.monotonic() + timeout
@@ -1026,7 +995,6 @@ def _metadata_request(argv, work, env, *, method, params, timeout, pass_fds=(), 
                         selector.unregister(key.fileobj)
                         continue
                     if key.fileobj is process.stderr:
-                        stderr_tail = (stderr_tail + chunk)[-1024:]
                         continue
                     total += len(chunk)
                     if total > MAX_INVENTORY:
@@ -1050,15 +1018,22 @@ def _metadata_request(argv, work, env, *, method, params, timeout, pass_fds=(), 
                         return message['result']
                     elif 'id' in message:
                         raise ValueError('Unexpected native hook inventory RPC')
-        raise ValueError('Native hook inventory timed out or ended early; stderr='
-            +stderr_tail.decode('utf-8',errors='replace'))
+            if selector.get_map():
+                raise subprocess.TimeoutExpired(method, timeout)
+        raise BrokenPipeError('Native inventory ended before the requested reply')
     finally:
         try:
             try:
                 process.stdin.close()
             except BrokenPipeError:
                 pass  # The server exited before reading the last request.
-            _stop_metadata_session(process)
+            from scidiscovery.plugin_runtime.collection import _close_session
+            try:
+                _close_session(process, term_grace=1, timeout=1)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                # A probe is not a submitted model call, but may still own the view.
+                error.session_cleanup_pid = process.pid
+                raise
         finally:
             process.stdout.close()
             process.stderr.close()

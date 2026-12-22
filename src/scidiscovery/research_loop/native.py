@@ -2196,6 +2196,20 @@ def run_native(root: Path, step: int, attempt=0):
             'native_metadata_unsupported' if isinstance(error, MetadataUnavailable) and process is None else
             'shared_input_view_unsupported' if isinstance(error,UnsupportedExecution) and process is None else
             'native_launch_failed' if launch_failed else 'native_error_unknown')
+        if isinstance(error,backends.MetadataPreflightError):
+            if notice_channel.get('reason')=='not_preflighted':
+                notice_channel=dict(status='unavailable',reason='hook_preflight_unavailable')
+            detail=dict(code=error.code,diagnostic=public_clean(str(error),1024))
+            if error.session_cleanup_pid is not None:
+                # The inventory session may still read the view. No scientific
+                # turn started, but the same task cannot restart over a reader.
+                cleanup=stop='cleanup_unknown'
+                release_view=None
+                code_exports=[]
+                detail.update(cleanup=cleanup,cleanup_confirmed=False)
+            technical_diagnostic=transport_diagnostic(dict(phase='metadata_delivery',
+                code='native_metadata_unsupported',original_call_state='not_submitted',
+                thread_bound=thread_id is not None,turn_bound=False,public_error=detail))
         if launch_failed:
             from scidiscovery.plugin_runtime.diagnostics import redact
             technical_diagnostic=transport_diagnostic(dict(phase='launch_or_declaration',
@@ -2357,6 +2371,9 @@ def run_native(root: Path, step: int, attempt=0):
         limitation='Same-user host processes and pre-existing writable descriptors remain trusted.')
     if error is not None and process is None:
         outcome['limitation']=str(error)
+        if isinstance(error,backends.MetadataPreflightError) and error.session_cleanup_pid is not None:
+            # Private diagnostic only. This PID is not an ownership receipt.
+            outcome['metadata_session_cleanup_pid']=error.session_cleanup_pid
     if final_return is not None:
         outcome['final_a_completion'] = control_budget.final_a_receipt(final_return, intent, meter if observed else None, outcome['usage'])
     rpc_refused=_presubmission_rpc_rejection(process_started=process is not None,

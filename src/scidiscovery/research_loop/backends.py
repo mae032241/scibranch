@@ -20,13 +20,33 @@ import stat
 import subprocess
 import sys
 
-from .native_usage import BasicObservation, SessionUsage, tokens, transport_diagnostic
+from .native_usage import BasicObservation, MetadataUnavailable, SessionUsage, tokens, transport_diagnostic
 
 DEFAULT_BACKEND = 'codex'
 
 _CODEX_EXPERIMENT_DIRECT_ONLY = 'features.code_mode.direct_only_tool_namespaces=["mcp__scid_experiment"]'
 
 JSON_RESPONSE_INSTRUCTION = 'Return only one JSON object as your final response, with no Markdown fences or surrounding prose.'
+
+
+def _preflight_reason(error):
+    from scidiscovery.plugin_runtime.diagnostics import redact
+    if isinstance(error, subprocess.TimeoutExpired):
+        unit = 'second' if error.timeout == 1 else 'seconds'
+        return f'Native inventory timed out after {error.timeout} {unit}'
+    if isinstance(error, OSError) and error.errno is not None:
+        return f'[Errno {error.errno}] {os.strerror(error.errno)}'
+    reason = str(error).partition('; stderr=')[0].partition(' RPC error: ')[0]
+    return redact(' '.join(reason.splitlines()))[:1024]
+
+
+class MetadataPreflightError(MetadataUnavailable):
+    """A metadata-only request failed before any thread or turn could start."""
+
+    def __init__(self, error, operation):
+        self.code = type(error).__name__
+        self.session_cleanup_pid = getattr(error, 'session_cleanup_pid', None)
+        super().__init__(f'Codex {operation} preflight: {_preflight_reason(error)}')
 
 
 class Backend(ABC):
@@ -1302,7 +1322,6 @@ class Codex(Backend):
 
     def configure_observation(self, meter, work, attempt, thread, channel, *, required):
         from . import budget_notice
-        from .native_usage import MetadataUnavailable
         available=channel.get('status')=='available'
         path=(budget_notice.start_metadata(work,attempt,session=thread) if available else
             budget_notice.metadata_path(work,attempt))
@@ -1761,7 +1780,6 @@ class Protocol(Backend):
     def configure_observation(self,meter,work,attempt,thread,channel,*,required):
         meter.capabilities={fact:self.observation_capability(fact) for fact in ('tokens','context','compactions','native_calls','terminal')}
         if required:
-            from .native_usage import MetadataUnavailable
             raise MetadataUnavailable('Frozen context window limit requires unsupported native compaction capability')
     def finish_observation(self,meter,*,required): return meter.poll()
     def terminal_usage(self,event,meter): return event.get('usage')
@@ -2033,5 +2051,10 @@ def _codex_notice_launch(backend, args, work, attempt, env, view_facts, context,
         return shared_input_views.wrap_from_facts(final_facts,final_args),dict(
             status='available',mechanism='codex_post_tool_use')
     except (OSError,ValueError,TypeError,KeyError,RecursionError,subprocess.TimeoutExpired) as error:
+        if getattr(error, 'session_cleanup_pid', None) is not None:
+            # Optional advisory failure may degrade, an unconfirmed reader may not.
+            failure = MetadataPreflightError(error, 'hooks/list')
+            report(failure)
+            raise failure from error
         report(error)
         return shared_input_views.wrap_from_facts(view_facts,args),channel

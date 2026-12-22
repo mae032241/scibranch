@@ -207,8 +207,14 @@ def stop_ssh(process):
     except ProcessLookupError:
         pass
     except PermissionError as error:
-        # A lone Darwin zombie can deny group signals. If SSH is
-        # still live, report the denial and stop the child directly.
+        # This standalone installer has no more group signals to send.
+        # Darwin can lose signal visibility just before wait reports exit.
+        if sys.platform == "darwin":
+            try:
+                process.wait(timeout=0.1)
+                return
+            except subprocess.TimeoutExpired:
+                pass
         if process.poll() is None:
             print(f"Cannot stop SSH group: {error}", file=sys.stderr)
             try:

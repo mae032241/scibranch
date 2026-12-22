@@ -1,4 +1,5 @@
 """Codex discovery and preflight boundaries without a native process."""
+import errno
 import os
 import subprocess
 from types import SimpleNamespace
@@ -120,8 +121,83 @@ def test_preflight_diagnostic_is_bounded_and_redacted(error):
     assert message.endswith(b'\n') and message.count(b'\n') == 1
 
 
-@pytest.mark.parametrize('resume', [False, True])
-def test_retained_exec_releases_view_on_unselected_personal_skill(tmp_path, monkeypatch, resume):
+@pytest.mark.parametrize('stage,error,reason,cleanup_pid', [
+    ('config/read', PermissionError(errno.EPERM, 'private error', '/private/token'), os.strerror(errno.EPERM), None),
+    ('config/read', PermissionError(errno.EPERM, 'private error', '/private/token'), os.strerror(errno.EPERM), 211177),
+    ('skills/list', ValueError('Inventory ended early; stderr=private'), 'Inventory ended early', None),
+    ('hooks/list', subprocess.TimeoutExpired(['codex', 'private'], 5), 'timed out after 5 seconds', None),
+    ('hooks/list', subprocess.TimeoutExpired(['codex', 'private'], 1), 'timed out after 1 second', 211178),
+    ('helper', PermissionError(errno.EPERM, 'private error'), None, None),
+])
+def test_metadata_probe_failure_preserves_non_submission_only_for_inventory(
+        tmp_path, monkeypatch, stage, error, reason, cleanup_pid):
+    from scidiscovery.research_loop import code_versions, continuation, contracts, native, native_recovery, shared_input_views
+    from test_prelaunch_technical_stop import prelaunch_instance
+    root, job, record = prelaunch_instance(tmp_path, retained_home=True, automatic_recovery=True)
+    for name in ('native-outcome.json', 'native.jsonl'):
+        (record / name).unlink()
+    original = (record / 'native-intent.json').read_bytes()
+    binary = tmp_path / 'codex'
+    released = []
+    def materialize(root, selected, *, context, exports):
+        exports.append((1, 'a' * 32))
+        return []
+    def launch_facts(self, root, job, work, *, home, **kwargs):
+        plan = SimpleNamespace(write_slots=(), protected=(), live_readonly=(), inputs=())
+        flags = mac_codex.permission_flags(work, (), plan, executable=binary, network=False)
+        return dict(enforcement='mac_codex_profile', home=home, binary=binary, flags=flags, skills=(),
+                    release_view=lambda *args: released.append('view'))
+    def inventory(argv, cwd, env, *, method, **kwargs):
+        if method == stage:
+            if cleanup_pid is not None:
+                error.session_cleanup_pid = cleanup_pid
+            raise error
+        if method == 'config/read':
+            return dict(config=dict(mcp_servers={}))
+        assert method == 'skills/list'
+        return dict(data=[dict(cwd=str(cwd), errors=[], skills=[])])
+    monkeypatch.setattr(shared_input_views, 'materialize_selected_code', materialize)
+    monkeypatch.setattr(code_versions, 'cleanup_export', lambda *a, **kw: released.append('export'))
+    monkeypatch.setattr(backends.Codex, 'load_launch_facts', launch_facts)
+    monkeypatch.setattr(budget_notice, '_metadata_request', inventory)
+    monkeypatch.setattr(native.subprocess, 'Popen', lambda *a, **kw: pytest.fail('unexpected submission'))
+    if stage == 'helper':
+        def rejected(work):
+            raise error
+        monkeypatch.setattr(backends, '_verify_budget_helper', rejected)
+    with pytest.raises(PermissionError if stage == 'helper' else backends.MetadataPreflightError) as raised:
+        native.run_native(root, 1)
+    outcome = contracts.native_outcome(record)
+    assert outcome['native_started'] is False and outcome['returncode'] is None
+    assert released == (['view', 'export'] if cleanup_pid is None else [])
+    assert (record / 'native-intent.json').read_bytes() == original
+    assert not any((record / name).exists() for name in ('native-process.json', 'usage.json', 'continuations'))
+    if stage == 'helper':
+        assert outcome['stop_reason'] == 'native_error_unknown'
+        assert 'technical_diagnostic' not in outcome and not native_recovery.never_started(outcome)
+        return
+    assert raised.value.__cause__ is error
+    assert outcome['budget_notification']['reason'] == 'hook_preflight_unavailable'
+    diagnostic = outcome['technical_diagnostic']
+    assert diagnostic['original_call_state'] == 'not_submitted'
+    assert diagnostic['next_action'] == 'recheck_before_same_task_restart'
+    assert diagnostic['public_error']['code'] == type(error).__name__
+    message = diagnostic['public_error']['diagnostic']
+    assert stage in message and reason in message
+    assert 'private' not in message + outcome['limitation'] + (record / 'native.stderr').read_text()
+    if cleanup_pid is None:
+        assert outcome['stop_reason'] == 'native_metadata_unsupported' and native_recovery.never_started(outcome)
+        assert 'metadata_session_cleanup_pid' not in outcome
+    else:
+        assert outcome['metadata_session_cleanup_pid'] == cleanup_pid and str(cleanup_pid) not in repr(diagnostic)
+        assert outcome['cleanup'] == outcome['stop_reason'] == 'cleanup_unknown'
+        assert diagnostic['public_error']['cleanup_confirmed'] is False
+        assert not native_recovery.never_started(outcome) and not native_recovery.recoverable_source(outcome)
+        assert continuation.technical_stop(root, job, record, outcome) is None
+
+
+@pytest.mark.parametrize('resume,cleanup_unknown', [(False, False), (True, False), (True, True)])
+def test_retained_exec_releases_view_only_after_inventory_stops(tmp_path, monkeypatch, resume, cleanup_unknown):
     from scidiscovery.research_loop import turn_input
     root = tmp_path.resolve()
     home, work, program = root / 'home', root / 'task', root / 'codex'
@@ -147,12 +223,17 @@ def test_retained_exec_releases_view_on_unselected_personal_skill(tmp_path, monk
         assert argv[0] == str(program) and argv[-2:] == ['app-server', '--stdio']
         assert 'resume' not in argv and '--dangerously-bypass-hook-trust' not in argv
         assert env['CODEX_HOME'] == str(home) and turn_input.ENV not in env
+        if cleanup_unknown:
+            error = OSError('Detached process group cleanup unconfirmed')
+            error.session_cleanup_pid = 211179
+            raise error
         return dict(data=[dict(cwd=str(work), errors=[], skills=[dict(REPO, scope='user')])])
     monkeypatch.setattr(budget_notice, '_metadata_request', inventory)
-    with pytest.raises(mac_codex.UnsupportedExecution, match='discover'):
+    with pytest.raises(backends.MetadataPreflightError if cleanup_unknown else mac_codex.UnsupportedExecution,
+                       match='cleanup unconfirmed' if cleanup_unknown else 'discover'):
         mac_codex.launch_facts(backend, dict(root=root, work=work, job={}), home=home,
             args=args, code_mounts=[], context=SimpleNamespace(remaining_seconds=lambda: 10))
-    assert released == [(root, work)]
+    assert released == ([] if cleanup_unknown else [(root, work)])
 
 
 def test_capacity_counts_utf8_and_environment_without_disclosing_either(tmp_path, monkeypatch):

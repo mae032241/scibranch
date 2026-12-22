@@ -589,24 +589,11 @@ class TranslationService:
     def _terminate(process):
         # The group belongs only to this application invocation, never science jobs.
         if sys.platform == 'darwin':
-            from . import runtime
-            from .darwin_process import poll_session
-            for number in (signal.SIGTERM, signal.SIGKILL):
-                if poll_session(process) is not None:
-                    break
-                try:
-                    os.killpg(process.pid, number)
-                except (ProcessLookupError, PermissionError):
-                    if poll_session(process) is None:
-                        raise
-                    break
-                if number == signal.SIGKILL:
-                    process.wait(timeout=1)
-                    break
-                deadline = time.monotonic() + .25
-                while time.monotonic() < deadline and poll_session(process) is None:
-                    time.sleep(.02)
-            if runtime._cleanup_current_group(dict(pgid=process.pid)) != 'observed_group_cleaned':
+            from scidiscovery.plugin_runtime.collection import _close_session
+            from .darwin_process import wait_group_absent
+            if process.returncode is None:
+                _close_session(process, term_grace=.25, timeout=1)
+            elif not wait_group_absent(process.pid):
                 raise OSError('Translation process group cleanup unconfirmed')
             return
         try:

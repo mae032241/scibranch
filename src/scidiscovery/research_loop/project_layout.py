@@ -173,6 +173,7 @@ def _git(root, arguments, *, context, output_limit=4096, worktree=True):
     deadline = Deadline(10, upstream=context)
     deadline.remaining_seconds()
     output, error = bytearray(), bytearray()
+    from scidiscovery.plugin_runtime.collection import _close_session, _wait_session_exit
     process = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     try:
@@ -192,18 +193,16 @@ def _git(root, arguments, *, context, output_limit=4096, worktree=True):
                         buffer.extend(chunk if stdout else chunk[:max(0, limit - len(buffer))])
                         if stdout and len(buffer) > limit:
                             raise StorageQuotaExceeded('Project Git metadata capability limit exceeded')
-            result = process.wait(timeout=deadline.remaining_seconds())
-        if result:
-            raise ValueError('Project Git verification failed: ' + arguments[0])
-        return bytes(output)
+            _wait_session_exit(process, deadline.remaining_seconds())
     finally:
-        from scidiscovery.plugin_runtime.collection import _close_session
         try:
-            _close_session(process)
-            process.wait()
+            result = _close_session(process)
         finally:
             process.stdout.close()
             process.stderr.close()
+    if result:
+        raise ValueError('Project Git verification failed: ' + arguments[0])
+    return bytes(output)
 
 
 def _identity(root, context):

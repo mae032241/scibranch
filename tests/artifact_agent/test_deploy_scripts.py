@@ -587,6 +587,8 @@ os.killpg = interrupt_cleanup
     if failure.startswith("SIG") or cleanup_error:
         assert "group-killed" in completed.stderr
         assert "ssh-reaped" in completed.stderr
+    if sys.platform == "darwin" and cleanup_error == "EPERM":
+        assert "Cannot stop SSH group" not in completed.stderr
     if expected_status in (126, 127):
         assert "Cannot start SSH" in completed.stderr
     if failure == "binding":

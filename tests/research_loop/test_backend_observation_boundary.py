@@ -28,8 +28,8 @@ def test_metadata_stop_preserves_original_outcome_with_an_opaque_meter(tmp_path,
     monkeypatch.setattr(shared_input_views, 'load_source_facts', lambda *a, **k: {})
     monkeypatch.setattr(shared_input_views, 'selected_code_from_facts', lambda *a, **k: ())
     monkeypatch.setattr(shared_input_views, 'materialize_selected_code', lambda *a, **k: ())
-    monkeypatch.setattr(shared_input_views, 'load_wrap_facts', lambda *a, **k: {})
-    monkeypatch.setattr(shared_input_views, 'wrap_from_facts', lambda facts, args: args)
+    monkeypatch.setattr(backends.Protocol, 'load_launch_facts', lambda *a, **k: {})
+    monkeypatch.setattr(backends.Protocol, 'wrap_launch', lambda self, args, facts: args)
 
     # No .turn, .thread, .snapshot or other collector layout is available to
     # control. Only the existing Backend methods expose this invocation's facts.

@@ -127,11 +127,7 @@ def test_optional_backend_catalog_retries_empty_or_failed_observation(tmp_path, 
 def test_catalog_does_not_signal_reaped_group(monkeypatch, tmp_path):
     import io
     from types import SimpleNamespace
-    process = SimpleNamespace(returncode=None, stdout=io.BytesIO(), pid=100)
-    def wait(timeout=None):
-        process.returncode = 0
-        return 0
-    process.wait = wait
+    process = SimpleNamespace(returncode=0, stdout=io.BytesIO(), pid=100)
     monkeypatch.setattr(pi_backend.subprocess, 'Popen', lambda *a, **kw: process)
     monkeypatch.setattr(pi_backend.selectors, 'DefaultSelector', lambda: SimpleNamespace(
         register=lambda *a: None, get_map=lambda: {}, close=lambda: None))
@@ -145,7 +141,9 @@ def test_catalog_limit_preserves_error_when_zombie_rejects_signal(monkeypatch, t
     from types import SimpleNamespace
     from scidiscovery.plugin_runtime import collection
     process = SimpleNamespace(returncode=None, stdout=io.BytesIO(), pid=100)
-    process.wait = lambda: setattr(process, 'returncode', 1)
+    from scidiscovery.research_loop import darwin_process
+    process.wait = lambda timeout: setattr(process, 'returncode', 1)
+    monkeypatch.setattr(darwin_process, 'group_absent', lambda pid: process.returncode == 1)
     monkeypatch.setattr(pi_backend.subprocess, 'Popen', lambda *a, **kw: process)
     monkeypatch.setattr(pi_backend.selectors, 'DefaultSelector', lambda: SimpleNamespace(
         register=lambda *a: None, get_map=lambda: {}, close=lambda: None))
@@ -158,3 +156,17 @@ def test_catalog_limit_preserves_error_when_zombie_rejects_signal(monkeypatch, t
     with pytest.raises(ValueError, match='超时'):
         pi_backend._catalog_output(['pi'], base=tmp_path, env={})
     assert process.stdout.closed and process.returncode == 1
+
+
+@pytest.mark.process_e2e
+def test_catalog_stops_same_group_helper_even_after_both_pipes_close(tmp_path):
+    import sys
+    from tests.operations.process_state import assert_stopped
+
+    code = """
+import subprocess
+helper = subprocess.Popen(['/bin/sleep', '8'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(helper.pid)
+"""
+    result = pi_backend._catalog_output([sys.executable, '-I', '-S', '-c', code], base=tmp_path, env={})
+    assert_stopped(int(result))

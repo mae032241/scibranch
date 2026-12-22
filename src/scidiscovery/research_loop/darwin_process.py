@@ -3,6 +3,7 @@ import ctypes
 import errno
 import signal
 import os
+import time
 
 import psutil
 
@@ -41,7 +42,7 @@ def snapshot(pid: int, *, session_child=False) -> dict:
                 if process.status() == psutil.STATUS_ZOMBIE and start_ticks(psutil.Process(pid)) == start:
                     raise ZombieWithoutGroup(errno.ESRCH, "Zombie group identity unavailable", pid)
                 raise
-            if _child_status(pid) != signal.SIGCHLD:
+            if not wait_child_exit(pid):
                 raise
             status = process.status()
             if status != psutil.STATUS_ZOMBIE:
@@ -86,6 +87,34 @@ def _child_status(pid):
         if error != errno.EINTR:
             raise OSError(error, os.strerror(error))
     return ctypes.c_int.from_buffer(info).value
+
+
+def wait_child_exit(pid):
+    """Bridge Darwin's gap between loss of signal visibility and waitable exit.
+
+    Only the sole waiter can use this. WNOWAIT keeps the group number pinned.
+    """
+    deadline = time.monotonic() + .1
+    while _child_status(pid) != signal.SIGCHLD:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(.001)
+    return True
+
+
+def wait_group_absent(pgid, timeout=3):
+    """After reaping, observe only. Neither EPERM nor leader exit proves absence."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if group_absent(pgid):
+                return True
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(.02)
 
 
 def owns_child(pid: int) -> bool:

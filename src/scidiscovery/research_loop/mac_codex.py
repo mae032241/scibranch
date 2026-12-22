@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 from . import experiment_client, mac_input_view, shared_input_views as views
+from .backends import MetadataPreflightError, _preflight_reason
 from .experiments import UnsupportedExecution
 from .mac_paths import collision_key
 from .native_app_server import NATIVE_PROFILE as PROFILE
@@ -202,10 +203,18 @@ def _check_capacity(command, env):
         raise UnsupportedExecution('Codex arguments and environment exceed the operating system launch limit')
 
 
+def _probe(operation, request, *args, **kwargs):
+    """Only the inventory RPCs prove non-submission, even if their cleanup fails."""
+    try:
+        return request(*args, **kwargs)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        raise MetadataPreflightError(error, operation) from error
+
+
 def _check_skills(command, work, env, skills, timeout):
     from . import budget_notice
     _check_capacity(command, env)
-    result = budget_notice._metadata_request(command, work, env, method='skills/list',
+    result = _probe('skills/list', budget_notice._metadata_request, command, work, env, method='skills/list',
         params=dict(cwds=[str(work)], forceReload=True), timeout=timeout)
     data = result.get('data') if isinstance(result, dict) else None
     if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
@@ -270,8 +279,8 @@ def launch_facts(backend, sources, *, home, args, code_mounts, context):
             env['PATH'] = search_path
             env.pop(turn_input.ENV, None)
             _check_capacity(inventory, env)
-            config = budget_notice.read_config(inventory, sources['work'], env,
-                                               timeout=min(15, context.remaining_seconds()))
+            config = _probe('config/read', budget_notice.read_config, inventory, sources['work'], env,
+                            timeout=min(15, context.remaining_seconds()))
             disabled = _disable_services(config)
             if disabled:
                 command, inventory = profile_command(args, [*flags, *disabled], binary)
@@ -279,8 +288,9 @@ def launch_facts(backend, sources, *, home, args, code_mounts, context):
             _check_skills(inventory, sources['work'], env, skills, min(15, context.remaining_seconds()))
             return dict(enforcement='mac_codex_exec', release_view=mac_input_view.retire,
                         command=command)
-        except BaseException:
-            mac_input_view.retire(sources['root'], sources['work'])
+        except BaseException as error:
+            if not isinstance(error, MetadataPreflightError) or error.session_cleanup_pid is None:
+                mac_input_view.retire(sources['root'], sources['work'])
             raise
     return dict(enforcement='mac_codex_profile', release_view=mac_input_view.retire,
                 binary=binary, flags=flags, home=Path(home), skills=skills)
@@ -290,13 +300,8 @@ def report_preflight(diagnostic, error):
     """Keep the native diagnostic format without copying argv or server output."""
     if diagnostic is None:
         return
-    from scidiscovery.plugin_runtime.diagnostics import redact
-    if isinstance(error, subprocess.TimeoutExpired):
-        reason = f'Native inventory timed out after {error.timeout} seconds'
-    else:
-        reason = str(error).partition('; stderr=')[0].partition(' RPC error: ')[0]
-        reason = redact(' '.join(reason.splitlines()))
-    message = f'{type(error).__name__}: {reason}'.encode('utf-8', errors='replace')[:1024]
+    code = error.code if isinstance(error, MetadataPreflightError) else type(error).__name__
+    message = f'{code}: {_preflight_reason(error)}'.encode('utf-8', errors='replace')[:1024]
     diagnostic(b'Budget notice preflight: ' + message + b'\n')
 
 
@@ -315,14 +320,16 @@ def launch(backend, args, work, attempt, env, facts, context, *, diagnostic=None
     # The probe never starts a thread. The final server independently checks
     # its own configuration before either thread/start or thread/resume.
     _check_capacity(probe, env)
-    config = budget_notice.read_config(probe, work, env, timeout=min(15, context.remaining_seconds()))
+    config = _probe('config/read', budget_notice.read_config, probe, work, env,
+                    timeout=min(15, context.remaining_seconds()))
     scoped[2:2] = _disable_services(config)
     hooks = budget_notice.definition(work, attempt)
     candidate = backend.budget_hook_args(scoped, hooks)
     inventory = backend.hook_inventory_args(candidate, work)
     inventory[0] = str(binary)
     _check_skills(inventory, work, env, facts['skills'], min(15, context.remaining_seconds()))
-    observed = budget_notice.list_hooks(inventory, work, env, timeout=min(15, context.remaining_seconds()))
+    observed = _probe('hooks/list', budget_notice.list_hooks, inventory, work, env,
+                      timeout=min(15, context.remaining_seconds()))
     before = None
     observed_hooks = budget_notice.inventory(observed, work)
     if any(hook['enabled'] and hook['isManaged'] and hook['trustStatus'] == 'managed'
@@ -331,7 +338,8 @@ def launch(backend, args, work, attempt, env, facts, context, *, diagnostic=None
         # also exist unchanged without this attempt's metadata definitions.
         baseline = backend.hook_inventory_args(scoped, work)
         baseline[0] = str(binary)
-        before = budget_notice.list_hooks(baseline, work, env, timeout=min(15, context.remaining_seconds()))
+        before = _probe('hooks/list', budget_notice.list_hooks, baseline, work, env,
+                        timeout=min(15, context.remaining_seconds()))
     budget_notice.validate_hook_trust(before, observed, hooks, work, owned_config=True)
     if observed['data'][0]['warnings']:
         report_preflight(diagnostic, ValueError('Native hook warnings present; exact required definitions and trust qualified'))

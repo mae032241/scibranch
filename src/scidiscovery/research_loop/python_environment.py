@@ -213,8 +213,7 @@ def _probe(prefix, request, *, deadline, plugin_id):
     finally:
         if process is not None:
             try:
-                _close_session(process)
-                process.wait(timeout=1)
+                _close_session(process, timeout=1)
             except (OSError, subprocess.TimeoutExpired):
                 raise _error('python_probe_cleanup_failed', '实验 Python 依赖预检进程清理未能确认。', plugin_id=plugin_id) from None
             finally:

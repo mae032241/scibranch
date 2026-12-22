@@ -31,23 +31,58 @@ def _exited(process, process_group):
     return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
 
 
-def _close_session(process):
+def _wait_session_exit(process, timeout):
+    """Observe normal completion without freeing the group before cleanup."""
     if process.returncode is not None:
         return
-    # Failure paths can arrive here before EOF. Do not signal a PID that is
-    # no longer waitable by this owner, even if Popen has no exit code yet.
+    deadline = time.monotonic() + timeout
+    delay = .001
+    while not _exited(process, True):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(process.args, timeout)
+        time.sleep(min(remaining, delay))
+        delay = min(.02, delay * 2)
+
+
+def _signal_session(process, number, exited):
+    """Signal only while the sole waiter still holds the detached leader."""
     try:
-        exited = _exited(process, True)
-    except ChildProcessError:
-        return
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
+        os.killpg(process.pid, number)
     except ProcessLookupError:
-        pass
+        return False
     except PermissionError:
-        # Darwin can report EPERM for an unreaped leader with no live peers.
-        if sys.platform != 'darwin' or not (exited or _exited(process, True)):
+        if sys.platform != 'darwin':
             raise
+        from scidiscovery.research_loop.darwin_process import wait_child_exit
+        if not exited and not wait_child_exit(process.pid):
+            raise
+        return False
+    return True
+
+
+def _close_session(process, *, term_grace=0, timeout=None):
+    """Stop and reap a private session, preserving the original exit status."""
+    if process.returncode is not None:
+        return process.returncode
+    # A lost waiter must neither signal a recycled group nor claim cleanup.
+    exited = _exited(process, True)
+    send_kill = True
+    if term_grace and not exited:
+        send_kill = _signal_session(process, signal.SIGTERM, exited)
+        if send_kill:
+            deadline = time.monotonic() + term_grace
+            while not (exited := _exited(process, True)) and time.monotonic() < deadline:
+                time.sleep(.01)
+    if send_kill:
+        # An exited leader may still have helpers. Never signal after wait().
+        _signal_session(process, signal.SIGKILL, exited)
+    code = process.wait(timeout=timeout)
+    if sys.platform == 'darwin':
+        from scidiscovery.research_loop.darwin_process import wait_group_absent
+        if not wait_group_absent(process.pid):
+            raise OSError('Detached process group cleanup unconfirmed')
+    return code
 
 
 def run_bounded(command, *, input: bytes, timeout: float, env=None, sink=None,
@@ -135,9 +170,7 @@ def run_bounded(command, *, input: bytes, timeout: float, env=None, sink=None,
         raise
     finally:
         try:
-            if process_group:
-                _close_session(process)
-            returncode = process.wait()
+            returncode = _close_session(process) if process_group else process.wait()
         finally:
             for stream in (process.stdin, process.stdout, process.stderr):
                 stream.close()

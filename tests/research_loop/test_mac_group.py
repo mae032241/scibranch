@@ -134,7 +134,7 @@ def test_exited_detached_child_keeps_session_identity_until_reaped():
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin zombie identity')
-@pytest.mark.parametrize('case', ['ordinary', 'unowned', 'pending', 'reused', 'running', 'denied', 'exited'])
+@pytest.mark.parametrize('case', ['ordinary', 'unowned', 'pending', 'reused', 'running', 'denied', 'exited', 'delayed'])
 def test_missing_session_requires_proven_exited_child(monkeypatch, case):
     import signal
     from types import SimpleNamespace
@@ -150,13 +150,16 @@ def test_missing_session_requires_proven_exited_child(monkeypatch, case):
 
     monkeypatch.setattr(dp.psutil, 'Process', observe)
     monkeypatch.setattr(dp.os, 'getpgid', missing)
+    reports = iter([0, signal.SIGCHLD])
     def child_status(pid):
         if case == 'unowned':
             raise ChildProcessError
+        if case == 'delayed':
+            return next(reports)
         return 0 if case == 'pending' else signal.SIGCHLD
 
     monkeypatch.setattr(dp, '_child_status', child_status)
-    if case == 'exited':
+    if case in ('exited', 'delayed'):
         owner = dp.snapshot(42, session_child=True)
         assert owner['pgid'] == owner['sid'] == 42 and owner['state'] == 'Z'
         return

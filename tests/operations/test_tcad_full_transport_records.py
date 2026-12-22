@@ -30,6 +30,10 @@ def test_transport_signals_before_reaping_and_keeps_original_exit(monkeypatch):
     def signal_group(pid, number):
         from types import SimpleNamespace
         # An already reaped leader would fail this non-consuming wait.
+        if number == 0:
+            with pytest.raises(ChildProcessError):
+                collection._exited(SimpleNamespace(pid=pid), True)
+            return killpg(pid, number)
         assert collection._exited(SimpleNamespace(pid=pid), True)
         calls.append(number)
         return killpg(pid, number)
@@ -43,7 +47,11 @@ def test_transport_signals_before_reaping_and_keeps_original_exit(monkeypatch):
 def test_darwin_group_denial_requires_exited_leader(monkeypatch):
     from types import SimpleNamespace
     from scidiscovery.plugin_runtime import collection
+    from scidiscovery.research_loop import darwin_process
     child = SimpleNamespace(pid=1234, returncode=None)
+    child.wait = lambda timeout: setattr(child, 'returncode', 7)
+    monkeypatch.setattr(darwin_process, '_child_status', lambda pid: 0)
+    monkeypatch.setattr(darwin_process, 'group_absent', lambda pid: child.returncode == 7)
     monkeypatch.setattr(collection, 'sys', SimpleNamespace(platform='darwin'))
     def deny(pid, number):
         raise PermissionError
@@ -54,10 +62,12 @@ def test_darwin_group_denial_requires_exited_leader(monkeypatch):
     monkeypatch.setattr(collection, '_exited', lambda *args: True)
     collection._close_session(child)
     monkeypatch.setattr(os, 'killpg', lambda *args: pytest.fail('signalled a reaped process group'))
+    child.returncode = None
     def lost_owner(*args):
         raise ChildProcessError
     monkeypatch.setattr(collection, '_exited', lost_owner)
-    collection._close_session(child)
+    with pytest.raises(ChildProcessError):
+        collection._close_session(child)
     child.returncode = 7
     collection._close_session(child)
 
@@ -249,3 +259,51 @@ def test_manifest_keeps_uniqueness_and_path_guards(fault):
     elif fault == 'duplicate_path': document['outputs'][-1]['relative_path'] = document['outputs'][0]['relative_path']
     else: document['outputs'][-1]['relative_path'] = '../escape.dat'
     with pytest.raises(ValueError): TCADRuntimeManifest.model_validate_json(canonical_json(document), strict=True)
+
+
+@pytest.mark.parametrize('probe', ['delayed_absence', 'still_live', 'denied', 'linux'])
+def test_close_session_distinguishes_leader_exit_from_group_cleanup(monkeypatch, probe):
+    import signal
+    from types import SimpleNamespace
+    from scidiscovery.plugin_runtime import collection
+    from scidiscovery.research_loop import darwin_process as dp
+
+    events = []
+    def reap(timeout):
+        events.append('wait')
+        child.returncode = 7
+        return 7
+
+    def send(pid, number):
+        assert pid == child.pid
+        events.append(number)
+        if number:
+            assert child.returncode is None
+            raise PermissionError('signal denied')
+        assert child.returncode == 7
+        if probe == 'delayed_absence' and events.count(0) > 1:
+            raise ProcessLookupError
+        if probe != 'still_live':
+            raise PermissionError('probe denied')
+
+    child = SimpleNamespace(pid=42, returncode=None, wait=reap)
+    now = [0.]
+    statuses = iter((0, signal.SIGCHLD))
+    monkeypatch.setattr(collection, 'sys', SimpleNamespace(platform='linux' if probe == 'linux' else 'darwin'))
+    monkeypatch.setattr(collection, '_exited', lambda *args: False)
+    monkeypatch.setattr(dp, '_child_status', lambda pid: next(statuses))
+    monkeypatch.setattr(dp, 'time', SimpleNamespace(monotonic=lambda: now[0],
+        sleep=lambda delay: now.__setitem__(0, now[0]+delay)))
+    monkeypatch.setattr(os, 'killpg', send)
+    if probe == 'linux':
+        with pytest.raises(PermissionError, match='signal denied'):
+            collection._close_session(child)
+        assert events == [signal.SIGKILL]
+        return
+    if probe == 'delayed_absence':
+        assert collection._close_session(child) == 7
+    else:
+        with pytest.raises(OSError, match='probe denied' if probe == 'denied' else 'cleanup unconfirmed'):
+            collection._close_session(child)
+    assert events[:3] == [signal.SIGKILL, 'wait', 0]
+    assert events[3:] and not any(events[3:])

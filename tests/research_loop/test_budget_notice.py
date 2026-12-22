@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 
 import pytest
@@ -12,15 +13,15 @@ import pytest
 from scidiscovery.research_loop import backends, budget_notice as notice, contracts as c, native
 
 
-@pytest.mark.parametrize('fault', ['gone', 'zombie', 'zombie_after_timeout', 'live_denial',
+@pytest.mark.parametrize('fault', ['gone', 'zombie', 'zombie_after_timeout', 'live_denial', 'delayed_exit',
                                    'fast_exit', 'term_exit', 'not_owned', 'reaped'])
 def test_metadata_cleanup_preserves_fast_exit_and_closes_pipes(tmp_path, monkeypatch, fault):
     from io import BytesIO
     from itertools import count
     from types import SimpleNamespace
     import signal
-    import subprocess
     from scidiscovery.plugin_runtime import collection
+    from scidiscovery.research_loop import darwin_process
 
     def pipe(data):
         reader, writer = os.pipe()
@@ -40,7 +41,7 @@ def test_metadata_cleanup_preserves_fast_exit_and_closes_pipes(tmp_path, monkeyp
             return
         if fault == 'zombie_after_timeout' and number == signal.SIGTERM:
             return
-        if fault != 'live_denial':
+        if fault not in ('live_denial', 'delayed_exit'):
             process.exited = True
         if fault == 'gone':
             raise ProcessLookupError
@@ -63,20 +64,72 @@ def test_metadata_cleanup_preserves_fast_exit_and_closes_pipes(tmp_path, monkeyp
         process.returncode = 0
     monkeypatch.setattr(collection, '_exited', exited)
     monkeypatch.setattr(collection, 'sys', SimpleNamespace(platform='darwin'))
-    monkeypatch.setattr(notice, 'sys', SimpleNamespace(platform='darwin'))
-    monkeypatch.setattr(notice, 'time', SimpleNamespace(monotonic=count(0, .25).__next__, sleep=lambda _: None))
+    def child_status(pid):
+        assert pid == process.pid and process.returncode is None
+        if fault == 'delayed_exit' and checks:
+            process.exited = True
+        checks.append(pid)
+        return signal.SIGCHLD if process.exited else 0
+
+    checks = []
+    monkeypatch.setattr(darwin_process, '_child_status', child_status)
+    monkeypatch.setattr(darwin_process, 'group_absent', lambda pid: process.returncode == 0)
+    monkeypatch.setattr(collection, 'time', SimpleNamespace(monotonic=count(0, .25).__next__, sleep=lambda _: None))
     monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: process)
     monkeypatch.setattr(os, 'killpg', killpg)
-    if fault == 'live_denial':
-        with pytest.raises(PermissionError, match='group denied'):
+    if fault in ('live_denial', 'not_owned'):
+        kind = PermissionError if fault == 'live_denial' else ChildProcessError
+        with pytest.raises(kind) as failure:
             notice.list_hooks(['unused'], tmp_path, {})
+        assert failure.value.session_cleanup_pid == process.pid
     else:
         assert notice.list_hooks(['unused'], tmp_path, {}) == {'hooks': []}
-        assert process.returncode == (None if fault == 'not_owned' else 0)
+        assert process.returncode == 0
+    if fault == 'delayed_exit':
+        assert checks == [42, 42]
     expected = {'fast_exit': [signal.SIGKILL], 'term_exit': [signal.SIGTERM, signal.SIGKILL],
                 'zombie_after_timeout': [signal.SIGTERM, signal.SIGKILL], 'not_owned': [], 'reaped': []}
     assert sent == expected.get(fault, [signal.SIGTERM])
     assert process.stdin.closed and process.stdout.closed and process.stderr.closed
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin signal and waitid ordering')
+def test_metadata_config_fast_eof_keeps_reply_and_reaps_probe(tmp_path):
+    from scidiscovery.research_loop.darwin_process import group_absent
+    server = """
+import json, os, sys
+def answer(value):
+    message = json.loads(sys.stdin.buffer.readline())
+    reply = dict(id=message['id'], result=value)
+    os.write(1, (json.dumps(reply) + chr(10)).encode())
+answer({})
+assert json.loads(sys.stdin.buffer.readline())['method'] == 'initialized'
+with open('probe.pid', 'w') as output:
+    output.write(str(os.getpid()))
+answer(dict(config=dict(approval_policy='never')))
+assert sys.stdin.buffer.read() == b''
+os._exit(0)
+"""
+    for _ in range(4):
+        config = notice.read_config([sys.executable, '-I', '-S', '-c', server], tmp_path, {}, timeout=3)
+        assert config == {'approval_policy': 'never'}
+        pid = int((tmp_path / 'probe.pid').read_text())
+        with pytest.raises(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+        assert group_absent(pid)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('hang', [False, True])
+def test_metadata_no_reply_distinguishes_eof_from_timeout(tmp_path, hang):
+    code = 'import sys,time; sys.stdin.readline(); print("private", file=sys.stderr, flush=True)'
+    if hang:
+        code += '; time.sleep(5)'
+    with pytest.raises(subprocess.TimeoutExpired if hang else BrokenPipeError) as failure:
+        notice.read_config([sys.executable, '-I', '-S', '-c', code], tmp_path, {}, timeout=.5 if hang else 3)
+    assert 'private' not in str(failure.value)
+    assert not hasattr(failure.value, 'session_cleanup_pid')
 
 
 def published(*, role='A', dimension=None, shared=False, target=True, near=False, shared_risk=False, expired=False, intent=None, **options):
@@ -564,6 +617,7 @@ def test_hook_preflight_omits_large_input_mounts_and_keeps_full_final_view(tmp_p
     (1,OSError('Native hook inventory process unavailable')),
     (2,ValueError('Native hook inventory RPC error: {"code":-32603}')),
     (1,backends.subprocess.TimeoutExpired('fixture inventory',1)),
+    (2,PermissionError(1, 'private', '/private/token')),
 ])
 def test_hook_probe_failures_remain_unavailable_at_candidate_and_managed_baseline(tmp_path,monkeypatch,failed_probe,failure):
     from types import SimpleNamespace
@@ -593,9 +647,19 @@ def test_hook_probe_failures_remain_unavailable_at_candidate_and_managed_baselin
     monkeypatch.setattr(backends.subprocess,'run',lambda *args,**kwargs:pytest.fail('No helper probe child'))
     remaining=iter([15,9])
     diagnostics=[]
-    result,channel=backend.prepare_launch(args,tmp_path,0,dict(CODEX_HOME=str(tmp_path/'home')),
-        dict(mounts=dict(mappings={}),worker_policy=None),SimpleNamespace(remaining_seconds=lambda:next(remaining)),
-        diagnostic=diagnostics.append)
+    def prepare():
+        return backend.prepare_launch(args,tmp_path,0,dict(CODEX_HOME=str(tmp_path/'home')),
+            dict(mounts=dict(mappings={}),worker_policy=None),SimpleNamespace(remaining_seconds=lambda:next(remaining)),
+            diagnostic=diagnostics.append)
+    if isinstance(failure, PermissionError):
+        failure.session_cleanup_pid = 42
+        with pytest.raises(backends.MetadataPreflightError) as caught:
+            prepare()
+        assert caught.value.session_cleanup_pid == 42 and caught.value.__cause__ is failure
+        assert wraps == [False] * failed_probe
+        assert len(diagnostics) == 1 and b'private' not in diagnostics[0]
+        return
+    result,channel=prepare()
     assert result==args==original and '--dangerously-bypass-hook-trust' not in result
     assert channel==dict(status='unavailable',reason='hook_preflight_unavailable')
     assert len(calls)==failed_probe and wraps==[False]*failed_probe+[True]

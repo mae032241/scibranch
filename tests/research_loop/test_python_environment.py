@@ -228,6 +228,10 @@ def test_probe_keeps_leader_until_group_cleanup(monkeypatch):
     send = os.killpg
     signals = []
     def check_owner(pid, number):
+        if number == 0:
+            with pytest.raises(ChildProcessError):
+                collection._exited(SimpleNamespace(pid=pid), True)
+            return send(pid, number)
         assert collection._exited(SimpleNamespace(pid=pid), True)
         signals.append(number)
         return send(pid, number)

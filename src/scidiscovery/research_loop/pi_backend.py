@@ -79,6 +79,7 @@ CATALOG_THINKING_ORDER = ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'm
 
 def _catalog_output(argv, *, base, env):
     """Read bounded CLI metadata; never send a prompt or invoke a model."""
+    from scidiscovery.plugin_runtime.collection import _close_session, _wait_session_exit
     process = subprocess.Popen(argv, cwd=base, env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     selector = selectors.DefaultSelector()
@@ -103,18 +104,16 @@ def _catalog_output(argv, *, base, env):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise ValueError('Pi 模型目录读取超时。')
-        code = process.wait(timeout=remaining)
-        if code != 0:
-            raise ValueError('Pi 模型目录命令退出码 ' + str(code))
-        return b''.join(chunks).decode('utf-8')
+        _wait_session_exit(process, remaining)
     finally:
         selector.close()
-        from scidiscovery.plugin_runtime.collection import _close_session
         try:
-            _close_session(process)
-            process.wait()
+            code = _close_session(process)
         finally:
             process.stdout.close()
+    if code != 0:
+        raise ValueError('Pi 模型目录命令退出码 ' + str(code))
+    return b''.join(chunks).decode('utf-8')
 
 
 def resource_mode(value='closed'):
