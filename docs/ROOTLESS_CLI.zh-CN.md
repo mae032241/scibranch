@@ -414,7 +414,11 @@ exp run --payload work/run-payload.json --new-plan --research work/research-batc
 Final A 要求的有限补正沿用任务冻结的 `--mechanism N`，只可使用准确源 W 保留的 active 机制；
 没有机制时仍可核对既有证据和补正结论文字，不能启动新实验，也不能新登记机制。
 
-`exp memo --kind negative --text "粗网格上未收敛" --applicability "粗网格" --ref <输出路径>` 可记录阶段结论。一次调用有多个产物时可用 `--ref C001/artifacts/metrics.json` 指定其中一个。在当前 W 步，可直接复制回执中带该步号的完整候选引用来绑定准确文件。封存会逐条核对备忘的证据；引用失效时，诊断指出对应线索，其余有效线索仍进入后继节点。省略 `research_memory` 或设为 null 时，本步备忘增量更新既有记忆；显式提交的 JSON 仍按完整快照处理。若当前 Docker 执行器支持文件导入，`exp fetch --source /app/solver.py --to code/solver.py` 可把容器文件导入当前任务的 `code/` 或 `work/imports/` 下的空闲路径。同一 W 步切换 attempt 后，可用 `exp resume --submission-ref S001` 按提交号找回已确认的候选登记、备忘、导入、机制声明或编译回执。回执核对原件，恢复不会再次执行命令。已完成导入的回执记录当时的文件身份；随后编辑工作副本仍能查回这份回执。
+`exp memo --kind negative --text "粗网格上未收敛" --applicability "粗网格" --ref <输出路径>` 可记录阶段结论。一次调用有多个产物时可用 `--ref C001/artifacts/metrics.json` 指定其中一个。在当前 W 步，可直接复制回执中带该步号的完整候选引用来绑定准确文件。请引用具体文件，目录和诊断探针日志不能作为证据。计划稍后生成的 `artifacts/...` 文件可以先登记。
+
+证据备忘回执中的 `memo_recorded` 表示已记录，`evidence_binding=pending_seal` 表示封存时才核对引用。封存时若有引用不可用，整条线索不予采信，其他有效备忘继续传递。可沿诊断的 `pointer` 在原件中定位失效引用，例如 `/research_memory/clues/1/evidence/0/ref` 指第二条线索的第一项证据。
+
+省略 `research_memory` 或设为 null 时，本步备忘增量更新既有记忆；显式提交的 JSON 仍按完整快照处理。若当前 Docker 执行器支持文件导入，`exp fetch --source /app/solver.py --to code/solver.py` 可把容器文件导入当前任务的 `code/` 或 `work/imports/` 下的空闲路径。同一 W 步切换 attempt 后，可用 `exp resume --submission-ref S001` 按提交号找回已确认的候选登记、备忘、导入、机制声明或编译回执。回执核对原件，恢复不会再次执行命令。已完成导入的回执记录当时的文件身份；随后编辑工作副本仍能查回这份回执。
 
 新默认研究由 W 组织问题、设计、实现并依据观察调整。H 回答 W 的具体问题，提供替代机制、表示及廉价区分办法；普通 A 诊断有证据的局部锁定、忽略反证、目标偏移或严重逻辑缺陷，也可说明无实质问题；诊断建议交回 W，不认可或确认当前方向。Final A 独立评价关键交付主张、复现和限制。
 

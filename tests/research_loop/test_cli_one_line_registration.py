@@ -920,6 +920,7 @@ def test_exp_memo_compiles_research_memory_and_short_handles_resolve(
     ]) == 0
     m1 = json.loads(capsys.readouterr().out)
     assert m1['memo_id'] == 'M001'
+    assert m1['status'] == 'memo_recorded' and m1['evidence_binding'] == 'pending_seal'
     assert m1['refs'] == [f'work/retained-experiments/{call_id}/outputs/metrics.json']
 
     assert e.main([
@@ -938,7 +939,7 @@ def test_exp_memo_compiles_research_memory_and_short_handles_resolve(
         '--text', 'Verify memory footprint on 16 sources',
         '--action', 'validate',
     ]) == 0
-    capsys.readouterr()
+    assert 'evidence_binding' not in json.loads(capsys.readouterr().out)
 
     compiled = e.compile_memo_memory(config['record_dir'], scope=config['scope'])
     assert compiled['question'] == 'Optimize Poisson batch runtime'
@@ -974,6 +975,37 @@ def test_exp_memo_compiles_research_memory_and_short_handles_resolve(
         candidate_refs.resolve_reference(None, job_ambig, 'W001-C001')
     with pytest.raises(ValueError, match='ambiguous'):
         candidate_refs.resolve_reference(None, job_ambig, 'C001')
+
+
+def test_memo_rejects_directory_and_probe_in_mixed_refs_before_writing(tmp_path, capsys, execution_registry):
+    from test_cli_end_to_end_continuity import _bind_local_config, _prepare_w_instance
+
+    root = _prepare_w_instance(tmp_path)
+    work, config, config_path = _bind_local_config(root, 1, c.build_job(root, 1, 'W', []))
+    file = 'artifacts/observations/outputs'
+    (work / file).parent.mkdir(parents=True)
+    (work / file).write_text('data')
+    probe = 'work/retained-experiments/probe-0001-' + 'a' * 32 + '/outputs/execution-logs/stdout.txt'
+    (work / probe).parent.mkdir(parents=True)
+    (work / probe).write_text('visible diagnostic')
+    command = ['--config', str(config_path), 'memo', '--kind', 'finding', '--text', 'Observation',
+        '--ref', file, '--ref']
+    for reference, reason in [('artifacts/observations', 'directory'),
+            ('artifacts/observations/', 'directory'),
+            ('work/retained-experiments/0001-original/outputs/', 'directory'),
+            ('work/retained-experiments/0001-original/outputs', 'directory'), (probe, 'diagnostic probe')]:
+        assert e.main([*command, reference]) == 2
+        error = json.loads(capsys.readouterr().out)
+        assert error['status'] == 'caller_error' and not error['accepted']
+        assert reference in error['note'] and reason in error['note'] and 'C001/artifacts/<name>' in error['note']
+    assert e.load_memos(config['record_dir'], scope=config['scope']) == []
+
+    future = 'artifacts/experiments/probe-analysis/artifacts/execution-logs/stdout.txt'
+    assert e.main([*command, future]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt['memo_id'] == 'M001' and receipt['refs'] == [file, future]
+    assert receipt['status'] == 'memo_recorded' and receipt['evidence_binding'] == 'pending_seal'
+    assert 'evidence_binding' not in e.load_memos(config['record_dir'], scope=config['scope'])[0]
 
 
 def test_memo_superseded_next_does_not_survive_as_active_question(tmp_path):

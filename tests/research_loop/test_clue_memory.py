@@ -54,7 +54,9 @@ def test_unbound_or_unscoped_clues_remain_only_in_authored_original(replacement,
     value=clue_memory();value['clues']=[replacement];before=copy.deepcopy(value)
     result=project(value)
     assert value==before and result['clues']==[] and result['candidates']==[]
-    assert result['diagnostics']==[dict(pointer='/research_memory/clues/0',reason=reason)]
+    pointer='/research_memory/clues/0'
+    if reason=='evidence_original_unavailable':pointer+='/evidence/0/ref'
+    assert result['diagnostics']==[dict(pointer=pointer,reason=reason)]
 
 
 def test_clues_survive_h_a_advice_and_a_new_w_context():
@@ -109,9 +111,9 @@ def test_unavailable_candidate_does_not_suppress_new_bound_clue_snapshot():
 
 @pytest.mark.parametrize('changed,extra_diagnostics',[
     ('candidate_shape',[dict(pointer='/research_memory/candidates/1',reason='invalid_candidate_memory_shape')]),
-    ('candidate_evidence',[dict(pointer='/research_memory/candidates/1',reason='evidence_original_unavailable')]),
+    ('candidate_evidence',[dict(pointer='/research_memory/candidates/1/evidence/0/ref',reason='evidence_original_unavailable')]),
     ('clue_shape',[dict(pointer='/research_memory/clues/1',reason='invalid_clue_memory_shape')]),
-    ('clue_evidence',[dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable')]),
+    ('clue_evidence',[dict(pointer='/research_memory/clues/0/evidence/0/ref',reason='evidence_original_unavailable')]),
     ('next_step',[dict(pointer='/research_memory/next_step',reason='invalid_next_step_shape')]),
     ('duplicate_candidate',[dict(pointer='/research_memory/candidates/2',reason='duplicate_exact_candidate')]),
     ('empty_clues',[]),
@@ -170,7 +172,7 @@ def test_rejected_clue_snapshot_is_visible_without_mixing_new_claims_with_old_me
         assert preview[field]==prior['candidate_memory'][field]
     assert preview['memory_source']==prior['candidate_memory']['source']
     assert preview['update_source']==source
-    assert preview['update_diagnostics']==[dict(pointer='/research_memory/clues/1',reason='evidence_original_unavailable')]
+    assert preview['update_diagnostics']==[dict(pointer=f'/research_memory/clues/1/evidence/{len(evidence)-1}/ref',reason='evidence_original_unavailable')]
     assert preview['omitted_update_diagnostics']==0
 
 
@@ -195,7 +197,7 @@ def test_invalid_first_clue_has_no_old_snapshot_or_unsupported_claim_to_retain()
         dict(research_memory=value),source=source,facts=dict(candidates={},references={}))
     assert memory['question']==value['question'] and memory['source']==source
     assert memory['clues']==[]
-    assert memory['diagnostics']==[dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable')]
+    assert memory['diagnostics']==[dict(pointer='/research_memory/clues/0/evidence/0/ref',reason='evidence_original_unavailable')]
     preview=research_memory.preview({},memory=memory,source=source)
     assert preview['clues']==[] and preview['update_source'] is None
     assert preview['memory_source']==source and preview['diagnostics']==memory['diagnostics']
@@ -231,7 +233,7 @@ def test_failed_empty_navigation_allows_the_same_complete_partial_rows_as_no_pri
     first=research_memory.retain({},job,dict(research_memory=update),source=source,facts=facts)
     assert (previous,update)==before and retained==first
     assert retained['source']==source and retained['question']==update['question']
-    assert retained['diagnostics']==[dict(pointer='/research_memory/clues/4',reason='evidence_original_unavailable')]
+    assert retained['diagnostics']==[dict(pointer='/research_memory/clues/4/evidence/1/ref',reason='evidence_original_unavailable')]
     assert 'update_source' not in retained and 'update_diagnostics' not in retained
     assert len(retained['clues'])==4 and retained['candidates']==[]
     for index,(row,authored) in enumerate(zip(retained['clues'],update['clues'])):
@@ -257,9 +259,9 @@ def test_authored_navigation_and_clean_empty_snapshot_still_supply_whole_snapsho
     previous=research_memory.retain({},job,dict(research_memory=value),source=dict(original='W1.json'),facts=facts)
     before=copy.deepcopy(previous);source=dict(original='W2.json')
     for update,expected_diag in (
-            (mixed_clue_memory(),dict(pointer='/research_memory/clues/4',reason='evidence_original_unavailable')),
+            (mixed_clue_memory(),dict(pointer='/research_memory/clues/4/evidence/1/ref',reason='evidence_original_unavailable')),
             (dict(selected_memory(),clues=clue_memory('missing.json')['clues']),
-                dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable'))):
+                dict(pointer='/research_memory/clues/0/evidence/0/ref',reason='evidence_original_unavailable'))):
         retained=research_memory.retain(dict(candidate_memory=previous),job,dict(research_memory=update),
             source=source,facts=facts)
         assert previous==before
@@ -281,7 +283,7 @@ def test_rejected_intermediate_update_never_turns_intentional_clear_into_failed_
     retained=research_memory.retain(dict(candidate_memory=after_reject),job,dict(research_memory=mixed_clue_memory()),
         source=dict(original='W3-partial.json'),facts=facts)
     assert retained==dict(cleared,update_source=dict(original='W3-partial.json'),update_diagnostics=[
-        dict(pointer='/research_memory/clues/4',reason='evidence_original_unavailable')])
+        dict(pointer='/research_memory/clues/4/evidence/1/ref',reason='evidence_original_unavailable')])
     for initial_facts in (facts,None):
         empty_shell=research_memory.retain({},job,
             dict(research_memory=dict(clue_memory('missing.json'),question='')),
@@ -297,7 +299,7 @@ def test_rejected_intermediate_update_never_turns_intentional_clear_into_failed_
 @pytest.mark.parametrize('update,facts,diagnostic,initial_facts', [
     (mixed_clue_memory(), None, dict(pointer='/research_memory', reason='accepted_memory_facts_unavailable'), memory_facts()),
     (dict(question='Malformed top level', clues=None), memory_facts(), dict(pointer='/research_memory', reason='invalid_memory_shape'), None),
-    (dict(question='Counterevidence stays indivisible', clues=[mixed_clue_memory()['clues'][4]]), memory_facts(), dict(pointer='/research_memory/clues/0', reason='evidence_original_unavailable'), memory_facts()),
+    (dict(question='Counterevidence stays indivisible', clues=[mixed_clue_memory()['clues'][4]]), memory_facts(), dict(pointer='/research_memory/clues/0/evidence/1/ref', reason='evidence_original_unavailable'), memory_facts()),
 ])
 def test_failed_empty_navigation_still_falls_back_without_complete_new_rows(update,facts,diagnostic,initial_facts):
     job=dict(role='W',research_strategy_version=3)
@@ -551,8 +553,9 @@ def test_invalid_correction_keeps_entire_prior_snapshot(changed,reason):
     result=research_memory.retain(dict(candidate_memory=previous),dict(role='W',research_strategy_version=3),
         dict(research_memory=update),source=source,facts=memory_facts())
     assert (previous,update)==before
-    assert result==dict(previous,update_source=source,update_diagnostics=[
-        dict(pointer='/research_memory/clues/'+('1' if changed=='duplicate' else '0'),reason=reason)])
+    pointer='/research_memory/clues/'+('1' if changed=='duplicate' else '0')
+    if changed=='evidence':pointer+='/evidence/0/ref'
+    assert result==dict(previous,update_source=source,update_diagnostics=[dict(pointer=pointer,reason=reason)])
 
 
 def test_correction_without_exact_prior_negative_is_not_published_as_an_active_claim():

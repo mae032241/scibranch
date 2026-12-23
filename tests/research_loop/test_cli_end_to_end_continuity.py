@@ -491,10 +491,10 @@ def test_memo_delta_keeps_valid_siblings_and_prior_when_one_reference_is_missing
         job = c.build_job(root, step, 'W', [step - 1] if step > 1 else [])
         work, _, config_path = _bind_local_config(root, step, job)
         (work / 'artifacts').mkdir(exist_ok=True)
-        (work / 'artifacts/observed.txt').write_text(f'Observed datum at step {step}')
         memos = [['--kind', 'finding', '--text', f'valid-{step}', '--ref', 'artifacts/observed.txt']]
         if step == current_step:
-            memos.append(['--kind', 'finding', '--text', 'unsupported statement', '--ref', 'artifacts/missing.txt'])
+            memos.append(['--kind', 'finding', '--text', 'unsupported statement',
+                '--ref', 'artifacts/observed.txt', '--ref', 'artifacts/missing.txt'])
         else:
             memos.extend([
                 ['--kind', 'negative', '--text', 'Prior limited negative', '--applicability', 'coarse grid',
@@ -504,7 +504,12 @@ def test_memo_delta_keeps_valid_siblings_and_prior_when_one_reference_is_missing
             memos[0].extend(['--question', 'Does refinement help?'])
         for arguments in memos:
             assert e.main(['--config', str(config_path), 'memo', *arguments]) == 0
-            assert json.loads(capsys.readouterr().out)['status'] == 'memo_recorded'
+            receipt = json.loads(capsys.readouterr().out)
+            assert receipt['status'] == 'memo_recorded'
+            if '--ref' in arguments:
+                assert receipt['evidence_binding'] == 'pending_seal'
+        # A file created after registration still binds when the worker seals.
+        (work / 'artifacts/observed.txt').write_text(f'Observed datum at step {step}')
         _seal_w_step(root, step, dict(scientific_result='Observed fixture evidence.', limitations=[], stage_intent='handoff'))
         memory = accepted_prefix.navigation(root, accepted_prefix.current(root))['research']['candidate_memory']
         if step != current_step:
@@ -512,7 +517,8 @@ def test_memo_delta_keeps_valid_siblings_and_prior_when_one_reference_is_missing
 
     assert any(row.get('observed_fact') == f'valid-{current_step}' for row in memory['clues'])
     assert all(row.get('observed_fact') != 'unsupported statement' for row in memory['clues'])
-    assert memory['diagnostics'] == [dict(pointer='/research_memory/clues/1', reason='evidence_original_unavailable')]
+    assert memory['diagnostics'] == [dict(
+        pointer='/research_memory/clues/1/evidence/1/ref', reason='evidence_original_unavailable')]
     assert not memory.get('update_diagnostics')
     assert memory['source']['source_step'] == current_step
     assert memory['source']['original'].endswith(f'/{current_step:03d}/memo-memory.json')
@@ -530,6 +536,7 @@ def test_memo_delta_keeps_valid_siblings_and_prior_when_one_reference_is_missing
         / memory['source']['original'].removeprefix('inputs/history/'))
     authored = c.read(memo_original)['research_memory']
     assert authored['clues'][1]['observed_fact'] == 'unsupported statement'
+    assert authored['clues'][1]['evidence'][1]['ref'] == 'artifacts/missing.txt'
 
 
 def test_invalid_authored_snapshot_keeps_prior_memory_instead_of_becoming_a_delta():
@@ -549,7 +556,7 @@ def test_invalid_authored_snapshot_keeps_prior_memory_instead_of_becoming_a_delt
     assert retained['question'] == previous['question']
     assert retained['clues'] == previous['clues']
     assert retained['update_source'] == source
-    assert retained['update_diagnostics'] == [dict(pointer='/research_memory/clues/1', reason='evidence_original_unavailable')]
+    assert retained['update_diagnostics'] == [dict(pointer='/research_memory/clues/1/evidence/0/ref', reason='evidence_original_unavailable')]
 
 
 def test_memo_delta_preserves_current_step_negative_and_records_omitted_clues():

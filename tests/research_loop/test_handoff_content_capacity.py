@@ -305,7 +305,9 @@ def test_partial_memory_diagnostics_reach_handoff_without_rejecting_valid_rows(
     assert _size({key:value for key,value in shared.items() if key!='research_preview'})<=history.MAX_BRIEF_BYTES
     assert preview['memory_source']==retained['source'] and preview['update_source'] is None
     assert preview['update_diagnostics']==[] and preview['omitted_update_diagnostics']==0
-    assert preview['diagnostics']==[dict(pointer=f'/research_memory/{field}/{int(scenario!="first_bad_clue")}',reason=reason)]
+    pointer=f'/research_memory/{field}/{int(scenario!="first_bad_clue")}'
+    if not legacy:pointer+='/evidence/0/ref'
+    assert preview['diagnostics']==[dict(pointer=pointer,reason=reason)]
     assert preview['omitted_diagnostics']==diagnostic_count-1
     for key,expected in (('scientific_summary',science['summary']),('question',memory['question']),
             ('next_step',memory['next_step']),('candidates',retained['candidates']),('clues',retained['clues'])):
@@ -354,7 +356,7 @@ def test_rejected_update_of_partial_memory_keeps_diagnostic_sources_and_one_repr
     assert _size({key:value for key,value in shared.items() if key!='research_preview'})<=history.MAX_BRIEF_BYTES
     assert preview['memory_source']['original']=='inputs/history/nodes/001/scientific-original.json'
     assert preview['update_source']['original']=='inputs/history/nodes/002/scientific-original.json'
-    assert preview['update_diagnostics']==[dict(pointer='/research_memory/clues/1',reason='evidence_original_unavailable')]
+    assert preview['update_diagnostics']==[dict(pointer='/research_memory/clues/1/evidence/0/ref',reason='evidence_original_unavailable')]
     assert preview['omitted_update_diagnostics']==299
     assert preview['diagnostics']==[] and preview['omitted_diagnostics']==300
     assert preview['scientific_summary'] is None and preview['omitted_summary']==1
@@ -401,7 +403,7 @@ def test_failed_empty_navigation_reaches_next_handoff_as_complete_partial_rows(
     assert retained['source']['original']==new_ref and len(retained['clues'])==4
     for index,(row,authored) in enumerate(zip(retained['clues'],second['research_memory']['clues'])):
         assert row==dict(authored,source=dict(retained['source'],pointer=f'/research_memory/clues/{index}'))
-    assert retained['diagnostics']==[dict(pointer='/research_memory/clues/4',reason='evidence_original_unavailable')]
+    assert retained['diagnostics']==[dict(pointer='/research_memory/clues/4/evidence/1/ref',reason='evidence_original_unavailable')]
     handoff=lineage.research_preview(navigation)
     base={key:deepcopy(value) for key,value in job['history']['view'].items() if key!='research_preview'}
     shared=lineage.bounded_brief(base,research_preview=handoff)

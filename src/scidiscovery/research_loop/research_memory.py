@@ -221,19 +221,22 @@ def rows(value, field):
     return selected if isinstance(selected,list) else []
 
 
-def _evidence(value, references, *, required=False):
+def _evidence(value, references, pointer, *, required=False):
+    """Locate missing refs in the authored row without echoing unbound paths."""
     if not isinstance(value,list) or required and not value:
-        return [],'invalid_evidence_memory_shape'
-    result=[]
-    for item in value:
+        return [],[dict(pointer=pointer,reason='invalid_evidence_memory_shape')]
+    result=[];diagnostics=[]
+    for index,item in enumerate(value):
         if (not isinstance(item,dict) or set(item)!={'ref','relation','note'}
                 or not isinstance(item['ref'],str)
                 or item['relation'] not in ('supports','opposes','unknown') or not _text(item['note'])):
-            return [],'invalid_evidence_memory_shape'
+            diagnostics.append(dict(pointer=pointer,reason='invalid_evidence_memory_shape'))
+            break
         if item['ref'] not in references:
-            return [],'evidence_original_unavailable'
-        result.append(dict(copy.deepcopy(item),ref=copy.deepcopy(references[item['ref']])))
-    return result,None
+            diagnostics.append(dict(pointer=f'{pointer}/evidence/{index}/ref',reason='evidence_original_unavailable'))
+        elif not diagnostics:
+            result.append(dict(copy.deepcopy(item),ref=copy.deepcopy(references[item['ref']])))
+    return ([] if diagnostics else result),diagnostics
 
 
 def _negative_reference(value):
@@ -275,10 +278,11 @@ def project(value, *, candidates, references, source):
             try:choice=candidates.get(_identity(row['candidate']))
             except (TypeError,ValueError,UnicodeError):choice=None
             if choice is None:reason='candidate_original_unavailable'
-        if reason is None:
-            evidence,reason=_evidence(row['evidence'],references)
         if reason is not None:
             result['diagnostics'].append(dict(pointer=pointer,reason=reason));continue
+        evidence,diagnostics=_evidence(row['evidence'],references,pointer)
+        if diagnostics:
+            result['diagnostics'].extend(diagnostics);continue
         identity=_identity(choice)
         if identity in seen:
             result['diagnostics'].append(dict(pointer=pointer,reason='duplicate_exact_candidate'));continue
@@ -297,10 +301,11 @@ def project(value, *, candidates, references, source):
                 reason='invalid_clue_memory_shape'
             if reason is None and 'supersedes' in row and not _negative_reference(row['supersedes']):
                 reason='invalid_negative_correction_shape'
-            if reason is None:
-                evidence,reason=_evidence(row.get('evidence'),references,required=True)
             if reason is not None:
                 result['diagnostics'].append(dict(pointer=pointer,reason=reason));continue
+            evidence,diagnostics=_evidence(row.get('evidence'),references,pointer,required=True)
+            if diagnostics:
+                result['diagnostics'].extend(diagnostics);continue
             result['clues'].append(dict(copy.deepcopy(row),evidence=evidence,
                 source=dict(copy.deepcopy(source),pointer=pointer)))
     return result

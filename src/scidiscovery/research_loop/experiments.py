@@ -421,7 +421,7 @@ def _probe_log_original(path, directory):
 
 
 def _require_new_execution(config, *, existing_outputs=False, debug_probe_job=None):
-    """Bind active task permission; existing-output registration grants no run."""
+    """Bind active task permission and return its workspace, if managed."""
     from . import contracts as c, execution, experiment_client
     if config.get('review_probe_only') is True and debug_probe_job is None:
         raise UnsupportedExecution('Delivery review permits only an explicit CLI --probe run.')
@@ -457,6 +457,7 @@ def _require_new_execution(config, *, existing_outputs=False, debug_probe_job=No
             raise UnsupportedExecution('Live W declarations require the exact active original attempt; ended work uses original-call recovery')
         if (root/'pause.request').exists():
             raise _AdmissionReviewRequired('User pause prevents new W declarations and scientific execution')
+    return c.workspace(root,step)
 
 
 def _review_observation(value, stamp, *, research_wall_deadline=None):
@@ -4346,7 +4347,26 @@ def _call_outputs_info(call_dir):
     return names, sizes
 
 
-def _resolve_memo_ref(records, raw_ref, *, scope=None):
+def _observe_memo_directory(work, value):
+    """Check a public path without following links or requiring a future file."""
+    if work is None:
+        return False
+    path = work
+    for part in value.split('/'):
+        path = path / part
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            raise CallerError(f'Cannot inspect --ref {value!r} ({error.strerror}). '
+                'Choose an accessible public file path.') from None
+        if not stat.S_ISDIR(mode):
+            return False
+    return True
+
+
+def _resolve_memo_ref(records, raw_ref, *, scope, work):
     value = raw_ref.strip() if isinstance(raw_ref, str) else ''
     if not value:
         raise CallerError('--ref requires a nonempty evidence reference or short call handle such as C001.')
@@ -4405,16 +4425,25 @@ def _resolve_memo_ref(records, raw_ref, *, scope=None):
                 f'{value} does not identify one retained output. '
                 f'Use {handle}/artifacts/<name> or its exact output path as --ref.')
         return f'work/retained-experiments/{call_id}/outputs/{choices[0]}'
-    if (value.startswith('/') or any(part in ('', '.', '..') for part in value.split('/'))):
+    if value.startswith('/') or any(part in ('', '.', '..') for part in value.removesuffix('/').split('/')):
         raise CallerError('--ref requires a public evidence path or an assigned handle.')
     if re.fullmatch(r'[HWAE]\d{3,}-C\d{3,}(?:/.*)?', value) is not None or value.startswith('local-'):
         raise CallerError(
             '--ref requires an evidence path (such as C001, C001/artifacts/<name>, artifacts/<name>, '
             'W001-I001 or inputs/...), not another step\'s candidate reference.')
-    if not (value.startswith(_MEMO_REF_PREFIXES) or re.fullmatch(r'[HWAE]\d{3,}-I\d{3,}', value) is not None):
+    if re.fullmatch(r'[HWAE]\d{3,}-I\d{3,}', value):
+        return value
+    if not value.startswith(_MEMO_REF_PREFIXES):
         raise CallerError(
             '--ref must be a public evidence path (artifacts/..., inputs/..., work/retained-experiments/..., '
             'W001-I001, or current-step C001 / C001/artifacts/<name>).')
+    # Probe logs are visible for debugging but never sealed as managed outputs.
+    if value.startswith('work/retained-experiments/probe-'):
+        raise CallerError(f'--ref {value!r} points to a diagnostic probe. Probe logs cannot be sealed as evidence. '
+            'Cite an exact scientific output such as C001/artifacts/<name> or an input file.')
+    if (value.endswith('/') or re.fullmatch(r'work/retained-experiments/[^/]+(?:/outputs)?', value)
+            or _observe_memo_directory(work, value)):
+        raise CallerError(f'--ref {value!r} is a directory. Cite one exact file, such as C001/artifacts/<name>.')
     return value
 
 
@@ -4448,7 +4477,7 @@ def publish_memo(config, *, kind, text, refs=(), applicability=None, action=None
     from . import atomic_files, worker_research
     if not worker_research.enabled(config) or (config.get('scope') or {}).get('role') != 'W':
         raise CallerError('Research memos require an assigned research W.')
-    _require_new_execution(config,existing_outputs=True)
+    work = _require_new_execution(config,existing_outputs=True)
     if action is not None and (kind != 'next' or not action.strip()):
         raise CallerError('--action requires --kind next and a nonempty action.')
     if applicability is not None and (kind == 'next' or not applicability.strip()):
@@ -4462,7 +4491,7 @@ def publish_memo(config, *, kind, text, refs=(), applicability=None, action=None
     if kind == 'next' and refs:
         raise CallerError('--ref belongs to a finding, negative or open question.')
     records = Records(config)
-    resolved_refs = [_resolve_memo_ref(records, item, scope=config.get('scope')) for item in (refs or [])]
+    resolved_refs = [_resolve_memo_ref(records, item, scope=config['scope'], work=work) for item in (refs or [])]
     if kind in {'finding', 'negative', 'open'} and not resolved_refs:
         raise CallerError(f'--kind {kind} requires at least one --ref (such as C001 or an artifact/input path).')
     with records.lease():
@@ -4488,6 +4517,8 @@ def publish_memo(config, *, kind, text, refs=(), applicability=None, action=None
         if len(body) > MAX_BYTES:
             raise CallerError('Memo exceeds the accepted record size.')
         result=dict(status='memo_recorded', memo_id=memo_id, kind=kind, refs=resolved_refs)
+        if resolved_refs:
+            result['evidence_binding'] = 'pending_seal'
         path=memo_dir / f'{memo_id}.json'
         result_ref=dict(kind='memo', path=str(path), memo_id=memo_id, response=result)
         _publish_staged_metadata(path, body, kind='memo', result_ref=result_ref)
@@ -4977,8 +5008,9 @@ def _cli_parser(*,configuration=True):
     memo_cmd.add_argument('--kind',required=True,choices=sorted(_MEMO_KINDS),help='finding, negative, open, or next')
     memo_cmd.add_argument('--text',required=True,help='Concise scientific statement or next-step rationale')
     memo_cmd.add_argument('--ref',action='append',default=[],
-        help='Evidence reference such as C001, C001/artifacts/<name>, artifacts/<name> or inputs/<path>. '
-        'Repeatable and required for finding, negative and open')
+        help='Cite one exact file per --ref, such as C001, C001/artifacts/<name>, artifacts/<name> '
+        'or inputs/<path>. Required for finding, negative and open. You may create artifacts/<name> '
+        'after recording. pending_seal means evidence binding is checked at seal time.')
     memo_cmd.add_argument('--applicability',help='Tested scope (required when --kind negative)')
     memo_cmd.add_argument('--action',help='Next-step action label (optional when --kind next)')
     memo_cmd.add_argument('--question',help='Optional overall research question update')

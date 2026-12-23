@@ -219,7 +219,7 @@ def test_handle_and_resume_verify_operation_original_without_reexecution(
         original = call_dir / ('completed.json' if variant == 'completed' else 'registrations/0001.json')
         needle, replacement = b'model.bin', b'other.bin'
     elif command == 'memo':
-        arguments = ['memo', '--kind', 'next', '--text', 'Exact immutable memo']
+        arguments = ['memo', '--kind', 'finding', '--text', 'Exact immutable memo', '--ref', 'artifacts/result.txt']
         original = records_root / 'memos/M001.json'
         needle, replacement = b'Exact immutable memo', b'Other immutable memo'
     elif command == 'fetch':
@@ -258,7 +258,10 @@ def test_handle_and_resume_verify_operation_original_without_reexecution(
     # Same-ref retry and explicit resume never re-execute the operation.
     bridge._handle(server, raw)
     assert c.read(server.directory / 'response.json')['code'] == 0
-    assert bridge._recover_submission(server, ['resume', '--submission-ref', 'S001'])['result']['status'] == status
+    recovered = bridge._recover_submission(server, ['resume', '--submission-ref', 'S001'])['result']
+    assert recovered['status'] == status
+    if command == 'memo':
+        assert recovered['evidence_binding'] == public['result']['evidence_binding'] == 'pending_seal'
     assert len(invocations) == 1
 
     if damage == 'result_ref_null':

@@ -340,7 +340,32 @@ def test_unknown_candidate_or_reference_stays_in_original_without_becoming_memor
     assert value==before and result['candidates']==[]
     assert result['diagnostics'][0]['reason']=='candidate_original_unavailable'
     result=research_memory.project(value,candidates=memory_facts()['candidates'],references={},source={})
-    assert result['diagnostics'][0]['reason']=='evidence_original_unavailable'
+    assert result['diagnostics']==[
+        dict(pointer='/research_memory/candidates/0/evidence/0/ref',reason='evidence_original_unavailable')]
+
+
+def test_memo_diagnostics_locate_each_unbound_ref_without_projecting_the_partial_claim():
+    reference='inputs/history/observation.json'
+    value=artifact_memory(reference,'/private/token.txt',reference,'artifacts/missing.txt')
+    sibling=dict(observed_fact='Independent observation',evidence=selected_memory()['candidates'][0]['evidence'])
+    value['clues'].append(sibling)
+    before=copy.deepcopy(value)
+    source=dict(original='inputs/history/nodes/goal/002/memo-memory.json')
+    retained=research_memory.retain({},dict(role='W'),dict(research_memory=value),
+        source=source,facts=memory_facts(),memo_delta=True)
+    assert value==before
+    assert retained['clues']==[dict(sibling,source=dict(source,pointer='/research_memory/clues/1'))]
+    diagnostics=[dict(pointer=f'/research_memory/clues/0/evidence/{index}/ref',
+        reason='evidence_original_unavailable') for index in (1,3)]
+    assert retained['diagnostics']==diagnostics
+    compact=research_memory.compact(retained)
+    assert research_memory.expand(compact)==retained
+    preview=research_memory.preview({},memory=compact,source=source)
+    assert preview['memory_source']==source and preview['diagnostics']==diagnostics
+    assert 'token.txt' not in json.dumps(preview) and 'missing.txt' not in json.dumps(preview)
+    handoff=research_memory.fit_preview(preview,max_bytes=4096)
+    assert handoff['diagnostics']==diagnostics[:1] and handoff['omitted_diagnostics']==1
+    assert handoff['clues']==retained['clues']
 
 
 def test_consultation_and_new_worker_keep_question_candidate_and_original():
@@ -394,6 +419,7 @@ def test_research_preview_uses_whole_accepted_limits_and_counts_every_omitted_un
     memory=research_memory.project(selected_memory(),**memory_facts(),source=dict(original='memory.json'))
     memory['diagnostics']=[dict(pointer='/research_memory/candidates/1',reason='candidate_original_unavailable')]
     memory['update_source']=dict(original='rejected-update.json')
+    # Frozen snapshots retain the old row-level pointer without rebinding.
     memory['update_diagnostics']=[dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable')]
     science=dict(scientific_result='The initialization effect remains conditional. '+('Further observations. '*200),
         limitations=['A caveat too long for an excerpt. '*20,'Public split only','No independent sample','No causal proof'])
@@ -705,7 +731,7 @@ def test_assigned_parent_aliases_publish_stable_history_evidence_after_assignmen
         dict(research_memory=update),dict(materials=[]),None,prior=prior)
     assert parents[0] not in facts['references'] and facts['references'][expected[1]]==expected[1]
     assert research_memory.project(update,**facts,source={})['diagnostics']==[
-        dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable')]
+        dict(pointer='/research_memory/clues/0/evidence/0/ref',reason='evidence_original_unavailable')]
     assert c.science_view(successor,root)['lineage']['research_preview']==before
 
 
@@ -728,7 +754,7 @@ def test_unassigned_parent_is_rejected_while_same_published_history_is_accepted(
     assert sum(path.name=='index.json' for path in reads)==0
     rejected=research_memory.project(value,**facts,source={})
     assert rejected['clues']==[] and rejected['diagnostics']==[
-        dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable')]
+        dict(pointer='/research_memory/clues/0/evidence/0/ref',reason='evidence_original_unavailable')]
     accepted=research_memory.project(artifact_memory(history_ref),**facts,source={})
     assert accepted['diagnostics']==[] and accepted['clues'][0]['evidence'][0]['ref']==history_ref
 
@@ -767,7 +793,8 @@ def test_assigned_legacy_inventory_keeps_exact_support_and_counterevidence_witho
     unpublished_facts=accepted_prefix._research_memory_facts(root,prefix,job,
         dict(research_memory=unpublished),dict(materials=[]),None)
     assert research_memory.project(unpublished,**unpublished_facts,source={})['diagnostics']==[
-        dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable')]
+        dict(pointer=f'/research_memory/clues/0/evidence/{index}/ref',reason='evidence_original_unavailable')
+        for index in (0,1)]
     def no_reads(*args,**kwargs):raise AssertionError('Memory consumers use produced assignment facts')
     monkeypatch.setattr(c,'read',no_reads)
     monkeypatch.setattr(c,'regular',no_reads)
@@ -787,7 +814,9 @@ def test_assigned_legacy_inventory_keeps_exact_support_and_counterevidence_witho
     retained=research_memory.retain(prior,changed,dict(research_memory=value),
         source=dict(original='new-memory.json'),facts=new_facts)
     assert retained['clues']==projected['clues'] and retained['source']==projected['source']
-    assert retained['update_diagnostics']==[dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable')]
+    assert retained['update_diagnostics']==[
+        dict(pointer=f'/research_memory/clues/0/evidence/{index}/ref',reason='evidence_original_unavailable')
+        for index in (0,1)]
     assert prior==before and all(path.read_bytes()==original for path,original in originals.items())
 
 
@@ -817,8 +846,9 @@ def test_current_assignment_owner_rejects_changed_binding_or_missing_original(as
             handoff_state.material_paths(root,loaded,sources=sources)
 
 
+@pytest.mark.parametrize('unbound',[False,True])
 def test_unresolved_execution_facts_survive_material_memory_and_do_not_freeze_handoff(
-        assigned_artifact_memory_job,monkeypatch):
+        assigned_artifact_memory_job,monkeypatch,unbound):
     """Synthetic accepted facts test handoff, without launching or replaying calls."""
     from scidiscovery.research_loop import execution_facts
     root,job,_,_,public,parents=assigned_artifact_memory_job
@@ -837,7 +867,8 @@ def test_unresolved_execution_facts_survive_material_memory_and_do_not_freeze_ha
         inventory.execution_fact_view=view
         return inventory
     monkeypatch.setattr(c,'accept_current_inventory',with_execution_facts)
-    _,_,record=finish_memory(root,2,[1],artifact_memory(*parents))
+    update=artifact_memory(*parents,'artifacts/missing.txt') if unbound else artifact_memory(*parents)
+    _,_,record=finish_memory(root,2,[1],update)
     originals={path:path.read_bytes() for path in (root/'jobs/002.json',record/'usage.json',record/'result-identity.json')}
     successor=c.build_job(root,3,'W',[2])
     task=c.science_view(successor,root)
@@ -850,6 +881,12 @@ def test_unresolved_execution_facts_survive_material_memory_and_do_not_freeze_ha
         code='process_failed',returncode=9,terminal_observed=True,cleanup_confirmed=True)
     memory=public_candidate_memory(root,successor,task)
     assert_compact_memory_preview(task['lineage']['research_preview'],memory)
+    assert memory['source']['source_step']==(1 if unbound else 2)
+    if unbound:
+        assert memory['update_source']['source_step']==2
+        assert memory['update_diagnostics']==[
+            dict(pointer='/research_memory/clues/0/evidence/2/ref',reason='evidence_original_unavailable')]
+        assert task['lineage']['research_preview']['update_diagnostics']==memory['update_diagnostics']
     assert [row['ref'] for row in memory['clues'][0]['evidence']]==[
         public+path.removeprefix('inputs/parents/001/') for path in parents]
     assert [row['relation'] for row in memory['clues'][0]['evidence']]==['supports','opposes']
@@ -884,10 +921,11 @@ def test_unbound_or_ambiguous_artifact_rejects_whole_snapshot_with_countereviden
     assert retained['candidates']==old_memory['candidates']
     assert retained['source']==old_memory['source']
     assert retained['update_source']['source_step']==2
-    assert retained['update_diagnostics']==[dict(pointer='/research_memory/clues/1',reason='evidence_original_unavailable')]
+    assert retained['update_diagnostics']==[
+        dict(pointer='/research_memory/clues/1/evidence/1/ref',reason='evidence_original_unavailable')]
     assert preview['memory_source']==old_memory['source']
     assert preview['update_source']['source_step']==2
-    assert preview['update_diagnostics']==[dict(pointer='/research_memory/clues/1',reason='evidence_original_unavailable')]
+    assert preview['update_diagnostics']==retained['update_diagnostics']
     assert (first/'science-output.json').read_bytes()==first_bytes
     assert (second/'science-output.json').read_bytes()==new_bytes
     assert c.read(second/'science-output.json')['research_memory']==update
@@ -1008,7 +1046,8 @@ def test_current_managed_output_memory_accepts_exact_worker_path_only_from_its_s
         assert unavailable not in facts['references']
         rejected=research_memory.project(artifact_memory(alias,unavailable),**facts,source={})
         assert rejected['clues']==[]
-        assert rejected['diagnostics']==[dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable')]
+        assert rejected['diagnostics']==[
+            dict(pointer='/research_memory/clues/0/evidence/1/ref',reason='evidence_original_unavailable')]
     assert seal==before
 
 
@@ -1050,7 +1089,7 @@ def test_malformed_assigned_managed_reference_is_rejected_while_retained_evidenc
         'inputs/history/nodes/goal/002/artifacts/experiments/retained-call/artifacts/result.json']
     rejected=research_memory.project(artifact_memory(reference),**facts,source={})
     assert rejected['clues']==[] and rejected['diagnostics']==[
-        dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable')]
+        dict(pointer='/research_memory/clues/0/evidence/0/ref',reason='evidence_original_unavailable')]
     assert (job,seal)==before
 
 
