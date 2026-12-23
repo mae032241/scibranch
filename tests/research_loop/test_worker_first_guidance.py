@@ -508,9 +508,33 @@ def test_worker_guidance_defaults_when_review_setting_is_omitted():
     assert guidance.is_builtin_worker_instruction(None) is False
 
 
+@pytest.mark.parametrize('owner',[False,True])
+@pytest.mark.parametrize('review',[False,True])
+def test_worker_decision_without_deliverable_guidance(tmp_path,owner,review):
+    from scidiscovery.research_loop import native
+    from test_decision_value_guidance import prepare as prepare_with_policy
+    policy=dict(rework_enabled=True,worker_delivery_owner=owner,worker_review_consultation=review)
+    root=prepare_with_policy(tmp_path,guidance.DEFAULT,delivery_review_policy=policy)
+    job=c.build_job(root,1,'W',[])
+    task=c.read(c.workspace(root,1)/'science-task.json')
+    prompt,instruction,schema=native.render_scientific_request(job,task,{},
+        backend_name='codex',instruction_transport='developer')
+    roles=c.settings(root)['role_guidance']
+    assert roles['W']==job['native_role_instruction']==guidance.role_instruction(dict(role='W',**policy))
+    assert 'decision' in schema['properties']['stage_intent']['enum']
+    assert 'submit the verified candidate promptly' in instruction
+    assert 'Never register incomplete work.' in instruction
+    condition='In ordinary research, before choosing `decision` without a deliverable'
+    assert instruction.count(condition)==1 and condition not in prompt
+    assert 'identify the strongest remaining step' in instruction
+    assert 'feasible within budget and could change the outcome' in instruction
+    assert 'briefly explain what blocks it or why it would not help' in instruction
+    assert all(condition not in roles[role] for role in 'HAE')
+
+
 @pytest.mark.parametrize('custom',[False,True])
 def test_worker_delivery_owner_freezes_job_and_custom_guidance(tmp_path,monkeypatch,custom):
-    from scidiscovery.research_loop import accepted_budget,controller
+    from scidiscovery.research_loop import accepted_budget,controller,native
     public=tmp_path/'public';public.mkdir()
     objective=public/'objective';objective.write_text('Produce a supported reusable scientific result.')
     root=tmp_path/'instance'
@@ -522,6 +546,9 @@ def test_worker_delivery_owner_freezes_job_and_custom_guidance(tmp_path,monkeypa
     assert job['worker_delivery_owner'] is True
     assert job['native_role_instruction']==(advice['W'] if custom else guidance.WORKER_DELIVERY_OWNER['W'])
     settings=c.settings(root);head=accepted_budget.read(root);work=c.workspace(root,1)
+    prompt,_,_=native.render_scientific_request(job,c.read(work/'science-task.json'),{},
+        backend_name='pi',instruction_transport='prompt')
+    assert ('before choosing `decision` without a deliverable' in prompt) is not custom
     c.load_validated_input_facts(root,work,job,base=settings,policy=settings,head=head)
     for value in ('missing',False,None,1):
         changed=dict(job)

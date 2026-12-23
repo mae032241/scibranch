@@ -47,6 +47,7 @@ Before submission, verify each hard gate and independent graded output separatel
 ## delivery_keep_working
 
 while a material failure, an unresolved validation gap, or a credible opportunity to improve an open primary objective admits a feasible check or improvement that could change the decision. Once no such work remains, submit the verified candidate promptly rather than burning remaining budget on speculative detours.
+In ordinary research, before choosing `decision` without a deliverable, identify the strongest remaining step. Take it if it is feasible within budget and could change the outcome. Otherwise briefly explain what blocks it or why it would not help.
 
 ## delivery_candidate_comparison
 
