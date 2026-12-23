@@ -524,12 +524,64 @@ def test_worker_decision_without_deliverable_guidance(tmp_path,owner,review):
     assert 'decision' in schema['properties']['stage_intent']['enum']
     assert 'submit the verified candidate promptly' in instruction
     assert 'Never register incomplete work.' in instruction
-    condition='In ordinary research, before choosing `decision` without a deliverable'
+    condition='In ordinary research without a deliverable, pursue the strongest feasible next step'
     assert instruction.count(condition)==1 and condition not in prompt
-    assert 'identify the strongest remaining step' in instruction
-    assert 'feasible within budget and could change the outcome' in instruction
-    assert 'briefly explain what blocks it or why it would not help' in instruction
+    assert 'even if the full solution is unclear' in instruction
+    assert 'Test a key assumption or build and verify a missing piece' in instruction
+    assert 'try a distinct approach' in instruction
+    assert 'within the remaining budget and permissions' in instruction
+    assert 'evidence or concrete constraint' in instruction
     assert all(condition not in roles[role] for role in 'HAE')
+
+
+@pytest.mark.parametrize('role,action,owner,review',[
+    ('H','wait',False,True),('E',None,True,False),
+    ('A','continue_w',True,True),('A','resume_research',True,False)])
+def test_worker_exploration_after_advice_keeps_original_options(role,action,owner,review):
+    from scidiscovery.research_loop import native, prompts
+    policy=dict(worker_delivery_owner=owner,worker_review_consultation=review)
+    policy['native_role_instruction']=guidance.role_instruction(dict(role='W',**policy))
+    job=_worker(5,**policy,delivery_review_state=dict(version=1,lineage_known=True,
+        resume_research_used=2,max_resume_research=2))
+    advice=dict(role=role,relation='consultation_advice',conclusion='inputs/parents/004/conclusion.json',
+        scientific_result='The central assumption is untested.',next_action=action)
+    task=dict(c.response_instructions(job),parents=[advice])
+    reminder=prompts.load('role_w','exploration_step')
+    for backend,transport,same in [('codex','developer',True),('codex','developer',False),('pi','prompt',True)]:
+        intent=dict(context_mode='same_context' if same else 'new_context',
+            worker_continuation=dict(mode='resume_requested' if same else 'new_context',advice_step=4))
+        prompt,instruction,schema=native.render_scientific_request(job,task,intent,
+            backend_name=backend,instruction_transport=transport,requester_job=_worker(3,**policy),
+            response_rules_delivered=True,resume_session_accepted=same)
+        assert instruction.count(reminder)==1
+        assert prompt.count(reminder)==int(transport=='prompt' or same)
+        if same and transport=='developer':
+            assert prompt.index(advice['scientific_result'])<prompt.index(reminder)
+        assert 'no return to W even for correction' in prompt
+        assert schema==c.result_schema('W',**c.response_options(job))
+        assert {'continue','decision'}<=set(schema['properties']['stage_intent']['enum'])
+
+
+@pytest.mark.parametrize('scope',['custom','historical','correction','engineering_repair',
+    'author_correction','correction_request','work_repair','output_repair','author','final','plain'])
+def test_worker_exploration_reminder_respects_frozen_guidance_and_scope(scope):
+    from scidiscovery.research_loop import native,prompts
+    job=_worker(5,correction=scope=='correction')
+    if scope=='custom':job['native_role_instruction']='Preserve the original custom text.'
+    if scope=='historical':
+        job['native_role_instruction']=guidance.DEFAULT['W'].replace(
+            prompts.load('role_w','exploration_step'),'Identify the strongest remaining step.')
+    if scope in {'engineering_repair','author_correction','correction_request'}:job[scope]=dict(step=4)
+    intent=dict(context_mode='same_context')
+    if scope!='plain':intent['worker_continuation']=dict(mode='resume_requested',advice_step=4)
+    if scope in {'work_repair','output_repair'}:intent[scope]=dict(code='missing',diagnostic='Only repair this.')
+    author=dict(facts='work/author.json',limits={}) if scope=='author' else None
+    prompt,instruction,_=native.render_scientific_request(job,c.response_instructions(job),intent,
+        backend_name='codex',instruction_transport='developer',author=author,final_return=scope=='final')
+    assert prompts.load('role_w','exploration_step') not in prompt
+    if scope in {'custom','historical'}:
+        assert instruction.startswith(job['native_role_instruction']+'\n')
+        assert prompts.load('role_w','exploration_step') not in instruction
 
 
 @pytest.mark.parametrize('custom',[False,True])
@@ -548,7 +600,7 @@ def test_worker_delivery_owner_freezes_job_and_custom_guidance(tmp_path,monkeypa
     settings=c.settings(root);head=accepted_budget.read(root);work=c.workspace(root,1)
     prompt,_,_=native.render_scientific_request(job,c.read(work/'science-task.json'),{},
         backend_name='pi',instruction_transport='prompt')
-    assert ('before choosing `decision` without a deliverable' in prompt) is not custom
+    assert ('pursue the strongest feasible next step' in prompt) is not custom
     c.load_validated_input_facts(root,work,job,base=settings,policy=settings,head=head)
     for value in ('missing',False,None,1):
         changed=dict(job)

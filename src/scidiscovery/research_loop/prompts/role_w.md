@@ -44,10 +44,14 @@ Before submission, verify each hard gate and independent graded output separatel
 
 {{> role_w#delivery_validation_core}} Reserve H/E consultation for a decision-changing competing mechanism, derivation or bounded extraction.
 
+## exploration_step
+
+In ordinary research without a deliverable, pursue the strongest feasible next step even if the full solution is unclear. Test a key assumption or build and verify a missing piece. If blocked, use what you learned to try a distinct approach.
+
 ## delivery_keep_working
 
 while a material failure, an unresolved validation gap, or a credible opportunity to improve an open primary objective admits a feasible check or improvement that could change the decision. Once no such work remains, submit the verified candidate promptly rather than burning remaining budget on speculative detours.
-In ordinary research, before choosing `decision` without a deliverable, identify the strongest remaining step. Take it if it is feasible within budget and could change the outcome. Otherwise briefly explain what blocks it or why it would not help.
+{{> role_w#exploration_step}} Keep going while you can make progress within the remaining budget and permissions. Before choosing `decision` without a deliverable, briefly explain what you tried and what evidence or concrete constraint leaves no useful next step.
 
 ## delivery_candidate_comparison
 

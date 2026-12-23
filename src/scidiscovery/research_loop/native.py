@@ -24,7 +24,7 @@ from .output_repair import OutputRepairRequired
 from .experiment_client import child_path as _experiment_child_path
 from .native_usage import terminal_attempt_tokens, metadata_stop, transport_diagnostic, read_observation, MetadataUnavailable
 from . import prompts
-from .guidance import role_contract, purpose, REQUEST_CONVENTIONS
+from .guidance import role_contract, purpose, is_builtin_worker_instruction, REQUEST_CONVENTIONS
 from .contracts import (ACTIONS, actions, ROLE_INSTRUCTIONS, record_ref, file_ref, host_record, read,
                         seal_result, workspace, write, NATIVE_TASK_INSTRUCTION, decode_scientific_output,
                         native_outcome, MissingScientificReportError, json_bytes)
@@ -34,6 +34,7 @@ RESUME_INSTRUCTION = prompts.load('runtime_protocol', 'resume_instruction')
 OUTPUT_REPAIR_INSTRUCTION = prompts.load('runtime_protocol', 'output_repair_instruction') + ' '
 WORK_REPAIR_INSTRUCTION = prompts.load('runtime_protocol', 'work_repair_instruction') + ' '
 FRAGMENT_INSTRUCTION = prompts.load('runtime_protocol', 'fragment_instruction')
+WORKER_EXPLORATION_STEP = prompts.load('role_w', 'exploration_step')
 NEW_CONTEXT_INSTRUCTION = prompts.load('runtime_protocol', 'new_context_instruction')
 CODEX_TURN_SCOPE = prompts.load('runtime_protocol', 'codex_turn_scope')
 AUTHOR_INSTRUCTION = prompts.load('runtime_protocol', 'author_instruction')
@@ -758,8 +759,9 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             prompt+='\nDelivery catalogue: '+json.dumps(catalogue,ensure_ascii=False,separators=(',',':'))
     if budget_status:
         prompt+='\n'+json.dumps(budget_status,ensure_ascii=False,separators=(',',':'))
-    if (ordinary_w and (state:=job.get('delivery_review_state')) is not None
-            and not any(job.get(key) for key in ('engineering_repair','author_correction','correction_request'))):
+    ordinary_research=ordinary_w and not any(job.get(key) for key in
+        ('engineering_repair','author_correction','correction_request'))
+    if ordinary_research and (state:=job.get('delivery_review_state')) is not None:
         prompt+='\n'+_worker_rework_notice(state)
     if same_context and job['role']=='W' and not author:
         calibrated=(execution_binding_unchanged if requester_facts_delivered is None else requester_facts_delivered)
@@ -925,6 +927,10 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                     public=_delivery_return_advice(job,public)
                 prompt+='\nConsultation advice: '+json.dumps(c._compact_model_view(public),
                     ensure_ascii=False,separators=(',',':'))+'\n'
+        # Codex retains the original developer prefix across consultation returns.
+        if (ordinary_research and codex_thread and same_context
+                and is_builtin_worker_instruction(job.get('native_role_instruction'))):
+            prompt+='\n'+WORKER_EXPLORATION_STEP
         # Repair instructions already prohibit rerun/resubmit or unknown-call
         # replay; ordinary continuation states it once unless resumed above.
         if not repairs and remaining is None:
