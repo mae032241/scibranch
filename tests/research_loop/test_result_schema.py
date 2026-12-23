@@ -279,6 +279,8 @@ def test_complete_fixed_model_response_contract_fits_three_kib(tmp_path,role,sco
     if scope=='final':job.update(final_only=True,delivery_sources=dict(items=[{}]))
     if role=='W':job.update(worker_fragment_policy=dict(version=2,context='same_session'),
         scientific_work_unit=max(guidance.WORK_UNITS.values(),key=lambda value:len(value.encode())))
+    if role=='W' and branch=='fragment':
+        job['delivery_review_state']=dict(version=1,lineage_known=False,resume_research_used=2,max_resume_research=2)
     task=c.response_instructions(job)
     intent={};remaining=None
     diagnosis=OutputRepairRequired('candidate_recommendation_missing','D'*512).request()

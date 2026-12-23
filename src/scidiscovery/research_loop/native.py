@@ -565,6 +565,16 @@ def _empty_delivery_catalogue_view(job, task):
     return dict(registered_candidate_count=0,declared_delivery=dict(declared),guidance=EMPTY_DELIVERY_CATALOGUE)
 
 
+def _worker_rework_notice(state):
+    used=state['resume_research_used']
+    limit=state['max_resume_research']
+    bound='' if state['lineage_known'] else 'at least '
+    count=f'Final A resume_research count is {bound}{used} (limit {limit}). '
+    if used>=limit:
+        return count+'0 left. After `decision`, final A can deliver or finish only, with no return to W even for correction.'
+    return count+f'At most {limit-used} more full research returns, subject to time and final A judgment.'
+
+
 def render_scientific_request(job, task, intent, *, backend_name, instruction_transport,
         budget_status=None, remaining=None, execution_interface=None, managed_command=None,
         author=None, final_return=False, wake_results=None, resume_session_accepted=None,
@@ -748,6 +758,9 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             prompt+='\nDelivery catalogue: '+json.dumps(catalogue,ensure_ascii=False,separators=(',',':'))
     if budget_status:
         prompt+='\n'+json.dumps(budget_status,ensure_ascii=False,separators=(',',':'))
+    if (ordinary_w and (state:=job.get('delivery_review_state')) is not None
+            and not any(job.get(key) for key in ('engineering_repair','author_correction','correction_request'))):
+        prompt+='\n'+_worker_rework_notice(state)
     if same_context and job['role']=='W' and not author:
         calibrated=(execution_binding_unchanged if requester_facts_delivered is None else requester_facts_delivered)
         updates=_same_thread_updates(job,prior or dict(step=None),delivered_guidance if prior is not None else [],

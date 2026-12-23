@@ -238,7 +238,48 @@ def test_resume_research_count_survives_ordinary_w_and_caps_both_returns(tmp_pat
         assert recovered['route']['role']=='W'
         worker=c.build_job(root,step+1,'W',list(route.parents),instruction=route.instruction)
         assert worker['delivery_review_state']['resume_research_used']==used+1
+        task=c.read(c.workspace(root,step+1)/'science-task.json')
+        prompt,instruction,schema=native.render_scientific_request(worker,task,{},
+            backend_name='codex',instruction_transport='developer')
+        assert f'Final A resume_research count is {used+1} (limit 2).' in prompt
+        assert 'Final A resume_research count' not in instruction
+        assert {'decision','revise_h','extract'}<=set(schema['properties']['stage_intent']['enum'])
+        if used==0:
+            assert 'At most 1 more' in prompt and 'deliver or finish only' not in prompt
+        else:
+            assert '0 left. After `decision`, final A can deliver or finish only' in prompt
+            assert 'no return to W even for correction' in prompt
         finish(root,step+1,'W',list(route.parents),stage_intent='decision')
+
+
+@pytest.mark.parametrize('used,limit,known,expected',[
+    (0,0,True,'0 left'),(3,1,False,'0 left'),(1,4,False,'At most 3 more'),
+])
+def test_worker_rework_notice_uses_frozen_bounds_on_resume(used,limit,known,expected):
+    job=dict(role='W',step=4,delivery_review_state=dict(version=1,lineage_known=known,
+        resume_research_used=used,max_resume_research=limit))
+    task=c.response_instructions(job)
+    intent=dict(context_mode='same_session',continuation_kind='fragment')
+    prompt,_,_=native.render_scientific_request(job,task,intent,backend_name='pi',
+        instruction_transport='prompt',requester_job=job,response_rules_delivered=True)
+    count=str(used) if known else f'at least {used}'
+    assert prompt.count(f'Final A resume_research count is {count} (limit {limit}).')==1
+    assert expected in prompt
+
+
+@pytest.mark.parametrize('scope',['legacy','correction','author','repair','final','H',
+    'engineering_repair','author_correction','correction_request'])
+def test_rework_notice_only_for_ordinary_workers_with_frozen_state(scope):
+    job=dict(role='H' if scope=='H' else 'W',step=2)
+    if scope!='legacy':
+        job['delivery_review_state']=dict(version=1,lineage_known=True,resume_research_used=0,max_resume_research=2)
+    if scope=='correction':job['evidence_return']=delivery_review.make('delivery_correction',1,1)
+    if scope in {'engineering_repair','author_correction','correction_request'}:job[scope]=dict(step=1)
+    intent=dict(work_repair=dict(code='retained_gap',diagnostic='Repair this gap.')) if scope=='repair' else {}
+    author=dict(facts='work/author-closeout-science.json',limits={}) if scope=='author' else None
+    prompt,_,_=native.render_scientific_request(job,c.response_instructions(job),intent,
+        backend_name='codex',instruction_transport='developer',author=author,final_return=scope=='final')
+    assert 'Final A resume_research count' not in prompt
 
 
 def test_first_publication_rejects_reset_direct_parent_rework_count(tmp_path,monkeypatch):
@@ -1307,6 +1348,12 @@ def test_final_budget_resume_preserves_consultation_continuation_and_lineage_acr
     assert launch['context_mode']=='new_context'
     assert launch['worker_continuation']['requester_step']==1
     assert launch['worker_continuation']['advice_step']==2
+    for mode in ('new_context','same_context'):
+        intent=launch if mode=='new_context' else dict(context_mode=mode,
+            worker_continuation=dict(launch['worker_continuation'],mode='resume_requested',fallback_reason=None))
+        prompt,_,_=native.render_scientific_request(worker,task,intent,backend_name='codex',
+            instruction_transport='developer',requester_job=w1,response_rules_delivered=True)
+        assert prompt.count('Final A resume_research count is 0 (limit 2). At most 2 more')==1
 
 
 def test_fork_selected_post_normal_resume_consultation_retains_state_and_continuation(tmp_path):
