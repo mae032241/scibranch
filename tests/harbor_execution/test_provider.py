@@ -887,6 +887,99 @@ def test_terminal_collection_preserves_candidates_and_downloads_once(tmp_path, r
     assert "/tmp/scid-trial" not in public + details
 
 
+@pytest.mark.parametrize("terminal_read", [1, 2, 3])
+@pytest.mark.parametrize("native,expected", [("succeeded", "known_success"), ("failed", "known_failed")])
+def test_short_submit_uses_one_status_snapshot(tmp_path, registered, monkeypatch, terminal_read, native, expected):
+    config, adapter, backend, prepared, accepted = case(tmp_path, registered, dict(same_turn_wait=False))
+    scientific_files(backend)
+    call = prepared.name
+    directory = adapter.records.directory(call)
+    state = backend.state
+    queries = []
+
+    def advance(original):
+        queries.append(original)
+        # The old result probe and trailing query could each discover a
+        # terminal after the first pending observation, without freezing it.
+        if len(queries) == terminal_read:
+            backend.terminal(original, native)
+        return state(original)
+
+    monkeypatch.setattr(backend, "state", advance)
+    result = e._submit_descriptor(config, adapter, e.lifecycle_capabilities(adapter), prepared, accepted)
+    assert result["call_id"] == call and adapter.records.external(call) == call
+    if terminal_read == 1:
+        assert result["status"] == expected
+        assert result["returncode"] == (0 if native == "succeeded" else -15)
+        assert (directory / "execution-observation.json").is_file()
+    else:
+        assert result["status"] == "running"
+        assert not (directory / "terminal.json").exists() and not backend.reads
+    assert queries == [call]
+    backend.terminal(call, native)
+    observed = e.record_observation(config, adapter, call)
+    assert observed["status"] == expected and observed["external_run_id"] == call
+    assert observed["native_state"] == native
+    assert len(backend.launches) == 1 and len(backend.reads) == 4
+
+
+def test_short_submit_pending_without_query_capability_never_collects(tmp_path, registered, monkeypatch):
+    from dataclasses import replace
+    config, adapter, backend, prepared, accepted = case(tmp_path, registered, dict(same_turn_wait=False))
+    capabilities = replace(e.lifecycle_capabilities(adapter), query=False)
+    monkeypatch.setattr(adapter, "result", lambda call: pytest.fail("Pending submit attempted collection"))
+    result = e._submit_descriptor(config, adapter, capabilities, prepared, accepted)
+    assert result["status"] == "running" and result["call_id"] == prepared.name
+    assert len(backend.launches) == 1 and not backend.reads
+
+
+def test_short_submit_keeps_unknown_diagnostic_and_allows_independent_run(tmp_path, registered, monkeypatch):
+    config, adapter, backend, prepared, accepted = case(tmp_path, registered, dict(same_turn_wait=False))
+    call = prepared.name
+    directory = adapter.records.directory(call)
+    with monkeypatch.context() as patch:
+        patch.setattr(backend, "state", lambda original: dict(call_id=original, state="unknown",
+            reason="cleanup unconfirmed", cleanup_confirmed=False))
+        result = e._submit_descriptor(config, adapter, e.lifecycle_capabilities(adapter), prepared, accepted)
+    assert result["status"] == "unknown" and result["call_id"] == call
+    assert result["public_error"]["code"] == "native_terminal_missing"
+    assert "cleanup unconfirmed" in result["public_error"]["diagnostic"]
+    assert not backend.reads and not (directory / "execution-observation.json").exists()
+    submission = (directory / "submission.json").read_bytes()
+    monkeypatch.setattr("harbor_execution.experiments.DockerBackend", lambda config: backend)
+    source = tmp_path / "independent.py"
+    source.write_text("print('independent')\n")
+    other = e.dispatch(config, source)
+    assert other["status"] == "running" and other["call_id"] != call
+    assert [launch[0] for launch in backend.launches] == [call, other["call_id"]]
+    assert (directory / "submission.json").read_bytes() == submission
+
+
+def test_short_submit_keeps_first_collection_error_without_retry(tmp_path, registered, monkeypatch):
+    config, adapter, backend, prepared, accepted = case(tmp_path, registered, dict(same_turn_wait=False))
+    call = prepared.name
+    scientific_files(backend)
+    backend.files["control/stdout.raw"] = BackendError("interrupted transfer")
+    state = backend.state
+    def finished(original):
+        backend.terminal(original, "failed")
+        return state(original)
+    monkeypatch.setattr(backend, "state", finished)
+    results = []
+    original_result = adapter.result
+    def collect(original):
+        results.append(original)
+        return original_result(original)
+    monkeypatch.setattr(adapter, "result", collect)
+    result = e._submit_descriptor(config, adapter, e.lifecycle_capabilities(adapter), prepared, accepted)
+    assert result["call_id"] == call and result["status"] == "unknown"
+    assert result["native_state"] == "failed" and result["returncode"] == -15
+    assert result["public_error"]["code"] == "BackendError"
+    assert "interrupted transfer" in result["public_error"]["diagnostic"]
+    assert not (adapter.records.directory(call) / "execution-observation.json").exists()
+    assert results == [call] and len(backend.launches) == 1
+
+
 def test_same_turn_submit_binds_receipt_before_collecting_even_immediate_terminal(tmp_path, registered, monkeypatch):
     config, adapter, backend, prepared, accepted = case(tmp_path, registered, dict(same_turn_wait=True))
     scientific_files(backend)

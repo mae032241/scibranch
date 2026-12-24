@@ -140,6 +140,18 @@ def test_remote_terminal_missing_or_tampered_originals_never_become_known(tmp_pa
         observe_calls(root,job,config)
 
 
+def test_remote_unknown_keeps_partial_original_without_qualifying_it(tmp_path,remote_registry,monkeypatch):
+    root,_,config,_=case(tmp_path,monkeypatch,'unknown',extra=dict(include_result=True))
+    payload=c.workspace(root,2)/'code/opaque'
+    payload.write_bytes(b'partial evidence')
+    result=e.dispatch(config,payload,new=True,mechanism=research(root,'1'))
+    directory=e.Records(config).directory(result['call_id'])
+    assert result['status']=='unknown' and result['result']['status']=='available'
+    assert result['outputs'] and result['proofs'] and result['note']
+    assert result==c.read(directory/'completed.json')
+    assert not (directory/'execution-observation.json').exists()
+
+
 @pytest.mark.process_e2e
 def test_remote_unknown_is_preserved_without_replay_or_worker_qualification(tmp_path,remote_registry,monkeypatch):
     root,job,config,cli=case(tmp_path,monkeypatch,'unknown')

@@ -2854,7 +2854,8 @@ def reconcile_saved_observation(config, adapter, call_id, *, operation_context=N
 
 
 @_configuration_effect
-def record_observation(config, adapter, call_id, *, collected=None, operation_context=None, status_details=None):
+def record_observation(config, adapter, call_id, *, collected=None, operation_context=None, status_details=None,
+        submission_result=None):
     """Freeze one backend-verified terminal projection while executing its protocol.
 
     The adapter owns its native terminal evidence. In particular local adapters
@@ -2878,15 +2879,33 @@ def record_observation(config, adapter, call_id, *, collected=None, operation_co
         raise IntegrityError('Observation interface differs from accepted execution')
     direct_local=(config['execution_interface'].get('executor')=='local_execution:command'
         and 'code_version' in accepted)
-    external=records.external(call_id)
+    external=external_for_accepted(directory,accepted)
     if external is None:return None
     details=adapter.status_details(call_id) if status_details is None else status_details
+    if (details.get('call_id',call_id)!=call_id or details.get('external_run_id',external)!=external):
+        raise IntegrityError('Execution status differs from its exact accepted original call')
     state=details.get('state')
     status=execution_status(state)
     records.live_status(call_id,status,accepted=accepted)
-    if status not in {'known_success','known_failed'}:return None
-    result=adapter.result(call_id)
     completion=directory/'completed.json'
+    if status not in {'known_success','known_failed'}:
+        if submission_result is not None:
+            # A provider may retain a partial completion even when cleanup or
+            # outputs are unresolved. Preserve its evidence without sealing it.
+            if status=='unknown' and completion.is_file():
+                partial=adapter.result(call_id)
+                if partial.get('status')=='unknown':
+                    submission_result.update(partial)
+            if not submission_result:
+                submission_result.update(call_id=call_id,status=status,native_state=status,
+                    note='Original execution is '+status+'; preserve its identity without resubmission.')
+                submission_result.update({key:details[key] for key in ('accepted','note','returncode',
+                    'public_error','timeout_seconds','terminal_reason','elapsed_seconds') if key in details})
+        return None
+    result=adapter.result(call_id)
+    # Return the first collection diagnosis as well as successful results.
+    # Repeating result() could start another transfer.
+    if submission_result is not None:submission_result.update(result)
     if result.get('status')=='unknown' and not completion.exists() and not completion.is_symlink():return None
     completed=json.loads(read(directory/'completed.json'))
     if accepted.get('debug_probe') is True:
@@ -3374,19 +3393,18 @@ def _submit_descriptor(config, adapter, capabilities, prepared, accepted):
             return dict(call_id=call_id,status='submitted',
                 note=' '.join(item for item in ('Original submission receipt is bound. Query this same call for its current state; terminal results require verified collection. Never resubmit.',accepted.get('note')) if item))
         operation='terminal observation or collection'
-        observed=record_observation(config,adapter,call_id)
+        # Use one observation for the reply. A later query could publish
+        # a terminal receipt while returning an earlier pending diagnosis.
+        result={}
+        observed=record_observation(config,adapter,call_id,submission_result=result)
         operation='result'
-        result=json.loads(read(observed['completed']['path'])) if observed is not None else adapter.result(call_id)
+        if not result:
+            result=json.loads(read(observed['completed']['path'])) if observed is not None else adapter.result(call_id)
         if result.get('call_id') not in (None,call_id):
             raise IntegrityError('Execution response differs from its exact accepted original call')
         if observed is not None and result.get('status')!=observed['status']:
             result=dict(result,status=observed['status'],
                 public_error=observed.get('public_result',{}).get('public_error'))
-        if observed is None and capabilities.query and records.external(call_id) is not None:
-            state=execution_status(adapter.status_details(call_id).get('state'))
-            records.live_status(call_id,state,accepted=accepted)
-            if state in PENDING_EXECUTION_STATES:
-                result=dict(result,status=state,note='Original execution is '+state+'; preserve its identity without resubmission.')
     except Exception as error:
         return _accepted_failure(config,call_id,error,operation)
     if accepted.get('note'):
