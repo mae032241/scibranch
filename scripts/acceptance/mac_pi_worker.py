@@ -9,7 +9,7 @@ import threading
 
 from scidiscovery.research_loop import (
     backends, contracts as c, controller, mac_pi_host, pi_transport,
-    shared_input_views as views,
+    execution, session_store, shared_input_views as views,
 )
 from scidiscovery.research_loop.storage_policy import Deadline
 
@@ -81,8 +81,9 @@ def check(base, model, skill=None):
     settings = c.settings(root)
     facts = views.load_source_facts(root, job, work, policy=settings)
     policy = backends.role_settings(settings, job=job)
-    home = root / 'native-homes/001'
+    home = execution.home_for_launch(root, 1, intent={}, settings=policy)
     backend = backends.selected(policy).for_job(job)
+    session_store.prepare_launch(backend, policy, home)
     backend.bind_attempt(home, work)
     args = backend.launch(profile, work, None, None, 'probe')
     backend.stage_notice(work)

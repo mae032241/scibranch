@@ -395,11 +395,40 @@ def fresh_context_home_matches(root, step, intent, *, policy, legacy_retained_ho
         str(Path(root)/'native-homes'/f'{step:03d}'/f'context-{intent["attempt"]:03d}'))
 
 
-def home_from_intent(root, step, *, intent, policy):
-    """Pure home selection from the owner's frozen intent and resume policy."""
-    base = Path(root) / 'native-homes' / f'{step:03d}'
-    inherited=policy.get('native_home') if policy.get('output_only') else None
-    return Path(intent.get('native_home', intent.get('session', {}).get('home', str(inherited or base))))
+def home_from_intent(root, step, *, intent, policy, settings=None):
+    """Map logical stage/context names once. Retained sessions name physical originals."""
+    from . import backends
+    settings = settings or {}
+    logical = Path(root) / 'native-homes' / f'{step:03d}'
+    inherited = policy.get('native_home') if policy.get('output_only') else None
+    selected = Path(intent.get('native_home', intent.get('session', {}).get('home', inherited or logical)))
+    backend = settings.get('native_backend', 'codex')
+    # Author and recovery intents retain logical context names. Pi isolates
+    # each context in its own directory. Standard Codex creates a new thread.
+    context = selected.name.startswith('context-') and selected.name[8:].isdigit()
+    if backend == 'codex' and 'codex_store' in settings and backends.selected(settings).standard:
+        store = Path(settings['codex_store']['home'])
+        if selected in (logical, store) or context and selected.parent == logical:
+            return store
+    elif backend == 'pi' and 'pi_session_root' in settings:
+        base = Path(settings['pi_session_root']) / f'{step:03d}'
+        if selected in (logical, base):
+            return base
+        if context and selected.parent in (logical, base):
+            return base / selected.name
+    elif (selected == logical or inherited and selected == Path(inherited)
+            or context and selected.parent == logical):
+        return selected
+    raise ValueError('Native home differs from its exact stage namespace')
+
+
+def home_for_launch(root, step, *, intent, settings):
+    """Check the selected role's session path at the mutable launch boundary."""
+    selected = home_from_intent(root, step, intent=intent,
+        policy=settings.get('resume_policy') or {}, settings=settings)
+    if selected.resolve() != selected:
+        raise ValueError('Native home differs from its exact stage namespace')
+    return selected
 
 
 def home(root, step, attempt=0):
@@ -407,20 +436,12 @@ def home(root, step, attempt=0):
     root = Path(root)
     current = record(root, step, attempt)
     intent = c.read(c.regular(current / 'native-intent.json'))
-    base = root / 'native-homes' / f'{step:03d}'
     step_settings = configuration_updates.for_step(root, step)
     if step_settings.get('role_backends'):
         from . import backends
         step_job = c.read(c.regular(root / 'jobs' / f'{step:03d}.json'))
         step_settings = backends.role_settings(step_settings, job=step_job)
-    policy=step_settings.get('resume_policy') or {}
-    inherited=Path(policy['native_home']) if policy.get('output_only') and policy.get('native_home') else None
-    selected = home_from_intent(root, step, intent=intent, policy=policy)
-    if (selected.resolve() != selected or selected != base and selected != inherited and
-            (selected.parent != base or not selected.name.startswith('context-')
-             or not selected.name[8:].isdigit())):
-        raise ValueError('Native home differs from its exact stage namespace')
-    return selected
+    return home_for_launch(root, step, intent=intent, settings=step_settings)
 
 
 def schema_transport(root, step, attempt=0):

@@ -239,7 +239,7 @@ def test_native_exact_review_binds_actual_authors_and_home(tmp_path,monkeypatch,
     seal=c.read(record/'result-identity.json');proof=c.read(root/seal['formal_review']['path'])
     assert proof['verdict']=='pass' and proof['subject']['producer_step']==2
     own=c.read(root/seal['native_authorship']['path'])
-    assert own['complete'] and own['attempts'][0]['session']['home']==str(home)
+    assert own['complete'] and own['attempts'][0]['session']['home']==c.settings(root)['codex_store']['home'] != str(home)
     assert own['attempts'][0]['proof_kind']=='native_app_server_hooks_v1'
     outcome=c.read(record/'native-outcome.json')
     assert outcome['native_identity']['session']['source']=='native_metadata_hooks'

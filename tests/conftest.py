@@ -13,6 +13,11 @@ def _source_subprocess_paths(monkeypatch, request):
     """Preserve independent package imports in source-launched child interpreters."""
     if Path(request.node.path).is_relative_to(Path(__file__).parent / "installation"):
         return
+    if request.config.getoption('test_lane') in ('source', 'process'):
+        # Synthetic native sessions must never enter the operator's persistent history.
+        from uuid import uuid4
+        state = request.getfixturevalue('tmp_path_factory').getbasetemp() / 'session-state' / uuid4().hex
+        monkeypatch.setenv('XDG_STATE_HOME', str(state))
     root = Path(__file__).resolve().parents[1]
     paths = [str(root / relative) for relative in (
         "src", "tests/fixtures", "plugins/harbor_execution", "plugins/docker_execution")]

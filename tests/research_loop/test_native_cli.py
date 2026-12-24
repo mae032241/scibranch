@@ -724,7 +724,7 @@ def test_codex_reported_child_requests_share_one_terminal_budget(tmp_path, monke
     assert outcome['metering']['coverage']=='terminal' and outcome['metering']['reconciliation']=='matched'
     assert outcome['metering']['usage_scope']=='native_session_reported'
     assert outcome['metering']['subagent_usage_coverage']=='unknown'
-    assert outcome['native_identity']['session']['path']==str(tmp_path/'native-home/sessions/opaque.jsonl')
+    assert outcome['native_identity']['session']['path']==str(Path(contracts.settings(root)['codex_store']['home'])/'sessions/opaque.jsonl')
     assert (record/'science-output.json').read_bytes()==(contracts.workspace(root,1)/'work/original-result.json').read_bytes()
     raw_events=(record/'native.jsonl').read_bytes()
     events=[json.loads(line) for line in raw_events.splitlines()]
@@ -760,9 +760,11 @@ def test_raw_codex_live_usage_uses_actual_inherited_home_without_replacing_confi
     assert outcome['usage']['observed_tokens']==105
     assert outcome['metering']['coverage']=='terminal'
     assert outcome['metering']['reconciliation']=='matched'
-    assert outcome['native_identity']['home']==str(actual_home)
-    assert outcome['native_identity']['session']['home']==str(actual_home)
-    assert contracts.read(work/'work/native-env.json')==dict(
-        codex_home=str(actual_home) if explicit_home else None,home=str(user_home))
+    store = contracts.settings(root)['codex_store']
+    assert store['login'] == str(actual_home) != store['home']
+    assert outcome['native_identity']['home']==store['home']
+    assert outcome['native_identity']['session']['home']==store['home']
+    assert contracts.read(work/'work/native-env.json')==dict(codex_home=store['home'],home=str(user_home))
+    assert not (actual_home/'sessions').exists()
     assert not (root/'native-homes/001/sessions').exists()
     assert all(path.read_bytes()==raw for path,raw in originals.items())

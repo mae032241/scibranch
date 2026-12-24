@@ -528,7 +528,7 @@ def test_installed_pi_defaults_use_actual_managed_local_and_current_collector(
     assert (first/'result-identity.json').is_file()
     c.validate(work)
     for name in ('auth.json', 'settings.json', 'models.json'):
-        assert not (root/'native-homes/001'/name).exists()
+        assert not (Path(c.settings(root)['pi_session_root'])/'001'/name).exists()
     for path, original in originals.items(): assert path.read_bytes() == original
     assert session.read_bytes() == data
 
@@ -568,7 +568,7 @@ def test_installed_pi_default_required_metadata_loss_never_repairs_or_replays(
     assert len(execution.records(root, 1)) == 1
     assert not (record/'output-repair.json').exists() and not (record/'result-identity.json').exists()
     assert not (record/'continuations/001/native-intent.json').exists()
-    session = root/'native-homes/001/sessions/pi-session.jsonl'
+    session = Path(c.settings(root)['pi_session_root'])/'001/sessions/pi-session.jsonl'
     rows = [json.loads(row) for row in session.read_bytes().splitlines()]
     users = [row for row in rows if row.get('type') == 'message' and row['message']['role'] == 'user']
     assert len(users) == 1

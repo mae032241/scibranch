@@ -382,8 +382,9 @@ def test_accepted_automatic_missing_session_stops_before_submission_and_reenters
         tmp_path,monkeypatch,format_fallback):
     from scidiscovery.research_loop import backends
     root,job,first=prelaunch_instance(tmp_path,retained_home=True,automatic_recovery=True)
-    home=tmp_path/'shared-native-home'
-    transcript=home/'sessions/original.jsonl';transcript.parent.mkdir()
+    from scidiscovery.research_loop import session_store
+    home=session_store.prepare_codex(c.settings(root)['codex_store'])
+    transcript=home/'sessions/original.jsonl'
     transcript.write_bytes(b'opaque native original\n')
     binding=stream_binding(transcript)
     session=dict(source='native_metadata_hooks',thread_id='retained-source-only',

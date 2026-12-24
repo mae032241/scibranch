@@ -438,7 +438,7 @@ def test_execution_home_isolates_pi_role_from_codex_home_and_vice_versa(tmp_path
     _install_fake_launchers(tmp_path, monkeypatch)
     codex_home = (tmp_path / 'codex-home').resolve()
 
-    # Case 1: Codex global + Pi H -> H attempt 0 must stay inside root/native-homes/001, NOT CODEX_HOME.
+    # Pi H has a private step directory even under a global Codex policy.
     doc1 = _base_codex_doc(tmp_path, network=True)
     doc1['research']['root'] = str(tmp_path / 'home-codex-global')
     doc1['agent']['roles'] = {
@@ -452,10 +452,10 @@ def test_execution_home_isolates_pi_role_from_codex_home_and_vice_versa(tmp_path
     rec1.mkdir(parents=True, exist_ok=True)
     intent1 = dict(step=1, task_ref=contracts.record_ref(root1 / 'jobs/001.json'), **profiles.binding(s1, job1))
     accepted_budget.accept_native(root1, 1, rec1, intent1)
-    assert execution.home(root1, 1, 0) == (root1 / 'native-homes/001').resolve()
+    assert execution.home(root1, 1, 0) == Path(s1['pi_session_root'])/'001'
     assert execution.home(root1, 1, 0) != codex_home
 
-    # Case 2: Pi global + Codex H -> Codex H inherits real CODEX_HOME auth cleanly!
+    # Codex H keeps the login source separate from the shared scientific store.
     pub = tmp_path / 'public'
     obj = pub / 'objective.md'
     doc2 = {
@@ -479,7 +479,8 @@ def test_execution_home_isolates_pi_role_from_codex_home_and_vice_versa(tmp_path
     rec2.mkdir(parents=True, exist_ok=True)
     intent2 = dict(step=1, task_ref=contracts.record_ref(root2 / 'jobs/001.json'), **profiles.binding(s2, job2))
     accepted_budget.accept_native(root2, 1, rec2, intent2)
-    assert execution.home(root2, 1, 0) == codex_home
+    assert execution.home(root2, 1, 0) == Path(s2['codex_store']['home']) != codex_home
+    assert s2['codex_store']['login'] == str(codex_home)
 
 
 def test_public_cleaner_and_settings_view_redact_role_native_writable_roots_and_paths(tmp_path, monkeypatch):

@@ -288,7 +288,8 @@ def launch_facts(backend, sources, *, home, args, code_mounts, context):
             # Retained exec has no hook preflight. Inspect the same CLI and
             # workspace before returning an executable command, even with no
             # requested skills. This RPC starts neither a thread nor a turn.
-            env = dict(os.environ, CODEX_HOME=str(home))
+            env = dict(os.environ)
+            backend.apply_home(env, home, isolated=True)
             env['PATH'] = search_path
             env.pop(turn_input.ENV, None)
             _check_capacity(inventory, env)

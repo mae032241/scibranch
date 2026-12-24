@@ -4,6 +4,10 @@
 
 Linux is the reference host. This source version also supports offline thin installation on Apple Silicon macOS. Native Windows is unsupported and WSL2 is unverified.
 
+### Research session storage
+
+New instances use `$XDG_STATE_HOME/scidiscovery/sessions/`, defaulting to `~/.local/state/scidiscovery/sessions/`. Set an absolute state path before preparation. Keep it outside instances, public inputs, projects and writable task roots. Standard Codex keeps threads and SQLite indexes under `codex/` per login directory and links to the original file login. Pi keeps sessions under `pi/` per instance and uses its own authentication directory. Both use owner-only directories. Upgrades and instance removal leave these records in place. Existing history is not migrated.
+
 ### macOS runtime requirements
 
 macOS requires `psutil>=6,<8`. For local Python experiments use uv-managed CPython 3.12 or a symlink-based virtual environment created from it. We recommend Python 3.12 and a local filesystem such as APFS.

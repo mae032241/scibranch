@@ -283,7 +283,7 @@ def test_standard_codex_actual_argv_explicit_start_and_durable_cache(services, f
     invocation, = calls(fake_codex)
     args = invocation['args']
     assert args[args.index('--sandbox') + 1] == 'read-only'
-    assert '--ignore-user-config' in args and '--skip-git-repo-check' in args
+    assert {'--ephemeral', '--ignore-user-config', '--skip-git-repo-check'} <= set(args)
     configs = [args[index + 1] for index, item in enumerate(args) if item == '-c']
     assert 'approval_policy="never"' in configs and 'web_search="disabled"' in configs
     assert 'features.multi_agent=false' in configs and 'project_doc_max_bytes=0' in configs

@@ -186,4 +186,4 @@ def test_offline_rpc_large_agent_end_settles_without_reprompt(tmp_path, monkeypa
     assert [row for row in stream if row['type'] == 'agent_end'] == [dict(type='agent_end')]
     assert stream[-1] == dict(type='agent_settled', aborted=False)
     # The child itself writes this retained byte-for-byte native original at EOF.
-    assert (root/'native-homes/001/sessions/pi-session.jsonl').read_bytes() == (agent/'session-original.bin').read_bytes()
+    assert (Path(c.settings(root)['pi_session_root'])/'001/sessions/pi-session.jsonl').read_bytes() == (agent/'session-original.bin').read_bytes()

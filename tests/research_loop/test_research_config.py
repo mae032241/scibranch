@@ -1182,3 +1182,23 @@ def test_validate_update_rejects_non_table_budget(tmp_path):
     root=tmp_path/'instance'
     with pytest.raises(ValueError,match='budget must be a table'):
         research_config.validate_update(root,dict(research_config.to_document(root),budget='invalid'))
+
+
+def test_codex_login_is_frozen_across_configuration_edits(tmp_path, monkeypatch):
+    launcher = tmp_path/'codex'
+    launcher.write_text('not invoked')
+    launcher.chmod(0o700)
+    monkeypatch.setenv('CODEX_HOME', str(tmp_path/'login'))
+    path = declaration(tmp_path)
+    path.write_text(path.read_text().replace('never-launched', str(launcher)))
+    research_config.prepare(path)
+    root = tmp_path/'instance'
+    store = c.settings(root)['codex_store']
+    document = research_config.to_document(root)
+    assert document['policies']['resume']['native_home'] == store['login']
+    monkeypatch.setenv('CODEX_HOME', str(tmp_path/'other'))
+    document['agent']['model'] = 'test-model'
+    assert research_config.validate_update(root, document)['codex_store'] == store
+    document['policies']['resume']['native_home'] = str(tmp_path/'other')
+    with pytest.raises(ValueError, match='login home is immutable'):
+        research_config.validate_update(root, document)

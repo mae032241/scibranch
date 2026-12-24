@@ -279,7 +279,7 @@ export default function(pi) {
     assert outcome['metering']['coverage'] == 'terminal'
     assert outcome['native_identity']['participant_scope'] == 'unsupported'
     assert 'controlled' not in outcome['native_identity']
-    session = root/'native-homes/001/sessions/pi-session.jsonl'
+    session = Path(c.settings(root)['pi_session_root'])/'001/sessions/pi-session.jsonl'
     rows = [json.loads(line) for line in session.read_bytes().splitlines()]
     [tool] = [row['message'] for row in rows if row.get('message', {}).get('role') == 'toolResult']
     assert tool['toolName'] == 'subagent' and 'usage' not in tool
@@ -292,4 +292,4 @@ export default function(pi) {
     assert receipt['resource_policy'] == pi_transport.resource_policy('configured')
     assert receipt['observer_command']['name'] == 'scid-internal-observation-v1'
     assert '--no-extensions' not in receipt['argv'] and '--offline' in receipt['argv']
-    assert all(not (root/'native-homes/001'/name).exists() for name in ('auth.json', 'models.json', 'settings.json'))
+    assert all(not (Path(c.settings(root)['pi_session_root'])/'001'/name).exists() for name in ('auth.json', 'models.json', 'settings.json'))

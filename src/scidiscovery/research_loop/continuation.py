@@ -1557,7 +1557,7 @@ def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=N
             if intent.get('context_mode') != 'new_context':
                 raise ValueError('Unaccepted startup retry changed its exact context mode')
             policy = settings.get('resume_policy') or {}
-            legacy_home = (str(execution.home_from_intent(root, step, intent=prior_intent, policy=policy))
+            legacy_home = (str(execution.home_from_intent(root, step, intent=prior_intent, policy=policy, settings=settings))
                 if intent == accepted_intent else None)
             if not execution.fresh_context_home_matches(root, step, intent, policy=policy,
                     legacy_retained_home=legacy_home):
@@ -1969,7 +1969,7 @@ def validate_reentry_from_facts(root, job, intent, prior, *, saved, original, se
     from . import backends as _reentry_backends
     role_settings = _reentry_backends.role_settings(settings, job=job)
     home = str(execution.home_from_intent(root, job['step'], intent=original,
-        policy=role_settings.get('resume_policy') or {}))
+        policy=role_settings.get('resume_policy') or {}, settings=role_settings))
     selected = intent.get('session') or {}
     mode=intent.get('context_mode','same_session')
     if (intent.get('interruption') != dict(path=str(prior/'interruption.json'))

@@ -586,7 +586,7 @@ def test_accepted_runner_managed_local_projection_captured_code_current_collecto
                 (Path(project['base_root'])/'src/run.py','physical-editable-alias')]:
             os.link(original,work/'work'/name);project_aliases.append('work/'+name)
     c.write(target/'probe.json',dict(work=str(work),source=str(source),private=str(root/'jobs/001.json'),
-        auth=str(agent),sessions=str(root/'native-homes/001'),sibling=str(sibling),
+        auth=str(agent),sessions=str(Path(c.settings(root)['pi_session_root'])/'001'),sibling=str(sibling),
         project_aliases=project_aliases,skill_files=skill_files,base=project['base_root'] if project else None))
     original_job=(root/'jobs/001.json').read_bytes();original_task=(work/'science-task.json').read_bytes()
     result=collect_separately(root,timeout=70)
@@ -612,7 +612,7 @@ def test_accepted_runner_managed_local_projection_captured_code_current_collecto
     assert source.read_text().startswith('raise AssertionError("mutable draft')
     assert (record/'science-output.json').read_bytes()==final.encode()
     assert c.read(record/'usage.json')==TOKENS
-    session=root/'native-homes/001/sessions/pi-session.jsonl'
+    session=Path(c.settings(root)['pi_session_root'])/'001/sessions/pi-session.jsonl'
     assert session.read_bytes()==(agent/'session-original.bin').read_bytes()
     session_rows=[json.loads(row) for row in session.read_bytes().splitlines()]
     assert [row['type'] for row in session_rows]==['session','message','message','usage']

@@ -38,8 +38,9 @@ def load_facts(root, job, work, *, policy, native_home, native_argv, context, se
     home = namespace._ordinary(native_home, directory=True)
     agent = namespace._ordinary(namespace.agent_directory(), directory=True)
     namespace._ordinary(home/'sessions', directory=True)
-    if (not home.is_relative_to(root/'native-homes') or namespace.overlaps(agent, root)
-            or namespace.overlaps(work, home)):
+    storage = Path(policy.get('pi_session_root', root/'native-homes'))
+    if (not home.is_relative_to(storage) or namespace.overlaps(agent, root)
+            or namespace.overlaps(agent, storage) or namespace.overlaps(work, home)):
         raise namespace._unsupported('Pi runtime, login or session roots overlap')
     resource_policy = pi_transport.load_resource_settings(agent, work, mode=options.get('resource_mode', 'closed'))
     proof = pi_transport.observation_proof(observation)

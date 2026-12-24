@@ -173,6 +173,35 @@ def test_isolated_session_home_never_changes_inherited_home_or_pi_auth():
     assert backend.actual_home(env, Path('/workspace'), Path('/private/framework/session-home'), isolated=True) == Path('/private/framework/session-home')
 
 
+def test_persistent_pi_context_rotation_and_resume_use_frozen_store(tmp_path, monkeypatch):
+    root = tmp_path/'instance'
+    work = c.workspace(root, 2)
+    storage = tmp_path/'state/scidiscovery/sessions/pi/instance-id'
+    policy = settings(pi_session_root=str(storage), resume_policy=dict(RESUME))
+    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path/'elsewhere'))
+    first = execution.home_for_launch(root, 2, intent={}, settings=policy)
+    assert first == storage/'002'
+    fresh = execution.fresh_context_home(root, 2, 3, policy=RESUME)
+    home = execution.home_for_launch(root, 2, intent=fresh, settings=policy)
+    assert home == first/'context-003'
+    backend = adapter(pi_session_root=str(storage), resume_policy=dict(RESUME))
+    backend.bind_attempt(home, work)
+    args = backend.launch(PROFILE, work, None, None, 'same scope')
+    path = home/'sessions/pi-session.jsonl'
+    assert args[args.index('--session')+1] == str(path)
+    assert args[args.index('--session-dir')+1] == str(path.parent)
+    assert backend.meter(home, work).path == path
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert not (root/'native-homes').exists()
+    intent = dict(session=dict(home=str(home)))
+    assert execution.home_for_launch(root, 2, intent=intent, settings=policy) == home
+    with pytest.raises(ValueError, match='stage namespace'):
+        execution.home_for_launch(root, 1, intent=intent, settings=policy)
+    (storage/'003').symlink_to(first, target_is_directory=True)
+    with pytest.raises(ValueError, match='stage namespace'):
+        execution.home_for_launch(root, 3, intent={}, settings=policy)
+
+
 def test_observed_session_identity_and_session_event_are_exact_pure_projections(tmp_path, monkeypatch):
     backend = adapter(); home, work = tmp_path/'home', tmp_path/'workspace'
     backend.bind_attempt(home, work); backend.launch(PROFILE, work, None, None, 'scope')
@@ -952,8 +981,9 @@ def retain_installed_repair_diagnostics(root, log_dir, collector_stderr):
     selected = [(record/name, Path(label)/name)
         for record, label in ((first, 'attempt-000'), (first/'continuations/001', 'attempt-001'))
         for name in names]
-    session = Path('native-homes/001/sessions/pi-session.jsonl')
-    selected.append((root/session, session))
+    storage = Path(c.settings(root)['pi_session_root'])
+    session = storage/'001/sessions/pi-session.jsonl'
+    selected.append((session, session.relative_to(storage)))
 
     def publish(row, relative, data):
         if len(data) > limit:
@@ -967,7 +997,8 @@ def retain_installed_repair_diagnostics(root, log_dir, collector_stderr):
     # No discovery, recursive copies, auth/runtime configuration or fallback
     # session lookup. Missing originals get manifest entries, not fake files.
     def capture(source, relative):
-        row = dict(source=source.relative_to(root).as_posix(), diagnostic=relative.as_posix())
+        base = root if source.is_relative_to(root) else storage
+        row = dict(source=source.relative_to(base).as_posix(), diagnostic=relative.as_posix())
         manifest['records'].append(row)
         # A repeated capture must not leave an old copy for a now-missing original.
         (destination/relative).unlink(missing_ok=True)
@@ -1004,10 +1035,10 @@ def retain_installed_repair_diagnostics(root, log_dir, collector_stderr):
                 and row.get('type') == 'pi_observer_bound']
         except (ValueError, UnicodeError, RecursionError):
             continue
-        if (len(frames) == 1 and frames[0].get('path') == str(root/session)
+        if (len(frames) == 1 and frames[0].get('path') == str(session)
                 and isinstance(frames[0].get('nonce'), str)
                 and re.fullmatch(r'[0-9a-f]{64}', frames[0]['nonce'])):
-            metadata[relative.parent.as_posix()] = (root/session).parent / (
+            metadata[relative.parent.as_posix()] = session.parent / (
                 '.pi-observation-' + frames[0]['nonce'] + '.json')
     for label, path in metadata.items():
         for name, original in (
@@ -1077,9 +1108,9 @@ def test_installed_pi_output_repair_resumes_actual_session_append_only_and_bills
     first_intent, intent = c.read(first/'native-intent.json'), c.read(second/'native-intent.json')
     session = first_outcome['native_identity']['session']
     final_session = outcome['native_identity']['session']
-    path = root/'native-homes/001/sessions/pi-session.jsonl'
+    path = Path(c.settings(root)['pi_session_root'])/'001/sessions/pi-session.jsonl'
     assert session['path'] == final_session['path'] == str(path)
-    assert session['home'] == final_session['home'] == str(root/'native-homes/001')
+    assert session['home'] == final_session['home'] == str(path.parent.parent)
     assert session['workspace'] == final_session['workspace'] == str(work)
     assert session['profile'] == final_session['profile'] == PROFILE
     thread = session['thread_id']

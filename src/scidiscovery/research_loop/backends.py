@@ -936,7 +936,7 @@ class Codex(Backend):
         if self.readonly_capability(self.settings)['status']!='supported':
             raise ValueError('Native readonly invocation unsupported')
         args=self.launch(profile,work,pending,schema,instruction)
-        args[-1:-1]=['-c','features.shell_tool=false','-c','tools.view_image=false',
+        args[-1:-1]=['--ephemeral','-c','features.shell_tool=false','-c','tools.view_image=false',
             '-c','shell_environment_policy.inherit="none"']
         return args,{key:os.environ[key] for key in self.READONLY_ENVIRONMENT_KEYS if key in os.environ}
 
@@ -1287,7 +1287,14 @@ class Codex(Backend):
         return Codex(settings, schema_transport=transport) if settings is not self.settings or transport != self.active_schema_transport else self
 
     def apply_home(self, env, home, *, isolated):
-        if isolated: env['CODEX_HOME'] = str(home)
+        if self.standard and self.settings.get('codex_store'):
+            if str(home) != self.settings['codex_store']['home']:
+                raise ValueError('Codex scientific session home changed')
+            env['CODEX_SQLITE_HOME'] = str(home)
+            env.pop('CODEX_ROLLOUT_TRACE_ROOT', None)
+            env['CODEX_HOME'] = str(home)
+        elif isolated:
+            env['CODEX_HOME'] = str(home)
 
     def actual_home(self, env, work, home, *, isolated):
         if isolated or not self.standard: return home

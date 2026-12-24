@@ -4,6 +4,10 @@
 
 Linux 是基准宿主。本版源码也支持在 Apple Silicon macOS 上离线安装 thin 版本。原生 Windows 不支持，WSL2 未验证。
 
+### 科研会话存储
+
+新实例使用 `$XDG_STATE_HOME/scidiscovery/sessions/`，默认位于 `~/.local/state/scidiscovery/sessions/`。如需更改，请在准备实例前设置绝对路径，并与实例、公开输入、项目和任务可写目录分开。标准 Codex 按登录目录在 `codex/` 下保存线程与 SQLite 索引，通过符号链接复用原文件登录。Pi 按实例在 `pi/` 下保存会话，沿用自己的认证目录。两者的私有目录权限均为 `0700`。升级和删除实例均保留这些记录。已有历史不会自动迁移。
+
 ### macOS 运行条件
 
 macOS 必须安装 `psutil>=6,<8`。建议使用 Python 3.12 和 APFS 等本地文件系统。

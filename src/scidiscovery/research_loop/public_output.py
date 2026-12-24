@@ -48,7 +48,7 @@ def cleaner(root, settings=None):
             for item in value: collect(item)
         elif isinstance(value, str) and value.startswith('/'):
             private.add(value)
-    for key in ('resume_policy', 'ui', 'native_options', 'native_launcher_argv', 'history_observer', 'delivery_policy',
+    for key in ('resume_policy', 'codex_store', 'pi_session_root', 'ui', 'native_options', 'native_launcher_argv', 'history_observer', 'delivery_policy',
                 'role_backends', 'role_profiles', 'worker_profiles', 'role_profile_declarations'):
         collect(settings.get(key))
     private = sorted(private, key=len, reverse=True)

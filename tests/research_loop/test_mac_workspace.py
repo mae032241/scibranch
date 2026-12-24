@@ -916,11 +916,15 @@ def test_installed_codex_worker_sandbox(scene, tmp_path, role):
     facts, plan = task_inputs(scene, role)
     work = facts['work']
     root = facts['root']
-    home = tmp_path/'home'
-    home.mkdir()
-    env = _installed_codex_env(home)
-    backend = backends.Codex(dict(native_launcher_argv=[executable],
+    from scidiscovery.research_loop import session_store
+    login = tmp_path/'home'
+    login.mkdir()
+    env = _installed_codex_env(login)
+    store = dict(login=str(login), home=str(session_store.directory()/'codex'/'test'))
+    home = session_store.prepare_codex(store)
+    backend = backends.Codex(dict(native_launcher_argv=[executable], codex_store=store,
         native_options=backends._native_options({})), schema_transport='prompt')
+    backend.apply_home(env, home, isolated=False)
     backend.stage_notice(work)
     context = Deadline(30)
     args = backend.launch(dict(model='fixture'), work, tmp_path/'pending', None, 'test')
@@ -1045,6 +1049,7 @@ exit "$failed"
     assert _check_installed_profile(resume, work, env) == thread
     assert resume['config']['mcp_servers']['foreign'] == {'enabled': False}
     assert not marker.exists() and (home/'config.toml').read_text() == settings
+    assert not (login/'sessions').exists() and not list(login.glob('*.sqlite*'))
     launch['release_view'](root, work)
     assert not mac_input_view.registered(root, work)
 
@@ -2235,7 +2240,7 @@ def test_additional_write_rejects_project_name_alias(worker, tmp_path):
         mac_input_view.additional_writes(plan, facts, (), options, None)
 
 
-@pytest.mark.parametrize('location', ['git', 'editable', 'public', 'home', 'default-codex', 'active-codex', 'gate'])
+@pytest.mark.parametrize('location', ['git', 'editable', 'public', 'home', 'default-codex', 'active-codex', 'frozen-login', 'gate'])
 def test_additional_write_protects_canonical_controls(worker, tmp_path, monkeypatch, location):
     from scidiscovery.research_loop import experiments
     facts, plan = worker
@@ -2254,7 +2259,9 @@ def test_additional_write_protects_canonical_controls(worker, tmp_path, monkeypa
     gate = tmp_path / 'gates'
     gate.mkdir()
     monkeypatch.setattr(instance_owner, '_gate_directory', lambda: gate)
-    root = {'gate': gate, 'git': base / '.git', 'editable': base / 'src', 'public': public,
+    if location == 'frozen-login':
+        facts['policy'] = dict(facts.get('policy', {}), codex_store=dict(login=str(actual)))
+    root = {'frozen-login': actual, 'gate': gate, 'git': base / '.git', 'editable': base / 'src', 'public': public,
             'home': home, 'default-codex': home / '.codex', 'active-codex': actual}[location]
     options = dict(workspace='workspace-write', sandbox_workspace_write=dict(writable_roots=[str(root)]))
     with pytest.raises(experiments.UnsupportedExecution, match='protected'):

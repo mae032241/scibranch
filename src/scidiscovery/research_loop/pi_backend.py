@@ -1185,7 +1185,11 @@ class Pi(Backend):
             # Consume the owner's current native cursor without reacquisition.
             raise ValueError('Pi resume requires the owner-validated original')
         self._session = dict(session) if session is not None else None
-        sessions.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if 'pi_session_root' in self.settings:
+            from .session_store import private_directory
+            private_directory(sessions)
+        else:
+            sessions.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._binding = dict(home=str(home), workspace=str(work), path=str(path))
         import secrets
         from . import checkpoint

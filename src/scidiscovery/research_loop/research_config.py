@@ -618,6 +618,8 @@ def to_document(root, settings=None):
         supervision.pop('max_automatic_reviews',None)
     if isinstance(policies.get('resume'), dict):
         policies['resume'].pop('launcher_files', None)
+        if value.get('codex_store') and backends.selected(value).standard and 'native_home' in policies['resume']:
+            policies['resume']['native_home'] = value['codex_store']['login']
     observer = policies.get('history_observer')
     if isinstance(observer, dict) and isinstance(observer.get('source_contract'), dict):
         from . import execution_inputs
@@ -665,6 +667,10 @@ def validate_update(root, document, *, base=None):
     if candidate == baseline:
         return previous
     options = from_document(candidate, base=root if base is None else base)
+    requested = (options.get('resume_policy') or {}).get('native_home')
+    if (requested and previous.get('codex_store') and options.get('native_backend', 'codex') == 'codex'
+            and requested != previous['codex_store']['login']):
+        raise ValueError('Codex login home is immutable for an existing research instance')
     # Omitted generated defaults retain their original provenance on unrelated
     # edits. A newly supplied table is an explicit operator policy.
     for name, field in (('search_policy', 'breadth'), ('node_budget_policy', 'node_targets')):

@@ -1536,6 +1536,7 @@ def run_native(root: Path, step: int, attempt=0):
             saved_checkpoint=(continuation.stopped_checkpoint(prior)
                 if intent.get('context_mode')=='new_context' else None),
             accepted_intent=accepted_intent,policy=role_settings.get('resume_policy') or {})
+    home = execution.home_for_launch(root, step, intent=intent, settings=role_settings)
     if not attempt and job.get('worker_continuation') is not None:
         from . import continuation
         consultation_context=continuation.consultation_intent(job,intent,settings=role_settings,backend=backend)
@@ -1544,9 +1545,8 @@ def run_native(root: Path, step: int, attempt=0):
             # Refresh only mutable native identity at the actual launch boundary.
             # The accepted intent already owns source/advice seal qualification.
             source_work=workspace(root,job['worker_continuation']['requester_step'])
-            resume_home=execution.home(root,step,attempt)
             _resume_session_preflight(root,job,record,intent,role_settings,
-                lambda: backend.validate_resume_session(resume_session,source_work,resume_home),direct=True)
+                lambda: backend.validate_resume_session(resume_session,source_work,home),direct=True)
     if attempt and intent.get('context_mode') != 'new_context' and not startup_retry and quota_source is None:
         if not backend.supports_resume:
             from .continuation import ResumeUnavailable
@@ -1556,11 +1556,10 @@ def run_native(root: Path, step: int, attempt=0):
             _resume_session_preflight(root,job,record,intent,role_settings,
                 lambda: continuation.validate_repair(root, step, intent))
         session = intent['session']
-        resume_home=execution.home(root,step,attempt)
         from . import continuation
         resume_source_work=continuation.consultation_resume_workspace(root,step,intent=intent)
         _resume_session_preflight(root,job,record,intent,role_settings,
-            lambda: backend.validate_resume_session(session,resume_source_work,resume_home),
+            lambda: backend.validate_resume_session(session,resume_source_work,home),
             direct=True)
         resume_session=session
     elif attempt and intent.get('continuation_kind') == 'repair':
@@ -1772,8 +1771,8 @@ def run_native(root: Path, step: int, attempt=0):
         prompt = (f'Use {AUTHOR_TASK} for all references to science-task.json in this author turn. '
                   'When inputs/author-parents/NNN/conclusion.json exists, read that Author display for '
                   'inputs/parents/NNN/conclusion.json.\n' + prompt)
-    home = execution.home(root, step, attempt)
-    home.mkdir(parents=True, exist_ok=True)
+    from . import session_store
+    session_store.prepare_launch(backend, role_settings, home)
     backend.bind_attempt(home,work,resume_session)
     args=backend.launch(profile,work,pending,schema_path,role_instruction)
     tool_path=None

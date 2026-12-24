@@ -92,7 +92,7 @@ def exercise(base, container, name, source, seconds):
 def check_bridge(base, container, provider, *, live=False):
     """Use an accepted Worker job. Only explicit live mode submits a model request."""
     import sys
-    from scidiscovery.research_loop import backends, native_execution, experiment_client
+    from scidiscovery.research_loop import backends, native_execution, experiment_client, session_store
     from scidiscovery.research_loop.storage_policy import Deadline
     from scidiscovery.research_loop import (accepted_budget, budget, contracts as c, controller,
         execution, search, shared_input_views as views, worker_execution_bridge as bridge)
@@ -148,8 +148,8 @@ directly, access credentials, browse the network or consult another agent."""
     settings = c.settings(root)
     policy = backends.role_settings(settings, job=job)
     backend = backends.selected(policy).for_job(job)
-    home = root/'native-homes/002'
-    home.mkdir(parents=True, exist_ok=True)
+    home = execution.home_for_launch(root, 2, intent={}, settings=policy)
+    session_store.prepare_launch(backend, policy, home)
     backend.bind_attempt(home, work)
     args = backend.launch(profile, work, record/'result.pending.json', None, 'test')
     args = backend.experiment_tool_path(args, experiment_client.child_path(launcher))

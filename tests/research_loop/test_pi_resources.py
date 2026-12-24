@@ -437,7 +437,7 @@ def _installed_pi_live_resource_case(tmp_path, monkeypatch, record_property, fro
     # framework source actually passed to installed Pi, not any extension.
     observed_source = c.read(agent / 'observer-source.json')
     extension = Path(observed_source['path'])
-    sessions = root / 'native-homes/001/sessions'
+    sessions = Path(c.settings(root)['pi_session_root']) / '001/sessions'
     assert extension.parent == sessions
     assert extension.name.startswith('.scid-pi-observation-') and extension.suffix == '.ts'
     nonce = extension.name[len('.scid-pi-observation-'):-len('.ts')]
@@ -494,7 +494,7 @@ def _installed_pi_live_resource_case(tmp_path, monkeypatch, record_property, fro
     assert stream[0]['type'] == 'session' and stream[0]['version'] == 3
     assert stream[-2] == dict(type='agent_settled', aborted=False)
     assert stream[-1]['type'] == pi_transport.CONTROLLED_EXIT
-    assert all(not (root / 'native-homes/001' / name).exists() for name in ('auth.json', 'models.json', 'settings.json'))
+    assert all(not (Path(c.settings(root)['pi_session_root']) / '001' / name).exists() for name in ('auth.json', 'models.json', 'settings.json'))
     if not artifact_alias:
         c.validate(work)
 
@@ -726,11 +726,11 @@ def test_accepted_runner_refuses_package_effects_before_native_start_without_con
     assert result.returncode != 0 and not marker.exists()
     record = execution.origin(root, 1)
     assert not (record / 'native-process.json').exists()
-    assert not (root / 'native-homes/001/sessions/pi-session.jsonl').exists()
+    assert not (Path(c.settings(root)['pi_session_root']) / '001/sessions/pi-session.jsonl').exists()
     assert not (record / 'science-output.json').exists() and not (record / 'result-identity.json').exists()
     assert path.read_bytes() == original
     for name in ('settings.json', 'auth.json', 'models.json'):
-        assert not (root / 'native-homes/001' / name).exists()
+        assert not (Path(c.settings(root)['pi_session_root']) / '001' / name).exists()
     assert not (agent / 'npm').exists() and not (agent / 'git').exists()
 
 
@@ -868,7 +868,7 @@ def test_installed_pi_inherited_system_sentinel_refused_before_start_and_zero_pr
     assert outcome['native_started'] is False and outcome['returncode'] is None
     assert not (agent / 'forbidden-native-start').exists()
     assert not (record / 'native-process.json').exists()
-    assert not (root / 'native-homes/001/sessions/pi-session.jsonl').exists()
+    assert not (Path(c.settings(root)['pi_session_root']) / '001/sessions/pi-session.jsonl').exists()
     for name in ('science-output.json', 'result.pending.json', 'result-identity.json', 'output-repair.json'):
         assert not (record / name).exists()
     for name in ('native.jsonl', 'native-public.jsonl', 'native.stderr', 'native-outcome.json'):

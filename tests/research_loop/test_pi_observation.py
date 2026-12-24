@@ -1182,7 +1182,7 @@ def test_installed_pi_metadata_fault_no_replay_preserves_native_original_and_bil
             assert metering['metadata_delivery']['fault']
             assert metering['tokens']['input_tokens'] >= 900
             assert metering['tokens']['output_tokens'] >= 5
-            session = root / 'native-homes/001/sessions/pi-session.jsonl'
+            session = Path(c.settings(root)['pi_session_root']) / '001/sessions/pi-session.jsonl'
             rows = [json.loads(row) for row in session.read_bytes().split(b'\n') if row]
             assert sum(row.get('type') == 'message' and row['message'].get('role') == 'user' for row in rows) == 1
             if fault in {'metadata-loss', 'late'}:

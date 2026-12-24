@@ -158,7 +158,8 @@ def test_launch_owns_session_and_registered_view(tmp_path, monkeypatch, role, fa
     work = c.workspace(root, 2)
     settings = c.settings(root)
     facts = views.load_source_facts(root, job, work, policy=settings)
-    home = root/'native-homes/002'
+    home = Path(settings['pi_session_root'])/'002'
+    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path/'changed-state'))
     backend = backends.selected(settings).for_job(job)
     backend.bind_attempt(home, work)
     args = backend.launch(profile, work, None, None, 'test')
@@ -198,6 +199,9 @@ def test_launch_owns_session_and_registered_view(tmp_path, monkeypatch, role, fa
     assert permissions['effective']['workspace'] == 'host'
     child, *_ = pi_transport._arguments(command[command.index('--'):], observation=backend._observation_proof, resource_mode=mode)
     assert child[child.index('--tools')+1] == pi_backend.PATCH_TOOLS
+    assert child[child.index('--session')+1] == str(home/'sessions/pi-session.jsonl')
+    assert child[child.index('--session-dir')+1] == str(home/'sessions')
+    assert not (root/'native-homes/002').exists()
     assert child.count('--extension') == 2
     assert (work/'inputs/global/objective.md').samefile(objective)
     launch['release_view'](root, work)

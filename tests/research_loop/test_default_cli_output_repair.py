@@ -80,11 +80,10 @@ config=json.loads(pathlib.Path(__file__).resolve().with_name('launcher-config.js
 work=pathlib.Path(os.environ['THIN_HWA_WORKSPACE']);role=os.environ['THIN_HWA_ROLE']
 home=pathlib.Path(os.environ['CODEX_HOME'])
 if config['default_home']:
- assert str(home)==config['home']
- # App-server uses the existing readonly effective-config overlay; host
- # originals are checked by the parent test after completion.
- if not app_server:assert (home/'config.toml').read_text()==config['configuration']
- assert (home/'auth.json').is_file()
+ assert str(home)!=config['home']
+ assert os.environ['CODEX_SQLITE_HOME']==str(home)
+ assert not (home/'config.toml').exists()
+ assert (home/'auth.json').samefile(pathlib.Path(config['home'])/'auth.json')
 transport_resume=resume
 fresh_repair=(not resume and (work/'work/launches').is_file()
  and 'work/repair-source-output.json' in prompt)
@@ -240,7 +239,7 @@ if MISSING_REPAIR_SESSION:
     retained=(outcome.get('native_identity') or {}).get('session')
     assert isinstance(retained,dict)
     path=Path(retained['path'])
-    assert path.is_relative_to(Path(root).parent) and path.parent.name=='sessions'
+    assert path.parent==Path(c.settings(root)['codex_store']['home'])/'sessions'
     path.unlink(missing_ok=True)
    return function(root,step,record,*args,**kwargs)
   return invoke
@@ -334,7 +333,7 @@ def prepare_cli(tmp_path,*,fault='missing',custom=False,explicit_false=False,fin
         auxiliary.parent.mkdir(parents=True);auxiliary.symlink_to(actual)
     program.write_text('#!'+sys.executable+'\n'+NATIVE);program.chmod(0o755)
     binary=tmp_path/'bin';binary.mkdir();(binary/'codex').symlink_to(program)
-    c.write(program.with_name('launcher-config.json'),dict(fault=fault,home=str(home),configuration=configuration,default_home=not explicit_false,output_repair_probe=output_repair_probe,repair_research=repair_research))
+    c.write(program.with_name('launcher-config.json'),dict(fault=fault,home=str(home),configuration=configuration,default_home=not custom,output_repair_probe=output_repair_probe,repair_research=repair_research))
     env=dict(os.environ,CODEX_HOME=str(home),PATH=str(binary)+os.pathsep+os.environ.get('PATH',''))
     source=str(Path(__file__).resolve().parents[2]/'src')
     env['PYTHONPATH']=source+os.pathsep+env.get('PYTHONPATH','')
@@ -488,7 +487,8 @@ def test_default_cli_first_repair_without_session_uses_fresh_context_and_seals(
     assert not Path(source['native_identity']['session']['path']).exists()
     assert repair['continuation_kind']==('automatic_recovery' if work_repair else 'repair')
     assert repair['context_mode']=='new_context' and 'session' not in repair
-    assert repair['native_home']==str(home) and repair['native_home_mode']=='retained'
+    assert repair['native_home']==c.settings(root)['codex_store']['home'] != str(home)
+    assert repair['native_home_mode']=='retained' and not (home/'sessions').exists()
     assert repair['native_profile']==original['native_profile']
     assert repair['task_ref']==original['task_ref'] and repair['root_intent_ref']==c.record_ref(record/'native-intent.json')
     request=repair['work_repair' if work_repair else 'output_repair']

@@ -516,6 +516,9 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
         settings['delivery_review_policy'] = review_limits
     if resume_limits is not None:
         settings['resume_policy'] = resume_limits
+    from . import session_store
+    session_store.freeze(settings, previous=_existing_settings, fork=_identity_root is not None,
+                         root=identity_root, public=public_identity)
     if node_limits is not None:
         settings['node_budget_policy'] = node_limits
         if node_budget_policy_origin is not None:

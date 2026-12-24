@@ -187,6 +187,12 @@ def load_facts(root, job, work, *, policy, native_home, native_argv, context,
     home = _ordinary(native_home, directory=True)
     sessions = _ordinary(home / 'sessions', directory=True)
     auth = _ordinary(agent_directory(), directory=True)
+    store = None
+    if 'pi_session_root' in policy:
+        instance = Path(policy['pi_session_root'])
+        store = instance.parent.parent
+        if not home.is_relative_to(instance) or overlaps(store, auth) or overlaps(store, root):
+            raise _unsupported('private session storage overlaps runtime or control roots')
     if (not work.is_relative_to(root) or work == root
             or root.is_relative_to(home) or Path.home().is_relative_to(home) or overlaps(home, work)
             or overlaps(auth, root) or overlaps(auth, home) or Path.home().is_relative_to(auth)
@@ -292,7 +298,7 @@ def load_facts(root, job, work, *, policy, native_home, native_argv, context,
         if any(Path(source).is_relative_to(writable) for writable in (auth, sessions)):
             raise _unsupported('an original overlaps a writable auth/session exception')
     return dict(program=program, mounts=mappings, root=root, work=work, home=home,
-        sessions=sessions, auth=auth, runtime=tuple(dict.fromkeys(mounts)),
+        sessions=sessions, store=store, auth=auth, runtime=tuple(dict.fromkeys(mounts)),
         readonly=policy['native_options']['workspace'] == 'read-only',
         code_writes=code_writes,project_mounts=project_mounts, resources=resources['resources'],
         resource_policy=resource_policy, observer_sources=observer_sources,
@@ -317,7 +323,13 @@ def arguments_from_facts(facts):
             args += ['--bind', str(work / name), str(work / name)]
     args += facts.get('code_writes',[])
     args += facts.get('project_mounts',[])
+    # The readonly host would otherwise reveal other scientific sessions.
+    store = facts.get('store')
+    if store is not None:
+        args += ['--tmpfs', str(store)]
     for path in (facts['sessions'], facts['auth']): args += ['--bind', str(path), str(path)]
+    if store is not None:
+        args += ['--remount-ro', str(store)]
     for path in facts.get('observer_sources', ()): args += ['--ro-bind', str(path), str(path)]
     for path in facts.get('tools_sources', ()): args += ['--ro-bind', str(path), str(path)]
     return args

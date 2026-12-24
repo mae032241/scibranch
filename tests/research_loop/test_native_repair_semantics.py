@@ -136,7 +136,7 @@ def test_h_field_repair_preserves_paid_usage_and_complete_prospective_w_plan(tmp
     assert (c.workspace(root, 1)/'work/launches').read_text() == 'exec\nresume\n'
     assert intent['continuation_kind'] == 'repair'
     assert intent['output_repair']['raw_ref'] == c.file_ref(original/'science-output.json')
-    assert intent['session']['home'] == str(home)
+    assert intent['session']['home'] == c.settings(root)['codex_store']['home'] != str(home)
     assert intent['session']['workspace'] == str(c.workspace(root, 1))
     assert intent['session']['thread_id'] == '11111111-2222-4333-8444-000000000001'
     assert intent['native_profile'] == c.read(original/'native-intent.json')['native_profile']

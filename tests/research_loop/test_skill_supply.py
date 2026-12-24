@@ -288,7 +288,8 @@ def test_skill_selection_preserves_frozen_home_and_native_permissions(tmp_path):
             output_only=True, output_repair=True, execution_wake=True, native_home=str(home)))
     settings = c.settings(root)
     assert settings['native_options'] == permissions
-    assert settings['resume_policy']['native_home'] == str(home)
+    assert settings['codex_store']['login'] == str(home)
+    assert settings['resume_policy']['native_home'] == settings['codex_store']['home'] != str(home)
     assert (home / 'config.toml').read_text() == 'model = "operator-native-default"\n'
 
 

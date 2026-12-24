@@ -313,7 +313,9 @@ def owner_scene(tmp_path,monkeypatch,mode,*,correction_scope=False):
         **profiles.binding(configuration_updates.for_job(root,source_job),source_job))
     c.write(source_record/'native-intent.json',source_intent)
     finish(root,1,'W',[],stage_intent='decision' if correction_scope else 'review',preserve_native_intent=True)
-    transcript=home/'sessions/original.jsonl';transcript.parent.mkdir();transcript.write_bytes(b'opaque requester transcript\n')
+    from scidiscovery.research_loop import session_store
+    home=session_store.prepare_codex(c.settings(root)['codex_store'])
+    transcript=home/'sessions/original.jsonl';transcript.write_bytes(b'opaque requester transcript\n')
     stat=transcript.stat()
     session=dict(source='native_metadata_hooks',thread_id='original-worker',home=str(home),
         workspace=str(c.workspace(root,1)),path=str(transcript),identity=[stat.st_dev,stat.st_ino],offset=stat.st_size)

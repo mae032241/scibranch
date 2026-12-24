@@ -603,7 +603,7 @@ def test_pi_new_context_rotates_private_session_store_without_changing_auth_home
 
 # A standard single-executable Codex entry. It implements only the local wire:
 # the first real turn fails without a resumable metadata binding; the second
-# real turn must start a fresh thread using the same original sentinel home.
+# real turn must start a fresh thread in the same dedicated scientific home.
 NEW_THREAD_CODEX = r'''import json,os,pathlib,shlex,subprocess,sys
 try:
  import tomllib
@@ -611,7 +611,7 @@ except ModuleNotFoundError:
  import tomli as tomllib
 args=sys.argv[1:];work=pathlib.Path(os.environ['THIN_HWA_WORKSPACE'])
 home=pathlib.Path(os.environ['CODEX_HOME'])
-assert (home/'sentinel').read_text()=='original-home-no-credentials'
+assert not (home/'sentinel').exists() and os.environ['CODEX_SQLITE_HOME']==str(home)
 assert pathlib.Path(os.environ['THIN_HWA_NATIVE_HOME'])==home
 config={}
 def merge(target,source):
@@ -710,6 +710,8 @@ def test_controller_new_thread_retains_frozen_codex_home_and_unknown_original(
     job=c.build_job(root,1,'W',[]);record=execution.origin(root,1);work=c.workspace(root,1)
     settings=c.settings(root,job)
     limits=continuation.validate_launcher(root,1)
+    assert settings['codex_store']['login']==str(home)
+    home=Path(settings['codex_store']['home'])
     assert limits['output_only'] is True and limits['native_home']==str(home)
     anchor=budget.accept_node(root,job)
     accepted_budget.accept_native(root,1,record,dict(step=1,task_ref=c.record_ref(root/'jobs/001.json'),

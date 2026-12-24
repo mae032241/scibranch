@@ -797,13 +797,15 @@ def require_namespace():
 def test_actual_pi_namespace_denies_writes_and_chmod_keeps_inherited_home_and_runtime(tmp_path):
     program = require_namespace()
     root = tmp_path/'instance'; work = root/'project/nodes/001'
-    sessions = root/'native-homes/001/sessions'; auth = tmp_path/'fixture-agent'
+    store = tmp_path/'state/scidiscovery/sessions'
+    sessions = store/'pi/instance-id/001/sessions'; auth = tmp_path/'fixture-agent'
     (work/'work').mkdir(parents=True); (work/'inputs/global').mkdir(parents=True)
     sessions.mkdir(parents=True); auth.mkdir(mode=0o700)
     targets = [work/'work/original', work/'science-task.json', work/'inputs/global/objective.md']
     for path in [*targets, root/'settings.json']: path.write_bytes(b'unchanged\n')
     (auth/'auth.json').write_bytes(b'{"fixture":"synthetic-not-a-credential"}\n')
-    facts = dict(root=root, work=work, sessions=sessions, auth=auth, runtime=())
+    (store/'other-session').write_text('private')
+    facts = dict(root=root, work=work, store=store, sessions=sessions, auth=auth, runtime=())
     # Restore only Python runtime paths if a test environment puts them under
     # ephemeral /tmp, using the same readonly runtime mechanism as production.
     runtime = tuple((path, path) for path in dict.fromkeys((Path(sys.prefix).resolve(),
@@ -813,6 +815,7 @@ def test_actual_pi_namespace_denies_writes_and_chmod_keeps_inherited_home_and_ru
     probe = '''import json,os,pathlib,sys
 work,auth,sessions=map(pathlib.Path,sys.argv[1:4])
 assert os.environ['HOME']==sys.argv[4]
+assert not (sessions.parents[3]/'other-session').exists()
 assert os.environ['PI_CODING_AGENT_DIR']==str(auth)
 for relative in ('work/original','science-task.json','inputs/global/objective.md'):
  p=work/relative
@@ -924,7 +927,7 @@ def test_real_rpc_process_accepted_runner_exact_bytes_postexit_usage(tmp_path, m
         assert not (record/'output-repair.json').exists()
     assert (agent/'runtime-marker').read_text() == 'ok'
     for name in ('auth.json', 'settings.json', 'models.json'):
-        assert not (root/'native-homes/001'/name).exists()
+        assert not (Path(c.settings(root)['pi_session_root'])/'001'/name).exists()
     assert (record/'runner-process.json').is_file() and (record/'native-process.json').is_file()
     assert (result.returncode == 0) if valid else (result.returncode != 0)
     if valid:
@@ -967,7 +970,7 @@ def test_real_rpc_transport_fault_keeps_billable_originals_without_seal_or_repro
     assert c.read(agent/'commands.json').count('prompt') == 1
     assert {key: c.read(root/'settings.json')['resume_policy'][key] for key in NO_REPAIR} == NO_REPAIR
     original = agent/'session-original.bin'
-    session = root/'native-homes/001/sessions/pi-session.jsonl'
+    session = Path(c.settings(root)['pi_session_root'])/'001/sessions/pi-session.jsonl'
     assert session.read_bytes() == original.read_bytes()
     rows = [json.loads(row) for row in original.read_bytes().splitlines()]
     assert rows[2]['message']['content'] == [dict(type='text', text=FINAL)]
@@ -990,7 +993,7 @@ def test_changed_task_refuses_before_original_pi_process(tmp_path, monkeypatch):
     result = collect_separately(root)
     assert result.returncode != 0
     assert not (agent/'runtime-marker').exists()
-    assert not (root/'native-homes/001/sessions/pi-session.jsonl').exists()
+    assert not (Path(c.settings(root)['pi_session_root'])/'001/sessions/pi-session.jsonl').exists()
     assert not (execution.origin(root, 1)/'native-process.json').exists()
 
 
@@ -1058,6 +1061,7 @@ def installed_pi_fixture(tmp_path, monkeypatch, record_property):
     # Retain original HOME; use only newly created fixture auth/runtime data.
     for key in tuple(os.environ):
         if key not in {'PATH', 'HOME', 'LANG', 'LC_ALL', 'TZ', 'PYTHONPATH'}: monkeypatch.delenv(key)
+    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path/'state'))
     agent = tmp_path/'fixture-agent'; agent.mkdir(mode=0o700)
     monkeypatch.setenv('PI_CODING_AGENT_DIR', str(agent)); monkeypatch.setenv('PI_OFFLINE', '1')
     monkeypatch.setenv('NO_PROXY', '127.0.0.1,localhost')
@@ -1103,7 +1107,7 @@ def test_installed_pi_loopback_uses_current_accepted_collector(tmp_path, monkeyp
     assert (record/'result-identity.json').is_file() is valid
     stream = [json.loads(row) for row in (record/'native.jsonl').read_bytes().splitlines()]
     assert sum(row['type'] == 'agent_settled' and row.get('aborted') is False for row in stream) == 1
-    session = root/'native-homes/001/sessions/pi-session.jsonl'
+    session = Path(c.settings(root)['pi_session_root'])/'001/sessions/pi-session.jsonl'
     original = session.read_bytes()
     rows = [json.loads(row) for row in original.splitlines()]
     finals = [row['message'] for row in rows if row.get('type') == 'message'

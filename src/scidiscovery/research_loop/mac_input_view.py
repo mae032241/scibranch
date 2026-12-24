@@ -723,7 +723,8 @@ def additional_writes(plan, sources, targets, options, context, *, codex_home=No
     from . import instance_owner
     protected = {instance_owner._gate_directory().resolve(), sources['root'].resolve(), Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(),
                  (home / '.codex').resolve(), *targets}
-    for path in (os.environ.get('CODEX_HOME'), codex_home):
+    store = sources.get('policy', {}).get('codex_store', {})
+    for path in (os.environ.get('CODEX_HOME'), codex_home, store.get('login')):
         if path:
             protected.add(Path(path).expanduser().resolve())
     if job.get('public_root'):

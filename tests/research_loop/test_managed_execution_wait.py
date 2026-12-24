@@ -430,8 +430,8 @@ def test_default_cli_completion_wake_keeps_distinct_followup_execution_under_ori
     assert c.read(root/'jobs/002.json')['role']=='A' and not (root/'jobs/003.json').exists()
     chain=execution.records(root,step);assert len(chain)==3
     intent=c.read(chain[1]/'native-intent.json')
-    assert intent['continuation_kind']=='execution_wake' and intent['session']['home']==str(home)
-    assert all(execution.home(root,step,number)==home for number in range(3))
+    assert intent['continuation_kind']=='execution_wake' and intent['session']['home']==c.settings(root)['codex_store']['home'] != str(home)
+    assert all(str(execution.home(root,step,number))==intent['session']['home'] for number in range(3))
     assert intent['budget_slice']['previous_tokens']==12
     assert (chain[0]/'execution-wait.json').exists() and (chain[0]/'result-identity.json').exists()
     assert c.read(chain[1]/'native-outcome.json')['usage']['unknown_steps']==[]
@@ -504,7 +504,7 @@ def test_default_rpc_temporary_failure_after_result_read_never_replays_wake_or_m
     assert diagnostic['next_action']=='reconcile_original_without_replay'
     chain=execution.records(root,step);assert len(chain)==2
     intent=c.read(chain[1]/'native-intent.json')
-    assert intent['continuation_kind']=='execution_wake' and intent['session']['home']==str(home)
+    assert intent['continuation_kind']=='execution_wake' and intent['session']['home']==c.settings(root)['codex_store']['home'] != str(home)
     assert intent['budget_slice']['previous_tokens']==12
     failed=c.read(chain[1]/'native-outcome.json')
     assert failed['native_failure']['category']=='unknown' and failed['native_failure']['not_accepted'] is False
@@ -630,8 +630,8 @@ def test_initial_wake_with_missing_optional_session_uses_checkpoint_context_and_
     assert intent['continuation_kind']=='execution_wake' and intent['context_mode']=='new_context'
     assert intent['context_reason']=='worker_resume_metadata_unavailable' and 'session' not in intent
     assert intent['task_ref']==c.record_ref(root/'jobs/001.json')
-    assert intent['native_home']==str(home) and intent['native_home_mode']=='retained'
-    assert execution.home(root,1,1)==home
+    assert intent['native_home']==c.settings(root)['codex_store']['home'] != str(home) and intent['native_home_mode']=='retained'
+    assert str(execution.home(root,1,1))==intent['native_home']
     assert intent['budget_slice']['previous_tokens']==12
     assert intent['science_resume']==continuation.new_context_brief(c.read(first/'checkpoint.json'))
     assert c.read(work/'work/science-resume.json')==intent['science_resume']
