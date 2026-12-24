@@ -26,7 +26,7 @@ Treat the exact eligible fallback or pre-return candidate intact for comparison,
 
 ## delivery_high_leverage_gaps
 
-Beating a baseline alone does not establish primary or runtime targets. For a pivotal assumption, test the strongest credible rival when a feasible original-data probe could change the decision. Check material risks from early stopping or narrow coverage. Use feasible decision-changing probes before citing limitations. A short probe timeout alone cannot establish a runtime violation. Apply the same standard to W and rivals. Require discriminating evidence to overturn a supported conclusion.
+For each independent objective, identify what the evidence can rule out. Agreement under an assumption shared by the candidates cannot validate it. Distinguish internal consistency, fit and generalization. Probe the strongest credible rival or counterexample on original data when feasible and decision-relevant. Beating a baseline alone cannot establish other targets. A short timeout alone cannot establish a runtime violation. Require discriminating evidence to overturn a supported conclusion.
 
 ## delivery_review_strategy
 

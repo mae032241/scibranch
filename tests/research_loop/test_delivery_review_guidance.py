@@ -270,6 +270,9 @@ def test_prepared_readiness_then_return_and_reassessment(tmp_path,backend_name,a
     assert set(schema['properties']['next_action']['enum'])=={'deliver','finish','continue_w','resume_research'}
     assert guidance.DELIVERY_JUDGMENT not in task['role_contract']
     assert task['role_contract'].count(guidance.DELIVERY_HIGH_LEVERAGE_GAPS)==1
+    challenge='For each independent objective, identify what the evidence can rule out.'
+    assert prompt.count(challenge)==1
+    assert 'assumption shared by the candidates' in task['role_contract']
     assert guidance.DELIVERY_REASSESSMENT_CONVERGENCE not in task['role_contract']
     assert prompt.count(json.dumps(task['role_contract'],ensure_ascii=False))==1
     assert task['role_contract']==first['role_purpose_instruction']
@@ -307,6 +310,7 @@ def test_prepared_readiness_then_return_and_reassessment(tmp_path,backend_name,a
     assert set(schema['properties']['next_action']['enum'])==expected
     assert task['role_contract'].count(guidance.DELIVERY_REASSESSMENT_CONVERGENCE)==1
     assert guidance.DELIVERY_HIGH_LEVERAGE_GAPS not in task['role_contract']
+    assert challenge not in task['role_contract']
     assert prompt.count(json.dumps(task['role_contract'],ensure_ascii=False))==1
     if action=='resume_research':
         assert final['evidence_return']['corrections_used']==0

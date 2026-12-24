@@ -144,6 +144,7 @@ def test_worker_guidance_composes_role_and_review_boundaries(
 
 @pytest.mark.parametrize('backend_name', ['codex', 'protocol'])
 @pytest.mark.parametrize('phase,remaining,used,resumes', [
+    ('initial', 900., 0, 0),
     ('reassessment', 900., 0, 0),
     ('unknown', 300., 0, 0),
     ('reassessment', 900., 1, 0),

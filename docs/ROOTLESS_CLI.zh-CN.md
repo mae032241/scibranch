@@ -1344,7 +1344,9 @@ E 返回后，准确的 W/H/A 请求方结合答案和限制按原权限重新�
 新实例可在 `prepare` 同时冻结 `--node-budget-policy` 和 `--delivery-policy`。
 交付策略包含 `closeout_a` 的 token/秒上限、`inflight_tokens`、`cleanup_seconds`、
 `submit_seconds`、`confirm_seconds` 和 `adapter`；各值由操作者明确配置，没有生产默认预算。
-W `decision` 提交其交付选择，由控制层进入独立 Final A，普通 A 不授权提交。Final A 可接受准确候选、拒绝全部，
+W `decision` 提交其交付选择，由控制层进入独立 Final A，普通 A 不授权提交。
+允许返工的首次交付评审中，A 逐项判断已有证据能排除哪些解释，区分内部自洽、拟合效果与泛化能力。多个候选共用同一假设时，结果一致无法验证该假设。若原始数据允许且可能改变决定，优先检验最有力的竞争解释或反例。复审先核对原退回的问题及受影响的目标。
+Final A 可接受准确候选、拒绝全部，
 或在原剩余额度内用 `resume_research` 返回普通 W 研究，由 W 自主选择方向、方法和 H/A/E
 咨询，完成后可再次提交；补正前后均可选择该动作。原实例、原调用、权限和已耗预算不变，
 返回不授候选资格。独立的 `continue_w` 动作仍只要求一次有界补正，之后至多一次再评估。
