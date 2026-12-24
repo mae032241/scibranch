@@ -16,6 +16,7 @@ SELECTED = dict(name='alpha', path='/library/alpha/SKILL.md')
 def test_mac_profile_binds_homebrew_without_adding_experiment_access(tmp_path, monkeypatch, managed):
     from scidiscovery.research_loop import experiment_client
     monkeypatch.setattr(backends.sys, 'platform', 'darwin')
+    monkeypatch.setattr(experiment_client, 'MAC_PYTHON', tmp_path/'uv-🧪')
     monkeypatch.setenv('PATH', '/private/ambient')
     backend = backends.Codex(dict(native_launcher_argv=['codex'],
         native_options=backends._native_options({})), schema_transport='prompt')
@@ -31,6 +32,8 @@ def test_mac_profile_binds_homebrew_without_adding_experiment_access(tmp_path, m
     config = native_app_server.invocation(scoped)['config']
     path = config['shell_environment_policy']['set']['PATH'].split(os.pathsep)
     assert '/opt/homebrew/bin' in path and '/private/ambient' not in path
+    assert path[int(managed)] == str(experiment_client.MAC_PYTHON / 'bin')
+    assert path.index('/Library/Developer/CommandLineTools/usr/bin') < path.index('/usr/bin')
     assert (str(launcher.parent) in path) == managed
     assert 'scid_experiment' not in config.get('mcp_servers', {})
 

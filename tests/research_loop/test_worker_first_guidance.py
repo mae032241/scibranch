@@ -393,26 +393,29 @@ def test_output_repair_ignores_new_execution_bindings(accepted):
     assert intent['output_repair']['diagnostic'] in prompt
 
 
-@pytest.mark.parametrize('platform,extra_bins',[('linux',[]),('darwin',['/opt/homebrew/bin'])])
+@pytest.mark.parametrize('platform',['linux','darwin'])
 def test_codex_child_path_contains_only_task_alias_and_known_runtime_paths(tmp_path,monkeypatch,
-        platform,extra_bins):
+        platform):
     import os
     try:
         import tomllib
     except ModuleNotFoundError:
         import tomli as tomllib
     from pathlib import Path
-    from scidiscovery.research_loop import native
+    from scidiscovery.research_loop import experiment_client, native
     monkeypatch.setenv('PATH','/private/operator-tools:/private/other-tools')
     runtime=tmp_path/'venv/bin/python3'
     runtime.parent.mkdir(parents=True)
     runtime.symlink_to(Path(native.sys.executable).resolve())
     monkeypatch.setattr(native.sys,'platform',platform)
     monkeypatch.setattr(native.sys,'executable',str(runtime))
+    monkeypatch.setattr(experiment_client,'MAC_PYTHON',tmp_path/'uv')
     launcher=tmp_path/'work/.task-bin/exp'
     child_path=native._experiment_child_path(launcher)
+    bins = ([str(tmp_path/'uv/bin'), '/opt/homebrew/bin', '/Library/Developer/CommandLineTools/usr/bin',
+             '/usr/sbin', '/sbin'] if platform == 'darwin' else [str(runtime.parent)])
     assert child_path.split(os.pathsep)==list(dict.fromkeys([
-        str(launcher.parent),str(runtime.parent),*extra_bins,'/usr/local/bin',*os.defpath.split(os.pathsep)]))
+        str(launcher.parent),*bins,'/usr/local/bin',*os.defpath.split(os.pathsep)]))
     assert str(runtime.parent)!=str(runtime.resolve().parent)
     backend=backends.Codex(dict(native_launcher_argv=['codex'],native_options=None))
     args=backend.launch(dict(model='fixture'),tmp_path,tmp_path/'pending',tmp_path/'schema','instruction')

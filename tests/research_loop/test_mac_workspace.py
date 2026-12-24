@@ -45,6 +45,12 @@ def test_ordinary_role_workspace(scene, role, tmp_path, monkeypatch):
     config = native_app_server.tomllib.loads('\n'.join(prepare(facts)[1::2]))
     rules = config['permissions'][config['default_permissions']]['filesystem']
     assert rules[str(prefix/'bin')] == 'read'
+    if sys.platform == 'darwin':
+        assert rules[str(Path(sys.base_prefix).resolve())] == 'read'
+        assert rules['/System/Library/Perl'] == 'read'
+        if sys.prefix != sys.base_prefix:
+            assert str(Path(sys.prefix).resolve()) not in rules
+        assert str(Path(views.__file__).resolve().parents[2]) not in rules
     assert str(work/views.EXPERIMENT_BIN) not in rules
     assert {path for path, mode in rules.items() if mode == 'write'} == {
         str(work/name) for name in ('work', 'artifacts', 'experiments')}
@@ -52,6 +58,35 @@ def test_ordinary_role_workspace(scene, role, tmp_path, monkeypatch):
     assert (work/'inputs/parents/001/conclusion.json').is_file()
     assert len(mac_input_view.history_nodes(facts, plan)) == 1
     mac_input_view.retire(scene, work)
+
+
+@pytest.mark.parametrize('layout', ['installed', 'redirected', 'outside-sdk', 'missing'])
+def test_codex_developer_tools_are_bounded(worker, tmp_path, monkeypatch, layout):
+    from scidiscovery.research_loop import experiment_client, mac_codex, native_app_server
+    facts, _ = worker
+    clt = tmp_path/'CommandLineTools-🧪'
+    monkeypatch.setattr(experiment_client, 'COMMAND_LINE_TOOLS', clt)
+    monkeypatch.setattr(experiment_client, 'MAC_PYTHON', Path('/usr/local'))
+    if layout == 'redirected':
+        clt.symlink_to(facts['root'], target_is_directory=True)
+    elif layout != 'missing':
+        (clt/'SDKs/MacOSX27.sdk').mkdir(parents=True)
+        (clt/'SDKs/MacOSX.sdk').symlink_to('MacOSX27.sdk' if layout == 'installed' else facts['root'])
+    flags = mac_codex.prepare(facts, code_mounts=[], executable=Path(sys.executable).resolve(),
+                              options=dict(workspace='workspace-write', network=False, web='disabled'))
+    try:
+        config = native_app_server.tomllib.loads('\n'.join(flags[1::2]))
+        rules = config['permissions'][config['default_permissions']]['filesystem']
+        assert rules.get(str(clt)) == ('read' if layout in ('installed', 'outside-sdk') else None)
+        assert str(facts['root']) not in rules
+        assert not {'/', '/Library', '/Library/Developer', '/usr', '/usr/local', '/System', str(Path.home())} & rules.keys()
+        shell = config['shell_environment_policy']['set']
+        assert shell['TMPDIR'] == str(facts['work']/'work')
+        assert shell.get('DEVELOPER_DIR') == (str(clt) if layout in ('installed', 'outside-sdk') else None)
+        sdk = shell.get('SDKROOT')
+        assert sdk == (str(clt/'SDKs/MacOSX.sdk') if layout == 'installed' else None)
+    finally:
+        mac_input_view.retire(facts['root'], facts['work'])
 
 
 def test_initial_hypothesis_has_no_experiment_client(scene):
@@ -868,10 +903,11 @@ def _installed_codex_env(home):
 @pytest.mark.parametrize('role', ['W', 'H', 'A', 'E'])
 def test_installed_codex_worker_sandbox(scene, tmp_path, role):
     """No credentials, model, or turn. Use actual hook inventory and compiled task grants."""
+    import hashlib
     import shutil
     import subprocess
     from pathlib import Path
-    from scidiscovery.research_loop import backends, native_app_server
+    from scidiscovery.research_loop import backends, budget_notice, native_app_server
     from scidiscovery.research_loop.storage_policy import Deadline
 
     executable = shutil.which('codex')
@@ -903,6 +939,18 @@ def test_installed_codex_worker_sandbox(scene, tmp_path, role):
     assert declaration['config']['default_permissions'] == native_app_server.NATIVE_PROFILE
     assert declaration['trusted_hook_bypass']
     assert Path(declaration['command'][0]) == launch['binary']
+    effective = budget_notice._metadata_request(declaration['command'], work, env, method='config/read',
+                                               params=dict(cwd=str(work)), timeout=10)['config']
+    tool_env = effective['shell_environment_policy']['set']
+    assert tool_env == declaration['config']['shell_environment_policy']['set']
+    # An authorized read-only repository with different live and committed bytes.
+    history = work/'tool-history'
+    history.mkdir()
+    (history/'sample').write_text('committed')
+    for args_git in (['init', '-q'], ['add', 'sample'],
+                     ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture']):
+        subprocess.run(['git', *args_git], cwd=history, env={**env, **tool_env}, check=True, timeout=10)
+    (history/'sample').write_text('draft')
     published = work/'work/execution-results/published'
     published.write_text('published')
     node = mac_input_view.history_nodes(facts, plan)[0]
@@ -936,6 +984,15 @@ check history cmp inputs/parents/001/conclusion.json "$1/scientific-original.jso
 check index test -s inputs/history/breadth-table.json
 check publication grep -qx published work/execution-results/published
 check budget grep -qx budget work/budget-status.json
+check interpreter python -c 'import pathlib, sys; assert pathlib.Path(sys.executable).resolve() == pathlib.Path(sys.argv[1])' "$5"
+check edit python3 -c 'import pathlib, sys; assert pathlib.Path(sys.executable).resolve() == pathlib.Path(sys.argv[1]); pathlib.Path("work/edited").write_text("revised")' "$5"
+check digest shasum -a 256 work/edited > work/digest
+check git git -C tool-history show HEAD:sample > work/committed
+check git-protected deny sh -c 'echo changed > tool-history/sample'
+printf '#include <cstdio>\nint main(){ std::puts("compiled"); }\n' > work/sample.cpp
+check compile clang++ work/sample.cpp -o work/sample
+check execute work/sample > work/compiled
+check g++ g++ -fsyntax-only work/sample.cpp
 if [ "$4" = W ]; then
     check code-write sh -c 'echo written > code/result'
 else
@@ -957,10 +1014,16 @@ check input-protected deny sh -c 'echo changed > inputs/global/objective.md'
 exit "$failed"
 '''
     result = subprocess.run([launch['binary'], *launch['flags'], 'sandbox', '-P',
-        native_app_server.NATIVE_PROFILE, '-C', work, '--', '/bin/sh', '-c', script, 'probe',
-        node.destination, private, original, role], cwd=work, env=env, capture_output=True, text=True, timeout=20)
+        native_app_server.NATIVE_PROFILE, '-C', work, '--', '/usr/bin/env',
+        *(f'{key}={value}' for key, value in tool_env.items()), '/bin/sh', '-c', script, 'probe',
+        node.destination, private, original, role, Path(sys.executable).resolve()],
+        cwd=work, env=env, capture_output=True, text=True, timeout=30)
     control.unlink()
     assert result.returncode == 0, result.stderr[-3500:]
+    assert (work/'work/edited').read_bytes() == b'revised'
+    assert (work/'work/digest').read_text().split()[0] == hashlib.sha256(b'revised').hexdigest()
+    assert (work/'work/committed').read_text() == 'committed'
+    assert (work/'work/compiled').read_text().strip() == 'compiled'
     assert hint.read_text() == 'budget' and published.read_text() == 'published'
     assert lock.read_bytes() == b''
     assert not (work/'work/science-resume.json').exists()
@@ -978,6 +1041,7 @@ exit "$failed"
     restart, _ = backend.prepare_launch(resumed, work, 0, env, launch, Deadline(30))
     resume = native_app_server.invocation(restart[restart.index('--')+1:])
     assert resume['resumed'] == thread
+    assert resume['config']['shell_environment_policy']['set'] == tool_env
     assert _check_installed_profile(resume, work, env) == thread
     assert resume['config']['mcp_servers']['foreign'] == {'enabled': False}
     assert not marker.exists() and (home/'config.toml').read_text() == settings
@@ -1160,6 +1224,7 @@ set -eu
 for tool in pdftotext pdftoppm pdfinfo; do
     test "$(command -v "$tool")" = "/opt/homebrew/bin/$tool"
 done
+python3 -c 'from pathlib import Path; Path("work/edited").write_text("revised")'
 pdfinfo work/sample.pdf
 pdftotext -layout work/sample.pdf work/sample.txt
 pdftoppm -png -singlefile work/sample.pdf work/page
@@ -1168,6 +1233,7 @@ pdftoppm -png -singlefile work/sample.pdf work/page
                                  '--', '/usr/bin/env', 'PATH='+path, '/bin/sh', '-c', script], cwd=work, env=env,
                                 capture_output=True, text=True, timeout=20)
         assert result.returncode == 0, result.stderr[-1500:]
+        assert (work/'work/edited').read_text() == 'revised'
         assert (work/'work/sample.txt').read_text().strip() == 'Sample'
         assert (work/'work/page.png').read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
     finally:

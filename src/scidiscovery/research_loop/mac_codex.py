@@ -7,10 +7,9 @@ import shutil
 import stat
 import struct
 import subprocess
-import sys
 
 from . import experiment_client, mac_input_view, shared_input_views as views
-from .backends import MetadataPreflightError, _preflight_reason
+from .backends import MetadataPreflightError, _preflight_reason, _toml
 from .experiments import UnsupportedExecution
 from .mac_paths import collision_key
 from .native_app_server import NATIVE_PROFILE as PROFILE
@@ -18,7 +17,6 @@ from .native_app_server import NATIVE_PROFILE as PROFILE
 
 def permission_flags(work, targets, plan, *, executable, network, skills=()):
     """Serialize exact grants only. No user configuration or shell interpolation."""
-    from .backends import _toml
     work = views._exact(work)
     binary = views._exact(executable)
     if type(network) is not bool or not stat.S_ISREG(binary.stat().st_mode):
@@ -71,15 +69,20 @@ def prepare(sources, *, code_mounts, options, executable, context=None, skills=(
         raise UnsupportedExecution('Codex skills differ from the assigned task')
     if options['workspace'] == 'read-only' and options['network']:
         raise UnsupportedExecution('Unsupported read-only Codex network policy')
-    # Homebrew links commands through bin and libraries through opt into
-    # Cellar. Never grant the prefix, its mutable state or host sockets.
-    runtime = set()
-    for name in ('bin', 'opt', 'Cellar'):
-        path = experiment_client.HOMEBREW_PREFIX / name
-        if path.is_dir() and path.resolve() == path:
-            runtime.add(path)
+    # :minimal alone omits dependencies of Apple tools such as shasum.
+    # Use the actual developer tools directly, avoiding xcode-select stubs.
+    clt = experiment_client.COMMAND_LINE_TOOLS
+    brew = experiment_client.HOMEBREW_PREFIX
+    directories = (clt, brew / 'bin', brew / 'opt', brew / 'Cellar',
+                   Path('/bin'), Path('/sbin'), Path('/usr/bin'), Path('/usr/sbin'),
+                   Path('/usr/lib'), Path('/usr/libexec'), Path('/usr/share'), Path('/System/Library/Perl'))
+    runtime = {path for path in directories if path.is_dir() and path.resolve() == path}
+    # A system-wide prefix is not a dedicated interpreter installation.
+    python = experiment_client.MAC_PYTHON
+    if python not in (Path('/usr'), Path('/usr/local'), Path('/opt'), brew):
+        runtime.add(python)
     if sources['native'].get('experiment_launcher') is not None:
-        runtime.update((Path(sys.base_prefix).resolve(), *views.experiment_import_roots()))
+        runtime.update(views.experiment_import_roots())
     root = collision_key(sources['root'])
     for path in runtime:
         key = collision_key(path)
@@ -94,8 +97,18 @@ def prepare(sources, *, code_mounts, options, executable, context=None, skills=(
     with mac_input_view.task_view(sources, code_mounts=code_mounts, options=options,
                                   runtime_targets=(*extra, executable), codex_home=home,
                                   context=context) as (plan, targets):
-        return permission_flags(sources['work'], (*targets, *extra), plan, executable=executable,
-                                network=options['network'], skills=skills)
+        flags = permission_flags(sources['work'], (*targets, *extra), plan, executable=executable,
+                                 network=options['network'], skills=skills)
+        scratch = sources['work'] / 'work'
+        if scratch in plan.write_slots:
+            flags.extend(['-c', 'shell_environment_policy.set.TMPDIR='+_toml(str(scratch))])
+        # g++ still uses xcrun. Direct clang needs the SDK normally selected by the shim.
+        if clt in runtime:
+            flags.extend(['-c', 'shell_environment_policy.set.DEVELOPER_DIR='+_toml(str(clt))])
+            sdk = clt / 'SDKs/MacOSX.sdk'
+            if sdk.is_dir() and sdk.resolve().is_relative_to(clt):
+                flags.extend(['-c', 'shell_environment_policy.set.SDKROOT='+_toml(str(sdk))])
+        return flags
 
 
 def profile_command(args, flags, executable):
@@ -107,9 +120,9 @@ def profile_command(args, flags, executable):
     if 'scid_experiment' in original['config'].get('mcp_servers', {}):
         raise UnsupportedExecution('Managed experiment tools require a separate execution boundary')
     result = [str(executable), 'exec', *flags, '-c', 'notify=[]']
-    # Roles without an experiment launcher can still read local documents.
+    # Roles without an experiment launcher use the same host tools.
     if 'shell_environment_policy' not in original['config']:
-        result.extend(['-c', 'shell_environment_policy.set.PATH='+json.dumps(experiment_client.child_path(None))])
+        result.extend(['-c', 'shell_environment_policy.set.PATH='+_toml(experiment_client.child_path(None))])
     index = 2
     while index < len(args):
         flag = args[index]
