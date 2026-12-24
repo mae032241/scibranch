@@ -523,6 +523,9 @@ def test_worker_decision_without_deliverable_guidance(tmp_path,owner,review):
     assert roles['W']==job['native_role_instruction']==guidance.role_instruction(dict(role='W',**policy))
     assert 'decision' in schema['properties']['stage_intent']['enum']
     assert 'submit the verified candidate promptly' in instruction
+    assert instruction.count('With a candidate, keep it as a fallback')==1
+    assert 'assumptions shared by all candidates' in instruction
+    assert 'For consequential advice, act on it or explain' in instruction
     assert 'Never register incomplete work.' in instruction
     condition='In ordinary research without a deliverable, pursue the strongest feasible next step'
     assert instruction.count(condition)==1 and condition not in prompt
@@ -547,6 +550,8 @@ def test_worker_exploration_after_advice_keeps_original_options(role,action,owne
         scientific_result='The central assumption is untested.',next_action=action)
     task=dict(c.response_instructions(job),parents=[advice])
     reminder=prompts.load('role_w','exploration_step')
+    assert 'With a candidate, keep it as a fallback' in reminder
+    assert 'Run the feasible check most likely to change that choice' in reminder
     for backend,transport,same in [('codex','developer',True),('codex','developer',False),('pi','prompt',True)]:
         intent=dict(context_mode='same_context' if same else 'new_context',
             worker_continuation=dict(mode='resume_requested' if same else 'new_context',advice_step=4))
