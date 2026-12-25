@@ -78,16 +78,29 @@ def prepare(sources, *, code_mounts, options, executable, context=None, skills=(
                    Path('/usr/lib'), Path('/usr/libexec'), Path('/usr/share'), Path('/System/Library/Perl'))
     runtime = {path for path in directories if path.is_dir() and path.resolve() == path}
     # A system-wide prefix is not a dedicated interpreter installation.
-    python = experiment_client.MAC_PYTHON
-    if python not in (Path('/usr'), Path('/usr/local'), Path('/opt'), brew):
-        runtime.add(python)
+    venv = experiment_client.venv_root()
+    base = experiment_client.MAC_PYTHON
+    for python in (base, venv):
+        if python not in (None, Path('/usr'), Path('/usr/local'), Path('/opt'), brew):
+            runtime.add(python)
+    # An individual grant for uv's minor-version symlink can collapse to
+    # its target. Use the Local runtime's read-only uv store for this layout.
+    if venv is not None and base.parent.name == 'python' and base.name.startswith('cpython-'):
+        from . import mac_command
+        _, links = mac_command._launcher_files(venv / 'bin/python')
+        if any(p.parent == base.parent and p.is_symlink() and p.resolve() == base for p in links):
+            runtime.update(mac_command.python_environment([base]))
     if sources['native'].get('experiment_launcher') is not None:
         runtime.update(views.experiment_import_roots())
     root = collision_key(sources['root'])
+    store = (sources.get('policy') or {}).get('codex_store') or {}
+    profiles = {collision_key(p) for p in (home, store.get('home'), store.get('login')) if p}
     for path in runtime:
         key = collision_key(path)
         if path in (Path('/'), Path.home()) or root.is_relative_to(key) or key.is_relative_to(root):
             raise UnsupportedExecution('The Codex runtime overlaps the private instance')
+        if any(profile.is_relative_to(key) or key.is_relative_to(profile) for profile in profiles):
+            raise UnsupportedExecution('The Codex runtime overlaps a private profile')
     for path in npm_runtime:
         if (path in (Path('/'), Path.home()) or sources['root'].is_relative_to(path)
                 or path.is_relative_to(sources['root'])):

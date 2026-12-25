@@ -67,6 +67,39 @@ def bind_engine(tmp_path):
     return backend
 
 
+@pytest.mark.parametrize('host', ['linux', 'darwin'])
+@pytest.mark.parametrize('managed', [False, True])
+def test_pi_shell_prefers_framework_python_after_task_alias(tmp_path, monkeypatch, host, managed):
+    from scidiscovery.research_loop import experiment_client
+    monkeypatch.chdir(tmp_path)
+    agent, root, ambient = tmp_path/'agent', tmp_path/'venv', tmp_path/'ambient'
+    alias = Path.cwd()/shared_input_views.EXPERIMENT_BIN
+    for directory, names in ((ambient, ['node', 'python', 'python3']), (agent/'bin', ['python']),
+                             (root/'bin', ['python', 'python3', 'exp']), (alias, ['exp'])):
+        directory.mkdir(parents=True)
+        for name in names:
+            (directory/name).touch(mode=0o755)
+    inherited = [alias, ambient] if managed else [ambient]
+    path = os.pathsep.join(map(str, inherited))
+    monkeypatch.setenv('PATH', path)
+    monkeypatch.setenv('PI_CODING_AGENT_DIR', str(agent))
+    monkeypatch.setattr(sys, 'platform', host)
+    monkeypatch.setattr(experiment_client, 'venv_root', lambda: root)
+    monkeypatch.setattr(subprocess, 'Popen', lambda argv, **kw: (argv, kw['env']['PATH']))
+    argv, tools = pi_transport._launch(['/installed/pi'])
+    assert argv == ['/installed/pi']
+    assert os.environ['PATH'] == path
+    assert str(agent/'bin') in tools.split(os.pathsep)
+    for name in ('python', 'python3'):
+        assert shutil.which(name, path=tools) == str(root/'bin'/name)
+    assert shutil.which('node', path=tools) == str(ambient/'node')
+    if managed:
+        assert shutil.which('exp', path=tools) == str(alias/'exp')
+    monkeypatch.setattr(experiment_client, 'venv_root', lambda: None)
+    assert pi_transport._launch(['/installed/pi'])[1] == (
+        path + os.pathsep + str(agent/'bin') if host == 'darwin' else path)
+
+
 @pytest.mark.parametrize('code,action',[('usage_limit_exceeded','stop'),
     ('organization_spend_limit_exceeded','stop'),('rate_limit_exceeded','retry'),
     ('unrecognized_provider_failure','retry')])
@@ -815,6 +848,8 @@ def test_actual_pi_namespace_denies_writes_and_chmod_keeps_inherited_home_and_ru
     probe = '''import json,os,pathlib,sys
 work,auth,sessions=map(pathlib.Path,sys.argv[1:4])
 assert os.environ['HOME']==sys.argv[4]
+assert pathlib.Path(sys.prefix).resolve()==pathlib.Path(sys.argv[5])
+assert os.statvfs(sys.prefix).f_flag & os.ST_RDONLY
 assert not (sessions.parents[3]/'other-session').exists()
 assert os.environ['PI_CODING_AGENT_DIR']==str(auth)
 for relative in ('work/original','science-task.json','inputs/global/objective.md'):
@@ -841,9 +876,11 @@ print('namespace-probe-ok')
 '''
     env = {key: os.environ[key] for key in ('PATH', 'HOME', 'LANG', 'LC_ALL') if key in os.environ}
     env['PI_CODING_AGENT_DIR'] = str(auth)
+    env['PATH'] = pi_transport.shell_path(auth)
+    python = 'python3' if sys.prefix != sys.base_prefix else str(Path(sys.executable).resolve())
     result = subprocess.run([program, *pi_namespace.arguments_from_facts(facts),
-        '--remount-ro', str(root), '--chdir', str(work), '--', str(Path(sys.executable).resolve()),
-        '-c', probe, str(work), str(auth), str(sessions), os.environ['HOME']], env=env,
+        '--remount-ro', str(root), '--chdir', str(work), '--', python,
+        '-c', probe, str(work), str(auth), str(sessions), os.environ['HOME'], str(Path(sys.prefix).resolve())], env=env,
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8)
     assert result.returncode == 0, result.stderr.decode(errors='replace')
     assert result.stdout == b'namespace-probe-ok\n'

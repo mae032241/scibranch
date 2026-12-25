@@ -33,7 +33,7 @@ when Python lacks `F_OFD_GETLK`. Run from a terminal that can read the system bo
   `PATH` does not select the executable. A registered launcher that owns Linux
   read-only mounts requires a Linux host.
 - Codex needs a compatible native sandbox and an exact skill inventory. A local Python experiment needs an absolute interpreter path and `/usr/bin/sandbox-exec`. Its outbound network access requires both `workspace-write` and an explicit `network = true` in the frozen role permissions.
-- Standard Codex roles share host tools. The task command directory comes first when `exp` is bound, followed by the base Python `bin`, `/opt/homebrew/bin`, standalone Apple Command Line Tools, `/usr/sbin`, `/sbin`, `/usr/local/bin` and the system default path. Use uv-managed CPython 3.12 for both `python` and `python3`. Tasks do not inherit the operator's full `PATH` or gain access to the entire virtual environment.
+- Standard Codex roles share host tools. The task command directory comes first when `exp` is bound, followed by the framework virtual environment's `bin` when present, the base Python `bin`, `/opt/homebrew/bin`, standalone Apple Command Line Tools, `/usr/sbin`, `/sbin`, `/usr/local/bin` and the system default path. Tasks do not inherit the operator's full `PATH`. Codex gets read-only access to the selected Python environment and its base runtime. If the virtual environment uses a uv version alias in its managed `python/` directory, Codex can also read that directory, including sibling Python versions. Keep credentials and private files outside these directories.
 - The sandbox grants read access to system tools and runtimes, the dedicated Python installation, Homebrew's `bin`, `opt` and `Cellar` under `/opt/homebrew`, and `/Library/Developer/CommandLineTools`. Install the standalone tools and SDK for Apple Git and Clang. SciBranch sets `DEVELOPER_DIR` and `SDKROOT` when available and uses the task's `work/` for temporary files when writable. For optional PDF tools, install Poppler with `brew install poppler`. Linux experiment containers have their own tools and require binaries built for the target platform.
 - When a new local Python call grants named shared memory, the parent can create one object with `SharedMemory(name=os.environ["SCIBRANCH_SHM_NAME"], create=True, size=n)`. A spawned child opens that name without `create=True`. Close every handle and unlink the object once in the parent. If the variable is absent, the call has no grant. Automatic names, other names and named semaphores are outside this grant.
 - Use Pi only for trusted work. The `mac_pi_host` launcher runs with the user's filesystem and network access. Read-only access is a task convention. Neither Pi mode provides complete native authorship proof. Configure credentials in Pi's own home. Research tasks do not inherit API key variables.
@@ -51,7 +51,7 @@ not contact a model, create a research instance or start services.
 Install as the current user, without `sudo` or root. Python 3.12 is recommended;
 the package supports Python 3.10+. Provide a Python with pip, the runtime dependencies
 in [pyproject.toml](../pyproject.toml) (`cryptography>=42,<47`, `jsonschema>=4,<5`,
-`pydantic>=2,<3`, `packaging>=23,<27`, and `tomli>=2` on Python 3.10), and the
+`pydantic>=2,<3`, `packaging>=23,<27`, `psutil>=6,<8` on macOS and `tomli>=2` on Python 3.10), and the
 installer/build tools `setuptools>=68` and `wheel` beforehand.
 
 For example, prepare one reusable user environment once. This preparation may
@@ -75,7 +75,43 @@ cd scibranch
 `maintenance/v0.1` retains the older product line. See the
 [release policy](RELEASE.md#branches-and-tags) before selecting a historical version.
 
-The commands below install the core on Linux or macOS.
+### Optional scientific Python packages
+
+On Linux and macOS, standard host research shells look up `python` and `python3`
+in the virtual environment running SciBranch before the base Python installation.
+The optional `science` extra supplies NumPy, SciPy, Numba, pandas, SymPy, Matplotlib
+and Pillow. Prepare it once before starting jobs. SciBranch never installs these
+packages automatically. Host packages do not change Docker or Harbor images.
+
+For a source checkout with an existing uv environment, run the following command
+from the repository root. It can download packages.
+
+```sh
+uv pip install --python .venv/bin/python -e '.[science]'
+```
+
+If the environment includes pip, you can also use `.venv/bin/python -m pip install -e '.[science]'`.
+
+For a thin installation, provision just the extra dependencies in the same
+`SCID_PYTHON` environment prepared above. Replace `/path/to/wheels` with a local
+directory containing all required wheels for the host and Python version.
+
+```sh
+SCID_PYTHON="$HOME/.local/share/scidiscovery-python/bin/python"
+"$SCID_PYTHON" - /path/to/wheels <<'PY'
+import subprocess, sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+with open("pyproject.toml", "rb") as f:
+    science = tomllib.load(f)["project"]["optional-dependencies"]["science"]
+subprocess.run([sys.executable, "-m", "pip", "install", "--no-index",
+                "--only-binary=:all:", "--find-links", sys.argv[1], *science], check=True)
+PY
+```
+
+### Install the core on Linux or macOS
 
 ```sh
 SCID_PYTHON="$HOME/.local/share/scidiscovery-python/bin/python" \

@@ -49,7 +49,7 @@ def test_ordinary_role_workspace(scene, role, tmp_path, monkeypatch):
         assert rules[str(Path(sys.base_prefix).resolve())] == 'read'
         assert rules['/System/Library/Perl'] == 'read'
         if sys.prefix != sys.base_prefix:
-            assert str(Path(sys.prefix).resolve()) not in rules
+            assert rules[str(Path(sys.prefix).resolve())] == 'read'
         assert str(Path(views.__file__).resolve().parents[2]) not in rules
     assert str(work/views.EXPERIMENT_BIN) not in rules
     assert {path for path, mode in rules.items() if mode == 'write'} == {
@@ -58,6 +58,43 @@ def test_ordinary_role_workspace(scene, role, tmp_path, monkeypatch):
     assert (work/'inputs/parents/001/conclusion.json').is_file()
     assert len(mac_input_view.history_nodes(facts, plan)) == 1
     mac_input_view.retire(scene, work)
+
+
+@pytest.mark.parametrize('layout', ['uv-alias', 'pinned', 'other-store', 'login-in-store', 'home-in-venv'])
+def test_codex_venv_scopes_uv_links(worker, tmp_path, monkeypatch, layout):
+    from scidiscovery.research_loop import experiment_client, mac_codex, native_app_server
+    facts, _ = worker
+    store = tmp_path / ('other' if layout == 'other-store' else 'python')
+    venv, base = tmp_path/'framework/.venv', store/'cpython-3.12.16'
+    alias = base.with_name('cpython-3.12')
+    (base/'bin').mkdir(parents=True)
+    (base/'bin/python3.12').touch()
+    alias.symlink_to(base)
+    (venv/'bin').mkdir(parents=True)
+    selected = base if layout == 'pinned' else alias
+    (venv/'bin/python').symlink_to(selected/'bin/python3.12')
+    monkeypatch.setattr(sys, 'prefix', str(venv))
+    monkeypatch.setattr(experiment_client, 'MAC_PYTHON', base)
+    kwargs = dict(code_mounts=[], executable=Path(sys.executable).resolve(),
+                  options=dict(workspace='workspace-write', network=False, web='disabled'))
+    if layout in ('login-in-store', 'home-in-venv'):
+        from scidiscovery.research_loop.experiments import UnsupportedExecution
+        if layout == 'login-in-store':
+            facts = dict(facts, policy=dict(codex_store=dict(login=str(store/'login'))))
+        else:
+            kwargs['home'] = venv/'research-home'
+        with pytest.raises(UnsupportedExecution, match='private profile'):
+            mac_codex.prepare(facts, **kwargs)
+        return
+    flags = mac_codex.prepare(facts, **kwargs)
+    try:
+        config = native_app_server.tomllib.loads('\n'.join(flags[1::2]))
+        rules = config['permissions'][config['default_permissions']]['filesystem']
+        assert rules[str(venv)] == rules[str(base)] == 'read'
+        assert rules.get(str(store)) == ('read' if layout == 'uv-alias' else None)
+        assert str(venv.parent) not in rules and str(store.parent) not in rules
+    finally:
+        mac_input_view.retire(facts['root'], facts['work'])
 
 
 @pytest.mark.parametrize('layout', ['installed', 'redirected', 'outside-sdk', 'missing'])
@@ -904,6 +941,7 @@ def _installed_codex_env(home):
 def test_installed_codex_worker_sandbox(scene, tmp_path, role):
     """No credentials, model, or turn. Use actual hook inventory and compiled task grants."""
     import hashlib
+    import importlib.util
     import shutil
     import subprocess
     from pathlib import Path
@@ -991,8 +1029,25 @@ check history cmp inputs/parents/001/conclusion.json "$1/scientific-original.jso
 check index test -s inputs/history/breadth-table.json
 check publication grep -qx published work/execution-results/published
 check budget grep -qx budget work/budget-status.json
-check interpreter python -c 'import pathlib, sys; assert pathlib.Path(sys.executable).resolve() == pathlib.Path(sys.argv[1])' "$5"
-check edit python3 -c 'import pathlib, sys; assert pathlib.Path(sys.executable).resolve() == pathlib.Path(sys.argv[1]); pathlib.Path("work/edited").write_text("revised")' "$5"
+for python in python python3; do
+    echo "$python lookup: $(command -v "$python")" >&2
+    check "$python" "$python" -B -c 'import pathlib, sys; assert pathlib.Path(sys.executable).resolve() == pathlib.Path(sys.argv[1]), sys.executable; assert pathlib.Path(sys.prefix).resolve() == pathlib.Path(sys.argv[2]), (sys.executable, sys.prefix)' "$5" "$6"
+done
+if [ -f "$6/pyvenv.cfg" ]; then
+    check venv-readable cat "$6/pyvenv.cfg" >/dev/null
+    check venv-executable "$6/bin/python" -B -c 'import pathlib, sys; assert pathlib.Path(sys.prefix).resolve() == pathlib.Path(sys.argv[1]), sys.prefix' "$6"
+    check venv-protected deny python -B -c 'import os, sys; os.close(os.open(sys.argv[1], os.O_WRONLY))' "$6/pyvenv.cfg"
+fi
+if [ "$7" = science ]; then
+    check science python3 -B -c '
+import pathlib, sys
+import numpy, scipy, numba, pandas, sympy, matplotlib, PIL
+for module in (numpy, scipy, numba, pandas, sympy, matplotlib, PIL):
+    assert pathlib.Path(module.__file__).is_relative_to(sys.prefix), module.__file__
+assert numpy.dot([2, 3], [1, 2]) == 8
+'
+fi
+check edit python3 -c 'import pathlib; pathlib.Path("work/edited").write_text("revised")'
 check digest shasum -a 256 work/edited > work/digest
 check git git -C tool-history show HEAD:sample > work/committed
 check git-protected deny sh -c 'echo changed > tool-history/sample'
@@ -1020,11 +1075,15 @@ check publication-protected deny sh -c 'echo changed > work/execution-results/pu
 check input-protected deny sh -c 'echo changed > inputs/global/objective.md'
 exit "$failed"
 '''
+    science = ('numpy', 'scipy', 'numba', 'pandas', 'sympy', 'matplotlib', 'PIL')
+    with_science = (role == 'W' and sys.prefix != sys.base_prefix
+                    and all(importlib.util.find_spec(name) for name in science))
     result = subprocess.run([launch['binary'], *launch['flags'], 'sandbox', '-P',
         native_app_server.NATIVE_PROFILE, '-C', work, '--', '/usr/bin/env',
         *(f'{key}={value}' for key, value in tool_env.items()), '/bin/sh', '-c', script, 'probe',
-        node.destination, private, original, role, Path(sys.executable).resolve()],
-        cwd=work, env=env, capture_output=True, text=True, timeout=30)
+        node.destination, private, original, role, Path(sys.executable).resolve(), Path(sys.prefix).resolve(),
+        'science' if with_science else 'core'],
+        cwd=work, env=env, capture_output=True, text=True, timeout=60 if with_science else 30)
     control.unlink()
     assert result.returncode == 0, result.stderr[-3500:]
     assert (work/'work/edited').read_bytes() == b'revised'
@@ -1183,7 +1242,7 @@ def test_codex_exp_reads_import_root_without_repo_or_instance(codex_exp_inputs, 
             assert '-I' in command and '-S' in command
             assert all(rules[str(root)] == 'read' for root in views.experiment_import_roots())
             if sys.prefix != sys.base_prefix:
-                assert str(Path(sys.prefix).resolve()) not in rules
+                assert rules[str(Path(sys.prefix).resolve())] == 'read'
     finally:
         mac_input_view.retire(facts['root'], work)
 
@@ -2244,7 +2303,7 @@ def test_additional_write_rejects_project_name_alias(worker, tmp_path):
         mac_input_view.additional_writes(plan, facts, (), options, None)
 
 
-@pytest.mark.parametrize('location', ['git', 'editable', 'public', 'home', 'default-codex', 'active-codex', 'frozen-login', 'gate'])
+@pytest.mark.parametrize('location', ['git', 'editable', 'public', 'home', 'default-codex', 'active-codex', 'frozen-login', 'gate', 'venv'])
 def test_additional_write_protects_canonical_controls(worker, tmp_path, monkeypatch, location):
     from scidiscovery.research_loop import experiments
     facts, plan = worker
@@ -2263,10 +2322,12 @@ def test_additional_write_protects_canonical_controls(worker, tmp_path, monkeypa
     gate = tmp_path / 'gates'
     gate.mkdir()
     monkeypatch.setattr(instance_owner, '_gate_directory', lambda: gate)
+    if location == 'venv':
+        monkeypatch.setattr(sys, 'prefix', str(actual))
     if location == 'frozen-login':
         facts['policy'] = dict(facts.get('policy', {}), codex_store=dict(login=str(actual)))
     root = {'frozen-login': actual, 'gate': gate, 'git': base / '.git', 'editable': base / 'src', 'public': public,
-            'home': home, 'default-codex': home / '.codex', 'active-codex': actual}[location]
+            'home': home, 'default-codex': home / '.codex', 'active-codex': actual, 'venv': actual}[location]
     options = dict(workspace='workspace-write', sandbox_workspace_write=dict(writable_roots=[str(root)]))
     with pytest.raises(experiments.UnsupportedExecution, match='protected'):
         kwargs = dict(codex_home=actual) if location == 'active-codex' else {}

@@ -1580,6 +1580,11 @@ def load_wrap_facts(root, job, work, *, context=None, selected_code=None,
     root, work = Path(root), Path(work)
     program = ensure_capability(context=context)
     holder, ancestors = _private_git_arguments(root)
+    # The outer namespace starts with a writable host bind. Keep the framework
+    # venv read-only even under a native writable root such as /tmp.
+    from .experiment_client import venv_root
+    venv = venv_root()
+    runtime = [] if venv is None else ['--ro-bind', str(venv), str(venv)]
     sources = (load_source_facts(root, job, work, policy=policy, context=context)
         if source_facts is None else source_facts)
     project = job.get('project')
@@ -1606,7 +1611,7 @@ def load_wrap_facts(root, job, work, *, context=None, selected_code=None,
     workspace = workspace_arguments(root, work)
     mounts = load_mount_facts(root, job, work, private=True, context=context,
         selected_code=selected_code, source_facts=sources)
-    return dict(program=program, holder=holder, ancestors=ancestors, workspace=workspace,
+    return dict(program=program, holder=holder, ancestors=ancestors, runtime=runtime, workspace=workspace,
         project_mounts=project_mounts, worker_policy=worker_policy, mounts=mounts)
 
 
@@ -1623,7 +1628,7 @@ def wrap_from_facts(facts, argv, *, include_inputs=True):
     program, holder = facts['program'], facts['holder']
     controls = [program, '--unshare-user', '--unshare-pid', '--die-with-parent', '--bind', '/', '/', '--proc', '/proc',
         '--dev', '/dev',
-        *facts['ancestors'], *facts['workspace'], *facts['project_mounts'],
+        *facts['ancestors'], *facts.get('runtime', ()), *facts['workspace'], *facts['project_mounts'],
         *mount_arguments_from_facts(facts['mounts'], include_inputs=include_inputs),
         '--ro-bind', str(holder), str(holder)]
     return _BwrapCommand([*controls, '--', *argv], command_index=len(controls))

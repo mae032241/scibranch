@@ -26,6 +26,15 @@ Issues = "https://github.com/mae032241/scibranch/issues"
 Changelog = "https://github.com/mae032241/scibranch/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
+science = [
+  "numpy>=1.26",
+  "scipy>=1.11",
+  "numba>=0.59",
+  "pandas>=2.1",
+  "sympy>=1.12",
+  "matplotlib>=3.8",
+  "Pillow>=10",
+]
 test = [
   "PyYAML>=6,<7",
   "pytest>=8,<10",

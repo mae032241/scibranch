@@ -9,9 +9,10 @@ from . import pi_namespace as namespace
 
 def environment():
     """Keep controller variables and the private turn inbox out of the Pi environment."""
-    env = {key: os.environ[key] for key in ('PATH', 'HOME', 'LANG', 'TMPDIR') if key in os.environ}
+    from .pi_transport import shell_path
+    env = {key: os.environ[key] for key in ('HOME', 'LANG', 'TMPDIR') if key in os.environ}
     agent = namespace.agent_directory()
-    env['PATH'] = os.pathsep.join((env.get('PATH', os.defpath), str(agent/'bin')))
+    env['PATH'] = shell_path(agent)
     env.update(PI_CODING_AGENT_DIR=str(agent), PI_OFFLINE='1', PI_SKIP_VERSION_CHECK='1')
     return env
 

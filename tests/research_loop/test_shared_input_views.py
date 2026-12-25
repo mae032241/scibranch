@@ -102,6 +102,7 @@ def test_task_launcher_joins_existing_readonly_view_and_protects_its_directory(l
 
 @pytest.mark.process_e2e
 def test_real_task_launcher_stays_readonly_and_runs_from_tool_path(layout):
+    from scidiscovery.research_loop import experiment_client
     require_mounts()
     root,work,*_=layout
     launcher=views.prepare_experiment_launcher(work,[sys.executable,'-m',
@@ -113,6 +114,9 @@ def test_real_task_launcher_stays_readonly_and_runs_from_tool_path(layout):
     facts=views.load_wrap_facts(root,job,work,source_facts=sources)
     code='''import json,os,pathlib,subprocess,sys
 p=pathlib.Path(sys.argv[1])
+if sys.argv[2]:
+ assert pathlib.Path(sys.prefix).resolve()==pathlib.Path(sys.argv[2])
+ assert os.statvfs(sys.prefix).f_flag & os.ST_RDONLY
 for action in (lambda:p.chmod(0o700),lambda:p.write_text('changed'),lambda:p.unlink(),
                lambda:p.parent.rename(p.parent.with_name('moved'))):
  try:action()
@@ -122,8 +126,9 @@ result=subprocess.run(['/bin/sh','-c','exp help'],capture_output=True,text=True,
 assert result.returncode==0,(result.stdout,result.stderr)
 assert json.loads(result.stdout).get('status')!='caller_error'
 '''
-    command=views.wrap_from_facts(facts,[sys.executable,'-c',code,str(launcher)])
-    environment=dict(PATH=str(launcher.parent)+':/usr/bin:/bin')
+    venv=experiment_client.venv_root()
+    command=views.wrap_from_facts(facts,['python3' if venv else sys.executable,'-c',code,str(launcher),str(venv or '')])
+    environment=dict(PATH=experiment_client.child_path(launcher))
     result=subprocess.run(command,cwd=work,env=environment,capture_output=True,text=True,timeout=15)
     assert result.returncode==0,result.stderr+result.stdout
 
@@ -682,8 +687,11 @@ def test_git_wrapper_prepares_holder_before_existing_mounts_and_covers_later_chi
     assert holder.stat().st_ino==events[0]
 
 
-def test_git_wrapper_pins_ordinary_ancestors_in_order_and_keeps_modes(tmp_path,monkeypatch):
+@pytest.mark.parametrize('virtual', [True, False])
+def test_git_wrapper_pins_ordinary_ancestors_in_order_and_keeps_modes(tmp_path,monkeypatch,virtual):
     root,work,holder,data=_private_git_wrapper(tmp_path,monkeypatch,existing=True)
+    venv = str(tmp_path/'.venv')
+    monkeypatch.setattr(sys, 'prefix', venv if virtual else sys.base_prefix)
     paths=(root,holder.parent,holder,work,work/'work',work/'artifacts')
     modes={path:path.stat().st_mode for path in paths}
     command=views.wrap(root,{},work,['native','--permission=original'])
@@ -691,6 +699,9 @@ def test_git_wrapper_pins_ordinary_ancestors_in_order_and_keeps_modes(tmp_path,m
         '--bind','/','/','--proc','/proc','--dev','/dev']
     first_workspace=command.index(str(work))-1
     ancestors=command[11:first_workspace]
+    if virtual:
+        assert ancestors[-3:] == ['--ro-bind', venv, venv]
+        ancestors = ancestors[:-3]
     triples=[tuple(ancestors[index:index+3]) for index in range(0,len(ancestors),3)]
     destinations=[Path(target) for mode,source,target in triples if mode=='--bind' and source==target]
     assert len(destinations)==len(triples)==len(holder.parents)-1

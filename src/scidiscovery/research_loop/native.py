@@ -21,7 +21,7 @@ import time
 from . import atomic_files, budget_limits, configuration_updates
 from . import budget as control_budget, execution, runtime, search, checkpoint, profiles, backends, native_recovery
 from .output_repair import OutputRepairRequired
-from .experiment_client import child_path as _experiment_child_path
+from .experiment_client import child_path as _experiment_child_path, venv_root
 from .native_usage import terminal_attempt_tokens, metadata_stop, transport_diagnostic, read_observation, MetadataUnavailable
 from . import prompts
 from .guidance import role_contract, purpose, is_builtin_worker_instruction, REQUEST_CONVENTIONS
@@ -1787,6 +1787,9 @@ def run_native(root: Path, step: int, attempt=0):
     elif repair_tool is not None:
         args=backend.output_repair_experiment_tool(args,workspace_shell=repair_tool.get('shell_tool')=='shell',
             review_probe=repair_tool.get('review_probe') is True,extract_probe=repair_tool.get('extract_probe') is True)
+    if (managed_launcher is None and sys.platform == 'linux' and backend.name == 'codex'
+            and backend.standard and venv_root() is not None):
+        args=backend.experiment_tool_path(args,_experiment_child_path(None))
     if resume_session is not None:
         args,resume_position=backend.resume(args,profile,work,pending,schema_path,resume_session)
     env = {**os.environ, 'THIN_HWA_ROLE': job['role'], 'THIN_HWA_WORKSPACE': str(work),

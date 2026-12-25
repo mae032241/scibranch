@@ -409,13 +409,16 @@ def test_codex_child_path_contains_only_task_alias_and_known_runtime_paths(tmp_p
     runtime.symlink_to(Path(native.sys.executable).resolve())
     monkeypatch.setattr(native.sys,'platform',platform)
     monkeypatch.setattr(native.sys,'executable',str(runtime))
+    monkeypatch.setattr(native.sys,'prefix',str(runtime.parent.parent))
+    monkeypatch.setenv('VIRTUAL_ENV','/private/operator-tools')
     monkeypatch.setattr(experiment_client,'MAC_PYTHON',tmp_path/'uv')
     launcher=tmp_path/'work/.task-bin/exp'
     child_path=native._experiment_child_path(launcher)
     bins = ([str(tmp_path/'uv/bin'), '/opt/homebrew/bin', '/Library/Developer/CommandLineTools/usr/bin',
-             '/usr/sbin', '/sbin'] if platform == 'darwin' else [str(runtime.parent)])
+             '/usr/sbin', '/sbin'] if platform == 'darwin' else [])
     assert child_path.split(os.pathsep)==list(dict.fromkeys([
-        str(launcher.parent),*bins,'/usr/local/bin',*os.defpath.split(os.pathsep)]))
+        str(launcher.parent),str(runtime.parent),*bins,'/usr/local/bin',*os.defpath.split(os.pathsep)]))
+    assert experiment_client.child_path(None) == child_path.partition(os.pathsep)[2]
     assert str(runtime.parent)!=str(runtime.resolve().parent)
     backend=backends.Codex(dict(native_launcher_argv=['codex'],native_options=None))
     args=backend.launch(dict(model='fixture'),tmp_path,tmp_path/'pending',tmp_path/'schema','instruction')

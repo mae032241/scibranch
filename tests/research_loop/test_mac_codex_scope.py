@@ -13,10 +13,12 @@ SELECTED = dict(name='alpha', path='/library/alpha/SKILL.md')
 
 
 @pytest.mark.parametrize('managed', [False, True])
-def test_mac_profile_binds_homebrew_without_adding_experiment_access(tmp_path, monkeypatch, managed):
+@pytest.mark.parametrize('virtual', [False, True])
+def test_mac_profile_binds_homebrew_without_adding_experiment_access(tmp_path, monkeypatch, managed, virtual):
     from scidiscovery.research_loop import experiment_client
     monkeypatch.setattr(backends.sys, 'platform', 'darwin')
     monkeypatch.setattr(experiment_client, 'MAC_PYTHON', tmp_path/'uv-🧪')
+    monkeypatch.setattr(backends.sys, 'prefix', str(tmp_path/'.venv') if virtual else backends.sys.base_prefix)
     monkeypatch.setenv('PATH', '/private/ambient')
     backend = backends.Codex(dict(native_launcher_argv=['codex'],
         native_options=backends._native_options({})), schema_transport='prompt')
@@ -32,7 +34,9 @@ def test_mac_profile_binds_homebrew_without_adding_experiment_access(tmp_path, m
     config = native_app_server.invocation(scoped)['config']
     path = config['shell_environment_policy']['set']['PATH'].split(os.pathsep)
     assert '/opt/homebrew/bin' in path and '/private/ambient' not in path
-    assert path[int(managed)] == str(experiment_client.MAC_PYTHON / 'bin')
+    assert path[int(managed)+int(virtual)] == str(experiment_client.MAC_PYTHON / 'bin')
+    if virtual:
+        assert path[int(managed)] == str(tmp_path/'.venv/bin')
     assert path.index('/Library/Developer/CommandLineTools/usr/bin') < path.index('/usr/bin')
     assert (str(launcher.parent) in path) == managed
     assert 'scid_experiment' not in config.get('mcp_servers', {})

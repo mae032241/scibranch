@@ -1066,6 +1066,33 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
         process.stdout.close()
 
 
+def shell_path(agent):
+    """Keep the task's exp alias first and let Pi's Bash inherit the framework Python."""
+    from .experiment_client import venv_root
+    from .shared_input_views import EXPERIMENT_BIN
+
+    path = os.environ.get('PATH', os.defpath)
+    root = venv_root()
+    if root is None and sys.platform != 'darwin':
+        return path
+    paths = path.split(os.pathsep)
+    if root is not None:
+        index = 1 if paths[0] == str(Path.cwd() / EXPERIMENT_BIN) else 0
+        paths.insert(index, str(root / 'bin'))
+    # Pi prepends its own bin to Bash's PATH unless it's already present.
+    paths.append(str(agent / 'bin'))
+    return os.pathsep.join(dict.fromkeys(paths))
+
+
+def _launch(child, **options):
+    if sys.platform == 'darwin':
+        from .mac_pi_host import launch
+        return launch(child, **options)
+    from .pi_namespace import agent_directory
+    env = dict(os.environ, PATH=shell_path(agent_directory()))
+    return subprocess.Popen(child, env=env, **options)
+
+
 def main(argv=None):
     def emit(value):
         sys.stdout.buffer.write((json.dumps(value, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8'))
@@ -1074,10 +1101,7 @@ def main(argv=None):
         prompt = sys.stdin.buffer.read(REQUEST_BYTES + 1)
         if len(prompt) > REQUEST_BYTES: raise TransportFault('request_limit')
         args = sys.argv[1:] if argv is None else argv
-        if sys.platform == 'darwin':
-            from .mac_pi_host import launch
-            return run(args, prompt.decode('utf-8'), emit, popen=launch)
-        return run(args, prompt.decode('utf-8'), emit)
+        return run(args, prompt.decode('utf-8'), emit, popen=_launch)
     except (OSError, ValueError, TypeError, UnicodeError, RecursionError) as error:
         emit(fault_event(error)); return 1
 

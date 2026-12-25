@@ -24,7 +24,9 @@ def _params(work, command='printf ok', *, program='/usr/bin/codex'):
 
 
 @pytest.fixture
-def native_program(tmp_path):
+def native_program(tmp_path, monkeypatch):
+    # This fixture models the Linux Codex sandbox, including its ELF check.
+    monkeypatch.setattr(sys, 'platform', 'linux')
     program = tmp_path/'codex'
     program.write_bytes(b'\x7fELFtest-native-program')
     program.chmod(0o700)
@@ -120,8 +122,8 @@ def test_workspace_shell_passes_original_state_and_sanitizes_both_environments(t
 def test_workspace_shell_payload_shares_native_runtime_path_without_ambient_path(tmp_path, monkeypatch,
         native_program):
     launcher = tmp_path/'work/.task-bin/exp'
-    monkeypatch.setattr(experiment_client.sys, 'platform', 'linux')
     monkeypatch.setattr(experiment_client.sys, 'executable', '/opt/scid-python/bin/python')
+    monkeypatch.setattr(experiment_client.sys, 'prefix', '/opt/scid-python')
     monkeypatch.setattr(experiment_client.os, 'defpath', '/usr/bin:/bin:/usr/local/bin')
     monkeypatch.setenv('PATH', '/private/ambient/bin')
     native_home = tmp_path/'private-native-home'

@@ -29,7 +29,7 @@ macOS 必须安装 `psutil>=6,<8`。建议使用 Python 3.12 和 APFS 等本地�
 
 - 项目快照和代码版本依次在 `/opt/homebrew/opt/git/bin`、`/usr/local/opt/git/bin` 和系统默认搜索路径查找 Git，不读取当前终端的 `PATH`。请确保 Homebrew Git 或系统 Git 可用。由注册模块负责 Linux 只读挂载的启动器需要 Linux 宿主。
 - Codex 需要兼容的原生沙箱，并核对实际启用的技能清单。本地 Python 实验支持 uv 管理的 CPython 3.12 及其符号链接虚拟环境，需要解释器绝对路径和 `/usr/bin/sandbox-exec`。仅当角色冻结的权限同时指定 `workspace-write` 和 `network = true` 时，才允许实验联网。
-- 标准 Codex 各角色共用宿主基础工具。绑定 `exp` 时任务命令目录排在最前，随后是基础 Python 的 `bin`、`/opt/homebrew/bin`、独立安装的 Apple Command Line Tools、`/usr/sbin`、`/sbin`、`/usr/local/bin` 和系统默认路径。使用 uv 管理的 CPython 3.12 可直接调用 `python` 和 `python3`。任务不继承终端的完整 `PATH`，也不因此获得整个虚拟环境的读取权限。
+- 标准 Codex 各角色共用宿主基础工具。绑定 `exp` 时任务命令目录排在最前，随后是框架虚拟环境的 `bin`（如有）、基础 Python 的 `bin`、`/opt/homebrew/bin`、独立安装的 Apple Command Line Tools、`/usr/sbin`、`/sbin`、`/usr/local/bin` 和系统默认路径。任务不继承终端的完整 `PATH`。Codex 可只读访问所选 Python 环境及其基础运行时。如果虚拟环境通过 uv 管理的 `python/` 目录内的版本别名启动，Codex 还可只读访问该目录及其中的其他 Python 版本。请将凭据和私有文件放在这些目录之外。
 - 沙箱只读开放系统工具及运行库、独立 Python 安装目录、`/opt/homebrew` 下的 `bin`、`opt`、`Cellar` 和 `/Library/Developer/CommandLineTools`。需要 Apple Git 和 Clang 时请安装独立命令行工具及其 SDK。框架根据安装情况设置 `DEVELOPER_DIR` 和 `SDKROOT`，角色可写 `work/` 时用它作为临时目录。PDF 工具可选装 `brew install poppler`。宿主工具不会安装进 Linux 实验容器，容器内运行的二进制文件需要面向目标平台构建。
 - 新的本地 Python 调用若获准使用命名共享内存，父进程可用 `SharedMemory(name=os.environ["SCIBRANCH_SHM_NAME"], create=True, size=n)` 创建一个对象。子进程用同名打开，省略 `create=True`。各进程都要关闭句柄，父进程负责调用一次 `unlink()`。变量缺失表示本次调用没有该权限。授权不包括自动生成的名称、其他名称或命名信号量。
 - Pi 仅适用于可信任务。`mac_pi_host` 使用当前用户的文件系统和网络权限，没有操作系统级隔离。只读是任务约定，两种模式均不提供完整原生作者证明。请在 Pi 自己的主目录中配置凭据，科研任务进程不继承 API 密钥环境变量。
@@ -45,7 +45,7 @@ SciBranch 安装器支持 `scid`、`scid-research` 与 `scid-experiment`，离�
 
 以当前用户安装，无需 `sudo` 或 root。推荐 Python 3.12，包支持 Python 3.10+。
 预先提供带 pip 的 Python、[pyproject.toml](../pyproject.toml) 声明的运行依赖
-（`cryptography>=42,<47`、`jsonschema>=4,<5`、`pydantic>=2,<3`、`packaging>=23,<27`，Python 3.10 另需 `tomli>=2`），
+（`cryptography>=42,<47`、`jsonschema>=4,<5`、`pydantic>=2,<3`、`packaging>=23,<27`，macOS 另需 `psutil>=6,<8`，Python 3.10 另需 `tomli>=2`），
 以及安装/构建工具 `setuptools>=68` 和 `wheel`。
 
 例如，一次性准备可复用的用户环境。此准备步骤可能下载依赖；离线环境须改用预先准备的本地包：
@@ -67,7 +67,39 @@ cd scibranch
 `main` 承载现行产品，`dev` 用于继续开发，`maintenance/v0.1` 保留旧产品线。
 选择历史版本前，先阅读[分支与标签规则](RELEASE.zh-CN.md#branches-and-tags)。
 
-以下命令适用于 Linux 和 macOS 的核心安装。
+### 可选的科学计算依赖
+
+在 Linux 和 macOS 上，标准宿主科研终端会优先从运行 SciBranch 的虚拟环境中查找 `python` 和 `python3`，再查找基础 Python。
+可选依赖组 `science` 包含 NumPy、SciPy、Numba、pandas、SymPy、Matplotlib 和 Pillow。
+请在启动任务前一次性准备好所需依赖。框架不会自动安装这些包，宿主依赖也不会改变 Docker 或 Harbor 镜像。
+
+使用 uv 创建的 `.venv` 运行源码时，在仓库根目录执行以下命令（可能下载依赖）。
+
+```sh
+uv pip install --python .venv/bin/python -e '.[science]'
+```
+
+如果环境中已有 pip，也可以运行 `.venv/bin/python -m pip install -e '.[science]'`。
+
+使用 thin 安装时，在上文准备的同一个 `SCID_PYTHON` 环境中单独补齐可选依赖。
+将 `/path/to/wheels` 替换为本地目录，其中应包含适用于当前宿主和 Python 版本的所有依赖 wheel。
+
+```sh
+SCID_PYTHON="$HOME/.local/share/scidiscovery-python/bin/python"
+"$SCID_PYTHON" - /path/to/wheels <<'PY'
+import subprocess, sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+with open("pyproject.toml", "rb") as f:
+    science = tomllib.load(f)["project"]["optional-dependencies"]["science"]
+subprocess.run([sys.executable, "-m", "pip", "install", "--no-index",
+                "--only-binary=:all:", "--find-links", sys.argv[1], *science], check=True)
+PY
+```
+
+### 在 Linux 或 macOS 上安装核心
 
 ```sh
 SCID_PYTHON="$HOME/.local/share/scidiscovery-python/bin/python" \

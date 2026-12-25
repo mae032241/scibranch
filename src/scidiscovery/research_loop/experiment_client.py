@@ -13,8 +13,7 @@ import sys
 VERSION = 1
 HOMEBREW_PREFIX = Path('/opt/homebrew')
 COMMAND_LINE_TOOLS = Path('/Library/Developer/CommandLineTools')
-# The venv's bin directory and its intermediate uv links are outside the
-# native task grants. Use the same interpreter installation for PATH and reads.
+# A venv still needs the base executable and standard library.
 MAC_PYTHON = Path(sys.base_prefix).resolve() if sys.platform == 'darwin' else Path(sys.base_prefix)
 FROZEN_CODE_DIRECTORY_KEY = 'frozen_code_directory'
 FROZEN_CODE_DIRECTORY_SCHEMA = 'scidiscovery.frozen-code-directory.v1'
@@ -49,13 +48,23 @@ def execution_timeout_capability(max_seconds, *, default_timeout_seconds=None):
         'application/json',content,contract)
 
 
+def venv_root() -> Path | None:
+    """Use the running installation, never the caller's VIRTUAL_ENV or cwd."""
+    if sys.prefix != sys.base_prefix:
+        return Path(sys.prefix).resolve()
+    return None
+
+
 def child_path(launcher):
     """Expose the task alias and known runtimes without copying host PATH."""
     paths = [] if launcher is None else [str(launcher.parent)]
+    venv = venv_root()
+    if venv is not None:
+        paths.append(str(venv / 'bin'))
     if sys.platform == 'darwin':
         paths.extend(map(str, (MAC_PYTHON / 'bin', HOMEBREW_PREFIX / 'bin',
                                COMMAND_LINE_TOOLS / 'usr/bin', Path('/usr/sbin'), Path('/sbin'))))
-    elif launcher is not None:
+    elif venv is None and launcher is not None:
         paths.append(str(Path(sys.executable).parent))
     paths.extend(['/usr/local/bin', *os.defpath.split(os.pathsep)])
     return os.pathsep.join(dict.fromkeys(paths))
