@@ -43,6 +43,7 @@ GROUP = 'scidiscovery.execution_interfaces'
 VERSION = 1
 OBSERVATION_VERSION = 1
 ADMISSION_VERSION = 1
+EXPERIMENT_ADMISSION_VERSION = 1
 MAX_BYTES = 256_000
 MAX_ASSET = 32 * 1024 * 1024
 PROBE_DEFAULT_TIMEOUT_SECONDS = 30
@@ -3055,22 +3056,31 @@ def _dispatch_descriptor(config, payload, *, client_facts, parent=None,new=False
             debug_probe_job=client_facts['job'] if debug_probe else None)
     if isinstance(original,dict):return original
     adapter,capabilities,expected_calls=original
-    with ExitStack() as preparation:
-        try:
-            preparation.enter_context(c.record_writer(records.root,blocking=False))
-            preparation.enter_context(records._preparation_lease())
-        except BlockingIOError:
-            return dict(status='known_not_started',accepted=False,
-                note='Managed execution records are busy; this dispatch did not prepare or accept a call.')
-        prepared=_prepare_descriptor(config,payload,adapter,records,expected_calls,
-            parent=parent,new=new,change=change,mechanism=mechanism,command_options=command_options,
-            _source_script=_source_script,code_directory=code_directory,debug_probe=debug_probe,
-            review_probe_candidate=review_probe_candidate,client_facts=client_facts)
-    if isinstance(prepared,dict):return prepared
-    with c.record_writer(records.root):
-        if prepared is None:return _admission_conflict(config,expected_calls)
-        descriptor,accepted=prepared
-        return _submit_descriptor(config,adapter,capabilities,descriptor,accepted)
+    # Queue without the record writer, node lock, acceptance lock or experiment
+    # timer. Preparation below rechecks the inventory and live authority.
+    with ExitStack() as dispatch:
+        reserve=getattr(adapter,'reserve_execution',None)
+        identity=None
+        if reserve is not None:
+            identity=_new_call_identity(expected_calls,debug_probe)
+            refusal=dispatch.enter_context(reserve(instance,identity[0]))
+            if refusal is not None:return refusal
+        with ExitStack() as preparation:
+            try:
+                preparation.enter_context(c.record_writer(records.root,blocking=False))
+                preparation.enter_context(records._preparation_lease())
+            except BlockingIOError:
+                return dict(status='known_not_started',accepted=False,
+                    note='Managed execution records are busy; this dispatch did not prepare or accept a call.')
+            prepared=_prepare_descriptor(config,payload,adapter,records,expected_calls,
+                parent=parent,new=new,change=change,mechanism=mechanism,command_options=command_options,
+                _source_script=_source_script,code_directory=code_directory,debug_probe=debug_probe,
+                review_probe_candidate=review_probe_candidate,client_facts=client_facts,reserved_identity=identity)
+        if isinstance(prepared,dict):return prepared
+        with c.record_writer(records.root):
+            if prepared is None:return _admission_conflict(config,expected_calls)
+            descriptor,accepted=prepared
+            return _submit_descriptor(config,adapter,capabilities,descriptor,accepted)
 
 
 def _original_dispatch_state(config, payload, *, parent=None, new=False, change=None, command_options=None,debug_probe_job=None):
@@ -3123,7 +3133,14 @@ def _effect_free_preparation(adapter):
     return False
 
 
-def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, client_facts, parent=None,new=False,change=None,mechanism=None,command_options=None,_source_script=None,code_directory=None,debug_probe=False,review_probe_candidate=None):
+def _new_call_identity(expected_calls,debug_probe):
+    prefix='probe-' if debug_probe else ''
+    paths=[Path(name) for name in expected_calls if name.startswith('probe-')==debug_probe]
+    ordinal=_next_call_ordinal(paths,prefix+r'(\d+)-')
+    return f'{prefix}{ordinal:04d}-{uuid.uuid4().hex}',ordinal
+
+
+def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, client_facts, parent=None,new=False,change=None,mechanism=None,command_options=None,_source_script=None,code_directory=None,debug_probe=False,review_probe_candidate=None,reserved_identity=None):
     from . import code_versions, experiment_client, preparation_recovery, experiments as common, storage_policy as storage
     extract_probe=config.get('extract_probe_only') is True
     if debug_probe:
@@ -3175,21 +3192,15 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
             return dict(status='known_not_started',accepted=False,error='unsupported_execution',
                 note=_diagnostic(error,'Managed Local launch is unsupported',config=config,detail=True))
     operation_context=storage.Deadline(config['max_seconds'])
-    sci_calls, probe_calls = partition_calls(records)
-    if debug_probe:
-        probe_ordinal = _next_call_ordinal(probe_calls, r'probe-(\d+)-')
-        call_id = f'probe-{probe_ordinal:04d}-{uuid.uuid4().hex}'
-    else:
-        sci_ordinal = _next_call_ordinal(sci_calls, r'(\d+)-')
-        call_id = f'{sci_ordinal:04d}-{uuid.uuid4().hex}'
-        if config.get('host_execution_authority') is not None:
-            from . import execution_authority
-            try:call_id=execution_authority.host_services(config).call_identity(payload,sci_ordinal,
-                binding if worker_research.enabled(config) else
-                binding['mechanism_ref'] if binding is not None else mechanism)
-            except breadth.OpportunityRequired as error:_raise_admission_refusal(error)
-            if not local_prepare_only:
-                records.commit_pending_declaration(context=operation_context)
+    call_id,sci_ordinal=reserved_identity or _new_call_identity(expected_calls,debug_probe)
+    if not debug_probe and config.get('host_execution_authority') is not None:
+        from . import execution_authority
+        try:call_id=execution_authority.host_services(config).call_identity(payload,sci_ordinal,
+            binding if worker_research.enabled(config) else
+            binding['mechanism_ref'] if binding is not None else mechanism)
+        except breadth.OpportunityRequired as error:_raise_admission_refusal(error)
+        if not local_prepare_only:
+            records.commit_pending_declaration(context=operation_context)
     descriptor = payload.model_copy(update={'name':call_id})
     options = dict(command_options=command_options) if command_options is not None else {}
     # Legacy direct Local input selection is host-owned and effect-free. New W

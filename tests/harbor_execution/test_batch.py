@@ -554,6 +554,28 @@ def test_framework_plan_pins_docker_dependency_without_rewriting_originals(
     batch.Trial.create.assert_not_awaited()
 
 
+@pytest.mark.parametrize('issue', [None, 'missing', 'ambient', 'old_core', 'old_adapter'])
+def test_only_complete_pinned_framework_advertises_experiment_admission(
+        batch, monkeypatch, tmp_path, capsys, issue):
+    path, _ = _document(tmp_path)
+    if issue == 'missing':
+        client = REPO / 'plugins/docker_execution/docker_execution/pool_client.py'
+        is_file = Path.is_file
+        monkeypatch.setattr(Path, 'is_file', lambda p: p != client and is_file(p))
+    elif issue == 'ambient':
+        find_spec = batch.util.find_spec
+        monkeypatch.setattr(batch.util, 'find_spec', lambda name:
+            SimpleNamespace(origin='/ambient/pool_client.py')
+            if name == 'docker_execution.pool_client' else find_spec(name))
+    elif issue:
+        module = 'scidiscovery.research_loop.experiments' if issue == 'old_core' else 'docker_execution.experiments'
+        monkeypatch.delattr(importlib.import_module(module), 'EXPERIMENT_ADMISSION_VERSION')
+    assert asyncio.run(batch.main(['--config', str(path), '--plan'])) == 0
+    job, = json.loads(capsys.readouterr().out)['jobs']
+    assert job['experiment_admission'] == (None if issue else 1)
+    batch.Trial.create.assert_not_awaited()
+
+
 def test_framework_plan_rejects_ambient_docker_dependency(batch, monkeypatch, tmp_path):
     path, _ = _document(tmp_path)
     find_spec = batch.util.find_spec

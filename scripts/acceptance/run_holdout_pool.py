@@ -23,11 +23,20 @@ def binding(path):
     return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
 
-def freeze_scheduler(root, plan, *, work_memory_mb=12288):
+def freeze_scheduler(root, plan, *, work_memory_mb=None, elastic=None):
     """Bind the pool to a new prepared schedule, before its manifest is sealed."""
     pool_source = Path(__file__).with_name("holdout_pool.py")
     pool = load_module(binding(pool_source), "holdout_pool_freeze")
+    if work_memory_mb is None:
+        work_memory_mb = 20480 if elastic is not None else pool.WORK_MEMORY_MB
     admission = pool.admission_config(work_memory_mb=work_memory_mb)
+    if elastic is not None:
+        source = Path(__file__).with_name("pool_admission.py")
+        controller = load_module(binding(source), "pool_policy")
+        settings = controller.policy(**elastic)
+        admission.update(work_slots=settings["work_slots"], elastic=settings)
+        # Individual CPU limits and actual grant totals are still enforced.
+        admission.pop("work_cpus")
     tasks = [task for wave in plan["waves"] for task in wave["tasks"]]
     if any(task.get("defer_verification") is not True for task in tasks):
         raise ValueError("Rolling work needs separate scoring on every case")
@@ -35,6 +44,11 @@ def freeze_scheduler(root, plan, *, work_memory_mb=12288):
     runner_path = root / "run_holdout_pool.py"
     shutil.copyfile(pool_source, pool_path)
     shutil.copyfile(Path(__file__), runner_path)
+    if elastic is not None:
+        for name in ("pool_admission", "pool_metrics"):
+            target = root / (name + ".py")
+            shutil.copyfile(Path(__file__).with_name(target.name), target)
+            plan[name] = binding(target)
     plan["single_case_driver"] = plan["scheduler"]
     plan["scheduler"] = binding(runner_path)
     plan["pool_module"] = binding(pool_path)
@@ -72,6 +86,8 @@ def resource_tasks(plan, driver, environment):
         data = subprocess.check_output(driver.run_command(plan["runtime"], task, ("--plan",)),
                                        env=environment, timeout=90)
         job, = json.loads(data)["jobs"]
+        if "elastic" in plan["admission"] and job.get("experiment_admission") != 1:
+            raise ValueError("Elastic mode needs a framework batch with experiment admission")
         roles = job["role_resources"]
         if (job["case"] != task["task"] or job["trial_name"] != task["trial_name"]
                 or job["max_seconds"] != task["research_seconds"]
@@ -87,6 +103,8 @@ def resource_tasks(plan, driver, environment):
         if bounded and (daemon.get("SwapLimit") is not True
                         or bounded["cpus"] > host_cpus or bounded["memory_mb"] > host_memory_mb):
             bounded = None
+        if "elastic" in plan["admission"]:
+            task = dict(task, score_receipt=str(Path(job["case_root"]) / "score/score-receipt.json"))
         tasks.append(dict(task, environment=work, verifier=bounded or verifier,
                           bounded_score=bounded is not None))
     return tasks, host_cpus, host_memory_mb
@@ -104,20 +122,32 @@ def main():
         return 0
     pool = load_module(plan["pool_module"], "holdout_pool")
     admission = plan["admission"]
-    if (not isinstance(admission, dict)
-            or admission != pool.admission_config(work_memory_mb=admission.get("work_memory_mb"))):
+    if not isinstance(admission, dict):
+        raise ValueError("Invalid frozen admission configuration")
+    expected = pool.admission_config(work_memory_mb=admission.get("work_memory_mb"))
+    settings = admission.get("elastic")
+    if settings is not None:
+        controller = load_module(plan["pool_admission"], "pool_admission")
+        metrics = load_module(plan["pool_metrics"], "pool_metrics")
+        expected.update(work_slots=settings["work_slots"], elastic=settings)
+        expected.pop("work_cpus")
+    if admission != expected:
         raise ValueError("Frozen admission limits differ from the supported pool configuration")
     work_memory_mb = admission["work_memory_mb"]
     driver = load_module(plan["single_case_driver"], "holdout_case_driver")
     driver.ROOT = ROOT
     runtime = plan["runtime"]
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(runtime["pythonpath"]), PYTHONDONTWRITEBYTECODE="1")
+    for key in ("SCIBRANCH_HOLDOUT_POOL", "SCIBRANCH_HOLDOUT_TASK"):
+        env.pop(key, None)
     tasks, cpus, memory = resource_tasks(plan, driver, env)
+    if settings is not None:
+        controller.validate(tasks, settings, memory)
     pool.validate_resources(tasks, cpus, memory, work_memory_mb=work_memory_mb)
     if options.check:
         print(json.dumps({"admission": plan["admission"], "checked": len(tasks),
                           "overlap_eligible": [t["task"] for t in tasks
-                                               if pool.score_may_overlap(t)]}))
+                                               if pool.score_may_overlap(t, elastic=settings is not None)]}))
         return 0
     subprocess.run(driver.run_command(runtime, tasks[0], ("--check",)), env=env, check=True, timeout=120)
     driver.require_idle(tasks)
@@ -125,14 +155,22 @@ def main():
         json.dump(dict(claimed_at=datetime.now(timezone.utc).isoformat(),
                        schedule_sha256=driver.digest(ROOT / "schedule.json"), task_count=len(tasks)), stream)
 
+    gate = None
+    if settings is not None:
+        gate = controller.Admission(ROOT, tasks, settings, metrics.Meter(tasks), cpus, memory)
+
     def start(task, phase):
         flags = []
         if phase == "score":
             flags = ["--score", "--case", task["task"]]
             if task["bounded_score"]:
                 flags.append("--bounded-score")
+        child_env = env
+        if gate is not None and phase == "work":
+            child_env = dict(env, SCIBRANCH_HOLDOUT_POOL=str(gate.path),
+                             SCIBRANCH_HOLDOUT_TASK=task["task"])
         with (ROOT / task["batch_config"]).with_name(phase + ".log").open("a") as output:
-            return subprocess.Popen(driver.run_command(runtime, task, flags), env=env, stdout=output,
+            return subprocess.Popen(driver.run_command(runtime, task, flags), env=child_env, stdout=output,
                                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
 
     def work_done(task, code):
@@ -146,9 +184,14 @@ def main():
             state["replay_copy_cleanup_confirmed"] = True
         return state
 
-    return pool.run_pool(tasks, start=start, work_done=work_done, score_done=score_done,
-                         publish=lambda progress: driver.write_json(ROOT / "progress.json", progress),
-                         host_cpus=cpus, host_memory_mb=memory, work_memory_mb=work_memory_mb)
+    try:
+        return pool.run_pool(tasks, start=start, work_done=work_done, score_done=score_done,
+                             publish=lambda progress: driver.write_json(ROOT / "progress.json", progress),
+                             host_cpus=cpus, host_memory_mb=memory, work_memory_mb=work_memory_mb,
+                             admission=gate)
+    finally:
+        if gate is not None:
+            gate.close()
 
 
 def interrupt(_signum, _frame):

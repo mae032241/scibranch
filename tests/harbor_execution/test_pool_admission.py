@@ -1,0 +1,305 @@
+"""Exercise the batch controller against real SQLite and the host admission client."""
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from docker_execution import pool_client
+from scripts.acceptance import pool_admission as policy, run_holdout_pool as runner
+from test_holdout_pool import Harness, task
+
+
+class Meter:
+    def __init__(self):
+        self.vm = 14500
+        self.host = 6000
+        self.busy = .4
+        self.rss = 128
+        self.ids = {}
+
+    def sample(self, work, score):
+        return dict(host_available_mb=self.host, vm_available_mb=self.vm, cpu_busy_fraction=self.busy,
+            containers={k:dict(id=self.ids.get(k, k * 64), memory_mb=self.rss, cpu=.5)
+                        for k in [*work, *score]}, errors=[])
+
+
+def cases():
+    return [dict(task(k, cpus=4, memory_mb=mb, verifier=dict(cpus=4, memory_mb=4096)),
+                 bounded_score=True, environment_id='image-' + k)
+            for k, mb in zip('abc', (8192, 8192, 4096))]
+
+
+def attach(gate, root, name):
+    private = root / name
+    private.mkdir()
+    pool_client.register(private, name * 64, gate.path, name)
+    return private / 'instance'
+
+
+@pytest.fixture
+def gate(tmp_path):
+    with closing(policy.Admission(tmp_path, cases(), policy.policy(), Meter(), 8, 15958)) as obj:
+        for k in 'abc':
+            attach(obj, tmp_path, k)
+        yield obj
+
+
+def tick(gate, work='ab', score='', *, sample=True):
+    if sample:
+        if gate.pending is not None:
+            gate.pending.result(timeout=1)
+            gate.pending = None
+        gate._start_sample(work, score, gate.clock())
+        gate.pending.result(timeout=1)
+    gate.tick(list(work), list(score), {'a':(4,8192),'b':(4,8192),'c':(4,4096)},
+              {k:(4,4096) for k in 'abc'})
+
+
+def enqueue(gate, name, call, age=0):
+    with gate.db:
+        gate.db.execute("INSERT INTO tickets(task,call_id,requested,state) VALUES(?,?,?,'queued')",
+                        (name,call,gate.clock()-age))
+
+
+def states(gate):
+    return dict(gate.db.execute("SELECT call_id,state FROM tickets"))
+
+
+@pytest.mark.parametrize("close_directly", [True, False])
+def test_last_work_sample_survives_retirement_without_charging_score_or_other_containers(tmp_path, close_directly):
+    meter = Meter()
+    meter.rss = 3456
+    meter.ids['c'] = 'd' * 64  # mismatched work container
+    with closing(policy.Admission(tmp_path, cases(), policy.policy(), meter, 8, 15958,
+                                  clock=lambda: 10.)) as gate:
+        for name in 'abc':
+            attach(gate, tmp_path, name)
+        enqueue(gate, 'a', 'original')
+        with gate.db:
+            gate.db.execute("UPDATE tickets SET state='running',granted=9")
+        tick(gate, work='ac', score='b', sample=False)
+        gate.retire('a')
+        if not close_directly:
+            gate.pending.result(timeout=1)
+            tick(gate, work='', sample=False)
+            assert not gate.readings
+    with closing(sqlite3.connect(gate.path)) as db:
+        assert dict(db.execute('SELECT call_id,peak_mb FROM tickets')) == {'original':None}
+    assert json.loads((tmp_path / 'resource-history.json').read_text()) == {'image-a':3456}
+    assert json.loads((tmp_path / 'resources.jsonl').read_text())['containers']['a']['memory_mb'] == 3456
+
+
+def test_switching_calls_during_sample_retains_only_container_peak(gate):
+    enqueue(gate, 'a', 'first')
+    with gate.db:
+        gate.db.execute("UPDATE tickets SET state='running',granted=9")
+    gate._start_sample('a', '', gate.clock())
+    with gate.db:
+        gate.db.execute("UPDATE tickets SET state='finished' WHERE call_id='first'")
+        gate.db.execute("INSERT INTO tickets(task,call_id,state,requested,granted) "
+                        "VALUES('a','second','running',?,?)", (gate.clock(), gate.clock()))
+    gate.pending.result(timeout=1)
+    gate._collect_sample()
+    assert gate.db.execute("SELECT peak_mb FROM tasks WHERE name='a'").fetchone()[0] == 128
+    assert dict(gate.db.execute("SELECT call_id,peak_mb FROM tickets")) == {'first':None, 'second':None}
+
+
+def test_actual_pool_launches_two_idle_eight_gib_tasks_and_defers_unbounded_score(gate):
+    tasks = cases()
+    tasks[0]['bounded_score'] = False
+    tasks[1]['bounded_score'] = False
+    harness = Harness(durations={('a','work'):5,('b','work'):6,('c','work'):4})
+    gate.clock = lambda: harness.now
+    def step(seconds):
+        if gate.pending is not None:
+            gate.pending.result(timeout=1)
+        harness.sleep(seconds)
+    assert harness.run(tasks, host_cpus=8, host_memory_mb=15958, work_memory_mb=20480,
+                       admission=gate, sleep=step) == 0
+    active = {(n,p):others for n,p,others in harness.active_at_start}
+    assert ('a','work') in active['b','work']
+    assert not active['a','score'] and not active['b','score']
+    assert harness.snapshots[-1][0]['phase'] == 'complete'
+
+
+def test_pending_ack_expires_but_a_real_call_waits_for_terminal_and_fitting_requests_progress(gate):
+    enqueue(gate,'a','lost',age=15)
+    enqueue(gate,'a','original')
+    enqueue(gate,'b','waiting')
+    tick(gate)
+    assert states(gate) == {'lost':'expired','original':'granted','waiting':'queued'}
+    with gate.db:
+        gate.db.execute("UPDATE tickets SET state='running',requested=0 WHERE call_id='original'")
+    enqueue(gate,'a','another')
+    tick(gate)
+    assert states(gate)['another'] == 'granted' and states(gate)['waiting'] == 'queued'
+    assert gate.db.execute("SELECT peak_mb FROM tickets WHERE call_id='original'").fetchone()[0] == 128
+    with gate.db:
+        gate.db.execute("UPDATE tickets SET requested=0 WHERE call_id='another'")
+    tick(gate)
+    assert states(gate)['another']=='expired' and states(gate)['original']=='running'
+    gate.retire('a')
+    tick(gate, work='b')
+    assert states(gate)['waiting']=='granted' and states(gate)['original']=='retired'
+
+
+def test_granted_experiment_and_bounded_score_share_host_capacity(gate):
+    enqueue(gate,'a','first')
+    tick(gate,work='ac')
+    assert gate.can_start('b','score')
+    enqueue(gate,'c','cpu')
+    tick(gate,work='ac',score='b')
+    assert states(gate)['cpu']=='queued'
+    assert gate.status()['pressure']=='cpu_reservations'
+    tick(gate,work='ac')
+    assert states(gate)['cpu']=='granted'
+
+
+@pytest.mark.parametrize('pressure,value,reason', [
+    ('host',500,'host_pressure'), ('vm',3500,'vm_pressure'), ('busy',.99,'cpu_pressure')])
+def test_pressure_pauses_then_recovers_without_new_ticket(gate,pressure,value,reason):
+    enqueue(gate,'a','work')
+    setattr(gate.meter,pressure,value)
+    tick(gate)
+    assert states(gate)['work']=='queued' and gate.status()['pressure']==reason
+    gate.meter = Meter()
+    tick(gate)
+    assert states(gate)['work']=='granted'
+
+
+def test_incomplete_telemetry_blocks_more_overlap_but_not_independent_progress(gate):
+    gate.meter.ids['a']='bad'
+    tick(gate,work='a')
+    assert not gate.can_start('b','work')
+    assert gate.status()['pressure']=='incomplete_sample'
+    gate.meter.vm = None
+    enqueue(gate,'a','one')
+    enqueue(gate,'b','two')
+    tick(gate)
+    assert states(gate)=={'one':'granted','two':'queued'}
+
+
+def test_history_only_raises_idle_floor_and_cannot_strand_large_task(gate):
+    gate.memory = 11000
+    tick(gate,work='a')
+    assert gate.can_start('b','work')
+    gate.settings['history']['image-b']=8192
+    assert not gate.can_start('b','work')
+    assert gate.status()['pressure']=='idle_capacity'
+    gate.memory = 15958
+    assert gate.can_start('b','work')
+    assert gate._blocked({'a','b'},set()) == 'memory_reservations'
+
+
+def test_frozen_policy_and_modified_component_refusal(tmp_path):
+    plan = dict(waves=[dict(tasks=[dict(defer_verification=True)])], scheduler={})
+    runner.freeze_scheduler(tmp_path, plan, elastic={'history':{'image-a':8000}})
+    assert plan['admission']['work_memory_mb']==20480 and plan['admission']['work_slots']==4
+    assert 'work_cpus' not in plan['admission']
+    policy.validate(cases(),plan['admission']['elastic'],15958)
+    with pytest.raises(ValueError,match='reserve'):
+        policy.validate(cases(),plan['admission']['elastic'],9000)
+    for key in ('pool_admission','pool_metrics'):
+        Path(plan[key]['path']).write_text('changed')
+        with pytest.raises(ValueError,match='Changed'):
+            runner.load_module(plan[key],key)
+
+
+def test_frozen_launch_requires_capability_and_only_work_receives_binding(tmp_path, monkeypatch):
+    item = dict(cases()[0], defer_verification=True, sessions=['work-a','score-a'],
+                verifier_id='score-image', batch_config='batch.json', trial_name='trial-a',
+                research_seconds=100, verifier_seconds=50)
+    manifest = runner.binding(Path(__file__))
+    plan = dict(waves=[dict(tasks=[item])], scheduler={}, runtime={'pythonpath':[]},
+                original_manifest=manifest, image_manifest=manifest)
+    runner.freeze_scheduler(tmp_path, plan, elastic={})
+    (tmp_path / 'schedule.json').write_text(json.dumps(plan))
+    frozen = runner.load_module(plan['scheduler'], 'test_frozen_runner')
+    job = dict(case='a', case_root=str(tmp_path), trial_name='trial-a', max_seconds=100,
+               verifier_seconds=50, config=dict(verifier=dict(disable=True)), forbid_work_probe=True,
+               role_resources={'work-a':item['environment'], 'score-a':item['verifier']},
+               overlap_score_resources=item['verifier'])
+    daemon = dict(NCPU=8, MemTotal=15958 * 2**20, MemoryLimit=True, CpuCfsQuota=True, SwapLimit=True)
+    driver = SimpleNamespace(
+        digest=lambda path: runner.binding(path)['sha256'],
+        docker=lambda cmd,*args: [json.dumps(daemon)] if cmd=='info' else list(args[-2:]),
+        run_command=lambda runtime,task,flags: flags, require_idle=lambda tasks: None,
+        work_status=lambda task: 'awaiting_verification', score_state=lambda *args: dict(status='graded'),
+        clean_replay_copy=lambda task: None, write_json=lambda path,obj: path.write_text(json.dumps(obj)))
+    def load(entry, name):
+        if name == 'holdout_case_driver':
+            return driver
+        module = runner.load_module(entry, name)
+        if name == 'pool_metrics':
+            module.Meter = lambda tasks: Meter()
+        return module
+    calls = []
+    def start(flags, *, env, **kwargs):
+        calls.append((flags, {k:v for k,v in env.items() if k.startswith('SCIBRANCH_HOLDOUT_')}))
+        if not flags:
+            pool_client.register(tmp_path, 'a'*64, Path(env['SCIBRANCH_HOLDOUT_POOL']), 'a')
+        return SimpleNamespace(poll=lambda: 0, wait=lambda: 0)
+    monkeypatch.setenv('SCIBRANCH_HOLDOUT_TASK','ambient')
+    monkeypatch.setattr(frozen, 'load_module', load)
+    monkeypatch.setattr(frozen, 'subprocess', SimpleNamespace(Popen=start, STDOUT=-2, DEVNULL=-3,
+        check_output=lambda *args,**kwargs: json.dumps(dict(jobs=[job])), run=lambda *args,**kwargs: None))
+    monkeypatch.setattr(sys,'argv',['launch.py'])
+    with pytest.raises(ValueError, match='experiment admission'):
+        frozen.main()
+    assert not (tmp_path / 'launch.json').exists()
+    job['experiment_admission'] = 1
+    assert frozen.main() == 0
+    assert calls == [([], dict(SCIBRANCH_HOLDOUT_POOL=str(tmp_path / 'admission.sqlite'),
+                              SCIBRANCH_HOLDOUT_TASK='a')),
+                     (['--score','--case','a','--bounded-score'], {})]
+    assert json.loads((tmp_path / 'progress.json').read_text())['phase'] == 'complete'
+    assert json.loads((tmp_path / 'resource-history.json').read_text()) == {}
+
+
+@pytest.mark.process_e2e
+def test_real_process_queue_releases_only_after_owner_terminal(gate,tmp_path):
+    # Real isolated client process; no SDK, Docker or scientific workload.
+    program = """
+from pathlib import Path
+import sys
+from docker_execution.pool_client import Admission
+name=sys.argv[1]
+client=Admission(dict(container_id=name*64))
+with client.reserve(Path(sys.argv[2]),name) as refusal:
+    if refusal: raise RuntimeError(refusal)
+    client.grant=None
+    print('active',flush=True)
+    assert sys.stdin.readline()=='finish\\n'
+    client.finished(name)
+"""
+    children = []
+    def until(name, expected):
+        end=time.monotonic()+5
+        while time.monotonic()<end:
+            tick(gate)
+            if states(gate).get(name)==expected:
+                return
+            time.sleep(.02)
+        pytest.fail(str(states(gate)))
+    try:
+        for name,state in [('a','running'),('b','queued')]:
+            children.append(subprocess.Popen([sys.executable,'-B','-c',program,name,str(tmp_path/name/'instance')],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=dict(os.environ)))
+            until(name,state)
+        for child,name in zip(children,'ab'):
+            until(name,'running')
+            assert child.communicate('finish\n',timeout=5)[0]=='active\n'
+            assert child.returncode==0
+        assert states(gate)=={'a':'finished','b':'finished'}
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+            child.wait()

@@ -208,7 +208,7 @@ def test_binding_probes_each_original_task_interpreter(entry, monkeypatch, tmp_p
         python = '/usr/bin/python3' if profile == 'ode-law-discovery' else '/usr/local/bin/python'
         assert argv[:8] == ['docker', 'exec', '--user', '0', full, python, '-I', '-c']
         assert "os.geteuid()==0" in argv[8]
-        return 'scid-original-environment-ok\n'
+        return 'scid-tools: python3\nscid-original-environment-ok\n'
     monkeypatch.setattr(entry, 'DockerEnvironment', Environment)
     monkeypatch.setattr(entry, 'version', lambda name: '0.25.0')
     monkeypatch.setattr(entry, '_command', command)

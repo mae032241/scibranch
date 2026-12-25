@@ -149,6 +149,8 @@ def test_git_release_builder_emits_clean_manifested_source(tmp_path: Path) -> No
         "scripts/acceptance/behavior_card.py",
         "scripts/acceptance/holdout_pool.py",
         "scripts/acceptance/run_holdout_pool.py",
+        "scripts/acceptance/pool_metrics.py",
+        "scripts/acceptance/pool_admission.py",
         "tests/fixtures/ledger_fixture/observer.py",
         "plugins/docker_execution/pyproject.toml",
         "plugins/docker_execution/docker_execution/experiments.py",

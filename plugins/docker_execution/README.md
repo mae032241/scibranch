@@ -38,6 +38,22 @@ python_argv = ["/usr/local/bin/python", "-B", "-u"]
 
 Prepare and run the instance through the usual SciDiscovery CLI. A Worker can reuse a declared mechanism with `exp run --script code/probe.py --mechanism <ref>`. The container receives the frozen code directory, including sibling modules. Write `artifacts/result.json` in the call's working directory to declare metrics, retained outputs and candidate artifacts. The host retains stdout and stderr as well.
 
+In a managed non-project task shell, `work-copy SOURCE DEST` creates an editable
+file or atomically replaces a previous draft. Both paths start at the task root.
+Choose a destination under `code/`, `artifacts/` or `work/copies/`. The tool rejects
+destination links and preserves the previous draft if copying fails. For example,
+to submit an existing source under a fresh name, set `ref` to an active mechanism
+reference and run
+
+```sh
+work-copy inputs/example.py code/task_example.py && exp run --script code/task_example.py --mechanism "$ref"
+```
+
+Chain edits and validation with `&&` as well. A shell can still execute independent
+commands after a failure. Project tasks use their declared editable project paths.
+Avoid naming a script or sibling module after a Python standard library module
+such as `inspect.py`. The runner preserves Python import behavior.
+
 An optional `workspace_projection` declares public container inputs needed by each call, including review probes. For example, add this beneath `executor.config.configuration`:
 
 ```toml
@@ -52,6 +68,12 @@ Both lists are required and may be empty. Each call creates `./project` under it
 When both run limits are omitted, new research uses `max(1, floor(min(initial research seconds / 8, 900)))` seconds by default; unlimited research uses 900 seconds. The separate `max_seconds` hard cap is the initial research allowance, or 86400 seconds for unlimited research. Set `default_timeout_seconds` and `max_seconds` explicitly to override them. With unlimited research and no explicit cap, the automatic cap is at least the explicit default. An explicit `max_seconds` alone preserves its historical default and cap.
 
 Use `--timeout-seconds N` for a longer or shorter per-call limit, within the hard cap and remaining research deadline. For an interrupted submission, query or collect the original call by its ID, or use `exp resume --submission-ref <ref>` if only the submission reference is available. The [managed execution contract](../../docs/RESEARCH_LOOP_CONTRACTS.md) describes these commands and their receipts.
+
+Review and extraction probes get their own mode-0700 temporary directory inside
+the call's work directory via `TMPDIR`, `TMP` and `TEMP`. In the protected Python
+runner, subprocesses can redirect output to the Linux null device. Writes to the
+candidate and sibling calls remain restricted. The shell runner supplies the
+temporary directory under its existing trusted same-user permissions.
 
 For a separate Linux VM, bind `container_boot_id` to the original container's
 `/proc/sys/kernel/random/boot_id`, set `same_turn_wait = false` and specify

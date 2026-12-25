@@ -1249,6 +1249,51 @@ def test_codex_exp_reads_import_root_without_repo_or_instance(codex_exp_inputs, 
 
 @pytest.mark.process_e2e
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Requires native macOS Seatbelt')
+def test_installed_codex_work_copy(codex_exp_inputs, tmp_path):
+    import shutil
+    import subprocess
+    from scidiscovery.research_loop import experiment_client, mac_codex
+
+    program = shutil.which('codex')
+    if not program:
+        pytest.skip('Requires installed Codex')
+    facts = codex_exp_inputs
+    work = facts['work']
+    home = tmp_path/'home'
+    home.mkdir()
+    original = work/'work/readonly.py'
+    original.write_bytes(b'print("original")\n')
+    original.chmod(0o400)
+    assigned = facts['material_paths']['inputs/global/objective.md']
+    expected = assigned.read_bytes()
+    path = experiment_client.child_path(facts['native']['experiment_launcher'])
+    flags = mac_codex.prepare(facts, code_mounts=[], executable=Path(program).resolve(strict=True),
+                              options=dict(workspace='workspace-write', network=False, web='disabled'))
+    try:
+        script = """
+set -eu
+work-copy inputs/global/objective.md artifacts/assigned.md
+work-copy work/readonly.py code/run.py
+chmod 400 code/run.py
+work-copy work/readonly.py code/run.py && printf 'print("edit")\\n' >> code/run.py
+if work-copy work/missing.py code/run.py && touch work/should-not-run; then exit 1; fi
+"""
+        result = subprocess.run([program, *flags, 'sandbox', '-P', mac_codex.PROFILE, '-C', work,
+                                 '--', '/usr/bin/env', 'PATH='+path, '/bin/sh', '-c', script],
+                                cwd=work, env=_installed_codex_env(home),
+                                capture_output=True, text=True, timeout=20)
+        assert result.returncode == 0, result.stderr[-1500:]
+        assert 'FileNotFoundError' in result.stderr and not (work/'work/should-not-run').exists()
+        assert (work/'artifacts/assigned.md').read_bytes() == expected == assigned.read_bytes()
+        assert not (work/'artifacts/assigned.md').samefile(assigned)
+        assert original.read_bytes() == b'print("original")\n'
+        assert (work/'code/run.py').read_bytes() == b'print("original")\nprint("edit")\n'
+    finally:
+        mac_input_view.retire(facts['root'], work)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Requires native macOS Seatbelt')
 def test_installed_codex_homebrew_tools(codex_exp_inputs, tmp_path):
     """Run the actual programs in the task profile, without a model or credentials."""
     import shutil

@@ -285,6 +285,11 @@ case "$operation" in
     if [[ -n ${workspace_projection_source-} ]]; then
       project_workspace || { printf '%s\n' 'Workspace projection failed.' >&2; exit 1; }
     fi
+    if [[ "$extract_probe" == true || -n "$review_probe_candidate_sha256" ]]; then
+      probe_tmp=$root/work/.probe-tmp
+      mkdir -m 700 -- "$probe_tmp" || exit 1
+      export TMPDIR="$probe_tmp" TMP="$probe_tmp" TEMP="$probe_tmp"
+    fi
     refresh_remaining
     if [[ -f "$control/cancel" ]]; then printf 'cancelled\n' >&8; exit 125; fi
     if (( remaining <= 0 )); then printf 'timeout\n' >&8; exit 125; fi
@@ -677,7 +682,7 @@ def verify_review_probe_candidate(root, relative, binding, *, destination=None, 
 
 
 def _restrict_review_probe_writes(work):
-    """Linux file-content and namespace writes stay under this original work.
+    """Limit writes to this original work directory and the null device.
 
     This is a write restriction in the trusted same-user task context, not a
     read isolation boundary. ABI 3 is mandatory for TRUNCATE protection.
@@ -700,24 +705,30 @@ def _restrict_review_probe_writes(work):
     # WRITE_FILE; REMOVE_DIR/FILE; MAKE_*; REFER; TRUNCATE. Reads and execution
     # retain their declared native permissions. Device ioctls are denied when
     # the native ABI can mediate them.
-    writes = (1 << 1) | sum(1 << bit for bit in range(4, 15))
+    write_file = 1 << 1
+    writes = write_file | sum(1 << bit for bit in range(4, 15))
     handled = writes | ((1 << 15) if abi >= 5 else 0)
     ruleset_attr = ctypes.c_uint64(handled)
     class PathBeneath(ctypes.Structure):
         _pack_ = 1
         _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
     ruleset = syscall(444, ctypes.byref(ruleset_attr), ctypes.c_size_t(8), ctypes.c_uint(0))
-    directory = None
     try:
-        directory = os.open(work, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
-        rule = PathBeneath(writes, directory)
-        syscall(445, ctypes.c_int(ruleset), ctypes.c_int(1), ctypes.byref(rule), ctypes.c_uint(0))
+        for path, flags, access in ((work, os.O_DIRECTORY, writes), (os.devnull, 0, write_file)):
+            fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | flags)
+            try:
+                if path == os.devnull:
+                    device = os.fstat(fd)
+                    if not stat.S_ISCHR(device.st_mode) or device.st_rdev != os.makedev(1, 3):
+                        raise RuntimeError("review probe requires the Linux null device")
+                rule = PathBeneath(access, fd)
+                syscall(445, ctypes.c_int(ruleset), ctypes.c_int(1), ctypes.byref(rule), ctypes.c_uint(0))
+            finally:
+                os.close(fd)
         if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS.
             raise OSError(ctypes.get_errno(), "review probe no_new_privs unavailable")
         syscall(446, ctypes.c_int(ruleset), ctypes.c_uint(0))
     finally:
-        if directory is not None:
-            os.close(directory)
         os.close(ruleset)
     _restrict_review_probe_metadata()
 
@@ -1000,7 +1011,8 @@ def _execute(call_root, timeout_fd, vm_cutoff=None):
     entry = str(Path(call_root) / "code" / relative_path(request["entry"]))
     fd = open_regular(Path(call_root) / "code", request["entry"])
     os.close(fd)
-    os.chdir(Path(call_root) / "work")
+    work = Path(call_root) / "work"
+    os.chdir(work)
     if "review_probe_candidate" in request:
         try:
             verify_review_probe_candidate(call_root, "candidate", request["review_probe_candidate"],
@@ -1011,9 +1023,14 @@ def _execute(call_root, timeout_fd, vm_cutoff=None):
             os.write(timeout_fd, b"T")
             return 124
     if "workspace_projection" in request:
-        project_workspace(Path(call_root) / "work", request["workspace_projection"])
+        project_workspace(work, request["workspace_projection"])
     if "review_probe_candidate" in request or request.get("extract_probe") is True:
-        _restrict_review_probe_writes(Path(call_root) / "work")
+        # Each call owns fresh work. Keep child runtimes off shared /tmp
+        # even when a task image already supplies temporary paths.
+        temporary = work / ".probe-tmp"
+        temporary.mkdir(mode=0o700)
+        os.environ.update(TMPDIR=str(temporary), TMP=str(temporary), TEMP=str(temporary))
+        _restrict_review_probe_writes(work)
     if (control / "cancel.json").exists():
         os.write(timeout_fd, b"C")
         return 125

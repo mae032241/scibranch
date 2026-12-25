@@ -31,6 +31,12 @@ original container files, including XRD metadata generated into that container.
 An empty host public directory is used when no contract or helper copy is needed.
 The task objective is passed through unchanged.
 
+The interpreter readiness check also reports which Python commands, compilers
+and build tools from a fixed list are on the work container's PATH. Navigation
+shows the command names only. Presence does not guarantee that a specific
+build will succeed. Missing optional tools do not prevent startup. Host
+packages and macOS binaries cannot be assumed usable in the Linux container.
+
 All twenty current host task profiles also declare an exact `workspace_projection`.
 The host freezes it into either supported provider's configuration and checks
 the named originals in the initial readiness probe. Each call receives
@@ -356,6 +362,56 @@ enforces the 4 CPU and 4 GiB reservation across the verifier and its auxiliaries
 A verifier explicitly requesting more than 4 CPUs or 4 GiB runs alone after
 the work and ordinary verifications finish.
 The work and score processes record completion independently in `progress.json`.
+
+#### Optional elastic scheduling for framework batches
+
+Use `freeze_scheduler(root, plan, elastic={})` when preparing a **new** schedule
+with a matching framework and Docker plugin. Run `launch.py --check` before
+launch. Existing plans and calls without `elastic` keep the static policy.
+The following example spells out the elastic defaults.
+
+```python
+freeze_scheduler(root, plan, work_memory_mb=20480, elastic={
+    "work_slots": 4, "reserve_mb": 1024, "wait_seconds": 10, "history": {},
+})
+```
+
+The 20 GiB cap covers the sum of declared work limits. Two tasks declaring
+8 GiB each can now research concurrently on a 16 GiB VM. Their two 8 GiB
+experiments must take turns. Docker keeps each container's original limits.
+The scheduler charges the full CPU and memory limits for each container with
+an active experiment, counts concurrent calls in that container once, and
+leaves 1 GiB in reserve. Only bounded verification can overlap research,
+using the same capacity and including its auxiliary services.
+
+The first task starts under the single-task checks. Subsequent overlap
+depends on host memory, host CPU utilization below 95%, VM headroom, and
+usage for the active Compose services. Missing or stale measurements stop
+new task overlap. Existing tasks can still obtain a single experiment slot
+or share capacity when all full reservations fit. Idle work is charged at
+least its observed memory and normally at least 512 MiB. To increase that
+estimate for familiar images, pass a prior run's parsed `resource-history.json`
+as `history`. A quarter of the sampled image peak can raise the idle floor up
+to half the task limit. Samples can miss short peaks and idle containers
+can grow between samples. Overcommit cannot guarantee freedom from OOM.
+
+Requests are considered in arrival order, allowing smaller requests that fit
+to proceed. A queued request waits at most `wait_seconds` (1–30) within its
+research deadline. Waiting counts toward the trial wall clock and precedes
+the experiment timeout. Expiry returns a known non-start without replay.
+An acknowledged grant survives an uncertain launch or loss of the requesting
+process until the original terminal or confirmed task cleanup.
+
+Inspect `progress.json` under `resources` for admission state and
+`resources.jsonl` for periodic samples. The private `admission.sqlite` records
+task bindings and per-call tickets. Query `tickets` for `state`, `blocked_by`,
+`coalesce(granted, finished) - requested` (queue seconds), `peak_mb`, and
+`peak_cpu` (cores). Peaks represent the shared container during that call.
+Only tickets running throughout the sampling interval receive that reading.
+Samples spanning a call transition still count toward the image history.
+A call without a qualifying sample has a null peak.
+
+#### Trial time accounting
 
 For a framework batch, `budget.max_seconds` and the accepted template's
 original `budget.max_seconds` declare the trial wall allowance. The host agent

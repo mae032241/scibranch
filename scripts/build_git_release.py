@@ -68,6 +68,8 @@ TOOLS = (
     "scripts/acceptance/behavior_card.py",
     "scripts/acceptance/holdout_pool.py",
     "scripts/acceptance/run_holdout_pool.py",
+    "scripts/acceptance/pool_metrics.py",
+    "scripts/acceptance/pool_admission.py",
     "scripts/acceptance/mac_codex_handoff.py",
     "scripts/acceptance/mac_colima.py",
     "scripts/acceptance/mac_harbor.py",

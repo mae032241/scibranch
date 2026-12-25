@@ -1900,6 +1900,28 @@ def test_failed_stdout_preview_retains_final_error_after_serialized_truncation(t
     assert shown['returncode']==7 and path.read_bytes()==data
 
 
+@pytest.mark.parametrize('stderr,name', [
+    ("AttributeError: module 'inspect' has no attribute 'cleandoc'", 'inspect.py'),
+    ('  File "/scratch/code/statistics.py", line 1\nImportError: circular import', 'statistics.py'),
+    ('  File "/scratch/code/route 2/statistics.py", line 1\nImportError: circular import', 'statistics.py'),
+    ('  File "/scratch/code/model.py", line 1\nImportError: circular import', None),
+    ('  File "/scratch/code/statistics.py", line 1\nValueError: bad input', None),
+])
+def test_import_hint_uses_existing_failed_stderr_without_mutating_receipt(tmp_path, stderr, name):
+    directory,response=display_receipt(tmp_path)
+    response['result']['execution_facts']['calls'][0].update(status='known_failed',native_state='failed',returncode=1)
+    item=response['result']['outputs'][1]
+    Path(item['path']).write_text(stderr)
+    item['size_bytes']=len(stderr)
+    shown=bridge._stdout_result(response,directory)
+    assert 'import_hint' not in response['result']
+    assert shown['returncode']==1 and shown['output_preview'][0]['text']==stderr
+    if name:
+        assert name in shown['import_hint'] and '/scratch/' not in shown['import_hint']
+    else:
+        assert 'import_hint' not in shown
+
+
 def test_stdout_precedes_ordinary_text_and_generic_media_binary_is_rejected(tmp_path):
     (tmp_path/'ordinary.txt').write_text('ordinary text')
     (tmp_path/'stdout.txt').write_text('stdout first\n')

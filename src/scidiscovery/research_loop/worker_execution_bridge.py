@@ -2522,7 +2522,14 @@ def serve(directory, config_path, work, *, launch, environment=None, diagnostic_
         if darwin:
             # Start a fresh interpreter. No inherited locks, callbacks or local launch closure.
             from .shared_input_views import isolated_host_python
-            command = isolated_host_python(
+            bootstrap = ''
+            if server.configuration.get('holdout_pool'):
+                # The host already loaded the frozen adapter. Preserve its
+                # package origins under -I, without admitting cwd or PYTHONPATH.
+                roots = [str(Path(sys.modules[name].__file__).resolve().parents[1])
+                         for name in ('docker_execution', 'harbor_execution') if name in sys.modules]
+                bootstrap = f'sys.path[1:1] = {roots!r}\n'
+            command = isolated_host_python(bootstrap +
                 'from scidiscovery.research_loop.worker_execution_bridge import _mac_bridge; _mac_bridge(*sys.argv[1:])')
             child=subprocess.Popen([*command,
                 str(server.work),server.config_sha256,str(parent_pid),str(write_ready)],
@@ -3166,6 +3173,25 @@ def _stdout_preview(work,output_dir,outputs,*,failed=False,max_bytes=OUTPUT_PREV
         failed=failed,max_bytes=max_bytes)
 
 
+def _failed_import_hint(previews):
+    """Offer a local check from the existing log tail, without re-reading code or logs."""
+    for item in previews:
+        if _preview_kind(item['name']) != 'stderr':
+            continue
+        text = item['text']
+        if not re.search(r'^(?:Import|Attribute)Error:', text, re.MULTILINE):
+            continue
+        frames = re.findall(r'File "([^"\n]+\.py)"', text)
+        modules = [path.stem for path in map(Path, frames) if 'code' in path.parts[:-1]]
+        # A long import chain can push the originating frame out of the preview.
+        if re.search(r"module 'inspect' has no attribute '(?:cleandoc|signature)'", text):
+            modules.append('inspect')
+        for name in reversed(modules):
+            if name in sys.stdlib_module_names:
+                return (f'Check whether {name}.py in the script directory shadows the Python '
+                        'standard library. Rename the local file if so, including unused siblings.')
+
+
 def _stdout_output_space(result,*,max_bytes=2500):
     """Trim optional listing entries against the complete serialized receipt."""
     outputs=result['outputs']
@@ -3353,6 +3379,10 @@ def _stdout_result(response,directory,*,wait_facts=None,command=None):
             previews=_stdout_preview(work,result['output_dir'],outputs,
                 failed=failed,max_bytes=preview_bytes)
             if previews:result['output_preview']=previews
+            if failed:
+                hint = _failed_import_hint(previews)
+                if hint:
+                    result['import_hint'] = hint
         if (handoff.get('action'),handoff.get('reason'))==('consume_terminal','original_terminal_verified'):
             navigation=('See output_preview and output_dir.'
                 if result.get('output_preview') and result.get('output_dir') else

@@ -593,6 +593,29 @@ def _job_conflict_keys(job):
         *('session:' + session for session in job['roles'])}
 
 
+def _experiment_admission(runtime):
+    """Advertise optional admission only for a complete, pinned implementation."""
+    for module, base in (
+            ('harbor_execution.harbor_agent', 'plugins/harbor_execution'),
+            ('scidiscovery.research_loop.experiments', 'src'),
+            ('docker_execution.config', 'plugins/docker_execution'),
+            ('docker_execution.experiments', 'plugins/docker_execution'),
+            ('docker_execution.pool_client', 'plugins/docker_execution')):
+        expected = runtime / base / (module.replace('.', '/') + '.py')
+        if not expected.is_file():
+            return None
+        try:
+            spec = util.find_spec(module)
+            if spec is None or not spec.origin or Path(spec.origin).resolve() != expected.resolve():
+                return None
+            component = import_module(module)
+        except ImportError:
+            return None
+        if getattr(component, 'EXPERIMENT_ADMISSION_VERSION', None) != 1:
+            return None
+    return 1
+
+
 async def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True, type=Path)
@@ -619,9 +642,12 @@ async def main(argv=None):
         parser.error('--case requires --score; prepare a one-case work config for concurrent processes')
     document, jobs = load_plan(args.config)
     if args.plan:
+        admission = (_experiment_admission(Path(document['framework']['runtime_root']))
+                     if document.get('mode') == 'framework' else None)
         print(json.dumps(dict(profile=document['profile'], budget=document['budget'],
             jobs=[{**{key: value for key, value in job.items() if key not in ('config', 'roles')},
                 'config': json.loads(job['config'].model_dump_json()),
+                'experiment_admission': admission if job['group'] == 'framework' else None,
                 'role_resources': {session: role['original_config'] for session, role in job['roles'].items()}}
                 for job in jobs]), indent=2, default=str))
         return 0

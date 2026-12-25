@@ -71,8 +71,10 @@ def validate_resources(tasks, host_cpus, host_memory_mb, *, work_memory_mb=WORK_
             raise ValueError(f"Verifier resources exceed the available host: {name}")
 
 
-def score_may_overlap(task):
+def score_may_overlap(task, *, elastic=False):
     """Allow overlap unless a declared verifier dimension exceeds the slot."""
+    if elastic and not task.get("bounded_score"):
+        return False
     cpus, memory = _resources(task, "verifier", optional=True)
     return ((cpus is None or cpus <= LIGHT_SCORE_CPUS)
             and (memory is None or memory <= LIGHT_SCORE_MEMORY_MB))
@@ -105,7 +107,7 @@ def _stop_children(processes):
 
 
 def run_pool(tasks, *, start, work_done, score_done, publish,
-             host_cpus, host_memory_mb, work_memory_mb=WORK_MEMORY_MB, sleep=time.sleep):
+             host_cpus, host_memory_mb, work_memory_mb=WORK_MEMORY_MB, sleep=time.sleep, admission=None):
     """Run each admitted phase once and publish isolated progress snapshots.
 
     ``start(task, phase)`` returns a process with poll/terminate/wait methods.
@@ -124,7 +126,7 @@ def run_pool(tasks, *, start, work_done, score_done, publish,
             cpus if cpus is not None else min(LIGHT_SCORE_CPUS, host_cpus),
             memory if memory is not None else min(LIGHT_SCORE_MEMORY_MB, host_memory_mb),
         )
-    light_scores = {name for name, task in by_name.items() if score_may_overlap(task)}
+    light_scores = {name for name, task in by_name.items() if score_may_overlap(task, elastic=admission is not None)}
     pending = list(by_name)
     ready = set()
     active_work = {}
@@ -140,6 +142,13 @@ def run_pool(tasks, *, start, work_done, score_done, publish,
         progress["pending_work"] = list(pending)
         progress["pending_score"] = [name for name in by_name if name in ready]
         publish(deepcopy(progress))
+
+    def fits(name, phase):
+        if admission is not None:
+            return admission.can_start(name, phase)
+        cpus, memory = (work_resources if phase == "work" else score_resources)[name]
+        used_cpus, used_memory = usage()
+        return used_cpus + cpus <= host_cpus and used_memory + memory <= host_memory_mb
 
     def usage():
         cpus = sum(work_resources[name][0] for name in active_work)
@@ -161,6 +170,8 @@ def run_pool(tasks, *, start, work_done, score_done, publish,
                 process.wait()
                 del active_work[name]
                 result = _completed_result(work_done, by_name[name], code)
+                if admission is not None:
+                    admission.retire(name)
                 progress["work"][name] = result
                 if result["status"] == "awaiting_verification":
                     ready.add(name)
@@ -184,6 +195,9 @@ def run_pool(tasks, *, start, work_done, score_done, publish,
                 report()
                 changed = True
 
+            if admission is not None:
+                admission.tick(active_work, active_score, work_resources, score_resources)
+
             # Ready ordinary verifiers take precedence over the oversized tail.
             # Only explicitly oversized verifiers wait until all work finishes.
             if not active_score:
@@ -191,11 +205,8 @@ def run_pool(tasks, *, start, work_done, score_done, publish,
                 candidates = light
                 if not candidates and not pending and not active_work:
                     candidates = [name for name in by_name if name in ready]
-                used_cpus, used_memory = usage()
                 for name in candidates:
-                    cpus, memory = score_resources[name]
-                    if (used_cpus + cpus > host_cpus
-                            or used_memory + memory > host_memory_mb):
+                    if not fits(name, "score"):
                         continue
                     active_score[name] = start(by_name[name], "score")
                     ready.remove(name)
@@ -203,16 +214,18 @@ def run_pool(tasks, *, start, work_done, score_done, publish,
                     changed = True
                     break
 
-            while pending and len(active_work) < MAX_WORK:
+            # A fresh sample and exact container binding must precede each
+            # additional elastic start, including a start after scoring.
+            if admission is not None and changed:
+                continue
+            while pending and len(active_work) < (admission.slots if admission else MAX_WORK):
                 work_cpus = sum(work_resources[name][0] for name in active_work)
                 work_memory = sum(work_resources[name][1] for name in active_work)
-                used_cpus, used_memory = usage()
                 candidate = next((
                     name for name in pending
-                    if work_cpus + work_resources[name][0] <= WORK_CPUS
+                    if (admission is not None or work_cpus + work_resources[name][0] <= WORK_CPUS)
                     and work_memory + work_resources[name][1] <= work_memory_mb
-                    and used_cpus + work_resources[name][0] <= host_cpus
-                    and used_memory + work_resources[name][1] <= host_memory_mb
+                    and fits(name, "work")
                 ), None)
                 if candidate is None:
                     break
@@ -220,8 +233,17 @@ def run_pool(tasks, *, start, work_done, score_done, publish,
                 pending.remove(candidate)
                 report()
                 changed = True
+                if admission is not None:
+                    break
+            if admission is not None:
+                status = admission.status()
+                if progress.get("resources") != status:
+                    progress["resources"] = status
+                    report()
             if not changed:
                 sleep(0.1)
+        if admission is not None:
+            progress["resources"] = admission.status()
         report(complete=True)
         return int(
             any(result["status"] not in {"graded", "awaiting_verification"}

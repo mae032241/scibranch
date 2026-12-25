@@ -169,19 +169,26 @@ def prepare_experiment_launcher(work, command):
     directory.mkdir(mode=0o700,exist_ok=True)
     if not stat.S_ISDIR(directory.lstat().st_mode):
         raise _unsupported('experiment launcher directory is not ordinary')
-    target=_exact(directory/'exp')
-    if target.exists() and not stat.S_ISREG(target.lstat().st_mode):
-        raise _unsupported('experiment launcher is not ordinary')
+    copy_command = [str(Path(sys.executable).resolve(strict=True)), '-I', '-S', '-B',
+                    str(Path(__file__).resolve().with_name('work_copy.py')), str(work)]
+    _publish_task_tool(directory/'work-copy', '#!/bin/sh\nexec '+shlex.join(copy_command)+' "$@"\n')
     environment=experiment_python_environment()
     launch=[*experiment_python_command(expected[2]),*command[3:]]
     if launch[-1] != '--':
         launch.append('--')
     content=('#!/bin/sh\nexport PYTHONPATH='+shlex.quote(environment['PYTHONPATH'])+
-        '\nexec '+shlex.join(launch)+' "$@"\n').encode('utf-8')
-    descriptor,temporary=tempfile.mkstemp(prefix='.exp-',dir=directory)
+        '\nexec '+shlex.join(launch)+' "$@"\n')
+    return _publish_task_tool(directory/'exp', content)
+
+
+def _publish_task_tool(target, content):
+    target = _exact(target)
+    if target.exists() and not stat.S_ISREG(target.lstat().st_mode):
+        raise _unsupported('task launcher is not ordinary')
+    descriptor,temporary=tempfile.mkstemp(prefix=f'.{target.name}-',dir=target.parent)
     try:
         with os.fdopen(descriptor,'wb') as stream:
-            stream.write(content);stream.flush();os.fsync(stream.fileno())
+            stream.write(content.encode('utf-8'));stream.flush();os.fsync(stream.fileno())
             os.fchmod(stream.fileno(),0o555)
         os.replace(temporary,target)
     finally:

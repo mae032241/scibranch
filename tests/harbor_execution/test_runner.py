@@ -1,4 +1,5 @@
 """Real finite runner processes; no Docker daemon or external packages."""
+import hashlib
 import json
 import io
 import errno
@@ -541,6 +542,92 @@ def test_docker_bootstrap_checks_gate_after_projection(tmp_path, monkeypatch, ev
     with os.fdopen(read, "rb") as source, os.fdopen(write, "wb") as destination:
         assert runner._execute(root, destination.fileno()) == (125 if event == "cancelled" else 124)
         assert source.read(1) == (b"C" if event == "cancelled" else b"T")
+
+
+_PROTECTED_TEMP_PROBE = r'''import os, stat, subprocess, sys, tempfile
+from pathlib import Path
+work = Path.cwd()
+temp = Path(tempfile.gettempdir())
+assert temp.parent == work and stat.S_IMODE(temp.stat().st_mode) == 0o700
+assert all(os.environ[key] == str(temp) for key in ("TMPDIR", "TMP", "TEMP"))
+subprocess.run([sys.executable, "-B", "-c", """
+import os, tempfile
+with tempfile.NamedTemporaryFile() as scratch:
+    assert os.path.dirname(scratch.name) == os.environ['TMPDIR']
+    scratch.write(b'local')
+print('discard')
+"""], stdout=subprocess.DEVNULL, check=True, cwd="/")
+subprocess.run(["/bin/sh", "-c", "printf discard >/dev/null"], check=True)
+for action in (
+    lambda: Path("../candidate").write_text("overwrite"),
+    lambda: Path("../../sibling/work/new").write_text("outside"),
+    lambda: os.chmod("../candidate", 0o777),
+    lambda: os.open("/dev/zero", os.O_WRONLY),
+):
+    try:
+        action()
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("write escaped probe work")
+'''
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux probe write restrictions")
+@pytest.mark.parametrize("probe", ["extract", "review"])
+def test_protected_probe_private_temp_and_null_device(tmp_path, monkeypatch, probe):
+    sibling = tmp_path / "sibling/work"
+    sibling.mkdir(parents=True)
+    for key in ("TMPDIR", "TMP", "TEMP"):
+        monkeypatch.setenv(key, str(sibling))
+    root = _call(tmp_path, _PROTECTED_TEMP_PROBE)
+    (root / "candidate").write_bytes(b"selected")
+    request = root / "control/request.json"
+    value = runner.read_json(request)
+    if probe == "review":
+        value.update(scoped_selection=True, review_probe_candidate=dict(
+            reference="selected", size_bytes=8, sha256=hashlib.sha256(b"selected").hexdigest()))
+    else:
+        value["extract_probe"] = True
+    runner.atomic_json(request, value)
+    try:
+        _command(root, "launch")
+        terminal = _terminal(root)
+        assert terminal["state"] == "succeeded", (terminal, (root / "control/stderr.raw").read_text())
+        assert (root / "candidate").read_bytes() == b"selected"
+        assert not (sibling / "new").exists()
+    finally:
+        _stop(root)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux shell probe execution")
+@pytest.mark.parametrize("probe", ["extract", "review"])
+def test_shell_probe_private_temp(tmp_path, probe):
+    (tmp_path / "work").mkdir()
+    control = tmp_path / "control"
+    control.mkdir()
+    script = control / "runner.sh"
+    script.write_text(runner.SHELL_RUNNER)
+    deadline = int(time.time()) + 10
+    settings = "extract_probe=true"
+    if probe == "review":
+        (tmp_path / "candidate").write_bytes(b"selected")
+        settings = ("scoped_selection=true\nreview_probe_candidate_size=8\nreview_probe_candidate_sha256="
+                    + hashlib.sha256(b"selected").hexdigest())
+    command = '''set -eu
+[[ "$TMP" == "$TMPDIR" && "$TEMP" == "$TMPDIR" && "$TMPDIR" == "$PWD/"* ]]
+[[ $(stat -c %a "$TMPDIR") == 700 ]]
+printf scratch > "$TMPDIR/test"
+printf discard >/dev/null
+'''
+    (control / "request.sh").write_text(
+        f"call_id=probe\ncontainer_id={'a' * 64}\ndeadline_epoch={deadline}\ndeadline_seconds={deadline}\n"
+        f"{settings}\nscience_argv=(/bin/bash -c {shlex.quote(command)})\n")
+    subprocess.run(["/bin/bash", "-p", str(script), "supervise", str(tmp_path)], check=True, timeout=6)
+    terminal = runner.read_json(control / "terminal.json")
+    assert terminal["state"] == "succeeded", (terminal, (control / "stderr.raw").read_text())
 
 
 @pytest.mark.process_e2e

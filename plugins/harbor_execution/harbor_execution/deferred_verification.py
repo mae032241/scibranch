@@ -319,6 +319,9 @@ async def score_case(config_path, case_id, launch, *, bounded_score=False):
         for session in roles:
             if any((await batch.project_resources(session)).values()):
                 raise RuntimeError('exact score project requires reconciliation: ' + session)
+        # The verifier uses this fresh score identity, not the work session.
+        receipt['verifier_session'] = sessions[1]
+        write_json(root / 'score-receipt.json', receipt)
         terminal = await launch(job)
         write_json(root / 'launcher-terminal.json', terminal)
         validate_originals(seal)

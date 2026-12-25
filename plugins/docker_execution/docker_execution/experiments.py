@@ -27,6 +27,8 @@ from .docker_backend import (BackendError, DockerBackend, FileMissing, FileInval
     ClockSampleFailed, LaunchDeadlineReached, LaunchTransferFailed)
 from .runner import validate_review_probe_candidate
 
+EXPERIMENT_ADMISSION_VERSION = 1
+
 
 # result.json is the compact result declaration/handoff. Its original is
 # always transferred in full before this separate document decoding bound.
@@ -107,6 +109,11 @@ class DockerExecution:
         self.backend = backend if backend is not None else self._make_backend(
             {key: self.config[key] for key in (*_BACKEND_FIELDS, "record_dir") if key in self.config})
         self._lease = None
+        self._pool = None
+        if self.config.get("holdout_pool"):
+            from .pool_client import Admission
+            self._pool = Admission(self.config)
+            self.reserve_execution = self._pool.reserve
 
     @staticmethod
     def lifecycle_capabilities():
@@ -419,11 +426,15 @@ class DockerExecution:
                 published["mechanism_binding"] = accepted["mechanism_binding"]
             self._check_terminal(accepted, facts.intent, published)
             self.records.publish(accepted["call_id"], "terminal.json", published)
-            return published
+        if self._pool is not None:
+            self._pool.finished(accepted["call_id"])
+        return published
 
     def _native(self, facts):
         accepted = facts.accepted
         if facts.terminal is not None:
+            if self._pool is not None:
+                self._pool.finished(accepted["call_id"])
             return facts.terminal
         if facts.intent is None:
             return dict(call_id=accepted["call_id"], state="accepted", returncode=None)
@@ -555,7 +566,12 @@ class DockerExecution:
                 now = host_clock.boottime()
                 if now >= cutoff:
                     intent["host_refused_at_boottime"] = now
+            if self._pool is not None and self._pool.grant != submission.name:
+                raise e.UnsupportedExecution("Missing exact experiment admission grant")
             e.write(self.records.directory(submission.name) / self._record_name("dispatch.json"), intent)
+            if self._pool is not None:
+                # From this point only a confirmed terminal can release capacity.
+                self._pool.grant = None
             facts = replace(facts, intent=intent)
             launch_options = dict(deadline_epoch=deadline)
             if "execution_deadline" in intent:

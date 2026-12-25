@@ -38,6 +38,7 @@ from .tbs_holdout_profiles import HOLDOUT12_PROFILES
 
 
 DOCKER_EXECUTOR = "docker_execution:experiment"
+EXPERIMENT_ADMISSION_VERSION = 1
 CONTAINER_PYTHON = "/usr/local/bin/python"
 MAX_STATUS_BYTES = 4 * 1024 * 1024
 MAX_BUNDLE_FILES = 128
@@ -249,12 +250,36 @@ def task_shape(profile):
     return result
 
 
-def task_navigation(profile):
+_TOOL_NAMES = ("python", "python3", "cc", "c++", "gcc", "g++", "clang", "clang++", "rustc", "make")
+
+
+def _tool_inventory(output):
+    # Only transmit known command names. Never send raw Docker output, the
+    # original PATH, or the location of any executable into a task.
+    lines = output.strip().splitlines()
+    if len(lines) != 2 or lines[1] != "scid-original-environment-ok" or not lines[0].startswith("scid-tools:"):
+        raise ValueError("original task interpreter, packages, or effective root user are unsupported")
+    found = lines[0].removeprefix("scid-tools:").split()
+    if found != [name for name in _TOOL_NAMES if name in found]:
+        raise ValueError("invalid original task command inventory")
+    return found
+
+
+def task_navigation(profile, *, tools=None):
     try:
         navigation = _TASK_PROFILES[profile][1]
     except (KeyError, TypeError):
         raise ValueError("unsupported explicit task_profile") from None
-    projection = task_shape(profile).get("workspace_projection")
+    shape = task_shape(profile)
+    projection = shape.get("workspace_projection")
+    if tools is not None:
+        missing = [name for name in _TOOL_NAMES if name not in tools]
+        navigation += ("\nLinux container PATH at setup. Found " + (", ".join(tools) or "none")
+            + ". Missing " + (", ".join(missing) or "none") + ". "
+            "Host packages are separate. macOS binaries cannot run in Linux.\n")
+    if shape["runtime"] == "python":
+        navigation += ("Use distinctive Python filenames. Even an unused inspect.py in the script "
+            "directory can shadow the standard library and break imports.\n")
     if projection is not None:
         navigation += "Use ./project for the declared " + projection["source"] + " inputs and project commands. "
         if projection["copy"]:
@@ -442,7 +467,7 @@ def _toml(value):
 def render_configuration(template, bindings, *, max_seconds, model_name,
                          closeout_seconds=None, wall_deadline=None, available_seconds=None,
                          native_research_deadline=None, native_collection_deadline=None,
-                         workspace_projection=None, container_boot_id=None):
+                         workspace_projection=None, container_boot_id=None, holdout_pool=False):
     """Render explicit host-only bindings into an ordinary user-owned TOML."""
     if not isinstance(template, str) or len(template.encode("utf-8")) > MAX_STATUS_BYTES:
         raise ValueError("configuration template exceeds its read bound")
@@ -470,6 +495,10 @@ def render_configuration(template, bindings, *, max_seconds, model_name,
     if model_name is not None and profile.get("model") != model_name:
         raise ValueError("Harbor model_name must match the declared research model")
     provider = executor["config"].setdefault("configuration", {})
+    if "holdout_pool" in provider:
+        raise ValueError("the original template must leave holdout_pool to this run")
+    if holdout_pool:
+        provider["holdout_pool"] = True
     if workspace_projection is not None:
         projection = dict(source=workspace_projection["source"],
             copy=list(workspace_projection["copy"]), share=list(workspace_projection["share"]))
@@ -785,7 +814,9 @@ async def bind_main_container(environment, private_root, task_profile="symbolic-
         probe_argv = ["/bin/bash", "-p", "-c", 'set -e; test "$(id -u)" = 0; '
             'for tool in setsid timeout cat stat mkfifo mkdir sleep date rm mv chmod' + projection_tools + '; do '
             'command -v "$tool" >/dev/null; done; '
-            + projection_checks + '"$@"', "scid-interpreter-probe", *shape["argv"], *readiness]
+            + projection_checks + 'printf "scid-tools:"; for tool in ' + " ".join(_TOOL_NAMES)
+            + '; do if type -P "$tool" >/dev/null; then printf " %s" "$tool"; fi; done; '
+            + 'printf "\\n"; "$@"', "scid-interpreter-probe", *shape["argv"], *readiness]
     else:
         probe = ("import os,sys; assert sys.platform=='linux' and os.geteuid()==0; ")
         if task_profile == "symbolic-regression":
@@ -798,19 +829,18 @@ async def bind_main_container(environment, private_root, task_profile="symbolic-
             for mode, original in projection_entries:
                 probe += "m=os.lstat(" + repr(original) + ").st_mode; assert stat.S_ISREG(m)"
                 probe += "; " if mode == "copy" else " or stat.S_ISDIR(m); "
-        probe += "print('scid-original-environment-ok')"
+        probe += ("import shutil; print('scid-tools:', *(t for t in " + repr(_TOOL_NAMES)
+                  + " if shutil.which(t))); print('scid-original-environment-ok')")
         probe_argv = [shape["argv"][0], "-I", "-c", probe]
     try:
         checked = await _command([*engine, "exec", "--user", user, container_id,
             *probe_argv], timeout=15)
     except RuntimeError as error:
         raise ValueError("original task commands, interpreter, declared workspace sources, or effective root user are unsupported; no components were installed") from error
-    if checked.strip() != "scid-original-environment-ok":
-        raise ValueError("original task interpreter, packages, or effective root user are unsupported")
     # Docker exec already inherits the original container creation environment.
     # Harbor's phase overlay may contain inference credentials for the host agent.
     binding = dict(container_id=container_id, docker_argv=engine, environment={},
-        user=user)
+        user=user, tools=_tool_inventory(checked))
     (private_root / "binding.json").write_text(json.dumps({**binding,
         "session_id": environment.session_id, "context_id": str(environment.context_id),
         "image": item.get("Image"), "host_config": item.get("HostConfig", {})}, sort_keys=True))
@@ -829,6 +859,10 @@ class SciDiscoveryHarborAgent(BaseAgent):
                 for key in ("HOME", "CODEX_HOME")):
             raise ValueError("agent environment must preserve the original host HOME and CODEX_HOME")
         self._host_env = {**os.environ, **overlay}
+        self._pool = None
+        if "SCIBRANCH_HOLDOUT_POOL" in self._host_env or "SCIBRANCH_HOLDOUT_TASK" in self._host_env:
+            from docker_execution import pool_client
+            self._pool = pool_client.consume_environment(self._host_env)
         if max_seconds is not None and (type(max_seconds) not in (int, float)
                 or not math.isfinite(max_seconds) or max_seconds <= 0):
             raise ValueError("max_seconds must be None or finite and positive")
@@ -872,6 +906,9 @@ class SciDiscoveryHarborAgent(BaseAgent):
 
     async def setup(self, environment):
         self.binding = await bind_main_container(environment, self.private_root, self.task_profile)
+        if self._pool is not None:
+            from docker_execution import pool_client
+            pool_client.register(self.private_root, self.binding["container_id"], *self._pool)
 
     async def _status(self, root, context, timeout=15):
         try:
@@ -1089,7 +1126,7 @@ class SciDiscoveryHarborAgent(BaseAgent):
         objective = self.private_root / "objective.md"
         objective.write_text(instruction)
         navigation = self.private_root / "navigation.md"
-        navigation.write_text(task_navigation(self.task_profile))
+        navigation.write_text(task_navigation(self.task_profile, tools=self.binding.get("tools")))
         completed = False
         async def active():
             nonlocal completed
@@ -1137,7 +1174,7 @@ class SciDiscoveryHarborAgent(BaseAgent):
                 native_collection_deadline=(dict(boot_id=research_deadline["boot_id"],
                     at_boottime=self._transport_cutoff - EXPORT_SECONDS - WORKER_STOP_SECONDS)
                     if research_deadline is not None else None),
-                workspace_projection=self.shape.get("workspace_projection"))
+                workspace_projection=self.shape.get("workspace_projection"), holdout_pool=self._pool is not None)
             provider = parsed["executor"]["config"].get("configuration", {})
             if (provider.get("python_argv", [CONTAINER_PYTHON, "-B", "-u"]) != self.shape["argv"]
                     or provider.get("runner_mode", "python") != self.shape["runtime"]):

@@ -125,7 +125,8 @@ def test_worker_guidance_uses_existing_cli_after_prepare_before_run(
     monkeypatch.setattr(generic_delivery, 'descriptor', lambda path: {'target': {'directory': str(path)}})
     agent = entry.SciDiscoveryHarborAgent(logs_dir=tmp_path/'logs', config_template=TEMPLATE,
         scid_argv=['original-cli'], worker_guidance=guidance)
-    agent.binding = dict(container_id='a'*64, docker_argv=['docker'], environment={}, user='0')
+    agent.binding = dict(container_id='a'*64, docker_argv=['docker'], environment={}, user='0',
+                         tools=['python3','gcc'])
     calls, rendered = [], {}
     class RunReached(Exception):
         pass
@@ -165,6 +166,9 @@ def test_worker_guidance_uses_existing_cli_after_prepare_before_run(
         assert calls[2] == ['original-cli', 'guidance-submit', '--root', str(agent.private_root/'instance'),
             '--target', 'W', '--scope', 'research', '--text=' + guidance]
     assert rendered['research']['user_updates'] == [str(agent.private_root/'navigation.md')]
+    navigation = (agent.private_root/'navigation.md').read_text()
+    assert 'Found python3, gcc.' in navigation and 'Missing python, cc, c++, g++' in navigation
+    assert 'inspect.py' in navigation
     assert (agent.private_root/'objective.md').read_text() == 'original objective'
 
 
@@ -452,6 +456,13 @@ def test_host_supervisor_keeps_term_and_kill_grace_across_suspend(entry, monkeyp
     assert json.loads(receipt.read_text())['cleanup_confirmed'] is True
 
 
+@pytest.mark.parametrize('line', ['scid-tools: /private/path/g++', 'scid-tools: gcc gcc',
+                                 'scid-tools: gcc\nuntrusted', 'scid-tools: unknown'])
+def test_command_inventory_never_publishes_unrecognized_output(entry, line):
+    with pytest.raises(ValueError, match='unsupported|invalid original'):
+        entry._tool_inventory(line+'\nscid-original-environment-ok\n')
+
+
 @pytest.mark.parametrize("native_user", ["", "root:1000"])
 def test_binding_uses_only_exact_main_query_and_canonical_id(entry, monkeypatch, tmp_path, native_user):
     calls = []
@@ -482,13 +493,15 @@ def test_binding_uses_only_exact_main_query_and_canonical_id(entry, monkeypatch,
         if argv[1] == "exec":
             assert argv[:8] == ["docker", "exec", "--user", native_user or "0", full,
                 "/usr/local/bin/python", "-I", "-c"]
-            return "scid-original-environment-ok\n"
+            assert 'shutil.which' in argv[8]
+            return "scid-tools: python python3 gcc g++\nscid-original-environment-ok\n"
         raise AssertionError("binding must not issue another Docker command")
     monkeypatch.setattr(entry, "_command", command)
     result = asyncio.run(entry.bind_main_container(environment, tmp_path))
     assert calls[0] == ["ps", "--all", "--quiet", "main"]
     assert result["container_id"] == full
     assert result["environment"] == {}
+    assert result["tools"] == ["python", "python3", "gcc", "g++"]
     assert "test-secret" not in (tmp_path / "binding.json").read_text()
     minimal = ('[budget]\nmax_seconds=1800\n'
         '[executor.config]\nexecutor="harbor_execution:experiment"\n'
@@ -548,11 +561,13 @@ def test_shell_binding_probes_the_selected_original_interpreter(entry, monkeypat
             assert all('Rscript' not in argument for argument in argv)
         else:
             assert readiness == ['-e', 'cat("scid-original-environment-ok\\n")']
-        return 'scid-original-environment-ok\n'
+        assert 'type -P "$tool"' in argv[8]
+        return 'scid-tools:\nscid-original-environment-ok\n'
     monkeypatch.setattr(entry, 'DockerEnvironment', Environment)
     monkeypatch.setattr(entry, 'version', lambda _name: '0.25.0')
     monkeypatch.setattr(entry, '_command', command)
     binding = asyncio.run(entry.bind_main_container(Environment(), tmp_path, profile))
+    assert binding['tools'] == []
     assert entry.task_shape(profile)['argv'] == interpreter
     assert binding['container_id'] == full
     assert [argv[1] for argv in calls] == ['inspect', 'exec']
