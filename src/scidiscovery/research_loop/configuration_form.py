@@ -731,12 +731,15 @@ def _fixed_values(raw):
     return value
 
 
-def load_catalogs(draft):
+def load_catalogs(draft, *, codex_store=None):
     """Acquire optional metadata only for the draft's exact selected Backend."""
     document=draft['document']
     backend=_get(document,'agent.backend',backends.DEFAULT_BACKEND) or backends.DEFAULT_BACKEND
-    return {backend:model_catalog.load(backend,launcher=_get(document,'agent.launcher'),
-        native=_get(document,'agent.native'),base=draft['base'])}
+    context = dict(launcher=_get(document,'agent.launcher'), native=_get(document,'agent.native'),
+                   base=draft['base'])
+    if backend == 'codex' and codex_store is not None:
+        context['codex_store'] = codex_store
+    return {backend:model_catalog.load(backend, **context)}
 
 
 def render(draft, *, edit=False, catalogs=None):

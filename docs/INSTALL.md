@@ -6,7 +6,20 @@ Linux is the reference host. This source version also supports offline thin inst
 
 ### Research session storage
 
-New instances use `$XDG_STATE_HOME/scidiscovery/sessions/`, defaulting to `~/.local/state/scidiscovery/sessions/`. Set an absolute state path before preparation. Keep it outside instances, public inputs, projects and writable task roots. Standard Codex keeps threads and SQLite indexes under `codex/` per login directory and links to the original file login. Pi keeps sessions under `pi/` per instance and uses its own authentication directory. Both use owner-only directories. Upgrades and instance removal leave these records in place. Existing history is not migrated.
+Sign in once for standard Codex research runs. Use the same OS account that runs research. Follow the ChatGPT browser flow and check the result. In a source checkout use `.venv/bin/scid-research` in place of `scid-research`.
+
+```sh
+scid-research codex-login
+scid-research codex-login --status
+```
+
+On both macOS and Linux, SciBranch defaults to a private file (`file`). Protect the research `auth.json` like a password. To use the system credential store, run `scid-research codex-login --store keyring`. Make sure the account running the job can access the unlocked store, especially over SSH or from a background service. Use `scid-research codex-login --store file` to switch back.
+
+Both stores use the same research home, thread history and SQLite indexes. Successful explicit login saves the choice for new instances. Checking `--status` leaves it unchanged. Existing instances retain their selected mode. Switch only between jobs. Saving to the keyring can remove the file login. Sign in again with `--store file` if an existing file-based instance needs it.
+
+For a headless host use `scid-research codex-login --device-auth`. SciBranch does not read, copy or link personal login credentials. Keep `XDG_STATE_HOME` consistent. The original Codex directory supplies managed policies only. If you set `policies.resume.native_home`, add `--native-home <same absolute path>` to both commands. Prepare new instances to replace instances that shared a login. Pi keeps its own authentication directory.
+
+New instances use `$XDG_STATE_HOME/scidiscovery/sessions/`, defaulting to `~/.local/state/scidiscovery/sessions/`. Set an absolute state path before login. Keep it outside instances, public inputs, projects and writable task roots. Standard Codex keeps threads and SQLite indexes under `codex/`. Pi keeps sessions under `pi/` per instance. Both use owner-only directories. Upgrades and instance removal leave these records in place. Existing history is not migrated.
 
 ### macOS runtime requirements
 

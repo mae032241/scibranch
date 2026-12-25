@@ -521,6 +521,9 @@ for index,arg in enumerate(args[:-1]):
   if 'hooks' in value:config.setdefault('hooks',{}).update(value['hooks'])
   else:config.update(value)
 scenario=json.loads(pathlib.Path(__file__).with_name('metering.json').read_text())
+if scenario['mode']=='home':
+ assert config['cli_auth_credentials_store']=='file'
+ assert not {'CODEX_API_KEY','OPENAI_API_KEY','CODEX_ACCESS_TOKEN'} & os.environ.keys()
 def send(value):print(json.dumps(value,separators=(',',':')),flush=True)
 def receive():return json.loads(sys.stdin.readline())
 assert receive()['method']=='initialize';send(dict(id=1,result={}))
@@ -580,7 +583,7 @@ if mode=='stream':
  (work/'work/tokens-written').touch();wait('release')
  report(dict(input_tokens=70,cached_input_tokens=60,output_tokens=3));wait('finish')
 elif mode=='home':
- assert (home/'auth.json').read_text()=='fixture credentials'
+ assert not any(os.path.lexists(home/name) for name in ('config.toml','auth.json','auth.lock','auth.json.lock'))
  (work/'work/native-env.json').write_text(json.dumps(dict(codex_home=os.environ.get('CODEX_HOME'),home=str(pathlib.Path.home()))))
  report(dict(input_tokens=100,cached_input_tokens=80,output_tokens=5))
 elif mode=='unreported':
@@ -736,16 +739,18 @@ def test_codex_reported_child_requests_share_one_terminal_budget(tmp_path, monke
 
 @pytest.mark.process_e2e
 @pytest.mark.parametrize('explicit_home', [True, False])
-def test_raw_codex_live_usage_uses_actual_inherited_home_without_replacing_config(tmp_path, monkeypatch, explicit_home):
+def test_raw_codex_live_usage_isolates_research_credentials(tmp_path, monkeypatch, explicit_home):
     user_home = tmp_path / 'user-home'
     user_home.mkdir()
     actual_home = tmp_path / 'configured-codex-home' if explicit_home else user_home / '.codex'
     actual_home.mkdir()
-    (actual_home / 'config.toml').write_text('fixture configuration')
+    (actual_home / 'config.toml').write_text('cli_auth_credentials_store = "keyring"\n')
     (actual_home / 'auth.json').write_text('fixture credentials')
     originals = {path: path.read_bytes() for path in (
         actual_home / 'config.toml', actual_home / 'auth.json')}
     monkeypatch.setenv('HOME', str(user_home))
+    for key in ('CODEX_API_KEY', 'OPENAI_API_KEY', 'CODEX_ACCESS_TOKEN'):
+        monkeypatch.setenv(key, 'personal-fixture')
     if explicit_home:
         monkeypatch.setenv('CODEX_HOME', str(actual_home))
     else:
@@ -762,6 +767,7 @@ def test_raw_codex_live_usage_uses_actual_inherited_home_without_replacing_confi
     assert outcome['metering']['reconciliation']=='matched'
     store = contracts.settings(root)['codex_store']
     assert store['login'] == str(actual_home) != store['home']
+    assert store['credentials'] == 'file'
     assert outcome['native_identity']['home']==store['home']
     assert outcome['native_identity']['session']['home']==store['home']
     assert contracts.read(work/'work/native-env.json')==dict(codex_home=store['home'],home=str(user_home))

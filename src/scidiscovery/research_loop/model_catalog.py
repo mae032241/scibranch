@@ -21,11 +21,11 @@ def unavailable(reason):
     return dict(models=[], source=None, fetched_at=None, error=reason)
 
 
-def load(backend, *, launcher=None, native=None, base=None):
+def load(backend, *, launcher=None, native=None, base=None, **selection):
     """Query only this provider, caching its exact declared/native context."""
     try:
         provider = backends.provider(backend)
-        context = provider.model_catalog_context(launcher=launcher, native=native, base=base)
+        context = provider.model_catalog_context(launcher=launcher, native=native, base=base, **selection)
         key = (provider, json.dumps(context, sort_keys=True, ensure_ascii=True, allow_nan=False))
         now = time.monotonic()
         with _LOCK:

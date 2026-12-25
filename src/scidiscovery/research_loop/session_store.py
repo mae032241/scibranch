@@ -1,8 +1,8 @@
-"""Private scientific sessions. Authentication stays with the original CLI."""
-import hashlib
+"""Private scientific sessions and independent, CLI-managed authentication."""
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import uuid
 
@@ -14,6 +14,91 @@ def directory():
     return state.resolve()/'scidiscovery/sessions'
 
 
+CREDENTIAL_STORES = ('file', 'keyring')
+
+
+def _bound_credentials(store):
+    mode = store.get('credentials')
+    if mode not in CREDENTIAL_STORES:
+        raise ValueError('Prepare a new instance with independent Codex authentication')
+    return mode
+
+
+def _preferred_store(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return 'file'
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 16:
+        raise ValueError('Invalid research credential store preference')
+    return path.read_text(encoding='ascii').strip()
+
+
+def codex_home(base):
+    return base/'codex'
+
+
+def _codex_selection(base, configured, credentials):
+    """One research home. The source supplies managed policies only."""
+    from .backends import Codex
+    original = Path(configured) if configured else Codex.default_home()
+    if not original.is_absolute():
+        raise ValueError('Codex requires an absolute profile directory')
+    source = original.resolve()
+    if overlaps(base, source):
+        raise ValueError('Codex profile overlaps private session storage')
+    home = codex_home(base)
+    preference = home/'credentials.store'
+    if credentials is None:
+        credentials = _preferred_store(preference)
+    if credentials not in CREDENTIAL_STORES:
+        raise ValueError('Select a research credential store with codex-login --store')
+    return dict(login=str(source), home=str(home), credentials=credentials), preference
+
+
+def codex_store(base, configured=None):
+    store, _ = _codex_selection(base, configured, None)
+    return store
+
+
+def codex_login(*, native_home, status, device_auth, credentials):
+    """Codex owns the terminal. Persist just the mode, only after successful login."""
+    from . import atomic_files
+    store, preference = _codex_selection(directory(), native_home, credentials)
+    command, env = login_command(store, status=status, device_auth=device_auth)
+    print('SciBranch Codex (' + store['credentials'] + ')', file=sys.stderr, flush=True)
+    result = subprocess.run(command, env=env)
+    if result.returncode == 0 and not status and credentials is not None:
+        atomic_files.replace_bytes(preference, (credentials + '\n').encode('ascii'))
+    return result.returncode
+
+
+def credential_args(store):
+    return ['-c', 'cli_auth_credentials_store="' + _bound_credentials(store) + '"']
+
+
+def apply_codex_environment(env, home):
+    # Ambient authentication can take precedence over the selected CLI store.
+    for name in ('CODEX_ACCESS_TOKEN', 'CODEX_API_KEY', 'OPENAI_API_KEY',
+                 'OPENAI_FEDERATION_RULE_ID', 'OPENAI_IDENTITY_TOKEN_FILE',
+                 'OPENAI_WORKLOAD_IDENTITY_CONTEXT', 'CODEX_ROLLOUT_TRACE_ROOT'):
+        env.pop(name, None)
+    env.update(CODEX_HOME=str(home), CODEX_SQLITE_HOME=str(home))
+
+
+def login_command(store, *, status, device_auth=False):
+    """Select the same profile and native credential store as research launches."""
+    home = prepare_codex(store)
+    env = os.environ.copy()
+    apply_codex_environment(env, home)
+    argv = ['codex', '-C', str(home), *credential_args(store), 'login']
+    if status:
+        argv.append('status')
+    elif device_auth:
+        argv.append('--device-auth')
+    return argv, env
+
+
 def freeze(settings, *, previous, fork, root, public):
     """Resolve storage once at preparation, preserving accepted bindings on edits."""
     from . import backends
@@ -23,8 +108,12 @@ def freeze(settings, *, previous, fork, root, public):
     if not (codex or pi):
         return
     prior = previous or {}
-    previous_path = prior.get('pi_session_root') or (prior.get('codex_store') or {}).get('home')
-    base = Path(previous_path).parent.parent if previous_path else directory()
+    if prior.get('pi_session_root'):
+        base = Path(prior['pi_session_root']).parent.parent
+    elif prior.get('codex_store'):
+        base = Path(prior['codex_store']['home']).parent
+    else:
+        base = directory()
     if pi:
         inherited = None if fork else prior.get('pi_session_root')
         settings['pi_session_root'] = inherited or str(base/'pi'/uuid.uuid4().hex)
@@ -32,12 +121,9 @@ def freeze(settings, *, previous, fork, root, public):
         store = prior.get('codex_store')
         if store is None:
             configured = (codex[0].get('resume_policy') or {}).get('native_home')
-            original = Path(configured) if configured else backends.Codex.default_home()
-            if not original.is_absolute():
-                raise ValueError('Codex requires an absolute login home')
-            login = original.resolve()
-            key = hashlib.sha256(os.fsencode(login)).hexdigest()[:24]
-            store = dict(login=str(login), home=str(base/'codex'/key))
+            store = codex_store(base, configured)
+        else:
+            _bound_credentials(store)
         settings['codex_store'] = store
         for row in codex:
             policy = row.get('resume_policy')
@@ -74,23 +160,28 @@ def private_directory(path):
 
 
 def prepare_codex(store):
-    home, login = Path(store['home']), Path(store['login'])
-    if overlaps(home, login):
-        raise ValueError('Codex login and scientific history must be separate')
+    _bound_credentials(store)
+    home, source = Path(store['home']), Path(store['login'])
+    if overlaps(home, source):
+        raise ValueError('Codex profile and scientific history must be separate')
     private_directory(home)
-    if (home/'config.toml').is_symlink():
-        raise ValueError('Codex scientific configuration must not redirect to another home')
-    # Keep login rotation and the CLI's interprocess locks on the same files.
-    # No credential bytes, user config, plugins or history are copied.
-    for name in ('auth.json', 'auth.lock', 'auth.json.lock', 'requirements.toml', 'managed_config.toml'):
-        original, link = login/name, home/name
-        if name.endswith('.toml') and not os.path.lexists(original) and not os.path.lexists(link):
+    for name in ('auth.json', 'auth.lock', 'auth.json.lock', 'config.toml'):
+        try:
+            info = (home/name).lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError('Codex scientific authentication and configuration require private regular files')
+    # Preserve only managed policy bindings, including restrictions on sign-in.
+    for name in ('requirements.toml', 'managed_config.toml'):
+        original, link = source/name, home/name
+        if not os.path.lexists(original) and not os.path.lexists(link):
             continue
         try:
             link.symlink_to(original)
         except FileExistsError:
             if not link.is_symlink() or link.readlink() != original:
-                raise ValueError('Codex login or policy binding changed') from None
+                raise ValueError('Codex managed policy binding changed') from None
     for name in ('sessions', 'archived_sessions'):
         private_directory(home/name)
     return home

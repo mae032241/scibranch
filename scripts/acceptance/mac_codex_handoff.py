@@ -125,8 +125,11 @@ def main():
         subprocess.run([binary, 'auth', 'check', '--provider', provider, '--no-refresh'],
                        check=True, capture_output=True, timeout=10)
     else:
-        mac_codex._check_home(backends.Codex.default_home())
-        subprocess.run([binary, 'login', 'status'], check=True, capture_output=True, timeout=10)
+        from scidiscovery.research_loop import session_store
+        store = session_store.codex_store(session_store.directory())
+        command, env = session_store.login_command(store, status=True)
+        mac_codex._check_home(Path(store['home']))
+        subprocess.run(command, env=env, check=True, capture_output=True, timeout=10)
     trial = REPO / '.trial'
     trial.mkdir(exist_ok=True)
     base = Path(tempfile.mkdtemp(prefix='mac-live-', dir=trial))

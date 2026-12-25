@@ -128,8 +128,14 @@ def test_single_absolute_codex_uses_native_protection(services):
 
 def test_translation_uses_canonical_scratch_and_disabled_local_command(services, monkeypatch):
     service = services(config=dict(model='reading-model'))
+    from scidiscovery.research_loop import session_store
+    monkeypatch.setenv('CODEX_API_KEY', 'fixture')
+    store = session_store.codex_store(session_store.directory())
     seen = []
     def invoke(adapter, args, request, work, pending, timeout, *, environment):
+        assert environment['CODEX_HOME'] == environment['CODEX_SQLITE_HOME'] == store['home']
+        assert 'CODEX_API_KEY' not in environment
+        assert session_store.credential_args(store)[1] in args
         seen.append(work)
         assert work == work.resolve(strict=True) and work.parent == Path('/tmp').resolve()
         assert args[args.index('-C') + 1] == str(work)
@@ -140,6 +146,34 @@ def test_translation_uses_canonical_scratch_and_disabled_local_command(services,
     monkeypatch.setattr(service, '_invoke', invoke)
     assert service._translate(service._config, ['source']) == (['译文'], None)
     assert len(seen) == 1 and not seen[0].exists()
+
+
+@pytest.mark.parametrize('platform', ['linux', 'darwin'])
+@pytest.mark.parametrize('mode', ['file', 'keyring'])
+def test_only_linux_keyring_translation_inherits_session_bus(services, tmp_path, monkeypatch, platform, mode):
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import session_store
+    monkeypatch.setattr(backends, 'sys', SimpleNamespace(platform=platform, executable=sys.executable))
+    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path/'state'))
+    monkeypatch.setenv('CODEX_HOME', str(tmp_path/'personal'))
+    bus = dict(DBUS_SESSION_BUS_ADDRESS='unix:path=/fixture/bus', XDG_RUNTIME_DIR='/fixture')
+    for name, value in bus.items():
+        monkeypatch.setenv(name, value)
+    store, preference = session_store._codex_selection(session_store.directory(), None, mode)
+    if mode == 'keyring':
+        preference.parent.mkdir(mode=0o700, parents=True)
+        preference.write_text('keyring\n')
+    service = services(config=dict(model='reading-model'))
+    def invoke(adapter, args, request, work, pending, timeout, *, environment):
+        assert environment['CODEX_HOME'] == store['home']
+        assert session_store.credential_args(store)[1] in args
+        expected = bus if platform == 'linux' and mode == 'keyring' else {}
+        assert {k: environment[k] for k in bus if k in environment} == expected
+        assert 'features.shell_tool=false' in args
+        assert 'shell_environment_policy.inherit="none"' in args
+        return dict(translations=[dict(id='0', text='译文')]), None
+    monkeypatch.setattr(service, '_invoke', invoke)
+    assert service._translate(service._config, ['source']) == (['译文'], None)
 
 
 def test_standard_name_cannot_override_hint_only_permission_summary(services, monkeypatch):

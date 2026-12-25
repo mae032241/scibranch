@@ -734,7 +734,11 @@ def test_workspace_delete_uses_exact_service_and_reconciles_original_mount_after
 def test_backend_refresh_reloads_selected_catalog_without_previewing_task(tmp_path, monkeypatch):
     workspace=tmp_path/'workspace';workspace.mkdir()
     home=tmp_path/'codex-home';home.mkdir()
-    (home/'models_cache.json').write_text(json.dumps(dict(models=[dict(slug='codex-listed-model',visibility='list')])))
+    from scidiscovery.research_loop import session_store
+    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path/'state'))
+    cache = Path(session_store.codex_store(session_store.directory(), home)['home'])
+    cache.mkdir(parents=True)
+    (cache/'models_cache.json').write_text(json.dumps(dict(models=[dict(slug='codex-listed-model',visibility='list')])))
     monkeypatch.setenv('CODEX_HOME',str(home))
     key=operator_key(tmp_path)
     with host(workspace,key,workspace=True) as (connection,url,endpoint):

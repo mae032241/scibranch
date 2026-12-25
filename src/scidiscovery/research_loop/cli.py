@@ -9,13 +9,20 @@ from pathlib import Path
 import sys
 from scidiscovery.plugin_configuration import read_execution_selection
 
-from . import budget, contracts, controller, search, research_config, instance_control, backends
+from . import budget, contracts, controller, search, research_config, instance_control, backends, session_store
 from .instance_control import status, request_pause, continue_instance
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='scid-research', description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
+    login = commands.add_parser('codex-login', help='Sign in to the independent research Codex profile')
+    login.add_argument('--store', choices=session_store.CREDENTIAL_STORES,
+                       help='Default to file. Remember an explicit choice after a successful login.')
+    login.add_argument('--native-home', type=Path, help='Managed policy source matching policies.resume.native_home')
+    mode = login.add_mutually_exclusive_group()
+    mode.add_argument('--status', action='store_true', help='Check the research login with Codex')
+    mode.add_argument('--device-auth', action='store_true', help='Use the Codex device code sign-in flow')
     prepare = commands.add_parser('prepare', help='Create a fresh instance with explicit finite budgets')
     prepare.add_argument('--config', type=Path, help='Single research TOML declaration; cannot mix with preparation flags')
     prepare.add_argument('--root', type=Path)
@@ -200,6 +207,9 @@ def main(argv=None):
     root = ((root_arg.expanduser() if args.command == 'execution-preparation-maintain' else root_arg.expanduser().absolute() if args.command == 'instance-delete' else root_arg.expanduser().resolve())
             if root_arg is not None else None)
     try:
+        if args.command == 'codex-login':
+            return session_store.codex_login(native_home=args.native_home, status=args.status,
+                                             device_auth=args.device_auth, credentials=args.store)
         workspace_ui = args.command == 'serve-ui' and args.workspace is not None
         if args.command not in {'execution-preparation-maintain','instance-delete','prepare','config-check','config-inspect','status','fork-preview','fork-create'} and not workspace_ui:
             from .protocol import require_current

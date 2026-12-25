@@ -189,7 +189,7 @@ def _cached_host(batch, monkeypatch, document):
     monkeypatch.setattr(batch.DockerEnvironment, 'runtime',
         lambda: SimpleNamespace(engine=['docker']), raising=False)
     monkeypatch.setattr(batch.shutil, 'which', lambda name: '/fixture/' + name)
-    monkeypatch.setattr(batch, 'native_home_blockers', lambda backend='codex': [])
+    monkeypatch.setattr(batch, 'native_home_blockers', lambda backend='codex', **kwargs: [])
     monkeypatch.setattr(batch.DockerEnvironment, '_EGRESS_CONTROL_KERNEL_PROBE_IMAGE',
         document['kernel_probe_image'], raising=False)
     async def inspect(argv, **kwargs):
@@ -250,8 +250,12 @@ def test_framework_pi_plan_uses_core_profiles_and_exact_original_bindings(batch,
         role: dict(model='openai-codex/gpt-6.1-sol', reasoning_effort='high' if role in 'HA' else 'medium',
             service_tier=None) for role in 'HWAE'}
     assert contract['permissions']['requested'] == document['profile']['native_permissions']
-    assert contract['permissions']['effective'] == dict(document['profile']['native_permissions'],
+    effective = dict(document['profile']['native_permissions'],
         subagents=None if resource_mode == 'configured' else False)
+    if sys.platform == 'darwin':
+        effective['workspace'] = 'host'
+        assert contract['permissions']['enforcement']['workspace'] == 'mac_pi_host'
+    assert contract['permissions']['effective'] == effective
     assert contract['worker_subagents'] is False
     assert contract['budget']['max_seconds'] == 1200 and contract['budget']['max_tokens'] == 1000000
     assert contract['node_targets'] == {
@@ -701,6 +705,7 @@ def test_framework_check_reports_remaining_home_admission_and_launch_refuses_bef
     document, _ = batch.load_plan(path)
     root = Path(document['run_root'])
     root.mkdir()
+    admission = batch.native_home_blockers
     _cached_host(batch, monkeypatch, document)
     home = Mock(side_effect=AssertionError('framework --check must not probe native HOME'))
     monkeypatch.setattr(batch, 'native_home_blockers', home)
@@ -709,19 +714,59 @@ def test_framework_check_reports_remaining_home_admission_and_launch_refuses_bef
     assert checked['ready'] is True
     assert checked['ready_scope'] == 'metadata_preflight'
     assert checked['native_home_checked'] is False and checked['launch_ready'] is False
-    assert checked['remaining_launch_prerequisites'] == ['original_native_home_writable']
+    assert checked['remaining_launch_prerequisites'] == ['research_codex_home_writable']
     assert checked['no_model_or_container_started'] is True
     assert checked['scientific_model_qualified'] is False
     home.assert_not_called()
     transports = batch.command.await_count
-    monkeypatch.setattr(batch, 'native_home_blockers', lambda backend='codex': ['original native home is read-only'])
+    monkeypatch.setattr(batch, 'native_home_blockers', admission)
+    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'missing-state'))
     assert asyncio.run(batch.main(['--config', str(path)])) == 2
     blocked = json.loads(capsys.readouterr().out)
     assert blocked['ready'] is False and blocked['launch_ready'] is False
     assert blocked['ready_scope'] == 'launch_preflight' and blocked['native_home_checked'] is True
+    assert 'scid-research codex-login' in blocked['blockers'][0]
+    assert not (tmp_path / 'missing-state').exists()
     assert batch.command.await_count == transports
     assert not (root / 'launch.json').exists()
     assert not (root / document['cases'][0]['id']).exists()
+    batch.Trial.create.assert_not_awaited()
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_framework_preflight_uses_research_codex_home_without_personal_login(
+        batch, monkeypatch, tmp_path, explicit):
+    from scidiscovery.research_loop import session_store
+    personal = tmp_path / 'personal'
+    monkeypatch.setenv('CODEX_HOME', str(personal))
+    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
+    path, template = _document(tmp_path)
+    configured = str(tmp_path / 'selected profile') if explicit else None
+    if explicit:
+        template.write_text(template.read_text() + '\n[policies.resume]\nmax_attempts = 2\n'
+            'output_repair = true\noutput_only = true\nnative_home = ' + json.dumps(configured) + '\n')
+        original = json.loads(path.read_text())
+        original['source_hashes'][str(template)] = hashlib.sha256(template.read_bytes()).hexdigest()
+        path.write_text(json.dumps(original))
+        with pytest.raises(ValueError, match='default resume settings'):
+            batch.load_plan(path)
+        return
+    document, jobs = batch.load_plan(path)
+    admission = batch.native_home_blockers
+    _cached_host(batch, monkeypatch, document)
+    monkeypatch.setattr(batch, 'native_home_blockers', admission)
+    home = Path(session_store.codex_store(session_store.directory(), configured)['home'])
+    blocked = asyncio.run(batch.preflight(document, jobs))
+    assert not blocked['ready'] and 'scid-research codex-login' in blocked['blockers'][0]
+    assert not home.exists()
+    batch.command.assert_not_awaited()
+    home.mkdir(mode=0o700, parents=True)
+    assert asyncio.run(batch.preflight(document, jobs))['launch_ready']
+    assert not personal.exists() and list(home.iterdir()) == []
+    assert admission()  # The native control still needs its original home.
+    monkeypatch.setattr(batch.os, 'access', lambda path, mode: path != home)
+    readonly = asyncio.run(batch.preflight(document, jobs))
+    assert not readonly['ready'] and 'research CODEX_HOME must be writable' in readonly['blockers'][0]
     batch.Trial.create.assert_not_awaited()
 
 
@@ -1763,14 +1808,15 @@ def test_preflight_blocks_mixed_codex_and_pi_role_when_pi_native_home_or_launche
     monkeypatch.setattr(
         batch,
         'native_home_blockers',
-        lambda backend='codex': (['original native Pi agent directory must be writable'] if backend == 'pi' else []),
+        lambda backend='codex', **kwargs: (['original native Pi agent directory must be writable'] if backend == 'pi' else []),
     )
     blocked = asyncio.run(batch.preflight(loaded_doc, jobs, check_native_home=True))
     assert blocked['ready'] is False
     assert blocked['launch_ready'] is False
     assert any('Pi agent directory' in item for item in blocked['blockers'])
 
-    monkeypatch.setattr(batch, 'native_home_blockers', lambda backend='codex': [])
+    admission = Mock(return_value=[])
+    monkeypatch.setattr(batch, 'native_home_blockers', admission)
     monkeypatch.setattr(batch.shutil, 'which', lambda name: '/fixture/' + name if name in {'/fixture/codex', 'pi', 'docker'} else None)
     with pytest.raises(RuntimeError, match='pi-wrapper'):
         asyncio.run(batch.preflight(loaded_doc, jobs, check_native_home=True))
@@ -1779,3 +1825,5 @@ def test_preflight_blocks_mixed_codex_and_pi_role_when_pi_native_home_or_launche
     ready = asyncio.run(batch.preflight(loaded_doc, jobs, check_native_home=True))
     assert ready['ready'] is True
     assert ready['launch_ready'] is True
+    admission.assert_any_call('pi')
+    admission.assert_any_call('codex', research=True)

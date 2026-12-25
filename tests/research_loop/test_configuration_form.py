@@ -615,10 +615,13 @@ def test_backend_switch_consumes_rendered_controls_and_preserves_each_provider_d
 
 def test_model_catalog_reads_codex_cache_and_pi_listing(tmp_path, monkeypatch):
     import json
-    from scidiscovery.research_loop import model_catalog, pi_backend
+    from pathlib import Path
+    from scidiscovery.research_loop import model_catalog, pi_backend, session_store
     home = tmp_path / 'codex'
     home.mkdir()
-    (home / 'models_cache.json').write_text(json.dumps(dict(fetched_at='2026-11-11T00:00:00Z', models=[
+    cache = Path(session_store.codex_store(session_store.directory(), home)['home'])
+    cache.mkdir(parents=True)
+    (cache/'models_cache.json').write_text(json.dumps(dict(fetched_at='2026-11-11T00:00:00Z', models=[
         dict(slug='visible-model', display_name='Visible', visibility='list', default_reasoning_level='low',
              supported_reasoning_levels=[dict(effort='low'), dict(effort='high')], service_tiers=[dict(id='priority')]),
         dict(slug='hidden-model', visibility='hide')])))

@@ -83,7 +83,9 @@ if config['default_home']:
  assert str(home)!=config['home']
  assert os.environ['CODEX_SQLITE_HOME']==str(home)
  assert not (home/'config.toml').exists()
- assert (home/'auth.json').samefile(pathlib.Path(config['home'])/'auth.json')
+ assert not any(os.path.lexists(home/name) for name in ('auth.json','auth.lock','auth.json.lock'))
+ if app_server:
+  assert wire_config['cli_auth_credentials_store']=='file'
 transport_resume=resume
 fresh_repair=(not resume and (work/'work/launches').is_file()
  and 'work/repair-source-output.json' in prompt)

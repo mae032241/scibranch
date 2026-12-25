@@ -834,7 +834,8 @@ class Codex(Backend):
     def default_launcher(): return ['codex']
 
     @classmethod
-    def model_catalog_context(cls, **declaration):
+    def model_catalog_context(cls, *, codex_store=None, **declaration):
+        from . import session_store
         context = super().model_catalog_context(**declaration)
         launcher = context['launcher']
         if (not isinstance(launcher, (list, tuple)) or len(launcher) != 1
@@ -842,13 +843,12 @@ class Codex(Backend):
             raise ValueError('自定义启动器未声明 Codex 模型目录。')
         if '/' in launcher[0] or launcher[0].startswith('~'):
             context['launcher'] = [str((Path(context['base']) / Path(launcher[0]).expanduser()).resolve())]
-        home = cls.default_home().expanduser()
-        context['home'] = str((Path(context['base']) / home).resolve())
+        context['home'] = codex_store['home'] if codex_store else str(session_store.codex_home(session_store.directory()))
         return context
 
     @classmethod
     def model_catalog(cls, context):
-        """Read the exact inherited Codex cache; never start Codex or a model."""
+        """Read the selected research Codex cache; never start Codex or a model."""
         from .model_catalog import unavailable
         path = Path(context['home']) / 'models_cache.json'
         try:
@@ -915,7 +915,7 @@ class Codex(Backend):
         )
 
     READONLY_ENVIRONMENT_KEYS = (
-        'PATH','HOME','CODEX_HOME','LANG','LC_ALL','OPENAI_API_KEY','CODEX_API_KEY',
+        'PATH','HOME','CODEX_HOME','CODEX_SQLITE_HOME','LANG','LC_ALL',
         'OPENAI_BASE_URL','OPENAI_ORG_ID','OPENAI_PROJECT_ID','HTTP_PROXY','HTTPS_PROXY',
         'ALL_PROXY','NO_PROXY','http_proxy','https_proxy','all_proxy','no_proxy',
         'SSL_CERT_FILE','SSL_CERT_DIR','REQUESTS_CA_BUNDLE','NODE_EXTRA_CA_CERTS',
@@ -938,7 +938,18 @@ class Codex(Backend):
         args=self.launch(profile,work,pending,schema,instruction)
         args[-1:-1]=['--ephemeral','-c','features.shell_tool=false','-c','tools.view_image=false',
             '-c','shell_environment_policy.inherit="none"']
-        return args,{key:os.environ[key] for key in self.READONLY_ENVIRONMENT_KEYS if key in os.environ}
+        from . import session_store
+        store = self.settings.get('codex_store') or session_store.codex_store(session_store.directory())
+        home = session_store.prepare_codex(store)
+        if not (self.standard and self.settings.get('codex_store')):
+            args[-1:-1] = session_store.credential_args(store)
+        keys = self.READONLY_ENVIRONMENT_KEYS
+        if sys.platform == 'linux' and store['credentials'] == 'keyring':
+            # The Codex client needs the user's Secret Service bus. Shell tools stay disabled.
+            keys += ('DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR')
+        env = {key:os.environ[key] for key in keys if key in os.environ}
+        session_store.apply_codex_environment(env, home)
+        return args,env
 
     def acquire_response_file(self,pending,*,max_bytes):
         path=Path(pending)
@@ -1011,6 +1022,9 @@ class Codex(Backend):
 
     def launch(self, profile, work, pending, schema, instruction):
         configs = []
+        if self.standard and self.settings.get('codex_store'):
+            from .session_store import credential_args
+            configs.extend(credential_args(self.settings['codex_store']))
         for field,key in (('reasoning_effort','model_reasoning_effort'),('service_tier','service_tier')):
             if profile.get(field) is not None:
                 configs.extend(['-c',key+'='+_toml(profile[field])])
@@ -1023,8 +1037,7 @@ class Codex(Backend):
                      '-c','approval_policy="never"','-c','developer_instructions='+_toml(instruction)]
             if self.active_schema_transport=='native_flag':extra.extend(['--output-schema',str(schema)])
             if self.options is not None:
-                # Framework settings are one declaration; auth remains in the
-                # inherited home. Native user config cannot override this run.
+                # The framework owns this declaration independently of user config.
                 sandbox = dict(writable_roots=[], exclude_tmpdir_env_var=False, exclude_slash_tmp=False)
                 sandbox.update(self.options.get('sandbox_workspace_write',{}))
                 sandbox['network_access'] = self.options['network']
@@ -1290,9 +1303,8 @@ class Codex(Backend):
         if self.standard and self.settings.get('codex_store'):
             if str(home) != self.settings['codex_store']['home']:
                 raise ValueError('Codex scientific session home changed')
-            env['CODEX_SQLITE_HOME'] = str(home)
-            env.pop('CODEX_ROLLOUT_TRACE_ROOT', None)
-            env['CODEX_HOME'] = str(home)
+            from .session_store import apply_codex_environment
+            apply_codex_environment(env, home)
         elif isolated:
             env['CODEX_HOME'] = str(home)
 

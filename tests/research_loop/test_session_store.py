@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import shutil
 import sqlite3
 import subprocess
@@ -31,7 +32,7 @@ def test_scientific_store_is_persistent_and_backend_specific(tmp_path, monkeypat
     store = settings['codex_store']
     target = Path(store['home'])
     assert not target.exists()
-    assert target.parent == tmp_path/'persistent/scidiscovery/sessions/codex'
+    assert target == tmp_path/'persistent/scidiscovery/sessions/codex'
     assert settings['resume_policy']['native_home'] == str(target)
     assert not (tmp_path/'instance').exists()
     assert settings['pi_session_root'] != store['home']
@@ -39,14 +40,18 @@ def test_scientific_store_is_persistent_and_backend_specific(tmp_path, monkeypat
     assert again['codex_store'] == store
     assert again['pi_session_root'] != settings['pi_session_root']
     other, _ = prepare(tmp_path, monkeypatch, login='another-login')
-    assert other['codex_store'] != store
+    assert other['codex_store']['home'] == store['home']
+    assert other['codex_store']['login'] != store['login']
     updated, _ = prepare(tmp_path, monkeypatch, previous=settings, login='another-login')
     assert updated['codex_store'] == store
     assert updated['pi_session_root'] == settings['pi_session_root']
     child, _ = prepare(tmp_path, monkeypatch, previous=settings, fork=True)
     monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path/'elsewhere'))
     session_store.freeze(child, previous=settings, fork=True, root=tmp_path/'fork', public=tmp_path/'public')
-    assert Path(child['pi_session_root']).parent.parent == target.parent.parent
+    assert Path(child['pi_session_root']).parent.parent == target.parent
+    codex_only = dict(codex_store=store)
+    session_store.freeze(child, previous=codex_only, fork=True, root=tmp_path/'fork', public=tmp_path/'public')
+    assert Path(child['pi_session_root']).parent == target.parent/'pi'
     assert child['pi_session_root'] != settings['pi_session_root']
     assert child['codex_store'] == store
     clean = public_output.cleaner(tmp_path/'instance', settings)
@@ -55,16 +60,16 @@ def test_scientific_store_is_persistent_and_backend_specific(tmp_path, monkeypat
     original = dict(sessions='personal history', **{'config.toml':'personal', 'auth.json':'synthetic login'})
     for name, content in original.items():
         (source/name).write_text(content)
+    (source/'requirements.toml').write_text('# managed policy')
     home = session_store.prepare_codex(store)
     assert home == session_store.prepare_codex(store)
     assert (home.stat().st_mode & 0o777) == 0o700
-    assert (home/'auth.json').samefile(source/'auth.json')
-    assert (home/'auth.lock').readlink() == source/'auth.lock'
-    assert not (home/'config.toml').exists()
-    replacement = source/'replacement'
-    replacement.write_text('refreshed')
-    replacement.replace(source/'auth.json')
-    assert (home/'auth.json').read_text() == 'refreshed'
+    assert (home/'requirements.toml').samefile(source/'requirements.toml')
+    assert not any(os.path.lexists(home/name) for name in ('auth.json','auth.lock','auth.json.lock','config.toml'))
+    (home/'auth.json').write_text('independent fixture')
+    (source/'auth.json').write_text('refresh personal')
+    assert session_store.prepare_codex(store) == home
+    assert (home/'auth.json').read_text() == 'independent fixture'
     (home/'sessions/test').write_text('research')
     assert (source/'sessions').read_text() == 'personal history'
     backend = backends.selected(settings)
@@ -76,9 +81,111 @@ def test_scientific_store_is_persistent_and_backend_specific(tmp_path, monkeypat
         backend.apply_home(env, source, isolated=True)
 
 
+@pytest.mark.parametrize('platform,mode', [('darwin','file'), ('linux','file')])
+@pytest.mark.parametrize('options,suffix', [([], []), (['--status'], ['status']),
+                                             (['--device-auth'], ['--device-auth'])])
+def test_research_login_matches_launch_and_resume(tmp_path, monkeypatch, platform, mode, options, suffix):
+    from scidiscovery.research_loop import cli, native_app_server
+    monkeypatch.setattr(session_store, 'sys', SimpleNamespace(platform=platform, stderr=sys.stderr))
+    settings, source = prepare(tmp_path, monkeypatch)
+    store = settings['codex_store']
+    assert store['credentials'] == mode
+    override = f'cli_auth_credentials_store="{mode}"'
+    home = Path(store['home'])
+    home.mkdir(mode=0o700, parents=True)
+    old = home/'0123456789abcdef01234567'
+    old.mkdir()
+    (old/'auth.json').symlink_to(source/'auth.json')
+    captured = []
+    def login(command, *, env):
+        captured.append((command, env))
+        return subprocess.CompletedProcess(command, 0)
+    monkeypatch.setattr(subprocess, 'run', login)
+    overrides = ('CODEX_ACCESS_TOKEN','OPENAI_API_KEY','CODEX_API_KEY','OPENAI_IDENTITY_TOKEN_FILE',
+                 'OPENAI_FEDERATION_RULE_ID','OPENAI_WORKLOAD_IDENTITY_CONTEXT','CODEX_ROLLOUT_TRACE_ROOT')
+    for key in overrides:
+        monkeypatch.setenv(key, 'synthetic')
+    if options:
+        monkeypatch.setenv('CODEX_HOME', str(tmp_path/'other'))
+        options = [*options, '--native-home', str(source)]
+    assert cli.main(['codex-login', *options]) == 0
+    (args, env), = captured
+    assert args == ['codex','-C',str(home),'-c',override,'login',*suffix]
+    assert env['CODEX_HOME'] == env['CODEX_SQLITE_HOME'] == str(home)
+    assert not set(overrides).intersection(env)
+    assert (old/'auth.json').is_symlink() and not os.path.lexists(home/'auth.json')
+    assert not list(source.iterdir())
+    backend = backends.selected(dict(settings, native_options=backends._native_options({})))
+    work = tmp_path/'work'
+    profile = dict(model='fixture')
+    args = backend.launch(profile, work, work/'output', work/'schema', 'fixture')
+    resumed, _ = backend.resume(args, profile, work, work/'output', work/'schema', dict(thread_id='fixture'))
+    for argv in (args,resumed):
+        assert argv.count(override) == 1
+        assert native_app_server.invocation(argv)['config']['cli_auth_credentials_store'] == mode
+        assert override in backend.hook_inventory_args(argv, work)
+    runtime = dict(os.environ)
+    backend.apply_home(runtime, home, isolated=False)
+    assert not set(overrides).intersection(runtime)
+    assert runtime['CODEX_HOME'] == env['CODEX_HOME']
+
+
+@pytest.mark.parametrize('platform', ['darwin', 'linux'])
+def test_explicit_login_choice_only_changes_new_instances_on_success(tmp_path, monkeypatch, platform):
+    from scidiscovery.research_loop import cli
+    monkeypatch.setattr(session_store, 'sys', SimpleNamespace(platform=platform, stderr=sys.stderr))
+    selected = 'keyring'
+    original, _ = prepare(tmp_path, monkeypatch)
+    prior = original['codex_store']
+    home = session_store.prepare_codex(prior)
+    history = home/'sessions/fixture.jsonl'
+    history.write_text('original session')
+    attempts = []
+    def run(command, *, env):
+        attempts.append((command, env['CODEX_HOME']))
+        return subprocess.CompletedProcess(command, 1 if len(attempts) == 1 else 0)
+    monkeypatch.setattr(subprocess, 'run', run)
+    args = ['codex-login', '--store', selected]
+    assert cli.main(args) == 1
+    assert cli.main([*args, '--status']) == 0
+    assert session_store.codex_store(session_store.directory()) == prior
+    assert cli.main(args) == 0
+    assert cli.main(['codex-login','--status']) == 0
+    current, _ = prepare(tmp_path, monkeypatch)
+    store = current['codex_store']
+    assert store['credentials'] == selected and store['home'] == prior['home']
+    assert all(home == store['home'] and f'cli_auth_credentials_store="{selected}"' in command
+               for command, home in attempts)
+    marker = home/'credentials.store'
+    assert marker.read_text().strip() == selected and marker.stat().st_mode & 0o777 == 0o600
+    updated, _ = prepare(tmp_path, monkeypatch, previous=original)
+    assert updated['codex_store'] == prior
+    from scidiscovery.research_loop import configuration_form
+    draft = configuration_form.blank(base=tmp_path)
+    (home/'models_cache.json').write_text(json.dumps(dict(models=[dict(slug='shared-model')])))
+    assert configuration_form.load_catalogs(draft)['codex']['models'][0]['id'] == 'shared-model'
+    frozen = configuration_form.load_catalogs(draft, codex_store=prior)
+    assert frozen['codex']['models'][0]['id'] == 'shared-model'
+    other, _ = prepare(tmp_path, monkeypatch, login='unrelated')
+    assert other['codex_store']['credentials'] == selected
+    assert other['codex_store']['home'] == str(home)
+    monkeypatch.setenv('CODEX_HOME', prior['login'])
+    assert cli.main(['codex-login', '--store', 'file']) == 0
+    assert session_store.codex_store(session_store.directory()) == prior
+    retained, _ = prepare(tmp_path, monkeypatch, previous=current)
+    assert retained['codex_store'] == store
+    assert history.read_text() == 'original session'
+
+
+def test_old_shared_store_is_rejected_without_touching_credentials(tmp_path):
+    old = tmp_path/'shared'
+    with pytest.raises(ValueError, match='independent'):
+        session_store.prepare_codex(dict(login=str(tmp_path/'personal'),home=str(old)))
+    assert not old.exists()
+
+
 @pytest.mark.parametrize('backend', ['codex', 'pi'])
 def test_unbound_legacy_launch_never_writes_personal_history(tmp_path, backend):
-    from types import SimpleNamespace
     adapter = SimpleNamespace(name=backend, standard=True)
     with pytest.raises(ValueError, match='new instance'):
         session_store.prepare_launch(adapter, {}, tmp_path/'personal')
@@ -86,7 +193,6 @@ def test_unbound_legacy_launch_never_writes_personal_history(tmp_path, backend):
 
 
 def test_pi_rejects_login_inside_shared_history_before_creation(tmp_path, monkeypatch):
-    from types import SimpleNamespace
     settings, _ = prepare(tmp_path, monkeypatch)
     monkeypatch.setenv('PI_CODING_AGENT_DIR', str(session_store.directory()/'pi/login'))
     with pytest.raises(ValueError, match='Pi login'):
@@ -94,7 +200,7 @@ def test_pi_rejects_login_inside_shared_history_before_creation(tmp_path, monkey
     assert not session_store.directory().exists()
 
 
-@pytest.mark.parametrize('name', ['auth.json', 'config.toml', 'sessions', 'archived_sessions'])
+@pytest.mark.parametrize('name', ['auth.json', 'auth.lock', 'auth.json.lock', 'config.toml', 'sessions', 'archived_sessions'])
 def test_private_store_rejects_replaced_links(tmp_path, monkeypatch, name):
     settings, source = prepare(tmp_path, monkeypatch)
     home = Path(settings['codex_store']['home'])
@@ -103,6 +209,17 @@ def test_private_store_rejects_replaced_links(tmp_path, monkeypatch, name):
     with pytest.raises(ValueError):
         session_store.prepare_codex(settings['codex_store'])
     assert not list(source.iterdir())
+
+
+def test_login_rejects_shared_credential_inode(tmp_path, monkeypatch):
+    settings, source = prepare(tmp_path, monkeypatch)
+    store = settings['codex_store']
+    home = session_store.prepare_codex(store)
+    (source/'auth.json').write_text('fixture')
+    (home/'auth.json').hardlink_to(source/'auth.json')
+    with pytest.raises(ValueError, match='private regular files'):
+        session_store.login_command(store, status=False)
+    assert (source/'auth.json').read_text() == 'fixture'
 
 
 @pytest.mark.parametrize('kind', ['project', 'public', 'instance', 'login', 'writable'])
@@ -132,9 +249,11 @@ def test_mac_session_paths_use_host_collision_keys(tmp_path, monkeypatch):
 
 @pytest.mark.process_e2e
 @pytest.mark.skipif(not shutil.which('codex'), reason='Requires installed Codex CLI')
-def test_installed_codex_separates_history_and_resumes_without_model(tmp_path, monkeypatch):
+@pytest.mark.parametrize('mode', ['keyring', 'file'] if sys.platform == 'darwin' else ['file'])
+def test_installed_codex_separates_history_and_resumes_without_model(tmp_path, monkeypatch, mode):
     cli = shutil.which('codex')
     settings, source = prepare(tmp_path, monkeypatch)
+    settings['codex_store'], _ = session_store._codex_selection(session_store.directory(), source, mode)
     home = session_store.prepare_codex(settings['codex_store'])
     work = tmp_path/'work'
     work.mkdir()
@@ -145,8 +264,9 @@ def test_installed_codex_separates_history_and_resumes_without_model(tmp_path, m
     env = dict(HOME=str(tmp_path), PATH=path, CODEX_HOME=str(source), CODEX_SQLITE_HOME=str(source))
     backends.selected(settings).apply_home(env, home, isolated=True)
 
-    def run(thread=None):
-        with subprocess.Popen([cli, '-c', 'features.plugins=false', '-c', 'features.apps=false',
+    flags = session_store.credential_args(settings['codex_store'])
+    def run(thread=None, *, options=flags):
+        with subprocess.Popen([cli, *options, '-c', 'features.plugins=false', '-c', 'features.apps=false',
                                'app-server', '--stdio'], env=env, cwd=work,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
             timer = threading.Timer(15, proc.kill)
@@ -181,6 +301,11 @@ def test_installed_codex_separates_history_and_resumes_without_model(tmp_path, m
 
     key = run()
     assert run(key) == key
+    if sys.platform == 'darwin':
+        other = 'file' if mode == 'keyring' else 'keyring'
+        switched, _ = session_store._codex_selection(session_store.directory(), source, other)
+        assert session_store.prepare_codex(switched) == home
+        assert run(key, options=session_store.credential_args(switched)) == key
     database, = home.glob('state_*.sqlite')
     with sqlite3.connect(database.as_uri()+'?mode=ro', uri=True) as connection:
         path, = connection.execute('SELECT rollout_path FROM threads WHERE id=?', (key,)).fetchone()
@@ -189,11 +314,16 @@ def test_installed_codex_separates_history_and_resumes_without_model(tmp_path, m
     assert marker.read_text() == 'personal'
 
     def login_status():
-        return subprocess.run([cli, 'login', 'status'], env=env, cwd=work,
+        return subprocess.run([cli, *flags, 'login', 'status'], env=env, cwd=work,
                               capture_output=True, timeout=10).returncode
     assert login_status() != 0
     (source/'auth.json').write_text(json.dumps(dict(auth_mode='apikey', OPENAI_API_KEY='synthetic-test-only')))
-    assert login_status() == 0
+    assert login_status() != 0
+    if mode == 'file':
+        (home/'auth.json').write_text(json.dumps(dict(auth_mode='apikey', OPENAI_API_KEY='scientific-fixture')))
+        assert login_status() == 0
+    else:
+        assert not os.path.lexists(home/'auth.json')
 
 
 @pytest.mark.process_e2e

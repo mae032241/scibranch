@@ -47,6 +47,7 @@ thread='11111111-2222-4333-8444-000000000001'
 assert start['cwd']==str(work) and start['approvalPolicy']=='never'
 assert '--dangerously-bypass-hook-trust' in args and start['config']==dict(bypass_hook_trust=True)
 assert start['sandbox']=='workspace-write' and config['features']['multi_agent'] is False
+assert config['cli_auth_credentials_store']=='file'
 assert not resume or start['threadId']==thread and start['excludeTurns'] is True
 send(dict(id=request['id'],result=dict(thread=dict(id=thread,turns=[]),model=start['model'],cwd=str(work),
  approvalPolicy='never',sandbox=dict(type='workspaceWrite',writableRoots=[],networkAccess=False),
@@ -58,6 +59,7 @@ assert len(turn['input'])==1 and turn['input'][0]['type']=='text'
 prompt=turn['input'][0]['text'];turn_id='repair-turn' if resume else 'original-turn'
 send(dict(id=request['id'],result=dict(turn=dict(id=turn_id,items=[],status='inProgress'))))
 home=pathlib.Path(os.environ['CODEX_HOME']);transcript=home/'sessions/opaque.jsonl'
+assert not os.path.lexists(home/'auth.json')
 with (work/'work/launches').open('a') as stream:stream.write('resume\n' if resume else 'exec\n')
 if not resume:
  transcript.parent.mkdir(parents=True,exist_ok=True);transcript.write_bytes(b'opaque native original\n')

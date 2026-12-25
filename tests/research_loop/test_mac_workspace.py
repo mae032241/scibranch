@@ -920,11 +920,13 @@ def test_installed_codex_worker_sandbox(scene, tmp_path, role):
     login = tmp_path/'home'
     login.mkdir()
     env = _installed_codex_env(login)
-    store = dict(login=str(login), home=str(session_store.directory()/'codex'/'test'))
+    mode = 'keyring' if role == 'W' else 'file'
+    store = dict(login=str(login), home=str(tmp_path/'research'), credentials=mode)
     home = session_store.prepare_codex(store)
     backend = backends.Codex(dict(native_launcher_argv=[executable], codex_store=store,
         native_options=backends._native_options({})), schema_transport='prompt')
     backend.apply_home(env, home, isolated=False)
+    assert env['CODEX_HOME'] == env['CODEX_SQLITE_HOME'] == str(home)
     backend.stage_notice(work)
     context = Deadline(30)
     args = backend.launch(dict(model='fixture'), work, tmp_path/'pending', None, 'test')
@@ -945,6 +947,7 @@ def test_installed_codex_worker_sandbox(scene, tmp_path, role):
     assert Path(declaration['command'][0]) == launch['binary']
     effective = budget_notice._metadata_request(declaration['command'], work, env, method='config/read',
                                                params=dict(cwd=str(work)), timeout=10)['config']
+    assert effective['cli_auth_credentials_store'] == declaration['config']['cli_auth_credentials_store'] == mode
     tool_env = effective['shell_environment_policy']['set']
     assert tool_env == declaration['config']['shell_environment_policy']['set']
     # An authorized read-only repository with different live and committed bytes.
@@ -1045,6 +1048,7 @@ exit "$failed"
     restart, _ = backend.prepare_launch(resumed, work, 0, env, launch, Deadline(30))
     resume = native_app_server.invocation(restart[restart.index('--')+1:])
     assert resume['resumed'] == thread
+    assert resume['config']['cli_auth_credentials_store'] == mode
     assert resume['config']['shell_environment_policy']['set'] == tool_env
     assert _check_installed_profile(resume, work, env) == thread
     assert resume['config']['mcp_servers']['foreign'] == {'enabled': False}

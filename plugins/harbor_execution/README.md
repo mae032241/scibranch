@@ -244,14 +244,21 @@ make no benchmark or scientific outcome claim.
 
 `python -m harbor_execution.batch --config /absolute/new-batch.json --plan`
 loads a fresh explicit batch without starting a process, container, native model
-or verifier. Use `--check` for the existing preflight. In framework mode this
-checks metadata, cached images and original state without probing native HOME:
+or verifier. In framework mode, `--check` checks metadata, cached images and
+original state without probing login directories.
 `ready` describes only `ready_scope = "metadata_preflight"`,
 `native_home_checked` and `launch_ready` remain false, and
-`remaining_launch_prerequisites` includes `original_native_home_writable`.
-Actual launch checks the original native HOME before any claim; an unavailable
-or read-only HOME refuses launch. Native mode's `--check` retains that HOME
-check and reports `ready_scope = "launch_preflight"`. A passed preflight does
+`remaining_launch_prerequisites` lists `research_codex_home_writable` for
+standard Codex and `original_native_home_writable` for Pi or custom launchers.
+Before any claim, launch checks that each required directory exists and is
+writable. This check reads directory metadata only and cannot verify sign-in.
+
+Run `scid-research codex-login` on the host before using standard framework
+Codex. Batch templates pin the bare Codex command, so leave its resume policy
+at the default to let preparation bind the executable. Use the same host
+environment for login and launch. The personal Codex directory need not exist. Native mode keeps its
+original `CODEX_HOME` check even with `--check` and reports
+`ready_scope = "launch_preflight"`. A passed preflight does
 not start a model or establish scientific qualification. Invocation without
 either flag claims and runs each original Harbor trial once,
 serially. Before launching, the caller must create the fresh `run_root` directory;

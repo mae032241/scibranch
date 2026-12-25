@@ -852,7 +852,7 @@ class InstanceUI:
         saved_draft = draft is None
         if draft is None:
             draft=configuration_form.imported(state['configuration'],base=self.root)
-        catalogs=configuration_form.load_catalogs(draft)
+        catalogs=configuration_form.load_catalogs(draft, codex_store=state['settings'].get('codex_store'))
         original_settings=display.settings(self.root)
         current_budget=self._guarded(budget.ceilings, self.root)
         active_document=research_config.to_document(self.root, settings=state['active_settings'])

@@ -80,6 +80,10 @@ def framework_configuration(document, case, config, template):
             or execution.get('runner_mode', 'python') != shape['runtime']):
         raise ValueError('framework experiment deadline or original task runtime differs')
     declaration = research_config.from_document(parsed, base=private)
+    if backend == 'codex' and declaration.get('resume_policy') is not None:
+        # Batch templates pin the bare codex launcher. Only default recovery
+        # resolves it to the absolute executable required by the controller.
+        raise ValueError('The standard batch Codex launcher requires default resume settings')
     if backend == 'pi' and 'resume_policy' not in declaration:
         from scidiscovery.research_loop import native_recovery
         declaration['resume_policy'] = dict(backends.provider(backend).resume_policy_defaults(),
@@ -100,12 +104,20 @@ def framework_configuration(document, case, config, template):
         role: row.get('launcher') or (normalized['launcher'] if role_backends[role] == backend
             else backends.provider(role_backends[role]).default_launcher())
         for role, row in normalized_roles_full.items()}
+    research_codex = backend == 'codex'
+    native_homes = [] if research_codex else [backend]
     for role, row in normalized_roles_full.items():
-        if row.get('subagents') is True:
-            adapter = backends.selected(dict(native_backend=role_backends[role],
+        name = role_backends[role]
+        if name == 'codex' or row.get('subagents') is True:
+            adapter = backends.selected(dict(native_backend=name,
                 native_launcher_argv=role_launchers[role]))
-            if adapter.subagent_capability()['status'] == 'unsupported':
+            if row.get('subagents') is True and adapter.subagent_capability()['status'] == 'unsupported':
                 raise ValueError(f'Native subagents are unsupported by the selected Backend for {role}')
+            if name == 'codex' and adapter.standard:
+                research_codex = True
+                continue
+        if name != 'protocol' and name not in native_homes:
+            native_homes.append(name)
     worker_subagents = normalized_roles_full['W'].get('subagents',
         normalized['native_options']['subagents'])
     expected_options = {**agent.get('native', {}), **profile['native_permissions']}
@@ -119,6 +131,7 @@ def framework_configuration(document, case, config, template):
             or normalized['max_tokens'] != budget['max_tokens']):
         raise ValueError('framework normalized profile, permissions or shared budget differs')
     return dict(backend=backend, role_backends=role_backends, role_launchers=role_launchers,
+        native_homes=native_homes, research_codex=research_codex,
         profile=expected_profile, role_profiles=role_profiles,
         permissions=permissions, worker_subagents=worker_subagents,
         budget={key: normalized[key] for key in ('max_seconds', 'max_tokens', 'max_steps')},
@@ -297,19 +310,26 @@ def load_plan(path):
     return document, jobs
 
 
-def native_home_blockers(backend='codex'):
+def native_home_blockers(backend='codex', *, research=False):
     """Metadata only. Never create a write probe or substitute a native home."""
     if backend == 'pi':
         from scidiscovery.research_loop.pi_namespace import agent_directory
         home = agent_directory()
-        label = 'Pi agent directory'
+        label = 'original native Pi agent directory'
+    elif backend == 'codex' and research:
+        from scidiscovery.research_loop import session_store
+        home = session_store.codex_home(session_store.directory())
+        label = 'research CODEX_HOME'
     elif backend == 'codex':
         home = Path(os.environ.get('CODEX_HOME') or str(Path.home() / '.codex'))
-        label = 'CODEX_HOME'
+        label = 'original native CODEX_HOME'
     else:
         raise ValueError('unsupported batch backend')
-    if not home.is_dir() or not os.access(home, os.W_OK) or os.statvfs(home).f_flag & os.ST_RDONLY:
-        return ['original native ' + label + ' must be writable in the launching host terminal: ' + str(home)]
+    exists = home.is_dir()
+    if research and not exists:
+        return ['Missing research CODEX_HOME. Run scid-research codex-login in the launching host terminal.']
+    if not exists or not os.access(home, os.W_OK) or os.statvfs(home).f_flag & os.ST_RDONLY:
+        return [label + ' must be writable in the launching host terminal: ' + str(home)]
     return []
 
 
@@ -323,26 +343,33 @@ async def project_resources(session):
 
 
 async def preflight(document, jobs, *, check_native_home=True):
-    scope = dict(ready_scope='launch_preflight' if check_native_home else 'metadata_preflight',
-        native_home_checked=check_native_home,
-        remaining_launch_prerequisites=[] if check_native_home else ['original_native_home_writable'],
-        no_model_or_container_started=True, scientific_model_qualified=False)
-    required_backends = [document['profile'].get('backend', 'codex')]
+    required_backends = []
+    research_codex = False
     launchers = []
     for job in jobs:
         contract = job.get('framework_contract') or {}
         if contract:
             launchers.extend(argv[0] for argv in contract['role_launchers'].values())
+            required_backends.extend(contract['native_homes'])
+            research_codex |= contract['research_codex']
         else:
-            launchers.append(document['profile'].get('backend', 'codex'))
-        for name in (contract.get('backend'), *(contract.get('role_backends') or {}).values()):
-            if name and name not in required_backends:
-                required_backends.append(name)
+            launchers.append('codex')
+            required_backends.append('codex')
     blockers = []
+    remaining = []
     if check_native_home:
-        for req_backend in required_backends:
-            if req_backend != 'protocol':
-                blockers.extend(native_home_blockers(req_backend))
+        for backend in dict.fromkeys(required_backends):
+            blockers.extend(native_home_blockers(backend))
+        if research_codex:
+            blockers.extend(native_home_blockers('codex', research=True))
+    else:
+        if required_backends:
+            remaining.append('original_native_home_writable')
+        if research_codex:
+            remaining.append('research_codex_home_writable')
+    scope = dict(ready_scope='launch_preflight' if check_native_home else 'metadata_preflight',
+        native_home_checked=check_native_home, remaining_launch_prerequisites=remaining,
+        no_model_or_container_started=True, scientific_model_qualified=False)
     if not blockers and check_native_home and sys.platform == 'darwin' and any(job.get('framework_contract') for job in jobs):
         from scidiscovery.research_loop import generic_delivery
         try:

@@ -1,9 +1,10 @@
 """Optional native metadata stays behind the Backend boundary and exact context."""
 import json
+from pathlib import Path
 
 import pytest
 
-from scidiscovery.research_loop import backends, configuration_form, model_catalog, pi_backend
+from scidiscovery.research_loop import backends, configuration_form, model_catalog, pi_backend, session_store
 
 
 def test_render_queries_only_selected_backend_with_declared_context(tmp_path, monkeypatch):
@@ -83,7 +84,15 @@ def test_codex_catalog_does_not_borrow_unknown_launcher_context(tmp_path, monkey
     monkeypatch.setenv('CODEX_HOME', str(home))
     monkeypatch.setattr(model_catalog, '_CACHE', {})
     assert model_catalog.load('codex', launcher=['wrapper', '--different-home'])['models'] == []
-    assert model_catalog.load('codex', launcher=['/chosen/codex'])['models'][0]['id'] == 'unrelated-model'
+    assert model_catalog.load('codex', launcher=['/chosen/codex'])['models'] == []
+    selected = str(tmp_path/'explicit-profile')
+    target = Path(session_store.codex_store(session_store.directory(), selected)['home'])
+    target.mkdir(parents=True)
+    (target/'models_cache.json').write_text(json.dumps(dict(models=[dict(slug='research-model')])))
+    draft = configuration_form.blank(base=tmp_path)
+    draft['document']['policies'] = dict(resume=dict(native_home=selected))
+    assert configuration_form.load_catalogs(draft)['codex']['models'][0]['id'] == 'research-model'
+    assert model_catalog.load('codex')['models'][0]['id'] == 'research-model'
 
 
 def test_codex_catalog_observes_created_cache_without_waiting_for_ttl(tmp_path, monkeypatch):
@@ -94,7 +103,8 @@ def test_codex_catalog_observes_created_cache_without_waiting_for_ttl(tmp_path, 
     context = dict(launcher=['codex'], base=tmp_path)
     assert model_catalog.load('codex', **context)['models'] == []
 
-    path = home / 'models_cache.json'
+    path = Path(session_store.codex_store(session_store.directory())['home'])/'models_cache.json'
+    path.parent.mkdir(parents=True)
     path.write_text(json.dumps(dict(models=[dict(slug='available-model')])))
     assert model_catalog.load('codex', **context)['models'][0]['id'] == 'available-model'
 

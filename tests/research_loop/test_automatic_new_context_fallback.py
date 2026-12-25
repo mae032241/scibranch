@@ -612,6 +612,8 @@ except ModuleNotFoundError:
 args=sys.argv[1:];work=pathlib.Path(os.environ['THIN_HWA_WORKSPACE'])
 home=pathlib.Path(os.environ['CODEX_HOME'])
 assert not (home/'sentinel').exists() and os.environ['CODEX_SQLITE_HOME']==str(home)
+assert not os.path.lexists(home/'auth.json')
+assert not {'CODEX_API_KEY','OPENAI_API_KEY','CODEX_ACCESS_TOKEN'} & os.environ.keys()
 assert pathlib.Path(os.environ['THIN_HWA_NATIVE_HOME'])==home
 config={}
 def merge(target,source):
@@ -640,6 +642,7 @@ if request['method']=='hooks/list':
 assert request['method']=='thread/start',request
 start=request['params'];assert start['cwd']==str(work) and start['approvalPolicy']=='never'
 assert start['model']=='fixture-no-model' and start['sandbox']=='workspace-write'
+assert config['cli_auth_credentials_store']=='file'
 assert config['model_reasoning_effort']=='high' and config['features']['multi_agent'] is False
 assert config['sandbox_workspace_write']['network_access'] is False and config['web_search']=='disabled'
 log=work/'work/native-launches.jsonl';number=len(log.read_text().splitlines())+1 if log.exists() else 1
@@ -735,6 +738,8 @@ def test_controller_new_thread_retains_frozen_codex_home_and_unknown_original(
             # Capture after the real stopped writer, through the existing
             # checkpoint publisher; this fixture adds no scientific output.
             checkpoint._capture(instance,job,record,inventory=error.inventory)
+            monkeypatch.setenv('CODEX_HOME', str(tmp_path/'changed-home'))
+            monkeypatch.setenv('CODEX_ACCESS_TOKEN', 'personal-fixture')
             if repoint_launcher:
                 replacement=tmp_path/'codex-v2'
                 replacement.write_text('#!'+sys.executable+'\n'+NEW_THREAD_CODEX);replacement.chmod(0o700)

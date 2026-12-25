@@ -6,7 +6,20 @@ Linux 是基准宿主。本版源码也支持在 Apple Silicon macOS 上离线�
 
 ### 科研会话存储
 
-新实例使用 `$XDG_STATE_HOME/scidiscovery/sessions/`，默认位于 `~/.local/state/scidiscovery/sessions/`。如需更改，请在准备实例前设置绝对路径，并与实例、公开输入、项目和任务可写目录分开。标准 Codex 按登录目录在 `codex/` 下保存线程与 SQLite 索引，通过符号链接复用原文件登录。Pi 按实例在 `pi/` 下保存会话，沿用自己的认证目录。两者的私有目录权限均为 `0700`。升级和删除实例均保留这些记录。已有历史不会自动迁移。
+标准 Codex 科研账号需要单独登录一次。请在运行科研任务的用户下执行，按浏览器提示登录 ChatGPT，再检查状态。源码环境可将下列 `scid-research` 替换为 `.venv/bin/scid-research`。
+
+```sh
+scid-research codex-login
+scid-research codex-login --status
+```
+
+macOS 和 Linux 均默认使用独立凭据文件（`file`）。请像保护密码一样保护科研目录内的 `auth.json`。如需使用系统钥匙串，执行 `scid-research codex-login --store keyring`。请确认任务运行账号能访问已解锁的凭据服务，尤其是在 SSH 或后台服务环境中。可用 `scid-research codex-login --store file` 切回文件模式。
+
+两种方式共用同一个科研目录、会话历史和 SQLite 索引。显式登录成功后记住选择，新实例使用新选择。`--status` 只检查登录。已准备的实例保留原认证方式。请在任务结束后切换。写入钥匙串时 Codex 可能清除文件凭据，若原实例需要文件登录，请使用 `--store file` 重新登录。
+
+无浏览器时可使用 `scid-research codex-login --device-auth`。科研端不读取、复制或链接日常登录凭据。请保持 `XDG_STATE_HOME` 一致。原 Codex 目录仅提供托管策略。若显式设置了 `policies.resume.native_home`，两个命令均加 `--native-home <同一绝对路径>`。旧的共享登录实例需重新准备。Pi 沿用自己的认证目录。
+
+新实例使用 `$XDG_STATE_HOME/scidiscovery/sessions/`，默认位于 `~/.local/state/scidiscovery/sessions/`。如需更改，请在登录前设置绝对路径，并与实例、公开输入、项目和任务可写目录分开。标准 Codex 在 `codex/` 下保存科研线程与 SQLite 索引，Pi 按实例在 `pi/` 下保存会话。两者的私有目录权限均为 `0700`。升级和删除实例均保留这些记录。已有历史不会自动迁移。
 
 ### macOS 运行条件
 
