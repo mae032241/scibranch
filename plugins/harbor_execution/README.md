@@ -395,12 +395,26 @@ as `history`. A quarter of the sampled image peak can raise the idle floor up
 to half the task limit. Samples can miss short peaks and idle containers
 can grow between samples. Overcommit cannot guarantee freedom from OOM.
 
-Requests are considered in arrival order, allowing smaller requests that fit
-to proceed. A queued request waits at most `wait_seconds` (1–30) within its
-research deadline. Waiting counts toward the trial wall clock and precedes
-the experiment timeout. Expiry returns a known non-start without replay.
-An acknowledged grant survives an uncertain launch or loss of the requesting
-process until the original terminal or confirmed task cleanup.
+The host keeps a single ticket for each waiting request. Capacity pressure
+alone does not require the agent to resubmit. The queue preserves arrival
+order and allows smaller requests to use spare capacity. After one check
+interval, new reservations must leave room for the oldest waiter once
+conflicting reservations drain. Calls in an already charged container can
+still proceed within its limits. Compatible work and bounded scoring can
+continue while another request waits.
+
+In the version 2 admission protocol, `wait_seconds` (1–30, default 10)
+sets the heartbeat interval. The scheduler and client update the same
+ticket while waiting. Three missed intervals indicate a lost peer.
+Unclaimed grants also expire after three intervals from grant time.
+The research wall clock includes queuing. The experiment timeout starts
+at dispatch. When a waiting client observes cancellation, scheduler loss
+or a research cutoff, it reports a known non-start. A forced stop can
+interrupt that receipt. Reconcile the original call in that case and
+never replay an uncertain launch.
+A claimed reservation remains charged after a possible launch until the
+original terminal or confirmed task cleanup. Freeze the scheduler and
+framework together. Existing frozen runs keep their original policy.
 
 Inspect `progress.json` under `resources` for admission state and
 `resources.jsonl` for periodic samples. The private `admission.sqlite` records

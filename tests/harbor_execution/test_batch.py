@@ -554,7 +554,7 @@ def test_framework_plan_pins_docker_dependency_without_rewriting_originals(
     batch.Trial.create.assert_not_awaited()
 
 
-@pytest.mark.parametrize('issue', [None, 'missing', 'ambient', 'old_core', 'old_adapter'])
+@pytest.mark.parametrize('issue', [None, 'missing', 'ambient', 'old_core', 'old_adapter', 'old_client', 'old_bridge'])
 def test_only_complete_pinned_framework_advertises_experiment_admission(
         batch, monkeypatch, tmp_path, capsys, issue):
     path, _ = _document(tmp_path)
@@ -567,12 +567,16 @@ def test_only_complete_pinned_framework_advertises_experiment_admission(
         monkeypatch.setattr(batch.util, 'find_spec', lambda name:
             SimpleNamespace(origin='/ambient/pool_client.py')
             if name == 'docker_execution.pool_client' else find_spec(name))
+    elif issue in ('old_client', 'old_bridge'):
+        module = ('docker_execution.pool_client' if issue == 'old_client'
+                  else 'scidiscovery.research_loop.worker_execution_bridge')
+        monkeypatch.setattr(importlib.import_module(module), 'EXPERIMENT_ADMISSION_VERSION', 1)
     elif issue:
         module = 'scidiscovery.research_loop.experiments' if issue == 'old_core' else 'docker_execution.experiments'
         monkeypatch.delattr(importlib.import_module(module), 'EXPERIMENT_ADMISSION_VERSION')
     assert asyncio.run(batch.main(['--config', str(path), '--plan'])) == 0
     job, = json.loads(capsys.readouterr().out)['jobs']
-    assert job['experiment_admission'] == (None if issue else 1)
+    assert job['experiment_admission'] == (None if issue else 2)
     batch.Trial.create.assert_not_awaited()
 
 

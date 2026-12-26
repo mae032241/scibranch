@@ -2,6 +2,7 @@
 import asyncio
 import json
 import sqlite3
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -20,7 +21,8 @@ def database(tmp_path):
     db.executescript("""
         CREATE TABLE tasks(name TEXT PRIMARY KEY, container_id TEXT, wait_seconds REAL NOT NULL);
         INSERT INTO tasks VALUES('task',NULL,5);
-        CREATE TABLE tickets(task TEXT, call_id TEXT UNIQUE, state TEXT, requested REAL, granted REAL, finished REAL);
+        CREATE TABLE tickets(task TEXT, call_id TEXT UNIQUE, state TEXT, requested REAL, granted REAL,
+                             finished REAL, client_seen REAL, scheduler_seen REAL);
     """)
     try:
         yield path, db
@@ -91,10 +93,77 @@ def test_grant_precedes_even_probe_preparation_and_refusal_releases(
     assert not backend.launches
 
 
+@pytest.mark.parametrize("boundary", ["cancel", "budget", "lost_scheduler"])
+def test_wait_ends_before_acceptance_without_replaying_or_holding_locks(
+        boundary, tmp_path, database, registered, monkeypatch):
+    path, db = database
+    pool_client.register(tmp_path, CONTAINER, path, "task")
+    config, adapter, backend, prepared, _ = case(tmp_path, registered, dict(holdout_pool=True, deadline_epoch=None))
+    monkeypatch.setattr(shared_input_views, "dynamic_root", lambda *args: None)
+    monkeypatch.setattr(e, "_original_dispatch_state", lambda *args, **kwargs:
+        (adapter, adapter.lifecycle_capabilities(), [prepared.name]))
+    now = [100.]
+    def wait(_):
+        now[0] += 1
+        assert now[0] <= 116
+        with e.Records(config)._preparation_lease():
+            assert db.execute("SELECT state FROM tickets").fetchall() == [("queued",)]
+    monkeypatch.setattr(pool_client, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=wait))
+    monkeypatch.setattr(pool_client.host_clock, "boottime", lambda: now[0])
+    with e.admission_window(cancelled=lambda: boundary == "cancel" and now[0] >= 108,
+                            cutoff=108 if boundary == "budget" else 200):
+        result = e._dispatch_descriptor(config, prepared, client_facts=dict(root=tmp_path/"instance",job={}))
+    assert result["status"] == "known_not_started" and result["accepted"] is False
+    assert {"cancel":"cancelled", "budget":"deadline", "lost_scheduler":"stopped responding"}[boundary] in result["note"]
+    assert db.execute("SELECT state,finished FROM tickets").fetchall() == [
+        ("cancelled", 115 if boundary == "lost_scheduler" else 108)]
+    assert not backend.launches
+
+
 def test_dispatch_lease_cannot_bypass_admission(tmp_path, registered):
     _, adapter, backend, prepared, accepted = case(tmp_path, registered, dict(holdout_pool=True))
     with pytest.raises(e.UnsupportedExecution, match="grant"):
         dispatch(adapter, prepared, accepted)
+    assert not backend.launches
+
+
+@pytest.mark.parametrize('stop', ['cancel', 'deadline'])
+def test_bridge_ends_after_grant_before_publication(tmp_path, database, registered, monkeypatch, stop):
+    from scidiscovery.research_loop import budget, experiment_client, worker_execution_bridge as bridge
+    path, db = database
+    pool_client.register(tmp_path, CONTAINER, path, 'task')
+    config, adapter, backend, payload, _ = case(tmp_path, registered, dict(holdout_pool=True))
+    adapter._pool._bind(tmp_path/'instance')
+    now = clock(monkeypatch, db)
+    server = SimpleNamespace(work=tmp_path, record=tmp_path, stop=threading.Event(),
+                             launch=bridge.remote_only, environment={}, config_path=tmp_path/'config.json')
+    monkeypatch.setattr(bridge, '_configuration', lambda server: config)
+    monkeypatch.setattr(bridge, '_arguments', lambda arguments, *args: arguments)
+    monkeypatch.setattr(bridge, '_bridge_deadline', lambda *args: 100.)
+    monkeypatch.setattr(budget, 'clock_stamp', lambda: dict(boot_id='fixture'))
+    monkeypatch.setattr(bridge.host_clock, 'boottime', lambda: now[0])
+    monkeypatch.setattr(experiment_client, 'root_for_configuration', lambda *args, **kwargs: None)
+    monkeypatch.setattr(e, '_original_dispatch_state', lambda *args, **kwargs:
+        (adapter, adapter.lifecycle_capabilities(), [payload.name]))
+    prepare = adapter.prepare
+    def stop_after_prepare(*args, **kwargs):
+        prepared = prepare(*args, **kwargs)
+        if stop == 'cancel':
+            server.stop.set()
+        else:
+            now[0] = 100.
+        return prepared
+    monkeypatch.setattr(adapter, 'prepare', stop_after_prepare)
+    def main(args):
+        result = e._dispatch_descriptor(config, payload, client_facts=dict(root=None,job={}))
+        print(json.dumps(result))
+        return 2
+    monkeypatch.setattr(e, 'main', main)
+    result = bridge._execute(server, ['run'])['result']
+    assert result['status'] == 'known_not_started' and result['accepted'] is False
+    assert stop in result['note']
+    assert db.execute("SELECT state FROM tickets").fetchall() == [('cancelled',)]
+    assert [p.name for p in e.Records(config).calls()] == [payload.name]
     assert not backend.launches
 
 
@@ -106,6 +175,16 @@ def test_racing_grant_cannot_extend_deadline(tmp_path, database, monkeypatch):
     with gate.reserve(tmp_path / "instance", "request") as refusal:
         assert refusal["status"] == "known_not_started"
     assert db.execute("SELECT state,finished FROM tickets").fetchone() == ("cancelled", 1.5)
+
+
+def test_suspended_client_cannot_claim_stale_grant_without_scheduler(tmp_path, database, monkeypatch):
+    path, db = database
+    pool_client.register(tmp_path, CONTAINER, path, "task")
+    clock(monkeypatch, db, elapsed=16.)
+    client = pool_client.Admission(dict(container_id=CONTAINER))
+    with client.reserve(tmp_path/"instance", "original") as refusal:
+        assert refusal["status"] == "known_not_started" and "grant expired" in refusal["note"]
+    assert db.execute("SELECT state FROM tickets").fetchall() == [("cancelled",)]
 
 
 @pytest.mark.parametrize("executor", ["harbor_execution:experiment", "docker_execution:experiment"])

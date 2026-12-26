@@ -13,9 +13,9 @@ import time
 
 def policy(*, work_slots=4, reserve_mb=1024, wait_seconds=10, history=None):
     if any(type(x) is not int or x <= 0 for x in (work_slots, reserve_mb, wait_seconds)):
-        raise ValueError("Positive integer slots, reserve and queue limit required")
+        raise ValueError("Positive integer slots, reserve and queue check interval required")
     if wait_seconds > 30:
-        raise ValueError("Shared admission wait must be bounded to at most 30 seconds")
+        raise ValueError("Queue check interval must be at most 30 seconds")
     peaks = {}
     for image, peak in (history or {}).items():
         if type(peak) is not int or peak < 0:
@@ -44,7 +44,8 @@ class Admission:
               wait_seconds REAL NOT NULL, image TEXT NOT NULL, peak_mb INTEGER, peak_cpu REAL);
           CREATE TABLE tickets(seq INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL,
               call_id TEXT NOT NULL UNIQUE, state TEXT NOT NULL, requested REAL NOT NULL,
-              granted REAL, finished REAL, peak_mb INTEGER, peak_cpu REAL, blocked_by TEXT);
+              granted REAL, finished REAL, peak_mb INTEGER, peak_cpu REAL, blocked_by TEXT,
+              client_seen REAL, scheduler_seen REAL);
           CREATE INDEX outstanding ON tickets(state,seq);
         """)
         with self.db:
@@ -64,7 +65,7 @@ class Admission:
         self.sample_at = -math.inf
         self.active = set()
         self.granted = set()
-        self.waiting = False
+        self.priority = set()
         self.block = None
         self.log = (Path(root) / 'resources.jsonl').open('x')
         self.output = Path(root) / 'resource-history.json'
@@ -136,25 +137,51 @@ class Admission:
                                  or (k in scores and ids[k] != v['id'])}
             # CAS with client acknowledgement. A running ticket may belong
             # to an uncertain launch and must never expire on a timer.
+            # Keep the original arrival time for ordering and accounting.
+            # Only abandoned waiters and unclaimed grants can expire here.
+            interval = self.settings['wait_seconds']
+            stale = now - 3 * interval
             self.db.execute("""UPDATE tickets SET state='expired',finished=?
-                WHERE state IN ('queued','granted') AND requested<=?""",
-                (now, now - self.settings['wait_seconds']))
-            self.granted = {row[0] for row in self.db.execute(
-                "SELECT DISTINCT task FROM tickets WHERE state IN ('granted','running')")}
-            self.waiting = False
-            for row in self.db.execute("SELECT seq,task FROM tickets WHERE state='queued' ORDER BY seq").fetchall():
+                WHERE (state='queued' AND coalesce(client_seen,requested)<=?)
+                   OR (state='granted' AND granted<=?)""", (now, stale, stale))
+            self.db.execute("""UPDATE tickets SET scheduler_seen=?
+                WHERE state='queued' AND coalesce(scheduler_seen,requested)<=?""",
+                (now, now - interval))
+            first = dict(self.db.execute(
+                "SELECT task,min(seq) FROM tickets WHERE state IN ('granted','running') GROUP BY task ORDER BY min(seq)"))
+            self.granted = set(first)
+            self.priority = set()
+            protect = False
+            for row in self.db.execute("SELECT seq,task,requested FROM tickets WHERE state='queued' ORDER BY seq").fetchall():
                 name = row['task']
                 if name not in work or not ids.get(name):
                     continue
                 reason = self._blocked(self.granted | {name}, self.scores)
+                # Allow backfill until the oldest waiter has aged one interval.
+                # Then drain conflicting reservations, but keep independent
+                # work that can coexist with that waiter moving.
+                # A running container is already fully charged. Blocking that
+                # same bridge can prevent reconciliation of its original call.
+                if not reason and protect and name not in self.granted and self._blocked(self.priority | {name}, set()):
+                    reason = 'older_request'
                 if reason:
                     self.db.execute("UPDATE tickets SET blocked_by=? WHERE seq=? AND state='queued' AND blocked_by IS NOT ?",
                                     (reason, row['seq'], reason))
-                    self.waiting = True
                     self.block = reason
+                    if not self.priority:
+                        protect = now - row['requested'] >= interval
+                        self.priority = {name}
+                        # Model the capacity after incompatible calls drain.
+                        # A younger conflicting reservation cannot be carried
+                        # into this view or it would block all other tasks.
+                        for task, seq in first.items():
+                            if seq > row['seq'] and not self._blocked(self.priority | {task}, set()):
+                                self.priority.add(task)
                     continue
                 if self.db.execute("""UPDATE tickets SET state='granted',granted=?
                                       WHERE seq=? AND state='queued'""", (now, row['seq'])).rowcount:
+                    if self.priority and name not in self.granted:
+                        self.priority.add(name)
                     self.granted.add(name)
 
     def retire(self, name):
@@ -227,16 +254,15 @@ class Admission:
             # No task container from which to sample the VM. Admit one job
             # under the original single-job host checks, then require telemetry.
             return True
-        if self.waiting:
-            return False
-        if phase == 'score':
-            reason = self._blocked(self.granted, self.scores | {name})
-        else:
-            reason = self._blocked(self.granted, self.scores, new_work=name)
+        scores = self.scores | {name} if phase == 'score' else self.scores
+        new_work = name if phase == 'work' else None
+        reason = self._blocked(self.granted, scores, new_work=new_work)
+        if not reason and self.priority and self._blocked(self.priority, scores, new_work=new_work):
+            reason = 'older_request'
         if reason:
             self.block = reason
         return reason is None
 
     def status(self):
-        return dict(granted_tasks=sorted(self.granted), queue_blocked=self.waiting,
+        return dict(granted_tasks=sorted(self.granted), queue_blocked=bool(self.priority),
                     pressure=self.block, measured_tasks=sorted(self.readings))

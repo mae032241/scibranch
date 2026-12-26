@@ -86,7 +86,7 @@ def resource_tasks(plan, driver, environment):
         data = subprocess.check_output(driver.run_command(plan["runtime"], task, ("--plan",)),
                                        env=environment, timeout=90)
         job, = json.loads(data)["jobs"]
-        if "elastic" in plan["admission"] and job.get("experiment_admission") != 1:
+        if "elastic" in plan["admission"] and job.get("experiment_admission") != 2:
             raise ValueError("Elastic mode needs a framework batch with experiment admission")
         roles = job["role_resources"]
         if (job["case"] != task["task"] or job["trial_name"] != task["trial_name"]

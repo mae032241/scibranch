@@ -595,12 +595,13 @@ def _job_conflict_keys(job):
 
 def _experiment_admission(runtime):
     """Advertise optional admission only for a complete, pinned implementation."""
-    for module, base in (
-            ('harbor_execution.harbor_agent', 'plugins/harbor_execution'),
-            ('scidiscovery.research_loop.experiments', 'src'),
-            ('docker_execution.config', 'plugins/docker_execution'),
-            ('docker_execution.experiments', 'plugins/docker_execution'),
-            ('docker_execution.pool_client', 'plugins/docker_execution')):
+    for module, base, version in (
+            ('harbor_execution.harbor_agent', 'plugins/harbor_execution', 1),
+            ('scidiscovery.research_loop.experiments', 'src', 2),
+            ('scidiscovery.research_loop.worker_execution_bridge', 'src', 2),
+            ('docker_execution.config', 'plugins/docker_execution', 1),
+            ('docker_execution.experiments', 'plugins/docker_execution', 1),
+            ('docker_execution.pool_client', 'plugins/docker_execution', 2)):
         expected = runtime / base / (module.replace('.', '/') + '.py')
         if not expected.is_file():
             return None
@@ -611,9 +612,9 @@ def _experiment_admission(runtime):
             component = import_module(module)
         except ImportError:
             return None
-        if getattr(component, 'EXPERIMENT_ADMISSION_VERSION', None) != 1:
+        if getattr(component, 'EXPERIMENT_ADMISSION_VERSION', None) != version:
             return None
-    return 1
+    return 2
 
 
 async def main(argv=None):

@@ -28,6 +28,7 @@ from . import host_clock
 from .experiment_client import DEFAULT_RPC_TIMEOUT_SECONDS as WAIT_SECONDS
 
 MAX_BYTES = 256_000
+EXPERIMENT_ADMISSION_VERSION = 2
 MAX_REQUEST_BYTES = 64_000
 SUBMISSION_DIRECTORY = 'work/experiment'
 SUBMISSION_REF = re.compile(r'S[0-9]{3,6}\Z')
@@ -600,10 +601,12 @@ def _execute(server, arguments, *, submission_ref=None, ledger_context=None, not
         if arguments[:1] in (['collect'], ['reconcile']) else config['max_seconds'])
     deadline = budget_limits.minimum(shared_deadline,
         host_clock.boottime() + operation_seconds + 8)
+    marker = dict(boot_id=budget.clock_stamp()['boot_id'], deadline_boottime=deadline)
+    if config.get('holdout_pool') and arguments[:1] == ['run']:
+        marker['pool_cutoff'] = shared_deadline
     # This atomic deadline marker is consumed only while the bridge is alive;
     # it is not an execution acknowledgement that needs crash durability.
-    atomic_files.replace_ephemeral_bytes(server.record / 'bridge-operation.json', c.json_bytes(dict(
-        boot_id=budget.clock_stamp()['boot_id'], deadline_boottime=deadline)))
+    atomic_files.replace_ephemeral_bytes(server.record / 'bridge-operation.json', c.json_bytes(marker))
     if server.stop.is_set():
         return _unknown(note='The original task submission lifetime ended before command dispatch. '
             'No command response was acquired; inspect the original submission and reconcile any original call without replay.')
@@ -658,7 +661,9 @@ def _execute(server, arguments, *, submission_ref=None, ledger_context=None, not
             note_publication = nullcontext()
         ledger_scope = (e.submission_ledger_context(ledger_context)
             if ledger_context is not None else nullcontext())
-        with _environment(server.environment), redirect_stdout(out), redirect_stderr(err), reporting, note_publication, ledger_scope:
+        queue_scope = (e.admission_window(cancelled=server.stop.is_set, cutoff=shared_deadline)
+                       if config.get('holdout_pool') else nullcontext())
+        with _environment(server.environment), redirect_stdout(out), redirect_stderr(err), reporting, note_publication, ledger_scope, queue_scope:
             try:
                 code = e.main(['--config', str(server.config_path), *arguments])
             except SystemExit:
@@ -2609,6 +2614,12 @@ def _stop_bridge(record, identity, receipt, pid, child, read_ready, cancelled):
                 operation=c.read(c.regular(path))
                 if operation.get('boot_id')==budget.clock_stamp()['boot_id']:
                     deadline=operation['deadline_boottime']
+                    if 'pool_cutoff' in operation:
+                        # A queue can outlast the initial operation marker.
+                        # Allow normal stop cleanup, bounded by research time.
+                        deadline=max(deadline,idle_deadline)
+                        if operation['pool_cutoff'] is not None:
+                            deadline=min(deadline,operation['pool_cutoff'])
             if deadline is not None and host_clock.boottime()>=deadline:break
             time.sleep(.05)
         if receipt is not None and runtime.process_matches(receipt,identity):

@@ -12,7 +12,7 @@ import time
 from scidiscovery.research_loop import host_clock
 
 _BINDING = "holdout-pool.json"
-EXPERIMENT_ADMISSION_VERSION = 1
+EXPERIMENT_ADMISSION_VERSION = 2
 
 
 def consume_environment(env):
@@ -39,8 +39,8 @@ def register(private_root, container_id, path, task):
             raise ValueError("Holdout task is unavailable or already bound")
         wait, = db.execute("SELECT wait_seconds FROM tasks WHERE name=?", (task,)).fetchone()
         if type(wait) not in (int, float) or not 0 < wait < math.inf:
-            raise ValueError("Holdout admission requires a finite positive wait")
-        db.execute("SELECT task,call_id,state,requested,granted,finished FROM tickets LIMIT 0")
+            raise ValueError("Holdout admission requires a finite positive check interval")
+        db.execute("SELECT task,call_id,state,requested,granted,finished,client_seen,scheduler_seen FROM tickets LIMIT 0")
         binding = dict(instance=str(private_root / "instance"), container_id=container_id,
             database=str(path), task=task, wait_seconds=wait)
         with (private_root / _BINDING).open("x") as stream:
@@ -69,39 +69,56 @@ class Admission:
             self.binding = data
         return self.binding
 
-    def _remaining(self, end):
-        remaining = end - time.monotonic()
+    def _remaining(self, cutoff):
+        remaining = math.inf if cutoff is None else cutoff - host_clock.boottime()
         if self.config.get("deadline_epoch") is not None:
             remaining = min(remaining, self.config["deadline_epoch"] - time.time())
         if "research_deadline" in self.config:
             remaining = min(remaining, self.config["research_deadline"]["at_boottime"] - host_clock.boottime())
         return remaining
 
-    def _wait(self, db, call_id, end):
+    def _wait(self, db, call_id, requested, cancelled, cutoff):
         deadline = self.config.get("research_deadline")
         if deadline is not None and host_clock.boot_id() != deadline["boot_id"]:
             return "The original research deadline belongs to another host boot."
+        interval = self.binding["wait_seconds"]
+        renew = requested + interval
+        key = (self.binding["task"], call_id)
         while True:
-            state = db.execute("SELECT state FROM tickets WHERE task=? AND call_id=?",
-                (self.binding["task"], call_id)).fetchone()
-            remaining = self._remaining(end)
+            if cancelled is not None and cancelled():
+                return "The host cancelled this queued experiment."
+            remaining = self._remaining(cutoff)
             if remaining <= 0:
-                return "The experiment admission wait or research deadline expired."
-            if state == ("granted",):
-                # The scheduler may expire an unclaimed grant. Claim the exact
-                # ticket before acceptance and never infer ownership from a read.
+                return "The research deadline expired during admission."
+            row = db.execute("SELECT state,scheduler_seen FROM tickets WHERE task=? AND call_id=?", key).fetchone()
+            if row and row[0] == "granted":
+                # Enforce grant age in the claim itself, even if the scheduler
+                # went away while this process was suspended.
                 with db:
                     claimed = db.execute("UPDATE tickets SET state='running' "
-                        "WHERE task=? AND call_id=? AND state='granted'", (self.binding["task"], call_id))
-                if claimed.rowcount == 1 and self._remaining(end) > 0:
+                        "WHERE task=? AND call_id=? AND state='granted' AND granted>?",
+                        (*key, time.monotonic() - 3 * interval))
+                if cancelled is not None and cancelled():
+                    return "The host cancelled this queued experiment."
+                if self._remaining(cutoff) <= 0:
+                    return "The research deadline expired during admission."
+                if claimed.rowcount == 1:
                     return None
                 return "The experiment admission grant expired."
-            if state != ("queued",):
+            if not row or row[0] != "queued":
                 return "The scheduler withdrew this experiment request."
+            now = time.monotonic()
+            if now >= renew:
+                if now - (row[1] if row[1] is not None else requested) >= 3 * interval:
+                    return "The experiment scheduler stopped responding."
+                with db:
+                    db.execute("UPDATE tickets SET client_seen=? WHERE task=? AND call_id=? AND state='queued'",
+                               (now, *key))
+                renew = now + interval
             time.sleep(min(.1, remaining))
 
     @contextmanager
-    def reserve(self, instance, call_id):
+    def reserve(self, instance, call_id, *, cancelled=None, cutoff=None):
         queued = False
         try:
             try:
@@ -115,7 +132,7 @@ class Admission:
                         if row.rowcount != 1:
                             raise ValueError("Holdout task lost its binding")
                     queued = True
-                    note = self._wait(db, call_id, requested + binding["wait_seconds"])
+                    note = self._wait(db, call_id, requested, cancelled, cutoff)
             except (OSError, ValueError, sqlite3.Error) as error:
                 note = f"Experiment admission unavailable ({type(error).__name__})."
             if note is not None:

@@ -43,7 +43,7 @@ GROUP = 'scidiscovery.execution_interfaces'
 VERSION = 1
 OBSERVATION_VERSION = 1
 ADMISSION_VERSION = 1
-EXPERIMENT_ADMISSION_VERSION = 1
+EXPERIMENT_ADMISSION_VERSION = 2
 MAX_BYTES = 256_000
 MAX_ASSET = 32 * 1024 * 1024
 PROBE_DEFAULT_TIMEOUT_SECONDS = 30
@@ -59,6 +59,21 @@ INPUT_SOURCES_CONTRACT = dict(version=1, view='exact_snapshot_sources',
     authoring='current_job_experiment_directory', inputs='frozen_job_originals_and_read_copies',
     scope='framework_declared_inputs_only')
 _DIAGNOSTIC_REPORTER = ContextVar('execution_diagnostic_reporter',default=None)
+_ADMISSION_WINDOW = ContextVar('experiment_admission_window', default=None)
+
+
+class _AdmissionEnded(Exception):
+    """The queue owner stopped before local preparation was published."""
+
+
+@contextmanager
+def admission_window(*, cancelled, cutoff):
+    """Propagate the bridge lifetime without serializing host callbacks."""
+    token = _ADMISSION_WINDOW.set(dict(cancelled=cancelled, cutoff=cutoff))
+    try:
+        yield
+    finally:
+        _ADMISSION_WINDOW.reset(token)
 
 
 @dataclass
@@ -2118,6 +2133,13 @@ class Records:
                     verify_scientific_inputs(accepted,config=self.config,context=operation_context)
                     if proof(descriptor.local_path,context=operation_context)!=accepted['script']:
                         raise IntegrityError('Accepted code export changed during preparation')
+                window = _ADMISSION_WINDOW.get()
+                if _local_preparation and self.config.get('holdout_pool') and window is not None:
+                    from . import host_clock
+                    if window['cancelled']():
+                        raise _AdmissionEnded('The host cancelled this request before acceptance.')
+                    if window['cutoff'] is not None and host_clock.boottime() >= window['cutoff']:
+                        raise _AdmissionEnded('The research deadline expired before acceptance.')
                 if self._pending_declaration is not None:
                     worker_research.publish(self.config,*self._pending_declaration)
                     self._pending_declaration = None
@@ -3063,7 +3085,7 @@ def _dispatch_descriptor(config, payload, *, client_facts, parent=None,new=False
         identity=None
         if reserve is not None:
             identity=_new_call_identity(expected_calls,debug_probe)
-            refusal=dispatch.enter_context(reserve(instance,identity[0]))
+            refusal=dispatch.enter_context(reserve(instance,identity[0],**(_ADMISSION_WINDOW.get() or {})))
             if refusal is not None:return refusal
         with ExitStack() as preparation:
             try:
@@ -3304,6 +3326,8 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
                 preflight_binding=binding if worker_research.enabled(config) else None,
                 preflight_review=preflight_review,
                 _local_preparation=local_prepare_only)
+        except _AdmissionEnded as error:
+            return dict(status='known_not_started', accepted=False, error='experiment_admission', note=str(error))
         except (ReviewRequired,breadth.OpportunityRequired,ConcurrentExecution) as error:
             if local_prepare_only:
                 if isinstance(error,ConcurrentExecution):return None

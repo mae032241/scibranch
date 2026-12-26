@@ -44,21 +44,22 @@ def attach(gate, root, name):
 
 
 @pytest.fixture
-def gate(tmp_path):
-    with closing(policy.Admission(tmp_path, cases(), policy.policy(), Meter(), 8, 15958)) as obj:
+def gate(tmp_path, request):
+    settings = policy.policy(**getattr(request, 'param', {}))
+    with closing(policy.Admission(tmp_path, cases(), settings, Meter(), 8, 15958)) as obj:
         for k in 'abc':
             attach(obj, tmp_path, k)
         yield obj
 
 
-def tick(gate, work='ab', score='', *, sample=True):
+def tick(gate, work='ab', score='', *, sample=True, limits=None):
     if sample:
         if gate.pending is not None:
             gate.pending.result(timeout=1)
             gate.pending = None
         gate._start_sample(work, score, gate.clock())
         gate.pending.result(timeout=1)
-    gate.tick(list(work), list(score), {'a':(4,8192),'b':(4,8192),'c':(4,4096)},
+    gate.tick(list(work), list(score), limits or {'a':(4,8192),'b':(4,8192),'c':(4,4096)},
               {k:(4,4096) for k in 'abc'})
 
 
@@ -130,7 +131,7 @@ def test_actual_pool_launches_two_idle_eight_gib_tasks_and_defers_unbounded_scor
 
 
 def test_pending_ack_expires_but_a_real_call_waits_for_terminal_and_fitting_requests_progress(gate):
-    enqueue(gate,'a','lost',age=15)
+    enqueue(gate,'a','lost',age=35)
     enqueue(gate,'a','original')
     enqueue(gate,'b','waiting')
     tick(gate)
@@ -142,12 +143,78 @@ def test_pending_ack_expires_but_a_real_call_waits_for_terminal_and_fitting_requ
     assert states(gate)['another'] == 'granted' and states(gate)['waiting'] == 'queued'
     assert gate.db.execute("SELECT peak_mb FROM tickets WHERE call_id='original'").fetchone()[0] == 128
     with gate.db:
-        gate.db.execute("UPDATE tickets SET requested=0 WHERE call_id='another'")
+        gate.db.execute("UPDATE tickets SET granted=granted-35 WHERE call_id='another'")
     tick(gate)
     assert states(gate)['another']=='expired' and states(gate)['original']=='running'
     gate.retire('a')
     tick(gate, work='b')
     assert states(gate)['waiting']=='granted' and states(gate)['original']=='retired'
+
+
+def test_live_client_keeps_one_ticket_over_many_checks_until_release(gate, tmp_path, monkeypatch):
+    now = 100.
+    gate.clock = lambda: now
+    enqueue(gate, 'a', 'original')
+    tick(gate)
+    with gate.db:
+        gate.db.execute("UPDATE tickets SET state='running' WHERE call_id='original'")
+
+    def step(_):
+        nonlocal now
+        now += 2
+        assert now <= 162
+        if now == 160:
+            gate.retire('a')
+        tick(gate, work='ab' if now < 160 else 'b')
+
+    monkeypatch.setattr(pool_client, 'time', SimpleNamespace(monotonic=gate.clock, sleep=step))
+    client = pool_client.Admission(dict(container_id='b'*64))
+    with client.reserve(tmp_path/'b/instance', 'pending') as refusal:
+        assert refusal is None
+        assert states(gate) == {'original':'retired','pending':'running'}
+        assert tuple(gate.db.execute(
+            "SELECT requested,granted,blocked_by FROM tickets WHERE call_id='pending'").fetchone()
+        ) == (100,160,'memory_reservations')
+        client.grant = None
+        client.finished('pending')
+    assert states(gate)['pending'] == 'finished'
+
+
+def test_aged_waiter_allows_same_container_and_independent_work_and_score(gate):
+    enqueue(gate,'a','first')
+    tick(gate,work='abc')
+    with gate.db:
+        gate.db.execute("UPDATE tickets SET state='running' WHERE call_id='first'")
+    enqueue(gate,'b','large',age=12)
+    enqueue(gate,'a','refill')
+    tick(gate)
+    assert states(gate)=={'first':'running','large':'queued','refill':'granted'}
+    assert gate.can_start('c','work') and gate.can_start('c','score')
+    # The younger call still holds the first container when its original ends.
+    with gate.db:
+        gate.db.execute("UPDATE tickets SET state='finished' WHERE call_id='first'")
+    enqueue(gate,'c','small')
+    tick(gate,work='abc')
+    assert states(gate)['large']=='queued' and states(gate)['small']=='granted'
+    gate.retire('a')
+    tick(gate,work='bc')
+    assert states(gate)['large']=='granted'
+
+
+def test_aged_waiter_prevents_rotating_smaller_reservations(gate):
+    # Two 4 GiB calls fit, but would keep the 8 GiB waiter out.
+    gate.memory = 11000
+    limits = {'a':(2,4096),'b':(1,8192),'c':(2,4096)}
+    enqueue(gate,'a','first')
+    tick(gate,work='abc',limits=limits)
+    enqueue(gate,'b','large',age=12)
+    enqueue(gate,'c','backfill')
+    tick(gate,work='abc',limits=limits)
+    assert states(gate)=={'first':'granted','large':'queued','backfill':'queued'}
+    assert gate.db.execute("SELECT blocked_by FROM tickets WHERE call_id='backfill'").fetchone()[0]=='older_request'
+    gate.retire('a')
+    tick(gate,work='bc',limits=limits)
+    assert states(gate)['large']=='granted' and states(gate)['backfill']=='queued'
 
 
 def test_granted_experiment_and_bounded_score_share_host_capacity(gate):
@@ -255,6 +322,10 @@ def test_frozen_launch_requires_capability_and_only_work_receives_binding(tmp_pa
         frozen.main()
     assert not (tmp_path / 'launch.json').exists()
     job['experiment_admission'] = 1
+    with pytest.raises(ValueError, match='experiment admission'):
+        frozen.main()
+    assert not (tmp_path / 'launch.json').exists()
+    job['experiment_admission'] = 2
     assert frozen.main() == 0
     assert calls == [([], dict(SCIBRANCH_HOLDOUT_POOL=str(tmp_path / 'admission.sqlite'),
                               SCIBRANCH_HOLDOUT_TASK='a')),
@@ -264,6 +335,7 @@ def test_frozen_launch_requires_capability_and_only_work_receives_binding(tmp_pa
 
 
 @pytest.mark.process_e2e
+@pytest.mark.parametrize("gate", [dict(wait_seconds=1)], indirect=True)
 def test_real_process_queue_releases_only_after_owner_terminal(gate,tmp_path):
     # Real isolated client process; no SDK, Docker or scientific workload.
     program = """
@@ -293,6 +365,14 @@ with client.reserve(Path(sys.argv[2]),name) as refusal:
             children.append(subprocess.Popen([sys.executable,'-B','-c',program,name,str(tmp_path/name/'instance')],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=dict(os.environ)))
             until(name,state)
+        # Outlive even the missed-heartbeat grace on one original request.
+        until_release = time.monotonic() + 3.3
+        while time.monotonic() < until_release:
+            tick(gate)
+            assert states(gate) == {'a':'running', 'b':'queued'}
+            time.sleep(.05)
+        assert gate.db.execute("SELECT client_seen > requested AND scheduler_seen > requested "
+                               "FROM tickets WHERE call_id='b'").fetchone()[0]
         for child,name in zip(children,'ab'):
             until(name,'running')
             assert child.communicate('finish\n',timeout=5)[0]=='active\n'
