@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+import hashlib
 import json
 import logging
 import math
@@ -12,7 +13,8 @@ import time
 from scidiscovery.research_loop import host_clock
 
 _BINDING = "holdout-pool.json"
-EXPERIMENT_ADMISSION_VERSION = 3
+EXPERIMENT_ADMISSION_VERSION = 4
+_LOCK_TIMEOUT_SECONDS = 2.0
 
 
 def consume_environment(env):
@@ -27,7 +29,7 @@ def consume_environment(env):
 
 def _connect(path):
     # Never create a replacement pool after a scheduler or filesystem failure.
-    return sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=.2)
+    return sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=_LOCK_TIMEOUT_SECONDS)
 
 
 def register(private_root, container_id, path, task, *, memory_bytes, nano_cpus):
@@ -98,6 +100,7 @@ class Admission:
                 # Enforce grant age in the claim itself, even if the scheduler
                 # went away while this process was suspended.
                 with db:
+                    db.execute("BEGIN IMMEDIATE")
                     claimed = db.execute("UPDATE tickets SET state='running' "
                         "WHERE task=? AND call_id=? AND state='granted' AND granted>?",
                         (*key, time.monotonic() - 3 * interval))
@@ -161,10 +164,24 @@ class Admission:
                 # Recovery has the original accepted host configuration only.
                 from scidiscovery.research_loop import experiment_client
                 self._bind(experiment_client._configuration_root(self.config, allow_standalone=False))
-            with closing(_connect(Path(self.binding["database"]))) as db, db:
-                db.execute("UPDATE tickets SET state=?, finished=? WHERE task=? AND call_id=? "
-                    "AND (state='running' OR (state IN ('queued','granted') AND ?='cancelled'))",
-                    (state, time.monotonic(), self.binding["task"], call_id, state))
+            path = Path(self.binding["database"])
+            try:
+                with closing(_connect(path)) as db, db:
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute("UPDATE tickets SET state=?, finished=? WHERE task=? AND call_id=? "
+                        "AND (state='running' OR (state IN ('queued','granted') AND ?='cancelled'))",
+                        (state, time.monotonic(), self.binding["task"], call_id, state))
+            except sqlite3.OperationalError as error:
+                # Python 3.10 exposes only the SQLite message.
+                if (not getattr(error, "sqlite_errorname", "").startswith(("SQLITE_BUSY", "SQLITE_LOCKED"))
+                        and str(error) not in ("database is locked", "database table is locked")):
+                    raise
+                # The scheduler can reconcile this exact release even if the
+                # client exits now. A zero-byte marker is complete on creation.
+                identity = [self.binding["task"], self.binding["container_id"], call_id]
+                key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+                (path.parent / "admission-releases" / f"{key}.{state}").touch(mode=0o600)
+                logging.getLogger(__name__).warning("Deferred holdout release for %s (%s)", call_id, state)
         except (OSError, ValueError, sqlite3.Error) as error:
             # Task cleanup reconciles orphan grants. A pool outage cannot turn a
             # verified native terminal into an unknown scientific call.

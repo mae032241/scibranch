@@ -27,7 +27,7 @@ from .docker_backend import (BackendError, DockerBackend, FileMissing, FileInval
     ClockSampleFailed, LaunchDeadlineReached, LaunchTransferFailed)
 from .runner import validate_review_probe_candidate
 
-EXPERIMENT_ADMISSION_VERSION = 1
+EXPERIMENT_ADMISSION_VERSION = 2
 
 
 # result.json is the compact result declaration/handoff. Its original is
@@ -420,12 +420,13 @@ class DockerExecution:
             if saved is not None:
                 # The first terminal fact is immutable, including a success that
                 # raced cancellation. Later transport observations cannot replace it.
-                return saved
-            published = dict(value, call_id=accepted["call_id"], scope=accepted["scope"])
-            if "mechanism_binding" in accepted:
-                published["mechanism_binding"] = accepted["mechanism_binding"]
-            self._check_terminal(accepted, facts.intent, published)
-            self.records.publish(accepted["call_id"], "terminal.json", published)
+                published = saved
+            else:
+                published = dict(value, call_id=accepted["call_id"], scope=accepted["scope"])
+                if "mechanism_binding" in accepted:
+                    published["mechanism_binding"] = accepted["mechanism_binding"]
+                self._check_terminal(accepted, facts.intent, published)
+                self.records.publish(accepted["call_id"], "terminal.json", published)
         if self._pool is not None:
             self._pool.finished(accepted["call_id"])
         return published

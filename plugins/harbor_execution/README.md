@@ -424,7 +424,7 @@ conflicting reservations drain. Calls in an already charged container can
 still proceed within its limits. Compatible work and bounded scoring can
 continue while another request waits.
 
-In the version 3 admission protocol, `wait_seconds` (1–30, default 10)
+In the version 4 admission protocol, `wait_seconds` (1–30, default 10)
 sets the heartbeat interval. The scheduler and client update the same
 ticket while waiting. Three missed intervals indicate a lost peer.
 Unclaimed grants also expire after three intervals from grant time.
@@ -434,7 +434,16 @@ or a research cutoff, it reports a known non-start. A forced stop can
 interrupt that receipt. Reconcile the original call in that case and
 never replay an uncertain launch.
 A claimed reservation remains charged after a possible launch until the
-original terminal or confirmed task cleanup. Freeze the scheduler and
+original terminal or confirmed task cleanup. The client waits up to two
+seconds for SQLite locks. If a release still encounters lock contention,
+it leaves a private marker in `admission-releases/` for the scheduler.
+The scheduler reconciles the original task, container and call before
+granting capacity and records `release_deferred=1` on that ticket.
+Idle ticks take no write lock for ticket maintenance. During a scheduler
+lock timeout, `database_busy` marks the last committed status. New grants
+and starts pause while the scheduler keeps polling child processes.
+Persistent contention for the longer of 30 seconds or three heartbeat
+intervals surfaces the SQLite error. Freeze the scheduler and
 framework together. Existing frozen runs keep their original policy.
 
 Inspect `progress.json` under `resources` for admission state and

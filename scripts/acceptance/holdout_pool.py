@@ -161,7 +161,9 @@ def run_pool(tasks, *, start, work_done, score_done, publish,
 
     try:
         report()
-        while pending or ready or active_work or active_score:
+        # A completed child may still have a retirement awaiting commit.
+        while (pending or ready or active_work or active_score
+               or (admission is not None and admission.busy_since is not None)):
             changed = False
             for name, process in list(active_work.items()):
                 code = process.poll()

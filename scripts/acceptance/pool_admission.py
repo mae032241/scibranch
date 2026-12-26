@@ -4,6 +4,7 @@ The scheduler is the only grant writer. A grant reserves the *container's*
 declared limits until a confirmed terminal, not until submit() returns.
 """
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -16,6 +17,8 @@ def policy(*, work_slots=4, reserve_mb=1024, wait_seconds=10, history=None):
         raise ValueError("Positive integer slots, reserve and queue check interval required")
     if wait_seconds > 30:
         raise ValueError("Queue check interval must be at most 30 seconds")
+    if history is not None and not isinstance(history, dict):
+        raise ValueError("Invalid historical memory peaks")
     peaks = {}
     for image, peak in (history or {}).items():
         if type(peak) is not int or peak < 0:
@@ -25,9 +28,14 @@ def policy(*, work_slots=4, reserve_mb=1024, wait_seconds=10, history=None):
                 history=peaks)
 
 
-def validate(tasks, settings, host_memory_mb):
-    if settings != policy(**settings):
+def validate_policy(settings):
+    if (not isinstance(settings, dict)
+            or settings.keys() != {"work_slots", "reserve_mb", "wait_seconds", "history"}
+            or settings != policy(**settings)):
         raise ValueError("Invalid frozen resource policy")
+
+
+def validate_capacity(tasks, settings, host_memory_mb):
     reserve = settings['reserve_mb']
     if any(((t.get('verifier') or {}).get('memory_mb') or 0) + reserve > host_memory_mb for t in tasks):
         raise ValueError("Insufficient Docker memory for this verifier limit plus reserve")
@@ -40,7 +48,13 @@ class Admission:
     def __init__(self, root, tasks, settings, meter, cpus, memory_mb, *, clock=time.monotonic):
         self.path = Path(root) / "admission.sqlite"
         self.path.touch(mode=0o600, exist_ok=False)
-        self.db = sqlite3.connect(self.path)
+        self.releases = Path(root) / "admission-releases"
+        self.releases.mkdir(mode=0o700)
+        # Keep child polling responsive. On contention tick retries without
+        # authorizing new work from a stale snapshot.
+        self.db = sqlite3.connect(self.path, timeout=.2)
+        self.busy_since = None
+        self.retiring = set()
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
           CREATE TABLE tasks(name TEXT PRIMARY KEY, container_id TEXT UNIQUE,
@@ -49,7 +63,8 @@ class Admission:
           CREATE TABLE tickets(seq INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL,
               call_id TEXT NOT NULL UNIQUE, state TEXT NOT NULL, requested REAL NOT NULL,
               granted REAL, finished REAL, peak_mb INTEGER, peak_cpu REAL, blocked_by TEXT,
-              client_seen REAL, scheduler_seen REAL, missing_since REAL);
+              client_seen REAL, scheduler_seen REAL, missing_since REAL,
+              release_deferred INTEGER NOT NULL DEFAULT 0);
           CREATE INDEX completions ON tickets(finished) WHERE state='finished';
           CREATE INDEX outstanding ON tickets(state,seq);
         """)
@@ -71,6 +86,7 @@ class Admission:
         self.sample_at = -math.inf
         self.active = set()
         self.granted = set()
+        self.readings = {}
         self.priority = set()
         self.block = None
         self.log = (Path(root) / 'resources.jsonl').open('x')
@@ -79,8 +95,8 @@ class Admission:
     def close(self):
         self.executor.shutdown(wait=True)
         try:
-            if self.pending is not None:
-                self._collect_sample()
+            self.db.execute("PRAGMA busy_timeout=5000")
+            self._flush()
             peaks = dict(self.db.execute(
                 "SELECT image,max(peak_mb) FROM tasks WHERE peak_mb IS NOT NULL GROUP BY image"))
             self.output.write_text(json.dumps(peaks, indent=2, sort_keys=True) + '\n')
@@ -100,49 +116,106 @@ class Admission:
         self.last_start = now
         self.pending = self.executor.submit(self.meter.sample, [k for k in work if k in self.sample_work], list(scores))
 
-    def _collect_sample(self):
-        sample = self.pending.result()
-        self.pending = None
-        self.sample = sample
-        self.sample_at = self.last_start
-        with self.db:
-            for name in self.sample_work & sample['containers'].keys():
-                usage = sample['containers'][name]
-                values = (usage['memory_mb'], usage['cpu'])
-                matched = self.db.execute("""UPDATE tasks SET peak_mb=max(coalesce(peak_mb,0),?),
-                    peak_cpu=max(coalesce(peak_cpu,0),?) WHERE name=? AND container_id=?""",
-                    (*values, name, usage['id']))
-                if matched.rowcount:
-                    self.db.executemany("""UPDATE tickets SET peak_mb=max(coalesce(peak_mb,0),?),
-                        peak_cpu=max(coalesce(peak_cpu,0),?) WHERE seq=? AND state='running'""",
-                        [(*values, seq) for task, seq in self.sample_calls if task == name])
-        self.log.write(json.dumps(dict(at=self.last_start, **sample)) + '\n')
-        self.log.flush()
+    def _record_peaks(self, sample):
+        for name in self.sample_work & sample['containers'].keys():
+            usage = sample['containers'][name]
+            values = (usage['memory_mb'], usage['cpu'])
+            matched = self.db.execute("""UPDATE tasks SET peak_mb=max(coalesce(peak_mb,0),?),
+                peak_cpu=max(coalesce(peak_cpu,0),?) WHERE name=? AND container_id=?""",
+                (*values, name, usage['id']))
+            if matched.rowcount:
+                self.db.executemany("""UPDATE tickets SET peak_mb=max(coalesce(peak_mb,0),?),
+                    peak_cpu=max(coalesce(peak_cpu,0),?) WHERE seq=? AND state='running'""",
+                    [(*values, seq) for task, seq in self.sample_calls if task == name])
 
-    def _sample(self, work, scores, now):
-        # Sampling must never hold the database write lock or delay child reaping.
-        if self.pending is not None and self.pending.done():
-            self._collect_sample()
-        if self.pending is None and now - self.last_start >= 2:
-            self._start_sample(work, scores, now)
-        if now - self.sample_at > 10:
-            self.sample = None
+    def _flush(self):
+        # Resolve confirmed releases before attributing an in-flight sample.
+        # Keep both the sample and notices until the transaction commits.
+        sample = self.pending.result() if self.pending is not None and self.pending.done() else None
+        if sample is None and not self.retiring and not any(self.releases.iterdir()):
+            return
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            pending = {p.name for p in self.releases.iterdir() if p.suffix in ('.finished', '.cancelled')}
+            now = self.clock()
+            if pending:
+                self._reconcile(pending, now)
+            for name in self.retiring:
+                self.db.execute("""UPDATE tickets SET state='retired',finished=?
+                    WHERE task=? AND state IN ('queued','granted','running')""", (now, name))
+            if sample is not None:
+                self._record_peaks(sample)
+        self.retiring.clear()
+        for name in pending:
+            (self.releases / name).unlink(missing_ok=True)
+        if sample is not None:
+            self.pending = None
+            self.sample = sample
+            self.sample_at = self.last_start
+            self.log.write(json.dumps(dict(at=self.last_start, **sample)) + '\n')
+            self.log.flush()
+
+    def _reconcile(self, pending, now):
+        # Only match outstanding originals. Repeated notifications after a
+        # successful release or task cleanup have no effect.
+        rows = self.db.execute("""SELECT seq,task,container_id,call_id,state FROM tickets
+            JOIN tasks ON task=name WHERE state IN ('running','granted','queued')""").fetchall()
+        for seq, task, container_id, call_id, state in rows:
+            identity = [task, container_id, call_id]
+            key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+            if state == 'running' and key + '.finished' in pending:
+                outcome = 'finished'
+            elif key + '.cancelled' in pending:
+                outcome = 'cancelled'
+            else:
+                continue
+            self.db.execute("UPDATE tickets SET state=?,finished=?,release_deferred=1 WHERE seq=?",
+                            (outcome, now, seq))
 
     def tick(self, work, scores, limits, score_limits):
+        last_status = self.granted, self.priority, self.readings
+        try:
+            self._flush()
+            self._schedule(work, scores, limits, score_limits)
+        except sqlite3.OperationalError as error:
+            # Python 3.10 exposes only the SQLite message.
+            if (not getattr(error, "sqlite_errorname", "").startswith(("SQLITE_BUSY", "SQLITE_LOCKED"))
+                    and str(error) not in ("database is locked", "database table is locked")):
+                raise
+            now = self.clock()
+            if self.busy_since is None:
+                self.busy_since = now
+            if now - self.busy_since >= max(30, 3 * self.settings['wait_seconds']):
+                raise
+            # Do not publish speculative grants after a failed COMMIT.
+            self.granted, self.priority, self.readings = last_status
+            self.block = 'database_busy'
+            return
+        self.busy_since = None
+
+    def _schedule(self, work, scores, limits, score_limits):
         now = self.clock()
         self.limits = limits
         self.score_limits = score_limits
         self.scores = set(scores)
-        self._sample(work, scores, now)
+        if self.pending is None and now - self.last_start >= 2:
+            self._start_sample(work, scores, now)
         sample = self.sample
         self.active = set(work)
         self.readings = {}
         self.block = None
+        # No write lock for idle or running-only ticks. A waiter arriving
+        # after this hint is served next tick, never via a read-lock upgrade.
+        writable = self.db.execute(
+            "SELECT 1 FROM tickets WHERE state IN ('queued','granted') LIMIT 1").fetchone()
         with self.db:
-            # Serialize the completion watermark with grants. An entire
-            # experiment can run between the start and end of one sample.
-            self.db.execute("BEGIN IMMEDIATE")
+            # Serialize completion watermarks and grants, including releases
+            # delayed past a sample by a busy database.
+            self.db.execute("BEGIN IMMEDIATE" if writable else "BEGIN")
             ids = dict(self.db.execute("SELECT name,container_id FROM tasks"))
+            now = self.clock()
+            if now - self.sample_at > 10:
+                self.sample = sample = None
             if sample is not None:
                 self.readings = {k:v for k,v in sample['containers'].items()
                                  if (k in work and ids[k] == v['id'])
@@ -152,25 +225,27 @@ class Admission:
                         (self.sample_at,)):
                     if name in self.active:
                         self.readings.pop(name, None)
-            # CAS with client acknowledgement. A running ticket may belong
-            # to an uncertain launch and must never expire on a timer.
-            # Keep the original arrival time for ordering and accounting.
-            # Only abandoned waiters and unclaimed grants can expire here.
-            interval = self.settings['wait_seconds']
-            stale = now - 3 * interval
-            self.db.execute("""UPDATE tickets SET state='expired',finished=?
-                WHERE (state='queued' AND coalesce(client_seen,requested)<=?)
-                   OR (state='granted' AND granted<=?)""", (now, stale, stale))
-            self.db.execute("""UPDATE tickets SET scheduler_seen=?
-                WHERE state='queued' AND coalesce(scheduler_seen,requested)<=?""",
-                (now, now - interval))
+            queued = []
+            if writable:
+                # CAS with client acknowledgement. A running ticket may belong
+                # to an uncertain launch and must never expire on a timer.
+                # Keep the original arrival time for ordering and accounting.
+                # Only abandoned waiters and unclaimed grants can expire here.
+                interval = self.settings['wait_seconds']
+                stale = now - 3 * interval
+                self.db.execute("""UPDATE tickets SET state='expired',finished=?
+                    WHERE (state='queued' AND coalesce(client_seen,requested)<=?)
+                       OR (state='granted' AND granted<=?)""", (now, stale, stale))
+                self.db.execute("""UPDATE tickets SET scheduler_seen=?
+                    WHERE state='queued' AND coalesce(scheduler_seen,requested)<=?""",
+                    (now, now - interval))
+                queued = self.db.execute("""SELECT seq,task,requested,missing_since
+                    FROM tickets WHERE state='queued' ORDER BY seq""").fetchall()
             first = dict(self.db.execute(
                 "SELECT task,min(seq) FROM tickets WHERE state IN ('granted','running') GROUP BY task ORDER BY min(seq)"))
             self.granted = set(first)
             self.priority = set()
             protect = False
-            queued = self.db.execute("""SELECT seq,task,requested,missing_since
-                FROM tickets WHERE state='queued' ORDER BY seq""").fetchall()
             for row in queued:
                 name = row['task']
                 if name not in work or not ids.get(name):
@@ -215,10 +290,9 @@ class Admission:
                     self.granted.add(name)
 
     def retire(self, name):
-        # Called only after the original owner confirms container cleanup.
-        with self.db:
-            self.db.execute("""UPDATE tickets SET state='retired',finished=?
-                WHERE task=? AND state IN ('queued','granted','running')""", (self.clock(), name))
+        # Only confirmed cleanup reaches here. Flush before the next grant
+        # or final close, even if the database is temporarily busy.
+        self.retiring.add(name)
 
     def _idle(self, name):
         # Past peaks affect only the idle envelope, never an experiment's hard limit.
@@ -293,6 +367,8 @@ class Admission:
         return None
 
     def can_start(self, name, phase):
+        if self.busy_since is not None:
+            return False
         if not self.active and not self.scores:
             # There is no live container to probe for VM memory yet.
             if self.sample is None:

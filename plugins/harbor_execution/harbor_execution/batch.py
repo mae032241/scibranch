@@ -600,8 +600,8 @@ def _experiment_admission(runtime):
             ('scidiscovery.research_loop.experiments', 'src', 2),
             ('scidiscovery.research_loop.worker_execution_bridge', 'src', 2),
             ('docker_execution.config', 'plugins/docker_execution', 1),
-            ('docker_execution.experiments', 'plugins/docker_execution', 1),
-            ('docker_execution.pool_client', 'plugins/docker_execution', 3)):
+            ('docker_execution.experiments', 'plugins/docker_execution', 2),
+            ('docker_execution.pool_client', 'plugins/docker_execution', 4)):
         expected = runtime / base / (module.replace('.', '/') + '.py')
         if not expected.is_file():
             return None
@@ -614,7 +614,7 @@ def _experiment_admission(runtime):
             return None
         if getattr(component, 'EXPERIMENT_ADMISSION_VERSION', None) != version:
             return None
-    return 3
+    return 4
 
 
 async def main(argv=None):

@@ -578,7 +578,7 @@ def test_only_complete_pinned_framework_advertises_experiment_admission(
         monkeypatch.delattr(importlib.import_module(module), 'EXPERIMENT_ADMISSION_VERSION')
     assert asyncio.run(batch.main(['--config', str(path), '--plan'])) == 0
     job, = json.loads(capsys.readouterr().out)['jobs']
-    assert job['experiment_admission'] == (None if issue else 3)
+    assert job['experiment_admission'] == (None if issue else 4)
     batch.Trial.create.assert_not_awaited()
 
 

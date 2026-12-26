@@ -241,3 +241,31 @@ def test_mismatched_docker_limits_leave_task_unbound(tmp_path, database, change)
         pool_client.register(tmp_path, CONTAINER, path, 'task', **(LIMITS | change))
     assert db.execute("SELECT container_id FROM tasks").fetchone() == (None,)
     assert not (tmp_path / 'holdout-pool.json').exists()
+
+
+def test_saved_terminal_race_releases_without_another_status_read(
+        tmp_path, database, registered, monkeypatch):
+    path, db = database
+    pool_client.register(tmp_path, CONTAINER, path, "task", **LIMITS)
+    _, adapter, backend, prepared, accepted = case(tmp_path, registered,
+        dict(holdout_pool=True, deadline_epoch=None))
+    clock(monkeypatch, db)
+    with adapter.reserve_execution(tmp_path / "instance", prepared.name) as refusal:
+        assert refusal is None
+        dispatch(adapter, prepared, accepted)
+    original = adapter._load_call(prepared.name)
+    backend.terminal(prepared.name)
+    with monkeypatch.context() as patch:
+        patch.setattr(adapter._pool, "finished", lambda call_id: None)
+        assert adapter.status_details(prepared.name)["state"] == "succeeded"
+    assert db.execute("SELECT state FROM tickets").fetchone() == ("running",)
+    assert adapter._publish_terminal(original, dict(state="cancelled"))["state"] == "succeeded"
+    assert db.execute("SELECT state FROM tickets").fetchone() == ("finished",)
+    assert len(backend.launches) == 1
+
+
+@pytest.mark.parametrize("provider", ["docker_execution", "harbor_execution"])
+def test_pool_providers_reject_host_authority_before_call_id_can_change(provider):
+    from importlib import import_module
+    with pytest.raises(e.UnsupportedExecution, match="execution-resource policy"):
+        import_module(provider + ".experiments").build(SimpleNamespace(execution_host_services=object()))

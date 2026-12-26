@@ -109,7 +109,7 @@ def test_switching_calls_during_sample_retains_only_container_peak(gate):
         gate.db.execute("INSERT INTO tickets(task,call_id,state,requested,granted) "
                         "VALUES('a','second','running',?,?)", (gate.clock(), gate.clock()))
     gate.pending.result(timeout=1)
-    gate._collect_sample()
+    gate._flush()
     assert gate.db.execute("SELECT peak_mb FROM tasks WHERE name='a'").fetchone()[0] == 128
     assert dict(gate.db.execute("SELECT call_id,peak_mb FROM tickets")) == {'first':None, 'second':None}
 
@@ -275,9 +275,9 @@ def test_frozen_policy_and_modified_component_refusal(tmp_path):
     runner.freeze_scheduler(tmp_path, plan, elastic={'history':{'image-a':8000}})
     assert plan['admission']['work_memory_mb']==20480 and plan['admission']['work_slots']==4
     assert 'work_cpus' not in plan['admission']
-    policy.validate(cases(),plan['admission']['elastic'],15958)
+    policy.validate_capacity(cases(),plan['admission']['elastic'],15958)
     with pytest.raises(ValueError,match='reserve'):
-        policy.validate(cases(),plan['admission']['elastic'],9000)
+        policy.validate_capacity(cases(),plan['admission']['elastic'],9000)
     for key in ('pool_admission','pool_metrics'):
         Path(plan[key]['path']).write_text('changed')
         with pytest.raises(ValueError,match='Changed'):
@@ -329,21 +329,18 @@ def test_frozen_launch_requires_capability_and_only_work_receives_binding(tmp_pa
     with pytest.raises(ValueError, match='experiment admission'):
         frozen.main()
     assert not (tmp_path / 'launch.json').exists()
-    job['experiment_admission'] = 1
-    with pytest.raises(ValueError, match='experiment admission'):
-        frozen.main()
-    assert not (tmp_path / 'launch.json').exists()
-    job['experiment_admission'] = 2
-    with pytest.raises(ValueError, match='experiment admission'):
-        frozen.main()
-    assert not (tmp_path / 'launch.json').exists()
-    job['experiment_admission'] = 3
+    for version in (1, 2, 3):
+        job['experiment_admission'] = version
+        with pytest.raises(ValueError, match='experiment admission'):
+            frozen.main()
+        assert not (tmp_path / 'launch.json').exists()
+    job['experiment_admission'] = 4
     daemon['MemTotal'] = 4096 * 2**20
     job['role_resources'] = {'work-a': dict(cpus=1, memory_mb=2048),
                              'score-a': dict(cpus=1, memory_mb=1024)}
     small, _, memory, _ = frozen.resource_tasks(plan, driver, {})
     assert not small[0]['bounded_score']
-    policy.validate(small, plan['admission']['elastic'], memory)
+    policy.validate_capacity(small, plan['admission']['elastic'], memory)
     daemon['MemTotal'] = 15958 * 2**20
     job['role_resources'] = {'work-a':item['environment'], 'score-a':item['verifier']}
     assert frozen.main() == 0
@@ -488,7 +485,7 @@ def test_impossible_verifier_reserve_fails_before_launch():
     task, *_ = cases()
     task['verifier']['memory_mb'] = 15000
     with pytest.raises(ValueError, match='verifier limit plus reserve'):
-        policy.validate([task], policy.policy(), 15958)
+        policy.validate_capacity([task], policy.policy(), 15958)
 
 
 def test_sample_started_before_binding_cannot_unlock_overlap(tmp_path):
@@ -589,3 +586,204 @@ def test_unresolved_call_retains_grant_without_stranding_unrelated_meter_failure
     enqueue(gate, 'b', 'other')
     tick(gate, work='abc')
     assert states(gate) == {'uncertain':'running', 'independent':'meter_unavailable', 'other':'granted'}
+
+
+def test_running_only_tick_needs_no_writer(gate):
+    enqueue(gate, 'a', 'unknown')
+    with gate.db:
+        gate.db.execute("UPDATE tickets SET state='running'")
+    tick(gate)
+    statements = []
+    gate.db.set_trace_callback(statements.append)
+    with closing(sqlite3.connect(gate.path)) as other, other:
+        other.execute('BEGIN IMMEDIATE')
+        tick(gate, sample=False)
+    assert gate.granted == {'a'}
+    assert not any(s.startswith(('BEGIN IMMEDIATE', 'UPDATE')) for s in statements)
+
+
+def test_deferred_completion_reconciles_once_before_reusing_memory(gate, tmp_path, monkeypatch):
+    client = pool_client.Admission(dict(container_id='a' * 64))
+    client._bind(tmp_path / 'a/instance')
+    enqueue(gate, 'a', 'original')
+    with gate.db:
+        gate.db.execute("UPDATE tickets SET state='running'")
+    enqueue(gate, 'b', 'waiting')
+    tick(gate)
+    monkeypatch.setattr(pool_client, '_LOCK_TIMEOUT_SECONDS', .02)
+    with closing(sqlite3.connect(gate.path)) as other, other:
+        other.execute('BEGIN IMMEDIATE')
+        client.finished('original')
+        client.finished('original')
+        assert states(gate) == {'original':'running', 'waiting':'queued'}
+    marker, = gate.releases.iterdir()
+    gate.meter.rss = 1024
+    tick(gate)
+    assert gate.db.execute("SELECT peak_mb FROM tasks WHERE name='a'").fetchone()[0] == 1024
+    assert gate.db.execute("SELECT peak_mb FROM tickets WHERE call_id='original'").fetchone()[0] == 128
+    assert not marker.exists()
+    assert 'a' not in gate.readings
+    assert states(gate) == {'original':'finished', 'waiting':'queued'}
+    finished, deferred = gate.db.execute(
+        "SELECT finished,release_deferred FROM tickets WHERE call_id='original'").fetchone()
+    assert deferred == 1
+    marker.touch()
+    tick(gate)
+    assert states(gate) == {'original':'finished', 'waiting':'granted'}
+    assert gate.db.execute("SELECT finished FROM tickets WHERE call_id='original'").fetchone()[0] == finished
+    assert not marker.exists()
+
+
+def test_deferred_cancel_only_releases_unlaunched_original(gate, tmp_path, monkeypatch):
+    enqueue(gate, 'b', 'unknown')
+    with gate.db:
+        gate.db.execute("UPDATE tickets SET state='running'")
+    client = pool_client.Admission(dict(container_id='a' * 64))
+    monkeypatch.setattr(pool_client, '_LOCK_TIMEOUT_SECONDS', .02)
+    with closing(sqlite3.connect(gate.path)) as other, other:
+        def stop():
+            other.execute('BEGIN IMMEDIATE')
+            return True
+        with client.reserve(tmp_path / 'a/instance', 'stop', cancelled=stop) as refusal:
+            assert refusal['status'] == 'known_not_started'
+        client.finished('unknown')  # mismatched task and container
+        assert states(gate) == {'unknown':'running', 'stop':'queued'}
+    tick(gate)
+    assert states(gate) == {'unknown':'running', 'stop':'cancelled'}
+    assert gate.granted == {'b'}
+    assert not list(gate.releases.iterdir())
+
+
+@pytest.mark.parametrize('invalid', [None, [], {}, {'history': {}}, dict(policy.policy(), extra=True),
+                                     dict(policy.policy(), history=[])])
+def test_malformed_frozen_policy_rejected_before_driver(tmp_path, monkeypatch, invalid):
+    plan = dict(waves=[dict(tasks=[dict(defer_verification=True)])], scheduler={})
+    runner.freeze_scheduler(tmp_path, plan, elastic={})
+    plan['admission']['elastic'] = invalid
+    (tmp_path / 'schedule.json').write_text(json.dumps(plan))
+    frozen = runner.load_module(plan['scheduler'], 'test_frozen_runner')
+    monkeypatch.setattr(sys, 'argv', ['launch.py', '--check'])
+    with pytest.raises(ValueError, match='policy|historical'):
+        frozen.main()
+    assert not (tmp_path / 'launch.json').exists()
+
+
+@pytest.mark.process_e2e
+def test_registration_and_release_survive_short_writer_contention(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    with closing(policy.Admission(tmp_path, cases(), policy.policy(), Meter(), 8, 15958)) as gate, \
+            ThreadPoolExecutor(max_workers=1) as executor:
+        with gate.db:
+            gate.db.execute('BEGIN IMMEDIATE')
+            registration = executor.submit(attach, gate, tmp_path, 'a')
+            time.sleep(.35)
+            assert not registration.done()
+        instance = registration.result(timeout=3)
+        client = pool_client.Admission(dict(container_id='a' * 64))
+        client._bind(instance)
+        enqueue(gate, 'a', 'original')
+        with gate.db:
+            gate.db.execute("UPDATE tickets SET state='running'")
+        with gate.db:
+            gate.db.execute('BEGIN IMMEDIATE')
+            release = executor.submit(client.finished, 'original')
+            time.sleep(.35)
+            assert not release.done()
+        release.result(timeout=3)
+        assert states(gate) == {'original':'finished'}
+        assert not list(gate.releases.iterdir())
+
+
+def test_busy_tick_keeps_sample_and_retirement_until_recovery(gate):
+    enqueue(gate, 'a', 'original')
+    with gate.db:
+        gate.db.execute("UPDATE tickets SET state='running'")
+    enqueue(gate, 'b', 'waiting')
+    tick(gate)
+    gate.meter.rss = 750
+    gate._start_sample('ab', '', gate.clock())
+    gate.pending.result(timeout=1)
+    with closing(sqlite3.connect(gate.path)) as other, other:
+        other.execute('BEGIN IMMEDIATE')
+        gate.retire('a')
+        tick(gate, work='b', sample=False)
+        assert gate.status()['pressure'] == 'database_busy'
+        assert not gate.can_start('c', 'score') and not gate.can_start('c', 'work')
+        assert states(gate) == {'original':'running', 'waiting':'queued'}
+    tick(gate, work='b', sample=False)
+    assert states(gate) == {'original':'retired', 'waiting':'granted'}
+    assert gate.db.execute("SELECT peak_mb FROM tasks WHERE name='a'").fetchone()[0] == 750
+    assert gate.db.execute("SELECT peak_mb FROM tickets WHERE call_id='original'").fetchone()[0] == 128
+    assert gate.busy_since is None
+
+
+def test_busy_scheduler_does_not_grant_from_rolled_back_transaction(gate):
+    enqueue(gate, 'a', 'waiting')
+    tick(gate, work='')
+    with closing(sqlite3.connect(gate.path)) as reader, reader:
+        reader.execute('BEGIN')
+        reader.execute('SELECT state FROM tickets').fetchall()
+        tick(gate, sample=False)
+        assert gate.status()['pressure'] == 'database_busy'
+        assert not gate.can_start('b', 'work')
+        assert states(gate) == {'waiting':'queued'}
+        assert gate.status()['granted_tasks'] == []
+    tick(gate)
+    assert states(gate) == {'waiting':'granted'}
+
+
+@pytest.mark.parametrize('regular', [False, True])
+def test_daemon_lock_rejects_wrong_owner_or_special_file(tmp_path, monkeypatch, regular):
+    from contextlib import ExitStack
+    import stat
+    info = SimpleNamespace(st_mode=stat.S_IFREG if regular else stat.S_IFIFO,
+                           st_uid=os.getuid() + int(regular))
+    with ExitStack() as stack:
+        monkeypatch.setattr(runner, 'os', SimpleNamespace(**(vars(os) | {'fstat': lambda fd: info})))
+        with pytest.raises(RuntimeError, match="regular file owned"):
+            runner.claim_daemon(stack, str(tmp_path))
+
+
+def test_persistent_lock_and_non_lock_errors_surface(gate, monkeypatch):
+    def fail(*args):
+        raise sqlite3.OperationalError(reason)
+    monkeypatch.setattr(gate, '_schedule', fail)
+    reason = 'disk I/O error'
+    with pytest.raises(sqlite3.OperationalError, match=reason):
+        tick(gate, sample=False)
+    reason = 'database is locked'
+    gate.clock = lambda: 100.
+    tick(gate, sample=False)
+    assert gate.status()['pressure'] == 'database_busy'
+    gate.clock = lambda: 130.
+    with pytest.raises(sqlite3.OperationalError, match=reason):
+        tick(gate, sample=False)
+
+
+def test_last_child_retirement_commits_before_complete(gate):
+    harness = Harness(exit_codes={('a', 'work'):1})
+    gate.clock = lambda: harness.now
+    with closing(sqlite3.connect(gate.path)) as other:
+        def finish(item, code):
+            result = harness.work_done(item, code)
+            enqueue(gate, 'a', 'original')
+            with gate.db:
+                gate.db.execute("UPDATE tickets SET state='running'")
+            other.execute('BEGIN IMMEDIATE')
+            return result
+
+        def step(seconds):
+            if gate.pending is not None:
+                gate.pending.result(timeout=1)
+            if other.in_transaction:
+                assert gate.status()['pressure'] == 'database_busy'
+                assert all(snapshot['phase'] != 'complete' for snapshot, _ in harness.snapshots)
+                other.rollback()
+            harness.sleep(seconds)
+
+        assert harness.run(cases()[:1], admission=gate, sleep=step, work_done=finish) == 1
+        assert states(gate) == {'original':'retired'}
+        final = harness.snapshots[-1][0]
+        assert final['phase'] == 'complete'
+        assert final['resources']['pressure'] is None
+        assert not final['resources']['granted_tasks']

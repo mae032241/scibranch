@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 
 
@@ -89,7 +90,7 @@ def resource_tasks(plan, driver, environment):
         data = subprocess.check_output(driver.run_command(plan["runtime"], task, ("--plan",)),
                                        env=environment, timeout=90)
         job, = json.loads(data)["jobs"]
-        if "elastic" in plan["admission"] and job.get("experiment_admission") != 3:
+        if "elastic" in plan["admission"] and job.get("experiment_admission") != 4:
             raise ValueError("Elastic mode needs a framework batch with experiment admission")
         roles = job["role_resources"]
         if (job["case"] != task["task"] or job["trial_name"] != task["trial_name"]
@@ -120,6 +121,9 @@ def claim_daemon(stack, identity):
     path = Path("/tmp") / f"scibranch-pool-{os.getuid()}-{key}.lock"
     fd = os.open(path, os.O_NOFOLLOW | os.O_CREAT | os.O_RDWR, 0o600)
     stack.callback(os.close, fd)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        raise RuntimeError("Holdout daemon lock must be a regular file owned by this user")
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -148,8 +152,9 @@ def _run(stack):
         raise ValueError("Invalid frozen admission configuration")
     expected = pool.admission_config(work_memory_mb=admission.get("work_memory_mb"))
     settings = admission.get("elastic")
-    if settings is not None:
+    if "elastic" in admission:
         controller = load_module(plan["pool_admission"], "pool_admission")
+        controller.validate_policy(settings)
         metrics = load_module(plan["pool_metrics"], "pool_metrics")
         expected.update(work_slots=settings["work_slots"], elastic=settings)
         expected.pop("work_cpus")
@@ -164,7 +169,7 @@ def _run(stack):
         env.pop(key, None)
     tasks, cpus, memory, daemon_id = resource_tasks(plan, driver, env)
     if settings is not None:
-        controller.validate(tasks, settings, memory)
+        controller.validate_capacity(tasks, settings, memory)
     pool.validate_resources(tasks, cpus, memory, work_memory_mb=work_memory_mb)
     if options.check:
         print(json.dumps({"admission": plan["admission"], "checked": len(tasks),
