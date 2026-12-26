@@ -98,6 +98,7 @@ class Meter:
     def __init__(self, tasks, *, docker_argv=("docker",)):
         self.sessions = {task["task"]: task["sessions"] for task in tasks}
         self.score_receipts = {t["task"]: Path(t["score_receipt"]) for t in tasks if "score_receipt" in t}
+        self.bounded_scores = {t["task"] for t in tasks if t.get("bounded_score")}
         self.score_sessions = {}
         self.docker = docker_argv
         self.previous = None
@@ -116,8 +117,12 @@ class Meter:
         projects = {}
         for session, services in groups.items():
             main = [key for key, service in services.items() if service == "main"]
-            if len(main) == 1:
-                projects[active[session]] = (main[0], list(services))
+            name = active[session]
+            if (name in self.bounded_scores and session == self.score_sessions.get(name)
+                    and main and (len(services) != 2 or "harbor-docker-egress-control-sidecar" not in services.values())):
+                errors.append("score_services_incomplete")
+            elif len(main) == 1:
+                projects[name] = (main[0], list(services))
             else:
                 errors.append("main_ambiguous" if main else "main_missing")
         return projects

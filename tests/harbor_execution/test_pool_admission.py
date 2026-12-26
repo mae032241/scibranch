@@ -23,10 +23,11 @@ class Meter:
         self.busy = .4
         self.rss = 128
         self.ids = {}
+        self.usage = {}
 
     def sample(self, work, score):
         return dict(host_available_mb=self.host, vm_available_mb=self.vm, cpu_busy_fraction=self.busy,
-            containers={k:dict(id=self.ids.get(k, k * 64), memory_mb=self.rss, cpu=.5)
+            containers={k:dict(id=self.ids.get(k, k * 64), memory_mb=self.usage.get(k, self.rss), cpu=.5)
                         for k in [*work, *score]}, errors=[])
 
 
@@ -39,7 +40,8 @@ def cases():
 def attach(gate, root, name):
     private = root / name
     private.mkdir()
-    pool_client.register(private, name * 64, gate.path, name)
+    pool_client.register(private, name * 64, gate.path, name,
+                         memory_bytes=gate.tasks[name]['environment']['memory_mb'] * 2**20, nano_cpus=4*10**9)
     return private / 'instance'
 
 
@@ -250,6 +252,9 @@ def test_incomplete_telemetry_blocks_more_overlap_but_not_independent_progress(g
     enqueue(gate,'a','one')
     enqueue(gate,'b','two')
     tick(gate)
+    assert states(gate)=={'one':'queued','two':'queued'}
+    gate.meter = Meter()
+    tick(gate)
     assert states(gate)=={'one':'granted','two':'queued'}
 
 
@@ -293,7 +298,7 @@ def test_frozen_launch_requires_capability_and_only_work_receives_binding(tmp_pa
                verifier_seconds=50, config=dict(verifier=dict(disable=True)), forbid_work_probe=True,
                role_resources={'work-a':item['environment'], 'score-a':item['verifier']},
                overlap_score_resources=item['verifier'])
-    daemon = dict(NCPU=8, MemTotal=15958 * 2**20, MemoryLimit=True, CpuCfsQuota=True, SwapLimit=True)
+    daemon = dict(ID=str(tmp_path), NCPU=8, MemTotal=15958 * 2**20, MemoryLimit=True, CpuCfsQuota=True, SwapLimit=True)
     driver = SimpleNamespace(
         digest=lambda path: runner.binding(path)['sha256'],
         docker=lambda cmd,*args: [json.dumps(daemon)] if cmd=='info' else list(args[-2:]),
@@ -309,9 +314,12 @@ def test_frozen_launch_requires_capability_and_only_work_receives_binding(tmp_pa
         return module
     calls = []
     def start(flags, *, env, **kwargs):
+        fd, = kwargs['pass_fds']
+        assert os.fstat(fd)
         calls.append((flags, {k:v for k,v in env.items() if k.startswith('SCIBRANCH_HOLDOUT_')}))
         if not flags:
-            pool_client.register(tmp_path, 'a'*64, Path(env['SCIBRANCH_HOLDOUT_POOL']), 'a')
+            pool_client.register(tmp_path, 'a'*64, Path(env['SCIBRANCH_HOLDOUT_POOL']), 'a',
+                                 memory_bytes=8192 * 2**20, nano_cpus=4*10**9)
         return SimpleNamespace(poll=lambda: 0, wait=lambda: 0)
     monkeypatch.setenv('SCIBRANCH_HOLDOUT_TASK','ambient')
     monkeypatch.setattr(frozen, 'load_module', load)
@@ -326,6 +334,18 @@ def test_frozen_launch_requires_capability_and_only_work_receives_binding(tmp_pa
         frozen.main()
     assert not (tmp_path / 'launch.json').exists()
     job['experiment_admission'] = 2
+    with pytest.raises(ValueError, match='experiment admission'):
+        frozen.main()
+    assert not (tmp_path / 'launch.json').exists()
+    job['experiment_admission'] = 3
+    daemon['MemTotal'] = 4096 * 2**20
+    job['role_resources'] = {'work-a': dict(cpus=1, memory_mb=2048),
+                             'score-a': dict(cpus=1, memory_mb=1024)}
+    small, _, memory, _ = frozen.resource_tasks(plan, driver, {})
+    assert not small[0]['bounded_score']
+    policy.validate(small, plan['admission']['elastic'], memory)
+    daemon['MemTotal'] = 15958 * 2**20
+    job['role_resources'] = {'work-a':item['environment'], 'score-a':item['verifier']}
     assert frozen.main() == 0
     assert calls == [([], dict(SCIBRANCH_HOLDOUT_POOL=str(tmp_path / 'admission.sqlite'),
                               SCIBRANCH_HOLDOUT_TASK='a')),
@@ -383,3 +403,189 @@ with client.reserve(Path(sys.argv[2]),name) as refusal:
             if child.poll() is None:
                 child.kill()
             child.wait()
+
+
+@pytest.mark.parametrize('phase', ['work', 'score'])
+def test_empty_pool_awaits_first_sample_and_known_host_pressure(gate, phase):
+    gate.meter.host = 512
+    tick(gate, work='', sample=False)
+    assert not gate.can_start('a', phase) and gate.block == 'initial_sample'
+    tick(gate, work='')
+    assert not gate.can_start('a', phase) and gate.block == 'host_pressure'
+    gate.meter.host = 4096
+    tick(gate, work='')
+    assert gate.can_start('a', phase)
+
+
+def test_startup_charges_full_limit_until_bound_and_measured(gate):
+    enqueue(gate, 'a', 'first')
+    tick(gate, work='a')
+    assert not gate.can_start('b', 'work') and gate.block == 'memory_reservations'
+    assert gate.can_start('c', 'work')
+    with gate.db:
+        gate.db.execute("UPDATE tickets SET state='finished',finished=?", (gate.clock(),))
+    tick(gate, work='a', sample=False)
+    assert not gate.can_start('b', 'work') and gate.block == 'incomplete_sample'
+    tick(gate, work='a')
+    assert gate.can_start('b', 'work')
+
+
+def test_short_experiment_invalidates_inflight_sample_until_fresh_idle_read(gate):
+    gate._start_sample('ab', '', gate.clock())
+    gate.pending.result(timeout=1)
+    with gate.db:
+        gate.db.execute("INSERT INTO tickets(task,call_id,state,requested,granted,finished) "
+                        "VALUES('a','short','finished',?,?,?)", (gate.clock(), gate.clock(), gate.clock()))
+    enqueue(gate, 'b', 'next')
+    tick(gate, sample=False)
+    assert gate.status()['measured_tasks'] == ['b']
+    assert states(gate)['next'] == 'queued'
+    gate.meter.rss = 7200
+    tick(gate)
+    assert states(gate)['next'] == 'queued' and gate.block == 'memory_reservations'
+    gate.meter.rss = 128
+    tick(gate)
+    assert states(gate)['next'] == 'granted'
+
+
+def test_busy_usage_cannot_offset_later_vm_headroom(gate):
+    enqueue(gate, 'a', 'running')
+    tick(gate, work='ac')
+    gate.meter.usage['a'] = 7168
+    gate.meter.vm = 8192
+    enqueue(gate, 'c', 'waiting')
+    tick(gate, work='ac')
+    assert states(gate)['waiting'] == 'queued' and gate.block == 'vm_pressure'
+    tick(gate, work='a')
+    assert not gate.can_start('c', 'score') and gate.block == 'vm_pressure'
+    gate.meter.vm = 14000
+    tick(gate, work='ac')
+    assert states(gate)['waiting'] == 'granted'
+
+
+def test_single_idle_task_can_reuse_resident_memory(gate):
+    gate.memory = 10240
+    gate.meter.rss = 2048
+    gate.meter.vm = 8192
+    enqueue(gate, 'a', 'next')
+    tick(gate, work='a')
+    assert states(gate)['next'] == 'granted'
+
+
+def test_incomplete_sample_still_allows_full_fit_without_new_overlap(gate):
+    gate.meter.vm = None
+    enqueue(gate, 'a', 'original')
+    enqueue(gate, 'c', 'independent')
+    tick(gate, work='ac')
+    assert states(gate) == {'original':'granted', 'independent':'granted'}
+    gate.meter.host = 128
+    enqueue(gate, 'a', 'same')
+    tick(gate, work='ac')
+    assert states(gate)['same'] == 'granted'
+
+
+def test_impossible_verifier_reserve_fails_before_launch():
+    task, *_ = cases()
+    task['verifier']['memory_mb'] = 15000
+    with pytest.raises(ValueError, match='verifier limit plus reserve'):
+        policy.validate([task], policy.policy(), 15958)
+
+
+def test_sample_started_before_binding_cannot_unlock_overlap(tmp_path):
+    with closing(policy.Admission(tmp_path, cases(), policy.policy(), Meter(), 8, 15958)) as gate:
+        gate._start_sample('a', '', gate.clock())
+        attach(gate, tmp_path, 'a')
+        gate.pending.result(timeout=1)
+        tick(gate, work='a', sample=False)
+        assert not gate.can_start('b', 'work') and gate.block == 'incomplete_sample'
+        tick(gate, work='a')
+        assert gate.can_start('b', 'work')
+
+
+def test_cpu_warmup_alone_does_not_strand_single_experiment(gate):
+    gate.meter.busy = None
+    enqueue(gate, 'a', 'first')
+    tick(gate)
+    assert states(gate)['first'] == 'granted'
+    assert not gate.can_start('c', 'work')
+
+
+@pytest.mark.parametrize("restore", [True, False])
+def test_lost_vm_observation_has_explicit_outcome_without_replay(gate, tmp_path, monkeypatch, restore):
+    now = 100.
+    gate.clock = lambda: now
+    gate.meter.vm = None
+
+    def step(_):
+        nonlocal now
+        now += 2
+        assert now <= 132
+        if restore and now == 130:
+            gate.meter.vm = 14500
+        tick(gate)
+
+    monkeypatch.setattr(pool_client, 'time', SimpleNamespace(monotonic=gate.clock, sleep=step))
+    client = pool_client.Admission(dict(container_id='a'*64))
+    with client.reserve(tmp_path/'a/instance', 'original') as refusal:
+        if restore:
+            assert refusal is None and states(gate) == {'original':'running'}
+        else:
+            assert refusal['status'] == 'known_not_started' and not refusal['accepted']
+            assert 'measurements' in refusal['note']
+            assert states(gate) == {'original':'meter_unavailable'}
+    assert gate.db.execute("SELECT count(*) FROM tickets").fetchone()[0] == 1
+
+
+@pytest.mark.process_e2e
+def test_direct_child_keeps_daemon_claim_after_parent_releases_it(tmp_path):
+    from contextlib import ExitStack
+
+    with ExitStack() as parent, ExitStack() as other:
+        fd = runner.claim_daemon(parent, str(tmp_path))
+        child = subprocess.Popen([sys.executable, '-B', '-c', 'import sys;sys.stdin.readline()'],
+                                 stdin=subprocess.PIPE, pass_fds=(fd,))
+        try:
+            parent.close()
+            with pytest.raises(RuntimeError, match="Another local holdout pool"):
+                runner.claim_daemon(other, str(tmp_path))
+        finally:
+            child.communicate(b'finish\n', timeout=5)
+        assert child.returncode == 0
+        runner.claim_daemon(other, str(tmp_path))
+
+
+def test_known_vm_pressure_keeps_ticket_despite_missing_host_sample(gate):
+    gate.meter.host = None
+    gate.meter.vm = 3500
+    now = 100.
+    gate.clock = lambda: now
+    enqueue(gate, 'a', 'original')
+    for now in (100., 110., 120., 130., 140.):
+        with gate.db:
+            gate.db.execute("UPDATE tickets SET client_seen=?", (now,))
+        tick(gate)
+        assert gate.block == 'vm_pressure' and states(gate) == {'original':'queued'}
+    gate.meter = Meter()
+    tick(gate)
+    assert states(gate) == {'original':'granted'}
+
+
+def test_unresolved_call_retains_grant_without_stranding_unrelated_meter_failure(gate):
+    now = 100.
+    gate.clock = lambda: now
+    enqueue(gate, 'c', 'uncertain')
+    tick(gate, work='abc')
+    with gate.db:
+        gate.db.execute("UPDATE tickets SET state='running' WHERE call_id='uncertain'")
+    gate.meter.vm = None
+    enqueue(gate, 'a', 'independent')
+    for now in (100., 110., 120., 130.):
+        with gate.db:
+            gate.db.execute("UPDATE tickets SET client_seen=? WHERE call_id='independent'", (now,))
+        tick(gate, work='abc')
+    assert states(gate) == {'uncertain':'running', 'independent':'meter_unavailable'}
+    assert gate.granted == {'c'}
+    gate.meter = Meter()
+    enqueue(gate, 'b', 'other')
+    tick(gate, work='abc')
+    assert states(gate) == {'uncertain':'running', 'independent':'meter_unavailable', 'other':'granted'}

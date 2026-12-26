@@ -28,7 +28,10 @@ def policy(*, work_slots=4, reserve_mb=1024, wait_seconds=10, history=None):
 def validate(tasks, settings, host_memory_mb):
     if settings != policy(**settings):
         raise ValueError("Invalid frozen resource policy")
-    if any(t['environment']['memory_mb'] + settings['reserve_mb'] > host_memory_mb
+    reserve = settings['reserve_mb']
+    if any(((t.get('verifier') or {}).get('memory_mb') or 0) + reserve > host_memory_mb for t in tasks):
+        raise ValueError("Insufficient Docker memory for this verifier limit plus reserve")
+    if any(t['environment']['memory_mb'] + reserve > host_memory_mb
            for t in tasks):
         raise ValueError("Insufficient Docker memory for this work limit plus reserve")
 
@@ -41,16 +44,19 @@ class Admission:
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
           CREATE TABLE tasks(name TEXT PRIMARY KEY, container_id TEXT UNIQUE,
-              wait_seconds REAL NOT NULL, image TEXT NOT NULL, peak_mb INTEGER, peak_cpu REAL);
+              wait_seconds REAL NOT NULL, memory_mb INTEGER NOT NULL,
+              cpus REAL NOT NULL, image TEXT NOT NULL, peak_mb INTEGER, peak_cpu REAL);
           CREATE TABLE tickets(seq INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL,
               call_id TEXT NOT NULL UNIQUE, state TEXT NOT NULL, requested REAL NOT NULL,
               granted REAL, finished REAL, peak_mb INTEGER, peak_cpu REAL, blocked_by TEXT,
-              client_seen REAL, scheduler_seen REAL);
+              client_seen REAL, scheduler_seen REAL, missing_since REAL);
+          CREATE INDEX completions ON tickets(finished) WHERE state='finished';
           CREATE INDEX outstanding ON tickets(state,seq);
         """)
         with self.db:
-            self.db.executemany("INSERT INTO tasks(name,wait_seconds,image) VALUES (?,?,?)",
-                [(t['task'], settings['wait_seconds'], t['environment_id']) for t in tasks])
+            self.db.executemany("INSERT INTO tasks(name,wait_seconds,memory_mb,cpus,image) VALUES (?,?,?,?,?)",
+                [(t['task'], settings['wait_seconds'], t['environment']['memory_mb'],
+                  t['environment']['cpus'], t['environment_id']) for t in tasks])
         self.settings = settings
         self.slots = settings['work_slots']
         self.tasks = {t['task']: t for t in tasks}
@@ -85,11 +91,14 @@ class Admission:
     def _start_sample(self, work, scores, now):
         # Capture the sampled phase and original calls before the asynchronous
         # read. They may have ended by the time the Docker command returns.
-        self.sample_work = set(work)
+        # A reading begun during startup cannot establish an idle baseline,
+        # even when registration finishes before the meter returns.
+        self.sample_work = set(work).intersection(name for name, in self.db.execute(
+            "SELECT name FROM tasks WHERE container_id IS NOT NULL"))
         self.sample_calls = list(self.db.execute(
             "SELECT task,seq FROM tickets WHERE state='running'"))
         self.last_start = now
-        self.pending = self.executor.submit(self.meter.sample, list(work), list(scores))
+        self.pending = self.executor.submit(self.meter.sample, [k for k in work if k in self.sample_work], list(scores))
 
     def _collect_sample(self):
         sample = self.pending.result()
@@ -130,11 +139,19 @@ class Admission:
         self.readings = {}
         self.block = None
         with self.db:
+            # Serialize the completion watermark with grants. An entire
+            # experiment can run between the start and end of one sample.
+            self.db.execute("BEGIN IMMEDIATE")
             ids = dict(self.db.execute("SELECT name,container_id FROM tasks"))
             if sample is not None:
                 self.readings = {k:v for k,v in sample['containers'].items()
                                  if (k in work and ids[k] == v['id'])
                                  or (k in scores and ids[k] != v['id'])}
+                for name, in self.db.execute(
+                        "SELECT DISTINCT task FROM tickets WHERE state='finished' AND finished>=?",
+                        (self.sample_at,)):
+                    if name in self.active:
+                        self.readings.pop(name, None)
             # CAS with client acknowledgement. A running ticket may belong
             # to an uncertain launch and must never expire on a timer.
             # Keep the original arrival time for ordering and accounting.
@@ -152,11 +169,13 @@ class Admission:
             self.granted = set(first)
             self.priority = set()
             protect = False
-            for row in self.db.execute("SELECT seq,task,requested FROM tickets WHERE state='queued' ORDER BY seq").fetchall():
+            queued = self.db.execute("""SELECT seq,task,requested,missing_since
+                FROM tickets WHERE state='queued' ORDER BY seq""").fetchall()
+            for row in queued:
                 name = row['task']
                 if name not in work or not ids.get(name):
                     continue
-                reason = self._blocked(self.granted | {name}, self.scores)
+                reason = None if name in self.granted else self._blocked(self.granted | {name}, self.scores)
                 # Allow backfill until the oldest waiter has aged one interval.
                 # Then drain conflicting reservations, but keep independent
                 # work that can coexist with that waiter moving.
@@ -165,8 +184,19 @@ class Admission:
                 if not reason and protect and name not in self.granted and self._blocked(self.priority | {name}, set()):
                     reason = 'older_request'
                 if reason:
-                    self.db.execute("UPDATE tickets SET blocked_by=? WHERE seq=? AND state='queued' AND blocked_by IS NOT ?",
-                                    (reason, row['seq'], reason))
+                    # Ordinary pressure keeps the original ticket indefinitely.
+                    # Time only this ticket's own measurement failure. A
+                    # different unresolved launch can remain charged indefinitely.
+                    missing = None
+                    if reason == 'incomplete_sample' and all(ids[k] for k in self.active):
+                        missing = row['missing_since'] if row['missing_since'] is not None else now
+                        if now - missing >= max(30, 3 * interval):
+                            self.db.execute("""UPDATE tickets SET state='meter_unavailable',finished=?
+                                WHERE seq=? AND state='queued'""", (now, row['seq']))
+                            continue
+                    self.db.execute("""UPDATE tickets SET blocked_by=?,missing_since=? WHERE seq=?
+                        AND state='queued' AND (blocked_by IS NOT ? OR missing_since IS NOT ?)""",
+                        (reason, missing, row['seq'], reason, missing))
                     self.block = reason
                     if not self.priority:
                         protect = now - row['requested'] >= interval
@@ -198,11 +228,11 @@ class Admission:
         return max(floor, self.readings.get(name, {}).get('memory_mb', 0))
 
     def _blocked(self, executing, scores, *, new_work=None):
-        sample = self.sample
+        sample = self.sample or {}
         reserve = self.settings['reserve_mb']
         idle = self.active - executing
         if new_work:
-            idle = idle | {new_work}
+            executing = executing | {new_work}
             # Check the quiescent envelope too. An active small job must not
             # strand a subsequent large experiment behind the idle floors.
             floors = {k:self._idle(k) for k in self.active | {new_work}}
@@ -224,35 +254,54 @@ class Admission:
         total = sum(demand.values())
         if total + reserve > self.memory:
             return 'memory_reservations'
-        # With a missing meter never add work/score overlap. Still allow
-        # one experiment, or concurrent calls that fit full reservations.
-        sample = sample or {}
-        if sample.get('host_available_mb') is not None and sample['host_available_mb'] < reserve:
+        host = sample.get('host_available_mb')
+        if host is not None and host < reserve:
             return 'host_pressure'
         vm = sample.get('vm_available_mb')
-        remaining = sum(max(0, mb - self.readings.get(k, {}).get('memory_mb', 0))
-                        for k, mb in demand.items())
-        if vm is not None and vm < remaining + reserve:
-            return 'vm_pressure'
+        busy = sample.get('cpu_busy_fraction')
+        if len(demand) > 1 and busy is not None and busy >= 0.95:
+            return 'cpu_pressure'
+
+        # Docker stats precede MemAvailable. A busy container may already
+        # have freed its measured bytes, so never credit them twice. Only
+        # work with a fresh idle reading can reuse its resident footprint.
+        resting = self.active - self.granted
+        credit = sum(min(demand[k], self.readings[k]['memory_mb'])
+                     for k in resting & self.readings.keys())
+        growth = total - credit
+        if vm is not None and vm < growth + reserve:
+            # Missing readings can explain some apparent growth. If even
+            # perfect reuse cannot help, pressure alone forces a wait.
+            unknown = sum(demand[k] for k in resting - self.readings.keys())
+            if vm < growth - unknown + reserve:
+                return 'vm_pressure'
+            return 'incomplete_sample'
+
         if len(demand) > 1:
-            complete = (vm is not None and sample.get('host_available_mb') is not None
-                        and sample.get('cpu_busy_fraction') is not None
+            measured = (vm is not None and host is not None
                         and (self.active | self.scores) <= self.readings.keys())
-            if not complete:
+            if not measured or busy is None:
                 if new_work or scores - self.scores:
                     return 'incomplete_sample'
-                if len(executing) + len(scores) > 1:
-                    if (sum(self.limits[k][1] for k in self.active)
-                            + sum(self.score_limits[k][1] for k in scores) + reserve > self.memory):
+                # Without CPU data a single experiment can still use
+                # measured memory. Otherwise reserve every idle limit too.
+                if not measured or len(executing) + len(scores) > 1:
+                    extra = sum(max(0, self.limits[k][1] - demand[k]) for k in idle)
+                    if (total + extra + reserve > self.memory
+                            or (vm is not None and growth + extra + reserve > vm)):
                         return 'incomplete_sample'
-            elif sample['cpu_busy_fraction'] >= 0.95:
-                return 'cpu_pressure'
         return None
 
     def can_start(self, name, phase):
         if not self.active and not self.scores:
-            # No task container from which to sample the VM. Admit one job
-            # under the original single-job host checks, then require telemetry.
+            # There is no live container to probe for VM memory yet.
+            if self.sample is None:
+                self.block = 'initial_sample'
+                return False
+            host = self.sample.get('host_available_mb')
+            if host is not None and host < self.settings['reserve_mb']:
+                self.block = 'host_pressure'
+                return False
             return True
         scores = self.scores | {name} if phase == 'score' else self.scores
         new_work = name if phase == 'work' else None

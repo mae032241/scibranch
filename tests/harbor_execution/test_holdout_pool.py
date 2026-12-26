@@ -24,6 +24,7 @@ def task(name, *, cpus=1, memory_mb=1024, verifier=None):
         "task": name,
         "environment": {"cpus": cpus, "memory_mb": memory_mb},
         "verifier": verifier,
+        "bounded_score": verifier is not None,
     }
 
 
@@ -180,15 +181,15 @@ def test_light_verifier_inclusive_resource_boundary_can_overlap_work():
 
 
 @pytest.mark.parametrize("verifier", [None, {}, {"cpus": 1}, {"memory_mb": 1024}])
-def test_unspecified_verifier_resources_can_overlap_work(verifier):
+def test_unspecified_verifier_resources_run_alone(verifier):
     harness = Harness(durations={("long", "work"): 5})
     ordinary = task("ordinary", verifier=verifier)
-    assert _POOL.score_may_overlap(ordinary)
+    assert not _POOL.score_may_overlap(ordinary)
 
     harness.run([ordinary, task("long")])
 
     score_starts = [(name, active) for name, phase, active in harness.active_at_start if phase == "score"]
-    assert score_starts == [("ordinary", [("long", "work")]), ("long", [])]
+    assert score_starts == [("ordinary", []), ("long", [])]
 
 
 @pytest.mark.parametrize(
@@ -200,7 +201,7 @@ def test_explicitly_oversized_verifiers_wait_for_all_work_and_ordinary_scores(ve
     deferred = task("deferred", verifier=verifier)
     assert not _POOL.score_may_overlap(deferred)
 
-    harness.run([deferred, task("long")])
+    harness.run([deferred, task("long", verifier=light_verifier())])
 
     score_order = [name for name, phase, _ in harness.active_at_start if phase == "score"]
     assert score_order == ["long", "deferred"]
@@ -394,7 +395,7 @@ def test_runner_uses_frozen_cap_for_check_and_execution(tmp_path, monkeypatch, c
                            score_may_overlap=_POOL.score_may_overlap, run_pool=execute)
     monkeypatch.setattr(runner, "ROOT", tmp_path)
     monkeypatch.setattr(runner, "load_module", lambda entry, name: pool if name == "holdout_pool" else driver)
-    monkeypatch.setattr(runner, "resource_tasks", lambda *args: (tasks, 16, 32768))
+    monkeypatch.setattr(runner, "resource_tasks", lambda *args: (tasks, 16, 32768, str(tmp_path)))
     monkeypatch.setattr(runner.subprocess, "run", lambda *args, **kwargs: None)
     monkeypatch.setattr(sys, "argv", ["run_holdout_pool.py", *(["--check"] if check_only else [])])
 
@@ -415,3 +416,23 @@ def test_runner_rejects_inconsistent_frozen_admission_before_resource_checks(tmp
 
     with pytest.raises(ValueError, match="Frozen admission limits differ"):
         runner.main()
+
+
+def test_static_unbounded_score_waits_even_with_small_declared_main():
+    harness = Harness(durations={("long", "work"): 5})
+    short = dict(task("short", verifier=light_verifier()), bounded_score=False)
+    assert harness.run([short, task("long")]) == 0
+    assert ("short", "score", []) in harness.active_at_start
+
+
+def test_two_schedules_cannot_claim_same_daemon_until_release(tmp_path):
+    from contextlib import ExitStack
+
+    runner = load_runner()
+    with ExitStack() as first, ExitStack() as second:
+        runner.claim_daemon(first, str(tmp_path))
+        runner.claim_daemon(second, str(tmp_path) + '-other')
+        with pytest.raises(RuntimeError, match="Another local holdout pool"):
+            runner.claim_daemon(second, str(tmp_path))
+        first.close()
+        runner.claim_daemon(second, str(tmp_path))

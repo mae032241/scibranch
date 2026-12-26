@@ -6,6 +6,8 @@ The pinned one-case driver retains ownership of original claims and cleanup.
 """
 
 import argparse
+from contextlib import ExitStack
+import fcntl
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
@@ -81,12 +83,13 @@ def resource_tasks(plan, driver, environment):
             or not any(daemon.get(key) is True for key in ("CpuCfsQuota", "CPUCfsQuota"))):
         raise ValueError("Docker cannot enforce the work pool CPU and memory limits")
     host_cpus, host_memory_mb = daemon["NCPU"], daemon["MemTotal"] // 2**20
+    score_capacity = host_memory_mb - plan["admission"].get("elastic", {}).get("reserve_mb", 0)
     tasks = []
     for task in plan["tasks"]:
         data = subprocess.check_output(driver.run_command(plan["runtime"], task, ("--plan",)),
                                        env=environment, timeout=90)
         job, = json.loads(data)["jobs"]
-        if "elastic" in plan["admission"] and job.get("experiment_admission") != 2:
+        if "elastic" in plan["admission"] and job.get("experiment_admission") != 3:
             raise ValueError("Elastic mode needs a framework batch with experiment admission")
         roles = job["role_resources"]
         if (job["case"] != task["task"] or job["trial_name"] != task["trial_name"]
@@ -98,19 +101,38 @@ def resource_tasks(plan, driver, environment):
             raise ValueError(f"Case differs from the prepared schedule: {task['task']}")
         work, verifier = roles.values()
         # Bounded execution is available only when the pinned runtime and host
-        # support it. Scheduling eligibility is determined by verifier size.
+        # support it. Other verifiers must run alone.
         bounded = job.get("overlap_score_resources") or None
         if bounded and (daemon.get("SwapLimit") is not True
-                        or bounded["cpus"] > host_cpus or bounded["memory_mb"] > host_memory_mb):
+                        or bounded["cpus"] > host_cpus or bounded["memory_mb"] > score_capacity):
             bounded = None
         if "elastic" in plan["admission"]:
             task = dict(task, score_receipt=str(Path(job["case_root"]) / "score/score-receipt.json"))
         tasks.append(dict(task, environment=work, verifier=bounded or verifier,
                           bounded_score=bounded is not None))
-    return tasks, host_cpus, host_memory_mb
+    return tasks, host_cpus, host_memory_mb, daemon["ID"]
+
+
+def claim_daemon(stack, identity):
+    # Different run directories have independent ledgers. Serialize local
+    # launchers for the same user and Docker daemon through child cleanup.
+    key = hashlib.sha256(identity.encode()).hexdigest()
+    path = Path("/tmp") / f"scibranch-pool-{os.getuid()}-{key}.lock"
+    fd = os.open(path, os.O_NOFOLLOW | os.O_CREAT | os.O_RDWR, 0o600)
+    stack.callback(os.close, fd)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise RuntimeError("Another local holdout pool owns this Docker daemon") from None
+    return fd
 
 
 def main():
+    with ExitStack() as stack:
+        return _run(stack)
+
+
+def _run(stack):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--plan", action="store_true")
@@ -140,15 +162,16 @@ def main():
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(runtime["pythonpath"]), PYTHONDONTWRITEBYTECODE="1")
     for key in ("SCIBRANCH_HOLDOUT_POOL", "SCIBRANCH_HOLDOUT_TASK"):
         env.pop(key, None)
-    tasks, cpus, memory = resource_tasks(plan, driver, env)
+    tasks, cpus, memory, daemon_id = resource_tasks(plan, driver, env)
     if settings is not None:
         controller.validate(tasks, settings, memory)
     pool.validate_resources(tasks, cpus, memory, work_memory_mb=work_memory_mb)
     if options.check:
         print(json.dumps({"admission": plan["admission"], "checked": len(tasks),
                           "overlap_eligible": [t["task"] for t in tasks
-                                               if pool.score_may_overlap(t, elastic=settings is not None)]}))
+                                               if pool.score_may_overlap(t)]}))
         return 0
+    claim_fd = claim_daemon(stack, daemon_id)
     subprocess.run(driver.run_command(runtime, tasks[0], ("--check",)), env=env, check=True, timeout=120)
     driver.require_idle(tasks)
     with (ROOT / "launch.json").open("x") as stream:
@@ -171,7 +194,7 @@ def main():
                              SCIBRANCH_HOLDOUT_TASK=task["task"])
         with (ROOT / task["batch_config"]).with_name(phase + ".log").open("a") as output:
             return subprocess.Popen(driver.run_command(runtime, task, flags), env=child_env, stdout=output,
-                                    stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+                                    stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, pass_fds=(claim_fd,))
 
     def work_done(task, code):
         driver.require_idle([task])

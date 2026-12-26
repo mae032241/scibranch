@@ -12,7 +12,7 @@ import time
 from scidiscovery.research_loop import host_clock
 
 _BINDING = "holdout-pool.json"
-EXPERIMENT_ADMISSION_VERSION = 2
+EXPERIMENT_ADMISSION_VERSION = 3
 
 
 def consume_environment(env):
@@ -30,14 +30,17 @@ def _connect(path):
     return sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=.2)
 
 
-def register(private_root, container_id, path, task):
+def register(private_root, container_id, path, task, *, memory_bytes, nano_cpus):
     """Bind once, before the host controller or any scientific role starts."""
     with closing(_connect(path)) as db, db:
         changed = db.execute("UPDATE tasks SET container_id=? WHERE name=? AND container_id IS NULL",
             (container_id, task))
         if changed.rowcount != 1:
             raise ValueError("Holdout task is unavailable or already bound")
-        wait, = db.execute("SELECT wait_seconds FROM tasks WHERE name=?", (task,)).fetchone()
+        wait, memory, cpus = db.execute(
+            "SELECT wait_seconds,memory_mb,cpus FROM tasks WHERE name=?", (task,)).fetchone()
+        if memory_bytes != memory * 2**20 or nano_cpus != round(cpus * 10**9):
+            raise ValueError("Actual work container limits differ from the holdout reservation")
         if type(wait) not in (int, float) or not 0 < wait < math.inf:
             raise ValueError("Holdout admission requires a finite positive check interval")
         db.execute("SELECT task,call_id,state,requested,granted,finished,client_seen,scheduler_seen FROM tickets LIMIT 0")
@@ -105,6 +108,8 @@ class Admission:
                 if claimed.rowcount == 1:
                     return None
                 return "The experiment admission grant expired."
+            if row and row[0] == "meter_unavailable":
+                return "Resource measurements remain unavailable for safe admission."
             if not row or row[0] != "queued":
                 return "The scheduler withdrew this experiment request."
             now = time.monotonic()

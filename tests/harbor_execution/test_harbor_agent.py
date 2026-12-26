@@ -489,7 +489,7 @@ def test_binding_uses_only_exact_main_query_and_canonical_id(entry, monkeypatch,
         if argv[1] == "inspect":
             return json.dumps([{"Id": full, "State": {"Running": True},
                 "Config": {"User": native_user, "Labels": {"com.docker.compose.service": "main",
-                "com.docker.compose.project": "exact_trial"}}, "HostConfig": {"Memory": 2048}}])
+                "com.docker.compose.project": "exact_trial"}}, "HostConfig": {"Memory": 2048, "NanoCpus": 1500000000}}])
         if argv[1] == "exec":
             assert argv[:8] == ["docker", "exec", "--user", native_user or "0", full,
                 "/usr/local/bin/python", "-I", "-c"]
@@ -500,6 +500,7 @@ def test_binding_uses_only_exact_main_query_and_canonical_id(entry, monkeypatch,
     result = asyncio.run(entry.bind_main_container(environment, tmp_path))
     assert calls[0] == ["ps", "--all", "--quiet", "main"]
     assert result["container_id"] == full
+    assert result["memory_bytes"] == 2048 and result["nano_cpus"] == 1500000000
     assert result["environment"] == {}
     assert result["tools"] == ["python", "python3", "gcc", "g++"]
     assert "test-secret" not in (tmp_path / "binding.json").read_text()

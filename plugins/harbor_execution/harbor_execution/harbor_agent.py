@@ -38,7 +38,7 @@ from .tbs_holdout_profiles import HOLDOUT12_PROFILES
 
 
 DOCKER_EXECUTOR = "docker_execution:experiment"
-EXPERIMENT_ADMISSION_VERSION = 1
+EXPERIMENT_ADMISSION_VERSION = 2
 CONTAINER_PYTHON = "/usr/local/bin/python"
 MAX_STATUS_BYTES = 4 * 1024 * 1024
 MAX_BUNDLE_FILES = 128
@@ -840,7 +840,9 @@ async def bind_main_container(environment, private_root, task_profile="symbolic-
     # Docker exec already inherits the original container creation environment.
     # Harbor's phase overlay may contain inference credentials for the host agent.
     binding = dict(container_id=container_id, docker_argv=engine, environment={},
-        user=user, tools=_tool_inventory(checked))
+        user=user, tools=_tool_inventory(checked),
+        memory_bytes=item.get("HostConfig", {}).get("Memory"),
+        nano_cpus=item.get("HostConfig", {}).get("NanoCpus"))
     (private_root / "binding.json").write_text(json.dumps({**binding,
         "session_id": environment.session_id, "context_id": str(environment.context_id),
         "image": item.get("Image"), "host_config": item.get("HostConfig", {})}, sort_keys=True))
@@ -908,7 +910,8 @@ class SciDiscoveryHarborAgent(BaseAgent):
         self.binding = await bind_main_container(environment, self.private_root, self.task_profile)
         if self._pool is not None:
             from docker_execution import pool_client
-            pool_client.register(self.private_root, self.binding["container_id"], *self._pool)
+            pool_client.register(self.private_root, self.binding["container_id"], *self._pool,
+                memory_bytes=self.binding["memory_bytes"], nano_cpus=self.binding["nano_cpus"])
 
     async def _status(self, root, context, timeout=15):
         try:

@@ -71,13 +71,13 @@ def validate_resources(tasks, host_cpus, host_memory_mb, *, work_memory_mb=WORK_
             raise ValueError(f"Verifier resources exceed the available host: {name}")
 
 
-def score_may_overlap(task, *, elastic=False):
-    """Allow overlap unless a declared verifier dimension exceeds the slot."""
-    if elastic and not task.get("bounded_score"):
+def score_may_overlap(task):
+    """Only a confirmed bounded score can share the host with work."""
+    if not task.get("bounded_score"):
         return False
     cpus, memory = _resources(task, "verifier", optional=True)
-    return ((cpus is None or cpus <= LIGHT_SCORE_CPUS)
-            and (memory is None or memory <= LIGHT_SCORE_MEMORY_MB))
+    return (cpus is not None and cpus <= LIGHT_SCORE_CPUS
+            and memory is not None and memory <= LIGHT_SCORE_MEMORY_MB)
 
 
 def _completed_result(callback, task, code):
@@ -126,7 +126,7 @@ def run_pool(tasks, *, start, work_done, score_done, publish,
             cpus if cpus is not None else min(LIGHT_SCORE_CPUS, host_cpus),
             memory if memory is not None else min(LIGHT_SCORE_MEMORY_MB, host_memory_mb),
         )
-    light_scores = {name for name, task in by_name.items() if score_may_overlap(task, elastic=admission is not None)}
+    light_scores = {name for name, task in by_name.items() if score_may_overlap(task)}
     pending = list(by_name)
     ready = set()
     active_work = {}
@@ -198,8 +198,7 @@ def run_pool(tasks, *, start, work_done, score_done, publish,
             if admission is not None:
                 admission.tick(active_work, active_score, work_resources, score_resources)
 
-            # Ready ordinary verifiers take precedence over the oversized tail.
-            # Only explicitly oversized verifiers wait until all work finishes.
+            # Unbounded or oversized verifiers run alone after all work.
             if not active_score:
                 light = [name for name in by_name if name in ready and name in light_scores]
                 candidates = light

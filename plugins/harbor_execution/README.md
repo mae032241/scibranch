@@ -355,13 +355,18 @@ reports the cases eligible for overlapping verification before any work starts.
 Work can occupy up to three slots sharing 12 CPUs and 12 GiB of task-container
 memory. As a slot clears, the next case that fits can start. Ready verifiers
 share one scoring slot and can run alongside work within the Docker host's
-capacity. If a verifier omits a resource limit, the scheduler reserves up to
-4 CPUs or 4 GiB for the missing dimension and runs the original verifier with
-its original limits. When the existing bounded-score mode is available, Docker
-enforces the 4 CPU and 4 GiB reservation across the verifier and its auxiliaries.
-A verifier explicitly requesting more than 4 CPUs or 4 GiB runs alone after
-the work and ordinary verifications finish.
+capacity. Only bounded scores qualify for overlap. Docker enforces the
+4 CPU and 4 GiB reservation across the verifier and its auxiliaries.
+When those bounds cannot be enforced or the slot itself would exceed
+capacity, the original verifier runs alone after work finishes.
 The work and score processes record completion independently in `progress.json`.
+
+New rolling launches take a local lock per user and Docker daemon before
+claiming the schedule. A second launch on the same daemon fails before its
+claim is written. Direct work and score children keep the lock if their
+scheduler exits early. The lock does not cover older frozen launchers,
+orphan containers, other users, other hosts or unrelated Docker workloads.
+Check for leftover resources before launching after an interruption.
 
 #### Optional elastic scheduling for framework batches
 
@@ -384,16 +389,32 @@ an active experiment, counts concurrent calls in that container once, and
 leaves 1 GiB in reserve. Only bounded verification can overlap research,
 using the same capacity and including its auxiliary services.
 
-The first task starts under the single-task checks. Subsequent overlap
-depends on host memory, host CPU utilization below 95%, VM headroom, and
-usage for the active Compose services. Missing or stale measurements stop
-new task overlap. Existing tasks can still obtain a single experiment slot
-or share capacity when all full reservations fit. Idle work is charged at
-least its observed memory and normally at least 512 MiB. To increase that
-estimate for familiar images, pass a prior run's parsed `resource-history.json`
-as `history`. A quarter of the sampled image peak can raise the idle floor up
-to half the task limit. Samples can miss short peaks and idle containers
-can grow between samples. Overcommit cannot guarantee freedom from OOM.
+The scheduler waits for a first host sample and pauses on known host
+headroom below the reserve. VM headroom becomes measurable once a container
+is running. Each startup reserves its full limits. At registration the
+framework compares Docker's actual memory and CPU limits with the frozen
+reservation. Work swap settings remain unchanged. A fresh reading begun
+after binding or after the last experiment finishes can establish idle
+usage. Busy work and scores receive no credit for earlier memory readings
+when checking current VM headroom.
+
+Overlap requires available host and VM memory, host CPU utilization below
+95%, and fresh readings for the active services. Missing readings stop
+additional task and score overlap. Existing experiments keep their grants.
+With incomplete memory data, queued requests can proceed when all active
+containers fit at full limits plus reserve. If only CPU utilization is
+missing, one experiment can proceed with adequate memory measurements.
+Once all work containers are bound, a ticket blocked solely by missing
+measurements for 30 seconds or three heartbeat intervals, whichever is
+longer, ends as `meter_unavailable`. The client
+reports a known non-start. Ordinary resource pressure has no such timeout.
+
+Idle work is charged at least its observed memory and normally at least
+512 MiB. To increase that estimate for familiar images, pass a prior run's
+parsed `resource-history.json` as `history`. A quarter of the sampled image
+peak can raise the idle floor up to half the task limit. Samples can miss
+short peaks, and idle containers or unrelated processes can grow between
+samples. Overcommit cannot guarantee freedom from OOM.
 
 The host keeps a single ticket for each waiting request. Capacity pressure
 alone does not require the agent to resubmit. The queue preserves arrival
@@ -403,7 +424,7 @@ conflicting reservations drain. Calls in an already charged container can
 still proceed within its limits. Compatible work and bounded scoring can
 continue while another request waits.
 
-In the version 2 admission protocol, `wait_seconds` (1–30, default 10)
+In the version 3 admission protocol, `wait_seconds` (1–30, default 10)
 sets the heartbeat interval. The scheduler and client update the same
 ticket while waiting. Three missed intervals indicate a lost peer.
 Unclaimed grants also expire after three intervals from grant time.

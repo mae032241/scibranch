@@ -138,3 +138,19 @@ def test_score_regrade_uses_fresh_project_and_sidecar(docker, tmp_path):
     results["ps"] += project("f"*64, "new-score")
     results["stats"] += f'{"f"*64}\t10MiB / 4GiB\t50%\n'
     assert meter.sample([], ["two"])["containers"]["two"]["id"] == "f"*64
+
+
+@pytest.mark.parametrize('side', ['', 'unexpected', 'harbor-docker-egress-control-sidecar'])
+def test_bounded_score_needs_its_exact_sidecar(docker, side):
+    meter, results, _ = docker
+    meter.bounded_scores.add("two")
+    results["ps"] = project(WORK, "one-work") + project(SCORE, "two-score")
+    if side:
+        results["ps"] += project(SIDE, "two-score", side)
+    sample = meter.sample(["one"], ["two"])
+    assert "one" in sample["containers"]
+    if side == 'harbor-docker-egress-control-sidecar':
+        assert sample["containers"]["two"]["memory_mb"] == 4
+    else:
+        assert "two" not in sample["containers"]
+        assert "score_services_incomplete" in sample["errors"]

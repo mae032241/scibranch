@@ -14,13 +14,17 @@ from test_harbor_agent import entry, TEMPLATE  # noqa: F401
 from test_provider import BackendError, CONTAINER, case, dispatch, registered  # noqa: F401
 
 
+LIMITS = dict(memory_bytes=4096 * 2**20, nano_cpus=1500000000)
+
+
 @pytest.fixture
 def database(tmp_path):
     path = tmp_path / "private #1.sqlite"
     db = sqlite3.connect(path)
     db.executescript("""
-        CREATE TABLE tasks(name TEXT PRIMARY KEY, container_id TEXT, wait_seconds REAL NOT NULL);
-        INSERT INTO tasks VALUES('task',NULL,5);
+        CREATE TABLE tasks(name TEXT PRIMARY KEY, container_id TEXT, wait_seconds REAL NOT NULL,
+                           memory_mb INTEGER, cpus REAL);
+        INSERT INTO tasks VALUES('task',NULL,5,4096,1.5);
         CREATE TABLE tickets(task TEXT, call_id TEXT UNIQUE, state TEXT, requested REAL, granted REAL,
                              finished REAL, client_seen REAL, scheduler_seen REAL);
     """)
@@ -34,7 +38,7 @@ def test_agent_registers_once_and_strips_private_environment(entry, tmp_path, da
     path, db = database
     monkeypatch.setenv("SCIBRANCH_HOLDOUT_POOL", str(path))
     monkeypatch.setenv("SCIBRANCH_HOLDOUT_TASK", "task")
-    monkeypatch.setattr(entry, "bind_main_container", AsyncMock(return_value=dict(container_id=CONTAINER)))
+    monkeypatch.setattr(entry, "bind_main_container", AsyncMock(return_value=dict(container_id=CONTAINER, **LIMITS)))
     agent = entry.SciDiscoveryHarborAgent(logs_dir=tmp_path, config_template=TEMPLATE)
     asyncio.run(agent.setup(object()))
     assert not any(key.startswith("SCIBRANCH_HOLDOUT_") for key in agent._host_env)
@@ -43,7 +47,7 @@ def test_agent_registers_once_and_strips_private_environment(entry, tmp_path, da
     assert binding["instance"] == str(agent.private_root / "instance")
     assert binding["database"] == str(path)
     with pytest.raises(ValueError, match="already bound"):
-        pool_client.register(tmp_path, "b"*64, path, "task")
+        pool_client.register(tmp_path, "b"*64, path, "task", **LIMITS)
 
 
 def test_missing_config_or_database_cannot_enable_or_bypass_gate(tmp_path):
@@ -51,7 +55,7 @@ def test_missing_config_or_database_cannot_enable_or_bypass_gate(tmp_path):
         pool_client.consume_environment({"SCIBRANCH_HOLDOUT_TASK": "task"})
     path = tmp_path / "missing.sqlite"
     with pytest.raises(sqlite3.OperationalError):
-        pool_client.register(tmp_path, CONTAINER, path, "task")
+        pool_client.register(tmp_path, CONTAINER, path, "task", **LIMITS)
     assert not path.exists()
     gate = pool_client.Admission(dict(container_id=CONTAINER))
     with gate.reserve(tmp_path / "instance", "test") as refusal:
@@ -74,7 +78,7 @@ def clock(monkeypatch, db, *, elapsed=.5):
 def test_grant_precedes_even_probe_preparation_and_refusal_releases(
         debug, tmp_path, database, registered, monkeypatch):
     path, db = database
-    pool_client.register(tmp_path, CONTAINER, path, "task")
+    pool_client.register(tmp_path, CONTAINER, path, "task", **LIMITS)
     config, adapter, backend, prepared, _ = case(tmp_path, registered, dict(holdout_pool=True))
     clock(monkeypatch, db)
     monkeypatch.setattr(shared_input_views, "dynamic_root", lambda *args: None)
@@ -97,7 +101,7 @@ def test_grant_precedes_even_probe_preparation_and_refusal_releases(
 def test_wait_ends_before_acceptance_without_replaying_or_holding_locks(
         boundary, tmp_path, database, registered, monkeypatch):
     path, db = database
-    pool_client.register(tmp_path, CONTAINER, path, "task")
+    pool_client.register(tmp_path, CONTAINER, path, "task", **LIMITS)
     config, adapter, backend, prepared, _ = case(tmp_path, registered, dict(holdout_pool=True, deadline_epoch=None))
     monkeypatch.setattr(shared_input_views, "dynamic_root", lambda *args: None)
     monkeypatch.setattr(e, "_original_dispatch_state", lambda *args, **kwargs:
@@ -131,7 +135,7 @@ def test_dispatch_lease_cannot_bypass_admission(tmp_path, registered):
 def test_bridge_ends_after_grant_before_publication(tmp_path, database, registered, monkeypatch, stop):
     from scidiscovery.research_loop import budget, experiment_client, worker_execution_bridge as bridge
     path, db = database
-    pool_client.register(tmp_path, CONTAINER, path, 'task')
+    pool_client.register(tmp_path, CONTAINER, path, 'task', **LIMITS)
     config, adapter, backend, payload, _ = case(tmp_path, registered, dict(holdout_pool=True))
     adapter._pool._bind(tmp_path/'instance')
     now = clock(monkeypatch, db)
@@ -169,7 +173,7 @@ def test_bridge_ends_after_grant_before_publication(tmp_path, database, register
 
 def test_racing_grant_cannot_extend_deadline(tmp_path, database, monkeypatch):
     path, db = database
-    pool_client.register(tmp_path, CONTAINER, path, "task")
+    pool_client.register(tmp_path, CONTAINER, path, "task", **LIMITS)
     clock(monkeypatch, db)
     gate = pool_client.Admission(dict(container_id=CONTAINER, deadline_epoch=1.25))
     with gate.reserve(tmp_path / "instance", "request") as refusal:
@@ -179,7 +183,7 @@ def test_racing_grant_cannot_extend_deadline(tmp_path, database, monkeypatch):
 
 def test_suspended_client_cannot_claim_stale_grant_without_scheduler(tmp_path, database, monkeypatch):
     path, db = database
-    pool_client.register(tmp_path, CONTAINER, path, "task")
+    pool_client.register(tmp_path, CONTAINER, path, "task", **LIMITS)
     clock(monkeypatch, db, elapsed=16.)
     client = pool_client.Admission(dict(container_id=CONTAINER))
     with client.reserve(tmp_path/"instance", "original") as refusal:
@@ -191,7 +195,7 @@ def test_suspended_client_cannot_claim_stale_grant_without_scheduler(tmp_path, d
 def test_uncertain_original_holds_capacity_until_verified_shutdown(
         tmp_path, database, registered, monkeypatch, executor):
     path, db = database
-    pool_client.register(tmp_path, CONTAINER, path, "task")
+    pool_client.register(tmp_path, CONTAINER, path, "task", **LIMITS)
     _, adapter, backend, prepared, accepted = case(tmp_path, registered,
         dict(holdout_pool=True, deadline_epoch=None), command_options=dict(timeout_seconds=3), executor=executor)
     now = clock(monkeypatch, db, elapsed=2.)
@@ -215,7 +219,7 @@ def test_uncertain_original_holds_capacity_until_verified_shutdown(
 
 def test_cold_terminal_release_rebinds_original_instance_only(tmp_path, database):
     path, db = database
-    pool_client.register(tmp_path, CONTAINER, path, "task")
+    pool_client.register(tmp_path, CONTAINER, path, "task", **LIMITS)
     with db:
         db.executemany("INSERT INTO tickets(task,call_id,state) VALUES('task',?,'running')",
                        [("original",), ("other",)])
@@ -227,3 +231,13 @@ def test_cold_terminal_release_rebinds_original_instance_only(tmp_path, database
     pool_client.Admission(config).finished("original")
     assert dict(db.execute("SELECT call_id,state FROM tickets")) == {
         "original": "finished", "other": "running"}
+
+
+@pytest.mark.parametrize('change', [dict(memory_bytes=None), dict(memory_bytes=0),
+                                    dict(memory_bytes=8192 * 2**20), dict(nano_cpus=0)])
+def test_mismatched_docker_limits_leave_task_unbound(tmp_path, database, change):
+    path, db = database
+    with pytest.raises(ValueError, match='container limits'):
+        pool_client.register(tmp_path, CONTAINER, path, 'task', **(LIMITS | change))
+    assert db.execute("SELECT container_id FROM tasks").fetchone() == (None,)
+    assert not (tmp_path / 'holdout-pool.json').exists()
